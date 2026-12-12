@@ -1,0 +1,240 @@
+import UPProtocol.Spec.Prelude
+
+/-!
+# Transport messages and validation
+
+## Main definitions
+
+`Id.valid`, `Uri.render`, `hintUri`, `Message.valid`, `validate`, `providerReply`.
+
+## Main theorems
+
+See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
+`validated_body`, `ttl_tie`, `past_ttl`.
+
+## up-spec References
+
+* `basics/uattributes.adoc`
+  * `def~umessage-send-validation-set~1`
+* `basics/uri.adoc`
+  * `dsn~uri-path-mapping~4`
+-/
+
+namespace UPProtocol.Transport
+
+/-- The byte stream includes zero bytes for a present empty payload. -/
+abbrev Bytes := List UInt8
+
+/-- Emit a fixed-width unsigned field, least significant byte first. -/
+def little (width n : Nat) : Bytes :=
+  (List.range width).map fun i => UInt8.ofNat (n / 256 ^ i)
+
+/-- The two protobuf fixed64 words in network significance order. -/
+structure Id where
+  /-- Timestamp, version and upper random bits. -/
+  high : UInt64
+  /-- Variant and remaining random bits. -/
+  low : UInt64
+  deriving DecidableEq
+
+/-- Check both RFC 9562 version and variant. -/
+def Id.valid (u : Id) : Bool :=
+  u.high.toNat / 4096 % 16 == 7 && u.low.toNat / 2^62 == 2
+
+/-- Unix time in milliseconds from the most significant 48 bits. -/
+def Id.unix (u : Id) : Nat := u.high.toNat / 65536
+
+/-- Construct a UUIDv7 from a bounded clock and a 62-bit nonce, rejecting overflow. -/
+def makeId (time nonce : Nat) : Option Id :=
+  if time < 2^48 ∧ nonce < 2^62 then
+    some ⟨UInt64.ofNat (time * 65536 + 0x7000), UInt64.ofNat (2^63 + nonce)⟩
+  else none
+
+/-- Hexadecimal segment without leading zeros. -/
+def hex (n : Nat) : String := (String.ofList (Nat.toDigits 16 n)).toUpper
+
+/-- One digit in either case. -/
+def hexDigit (c : Char) : Bool := c.isDigit || ('a' ≤ c.toLower && c.toLower ≤ 'f')
+
+/-- Bound the width before accumulating a path segment, including leading zeroes. -/
+def parseHex (width : Nat) (s : String) : Option Nat :=
+  if s.isEmpty || s.length > width || !s.toList.all hexDigit then none
+  else some (s.toList.foldl (fun n c =>
+    n * 16 + if c.isDigit then c.toNat - 48 else c.toLower.toNat - 87) 0)
+
+/-- RFC 3986 IPv4 tail in a bracketed IPv6 literal. -/
+def ipv4Tail (s : String) : Bool :=
+  let parts := s.splitOn "."
+  parts.length == 4 && parts.all fun p =>
+    p.toNat?.any fun n => n ≤ 255 && toString n == p
+
+/-- Count IPv6 groups on one side of the optional double colon. -/
+def groups (s : String) (tailAllowed : Bool) : Option Nat := do
+  if s.isEmpty then return 0
+  let xs := s.splitOn ":"
+  if tailAllowed && ipv4Tail (xs.getLast?.getD "") then
+    guard (xs.dropLast.all fun p => (parseHex 4 p).isSome)
+    return xs.length + 1
+  guard (xs.all fun p => (parseHex 4 p).isSome)
+  return xs.length
+
+/-- Validate the interior of an IP literal (IPvFuture or IPv6). -/
+def literal (s : String) : Bool :=
+  if s.toLower.startsWith "v" then
+    let v := (s.drop 1).toString.takeWhile (· != '.')
+    let rest := (s.drop (v.toString.length + 2)).toString
+    !v.isEmpty && v.toString.toList.all hexDigit && !rest.isEmpty &&
+      rest.toList.all fun c => c.isAlphanum || "-._~!$&'()*+,;=:".contains c
+  else match s.splitOn "::" with
+    | [whole] => groups whole true == some 8
+    | [l,r] => (groups l false).any fun a => (groups r true).any fun b => a + b < 8
+    | _ => false
+
+/-- Local, wildcard, lowercase host, IPv4, or bracketed IP literal. -/
+def host (s : String) : Bool :=
+  s.length ≤ 128 && (s == "*" ||
+    s.toList.all (fun c => c.isLower || c.isDigit || "-._~".contains c) ||
+    (s.startsWith "[" && s.endsWith "]" && literal ((s.drop 1).dropEnd 1).toString))
+
+/-- Protobuf numeric values widened without narrowing. A missing source has instance zero. -/
+structure Uri where
+  /-- Host or local empty string. -/
+  authority : String
+  /-- Entity type identifier. -/
+  service : Nat
+  /-- Entity instance identifier. -/
+  instanceId : Nat
+  /-- Major version. -/
+  major : Nat
+  /-- Topic, method, reply or wildcard. -/
+  resource : Nat
+  deriving DecidableEq
+
+/-- The structural domain allows wildcard fields for filters and Publish sinks. -/
+def Uri.valid (u : Uri) : Bool :=
+  host u.authority && u.service ≤ 65535 && 0 < u.instanceId && u.instanceId ≤ 65535 &&
+    u.major ≤ 255 && u.resource ≤ 65535
+
+/-- Ordinary addresses exclude wildcards. -/
+def Uri.concrete (u : Uri) : Bool :=
+  u.valid && u.authority != "*" && u.service != 65535 && u.instanceId != 65535 &&
+    u.major != 255 && u.resource != 65535
+
+/-- Publish destination selecting an entire authority. -/
+def authorityOnly (name : String) : Uri := ⟨name, 65535, 65535, 255, 65535⟩
+
+/-- A filter matches each concrete component independently. -/
+def Uri.accepts (f u : Uri) : Bool :=
+  (f.authority == "*" || f.authority == u.authority) &&
+    (f.service == 65535 || f.service == u.service) &&
+    (f.instanceId == 65535 || f.instanceId == u.instanceId) &&
+    (f.major == 255 || f.major == u.major) &&
+    (f.resource == 65535 || f.resource == u.resource)
+
+/-- The four canonical numeric URI segments. -/
+def Uri.path (u : Uri) : String :=
+  String.intercalate "/" ([u.service, u.instanceId, u.major, u.resource].map hex)
+
+/-- Scheme-less URI used for LoLa hints and URI references. -/
+def Uri.render (u : Uri) : String :=
+  (if u.authority.isEmpty then "" else "//" ++ u.authority) ++ "/" ++ u.path
+
+/-- Parse UTF-8 directly from the bounded hint slice. An explicit host cannot be empty. -/
+def hintUri (bs : Bytes) : Option Uri := do
+  let s ← String.fromUTF8? ⟨bs.toArray⟩
+  let (name, segments) ← match s.splitOn "/" with
+    | "" :: "" :: h :: tail => if h.isEmpty then none else some (h, tail)
+    | "" :: tail => some ("", tail)
+    | _ => none
+  let [t,i,v,r] := segments | none
+  let u : Uri := ⟨name, ← parseHex 4 t, ← parseHex 4 i, ← parseHex 2 v, ← parseHex 4 r⟩
+  Option.guard Uri.valid u
+
+/-- W3C traceparent base fields, including nonzero trace and parent IDs. -/
+def traceValid (s : String) : Bool :=
+  let digits := fun (n : Nat) (x : String) =>
+    x.length == n && x.toList.all (fun c => hexDigit c && !c.isUpper)
+  s.isEmpty || match s.splitOn "-" with
+    | v :: t :: p :: f :: ext =>
+      digits 2 v && v != "ff" && digits 32 t && digits 16 p && digits 2 f &&
+        t.toList.any (· != '0') && p.toList.any (· != '0') && (v != "00" || ext.isEmpty)
+    | _ => false
+
+/-- Raw message after protobuf enum decoding. Missing id is the all-zero UUID. -/
+structure Message where
+  /-- Message UUID. -/
+  id : Id
+  /-- Message type. -/
+  kind : UMessageType
+  /-- Origin address. -/
+  source : Uri
+  /-- Optional destination. -/
+  sink : Option Uri := none
+  /-- Explicit priority or unspecified. -/
+  priority : UPriority := .unspecified
+  /-- Lifetime in milliseconds, retaining presence. -/
+  ttl : Option Nat := none
+  /-- Optional claimed permission level. -/
+  permission : Option Nat := none
+  /-- Response communication status. -/
+  status : Option UCode := none
+  /-- Original request UUID. -/
+  requestId : Option Id := none
+  /-- Optional request token. -/
+  token : Option String := none
+  /-- Optional traceparent. -/
+  trace : Option String := none
+  /-- Opaque encoding number before UInt16 validation. -/
+  encoding : Option Nat := none
+  /-- Presence-aware raw bytes. -/
+  payload : Option Bytes := none
+  deriving DecidableEq
+
+/-- Application bytes, leaving the separate presence bit untouched. -/
+def Message.bytes (m : Message) : Bytes := m.payload.getD []
+
+/-- Width and presence checks do not interpret a registry ID. -/
+def Message.bodyValid (m : Message) : Bool :=
+  m.encoding.isSome == m.payload.isSome && m.encoding.getD 0 ≤ 65535
+
+/-- Apply the per-kind source, sink, priority and field exclusivity rules. -/
+def Message.shape (m : Message) : Bool :=
+  let topic := m.source.resource ≥ 32768
+  let reply := m.sink.any fun u => u.concrete && u.resource == 0
+  let noRequest := m.permission.isNone && m.token.isNone
+  let noResponse := m.requestId.isNone && m.status.isNone
+  match m.kind with
+  | .publish =>
+    topic && noRequest && noResponse && m.sink.all fun u =>
+      u.valid && !u.authority.isEmpty && u.authority != "*" && u == authorityOnly u.authority
+  | .notification => topic && reply && noRequest && noResponse
+  | .request =>
+    m.source.resource == 0 && m.priority.isRpcEligible && m.ttl.getD 0 > 0 && noResponse &&
+      m.sink.any fun u => u.concrete && u.resource > 0 && u.resource ≤ 32767
+  | .response =>
+    m.source.resource > 0 && !topic && reply && noRequest && m.requestId.any Id.valid
+  | .unspecified => false
+
+/-- Closed single-message validation. Provider equality and authorization are separate. -/
+def Message.valid (m : Message) : Bool :=
+  m.id.valid && m.source.concrete && m.shape && m.trace.all traceValid &&
+    m.ttl.getD 0 < 2^32 && m.permission.getD 0 < 2^32 && m.bodyValid
+
+/-- A proof-carrying value can only be obtained for a valid input. -/
+abbrev ValidMessage := { m : Message // m.valid = true }
+
+/-- No coercion, defaulting or rewriting at the validation boundary. -/
+def validate (m : Message) : Option ValidMessage :=
+  if h : m.valid = true then some ⟨m, h⟩ else none
+
+/-- Both times use the UUID Unix millisecond clock. Zero is unbounded. -/
+def Message.fresh (m : Message) (now : Nat) : Bool :=
+  m.ttl.getD 0 == 0 || isWithinDeadline now (m.id.unix + m.ttl.getD 0)
+
+/-- Provider-side response duties that cannot be inferred from the response alone. -/
+def providerReply (q r : Message) : Bool :=
+  q.valid && r.valid && q.kind == .request && r.kind == .response &&
+    r.requestId == some q.id && r.priority == q.priority && r.ttl == q.ttl &&
+    r.source == q.sink.getD q.source && r.sink == some q.source && r.status.isSome
+
+end UPProtocol.Transport

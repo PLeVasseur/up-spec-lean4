@@ -1,0 +1,436 @@
+import UPProtocol.Spec.Transport.Classic
+
+/-!
+# SOME/IP service images, wire fields and inbound admission
+
+## Main definitions
+
+`Table`, `conflict`, `translate`, `checkContract`, `parse`, `answerSlot`, `inbound`.
+
+## Main theorems
+
+See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
+`table_round_trip`, `generated_echo`, `error_zero_refused`.
+
+## up-spec References
+
+* `up-l1/bindings/someip/stock-profile-and-identifiers.adoc`
+  * `dsn~up-transport-someip-identifiers~1`
+* `up-l1/bindings/someip/message-type-and-status.adoc`
+  * `dsn~up-transport-someip-commstatus-mapping~1`
+* `up-l1/bindings/someip/inbound-admission.adoc`
+  * `dsn~up-transport-someip-inbound-admission-stop-first~1`
+-/
+
+namespace UPProtocol.Transport.SomeIp
+
+/-- Identifier fields remain disjoint even when numeric values coincide. -/
+inductive Field where
+  /-- Service identifier. -/
+  | service
+  /-- Discovery instance identifier. -/
+  | instanceId
+  /-- Interface version. -/
+  | major
+  /-- Method identifier. -/
+  | method
+  /-- Event identifier. -/
+  | event
+  deriving DecidableEq
+
+/-- UUri domain before any translation. -/
+def sourceDomain : Field → Nat → Bool
+  | .service, x => x < 65535
+  | .instanceId, x => 0 < x && x < 65535
+  | .major, x => x < 255
+  | .method, x => 0 < x && x < 32768
+  | .event, x => 32768 ≤ x && x < 65535
+
+/-- Stock wire domain excludes the reserved identifiers. -/
+def wireDomain (f : Field) (x : Nat) : Bool :=
+  sourceDomain f x && match f with
+    | .service => 0 < x && x ≤ 0xFFFD
+    | .method => x != 0x7FFF
+    | .event => x != 0x8000
+    | _ => true
+
+/-- One field of a deployed service. Direct uses are a set, exceptions are not. -/
+structure Table where
+  /-- Identifier field in this service. -/
+  field : Field
+  /-- Deployed direct uses. -/
+  direct : List Nat
+  /-- Explicit source and image pairs. -/
+  exceptions : List (Nat × Nat) := []
+  deriving DecidableEq
+
+/-- Combine direct and exceptional images before checking for collisions. -/
+def Table.rows (t : Table) : List (Nat × Nat) :=
+  t.exceptions ++ t.direct.eraseDups.map (fun x => (x,x))
+
+/-- Identify both colliding entries, or the sole invalid row with its field. -/
+def conflict (f : Field) : List (Nat × Nat) → Option ((Nat × Nat) × Option (Nat × Nat))
+  | [] => none
+  | x :: xs =>
+    if !sourceDomain f x.1 || !wireDomain f x.2 then some (x,none)
+    else match xs.find? (fun y => x.1 == y.1 || x.2 == y.2) with
+      | some y => some (x,some y)
+      | none => conflict f xs
+
+/-- Public forward and inverse lookup use the same checked finite graph. -/
+def translate (t : Table) (inverse : Bool) (x : Nat) : Option Nat := do
+  guard ((conflict t.field t.rows).isNone)
+  if inverse then (t.rows.map Prod.swap).lookup x else t.rows.lookup x
+
+/-- Network location including the transport endpoint, separate from a UUri authority. -/
+structure Endpoint where
+  /-- IP address or configured host label. -/
+  host : String
+  /-- Transport port. -/
+  port : UInt16
+  deriving DecidableEq
+
+/-- The global agreement determines both client identity and the remote endpoint. -/
+structure Client where
+  /-- Full concrete reply address. -/
+  uri : Uri
+  /-- Agreed client endpoint. -/
+  remote : Endpoint
+  /-- Assigned wire Client ID. -/
+  id : UInt16
+  deriving DecidableEq
+
+/-- Per-scope protection selected at setup. -/
+inductive Boundary where
+  /-- Reuse at next cycle. -/
+  | cycle
+  /-- No reuse on the same connection. -/
+  | association
+  /-- Exclude through elapsed D. -/
+  | bound (delay : Nat)
+  deriving DecidableEq
+
+/-- Slot absence demands no bytes. Presence permits zero bytes with a fixed encoding. -/
+structure Slot where
+  /-- Fixed encoding, absent for no body. -/
+  encoding : Option Nat := none
+  /-- Maximum body length. -/
+  limit : Nat := 0
+  deriving DecidableEq
+
+/-- Inbound slot is a partial inverse into a presence-aware body. -/
+def Slot.decode (s : Slot) (bs : Bytes) : Option (Option Bytes) :=
+  if bs.length > s.limit || (s.encoding.isNone && !bs.isEmpty) then none
+  else some (s.encoding.map fun _ => bs)
+
+/-- Outbound slot checks presence, identifier and the declared byte limit. -/
+def Slot.accepts (s : Slot) (m : Message) : Bool :=
+  m.encoding == s.encoding && s.decode m.bytes == some m.payload
+
+/-- Per-method or event agreement including direction-specific slots and policy. -/
+structure Contract where
+  /-- Bound service endpoint. -/
+  server : Endpoint
+  /-- Method or event UUri including deployment instance. -/
+  address : Uri
+  /-- Request, Publish or Notification. -/
+  kind : UMessageType := .request
+  /-- Per-field identifier relations. -/
+  tables : List Table := []
+  /-- Network-wide client agreement. -/
+  clients : List Client := []
+  /-- Permitted event destinations. -/
+  recipients : List Uri := []
+  /-- Event notifies a field. -/
+  fieldNotifier : Bool := false
+  /-- Deployment supports per-message subset selection. -/
+  subsetSending : Bool := false
+  /-- Require active Session IDs for events. -/
+  eventSessions : Bool := false
+  /-- Request or event body contract. -/
+  input : Slot := {}
+  /-- Successful response body contract. -/
+  success : Slot := {}
+  /-- Optional modelled-error contract. -/
+  failure : Option Slot := none
+  /-- Reconstructed lifetime in milliseconds. -/
+  ttl : Nat := 500
+  /-- Reconstructed priority. -/
+  priority : UPriority := .cs4
+  /-- Optional declared expiry code. -/
+  expiry : Option UInt8 := none
+  /-- Interface-specific or stronger E_NOT_OK statuses. -/
+  codes : List (UInt8 × UCode) := []
+  /-- Permit legacy E_NOT_READY. -/
+  legacyReady : Bool := false
+  /-- Allow loss of token and permission level. -/
+  lossDeclared : Bool := false
+  /-- Stack supports segmentation. -/
+  segment : Bool := false
+  /-- Unsegmented byte limit. -/
+  maxBody : Nat := 1392
+  /-- Session reuse policy. -/
+  boundary : Boundary := .cycle
+  /-- Peer contract guarantees answer affinity. -/
+  affinity : Bool := false
+  /-- The deployed stack actually provides transport associations. -/
+  connections : Bool := false
+  deriving DecidableEq
+
+/-- Use direct translation only outside the fields with a configured relation. -/
+def mapped (c : Contract) (f : Field) (x : Nat) : Option Nat :=
+  match c.tables.find? (·.field == f) with
+  | none => Option.guard (wireDomain f) x
+  | some t => translate t false x
+
+/-- One service instance's discovery identity and header fields. -/
+structure Image where
+  /-- Service ID. -/
+  service : UInt16
+  /-- Discovery instance. -/
+  instanceId : UInt16
+  /-- Interface version. -/
+  major : UInt8
+  /-- Method or Event ID. -/
+  resource : UInt16
+  deriving DecidableEq
+
+/-- A wire image includes discovery context. Every narrowing follows a domain check. -/
+def image (c : Contract) : Option Image := do
+  let u := c.address
+  guard u.concrete
+  let service ← mapped c .service u.service
+  let inst ← mapped c .instanceId u.instanceId
+  let major ← mapped c .major u.major
+  let field := if c.kind == .request then Field.method else .event
+  let resource ← mapped c field u.resource
+  return ⟨UInt16.ofNat service,UInt16.ofNat inst,UInt8.ofNat major,UInt16.ofNat resource⟩
+
+/-- Typed setup diagnostics preserve the offending table, address or agreement entries. -/
+inductive SetupError where
+  /-- Invalid mapping table. -/
+  | table (t : Table)
+  /-- Conflicting network client entries. -/
+  | collision (first second : Client)
+  /-- Malformed client address. -/
+  | client (entry : Client)
+  /-- Service, method or event declaration invalid. -/
+  | address (uri : Uri)
+  /-- Answer affinity missing. -/
+  | affinity
+  /-- The selected stack is connectionless. -/
+  | connectionless
+  /-- Slot or request settings invalid. -/
+  | slot
+  /-- Status agreement invalid. -/
+  | status
+  /-- Unrestricted opaque forwarding promise. -/
+  | opaque
+  /-- Unachievable end-to-end preservation. -/
+  | promise
+  deriving DecidableEq
+
+/-- A network-wide check rejects duplicate IDs even across endpoints. -/
+def clientError : List Client → Option SetupError
+  | [] => none
+  | x :: xs =>
+    if !x.uri.concrete || x.uri.resource != 0 then some (.client x)
+    else match xs.find? (fun y => x.id == y.id || x.uri == y.uri) with
+      | some y => some (.collision x y)
+      | none => clientError xs
+
+/-- Check the declared profile at setup, before any invocation-level OutOfRange. -/
+def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
+    Option SetupError :=
+  let tables := c.tables
+  let broken := tables.find? fun t =>
+    (conflict t.field t.rows).isSome || (tables.filter (·.field == t.field)).length > 1
+  if let some t := broken then some (.table t)
+  else if let some e := clientError c.clients then some e
+  else if (image c).isNone || ![.request,.publish,.notification].contains c.kind then
+    some (.address c.address)
+  else if c.kind == .notification && (c.recipients.isEmpty ||
+      (!c.subsetSending && c.recipients.length > 1) ||
+      (c.fieldNotifier && (c.subsetSending || c.recipients.length != 1)) ||
+      !c.recipients.all (fun u => u.concrete && u.resource == 0)) then some (.address c.address)
+  else if c.boundary == .association && !c.affinity then some .affinity
+  else if c.boundary == .association && !c.connections then some .connectionless
+  else if c.ttl ≥ 2^32 || (c.kind == .request && (c.ttl == 0 || !c.priority.isRpcEligible)) ||
+      (c.input :: c.success :: c.failure.toList).any (fun s => s.encoding.getD 0 > 65535) ||
+      c.failure.any (·.encoding.isNone) then some .slot
+  else if c.expiry.any (fun x => x != 1 && (x < 32 || x ≥ 64)) ||
+      c.codes.any (fun (k,v) =>
+      v == .ok || !(k == 1 || (32 ≤ k && k < 64))) ||
+      !decide (c.codes.map Prod.fst).Nodup then some .status
+  else if opaqueForward then some .opaque
+  else if endToEnd then some .promise
+  else none
+
+/-- Header plus payload, in host-order mathematical fields. -/
+structure Wire where
+  /-- Service ID. -/
+  service : UInt16
+  /-- Method or Event ID. -/
+  resource : UInt16
+  /-- SOME/IP length including RequestID and the next four bytes. -/
+  length : UInt32 := 8
+  /-- Client ID. -/
+  client : UInt16
+  /-- Session ID. -/
+  session : UInt16
+  /-- Protocol version. -/
+  protocol : UInt8 := 1
+  /-- Interface version. -/
+  major : UInt8
+  /-- Message type byte. -/
+  kind : UInt8
+  /-- Return code. -/
+  code : UInt8 := 0
+  /-- Payload following the fixed header. -/
+  body : Bytes := []
+  deriving DecidableEq
+
+/-- Serialize an exact SOME/IP image in network byte order. -/
+def Wire.bytes (w : Wire) : Bytes :=
+  (little 2 w.service.toNat).reverse ++ (little 2 w.resource.toNat).reverse ++
+  (little 4 w.length.toNat).reverse ++ (little 2 w.client.toNat).reverse ++
+  (little 2 w.session.toNat).reverse ++ [w.protocol,w.major,w.kind,w.code] ++ w.body
+
+/-- Extract an unsigned big-endian value from a complete header. -/
+def number (bs : Bytes) (i width : Nat) : Nat :=
+  ((bs.drop i).take width).foldl (fun n b => n * 256 + b.toNat) 0
+
+/-- Decode exactly one framed unit, retaining its declared length for IN1. -/
+def parse (bs : Bytes) : Option Wire := do
+  guard (16 ≤ bs.length)
+  return { service := UInt16.ofNat (number bs 0 2), resource := UInt16.ofNat (number bs 2 2)
+           length := UInt32.ofNat (number bs 4 4), client := UInt16.ofNat (number bs 8 2)
+           session := UInt16.ofNat (number bs 10 2), protocol := ← bs[12]?, major := ← bs[13]?
+           kind := ← bs[14]?, code := ← bs[15]?, body := bs.drop 16 }
+
+/-- A generated reply is never an ERROR or a cached application response. -/
+def generated (w : Wire) (code : UInt8) : Wire :=
+  { w with length := 8, protocol := 1, kind := 0x80, code, body := [] }
+
+/-- Outbound defaults plus explicit interface codes. -/
+def encodeCode (c : Contract) (status : UCode) : UInt8 :=
+  let custom := c.codes.find? (fun (k,v) => k ≥ 32 && v == status)
+  if let some row := custom then row.1
+  else match status with
+    | .ok => 0
+    | .notFound => 2
+    | .dataLoss => 9
+    | .unavailable => if c.legacyReady then 4 else 1
+    | _ => 1
+
+/-- Unassigned and reserved values remain admissible and carry a separate diagnostic. -/
+def unlisted (x : UInt8) : Bool := (11 ≤ x && x < 32) || x ≥ 64
+
+/-- Directional return-code table, independent of payload admission. -/
+def decodeCode (c : Contract) : UInt8 → UCode
+  | 0 => .ok
+  | 2 => .notFound
+  | 3 | 10 => .invalidArgument
+  | 4 => .unavailable
+  | 5 => .internal
+  | 6 => .deadlineExceeded
+  | 7 | 8 => .failedPrecondition
+  | 9 => .dataLoss
+  | n => (c.codes.lookup n).getD .unknown
+
+/-- A nonzero RESPONSE discards its body. ERROR may carry a modelled empty failure. -/
+def answerSlot (c : Contract) (w : Wire) : Option (Option Nat × Option Bytes) := do
+  guard (w.kind == 0x80 || w.kind == 0x81)
+  if w.code == 0 then
+    guard (w.kind == 0x80)
+    return (c.success.encoding, ← c.success.decode w.body)
+  if w.kind == 0x81 then
+    if let some s := c.failure then return (s.encoding, ← s.decode w.body)
+  return (none,none)
+
+/-- Encode a provider answer, copying both wire identifiers and interface version. -/
+def reverseWire (c : Contract) (request : Wire) (m : Message) : Option Wire := do
+  let status := m.status.getD .ok
+  let code := encodeCode c status
+  let modelled := status != .ok && c.failure.any (·.encoding == m.encoding)
+  if status == .ok then guard (c.success.accepts m)
+  if modelled then guard (c.failure.any (·.accepts m))
+  let bs := if modelled || status == .ok then m.bytes else []
+  guard ((c.segment || bs.length ≤ c.maxBody) && bs.length + 8 < 2^32)
+  return { request with body := bs, length := UInt32.ofNat (8 + bs.length)
+                        kind := if modelled then 0x81 else 0x80, code }
+
+/-- Transport context for framing and key selection. -/
+structure Context where
+  /-- Service endpoint. -/
+  server : Endpoint
+  /-- Remote client endpoint. -/
+  remote : Endpoint
+  /-- Current TCP connection when present. -/
+  association : Option Nat := none
+  /-- Direction for magic-cookie recognition. -/
+  fromServer : Bool := false
+  deriving DecidableEq
+
+/-- Only exact directional TCP cookies are control units. -/
+def cookie (ctx : Context) (w : Wire) : Bool :=
+  ctx.association.isSome && w.service == 65535 && w.length == 8 && w.body.isEmpty &&
+    w.client == 0xDEAD && w.session == 0xBEEF && w.protocol == 1 &&
+    w.major == 1 && w.code == 0 &&
+    (if ctx.fromServer then w.resource == 0x8000 && w.kind == 2
+     else w.resource == 0 && w.kind == 1)
+
+/-- The stack supplies completion of a segmented unit, never an admission flag. -/
+inductive Reassembly where
+  /-- Stack still holds fragments. -/
+  | pending
+  /-- Reassembly terminated unsuccessfully. -/
+  | failed
+  /-- Complete body supplied by the stack. -/
+  | assembled (body : Bytes)
+  deriving DecidableEq
+
+/-- Observable stage-specific outcomes before dispatch to the joint tables. -/
+inductive Stage where
+  /-- SD path or exact cookie. -/
+  | control
+  /-- Awaiting more input. -/
+  | withheld
+  /-- Framing refusal. -/
+  | discarded
+  /-- Failed reassembly. -/
+  | reassemblyFailed
+  /-- Wrong protocol version. -/
+  | badProtocol
+  /-- Unlisted message type. -/
+  | unknownType
+  /-- No segmentation support. -/
+  | unsupportedSegment
+  /-- One-way request refused. -/
+  | noReturn
+  /-- Complete application message. -/
+  | dispatch (message : Wire)
+  deriving DecidableEq
+
+/-- IN1–4, including control demultiplexing before application dispatch. -/
+def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
+    (reassembly := Reassembly.pending) : Stage :=
+  let short := if more then Stage.withheld else Stage.discarded
+  match parse bs with
+  | none => short
+  | some w =>
+    let joint := fun (x : Wire) => if x.kind == 1 then Stage.noReturn else .dispatch x
+    if (w.service == 65535 && w.resource == 0x8100) || cookie ctx w then .control
+    else if w.length < 8 then .discarded
+    else if w.length.toNat + 8 != bs.length then short
+    else if w.protocol != 1 then .badProtocol
+    else if [0,1,2,128,129].contains w.kind then joint w
+    else if ![32,33,34,160,161].contains w.kind then .unknownType
+    else if !c.segment then .unsupportedSegment
+    else match reassembly with
+      | .pending => .withheld
+      | .failed => .reassemblyFailed
+      | .assembled body =>
+        joint { w with kind := w.kind - 32, body, length := UInt32.ofNat (8 + body.length) }
+
+end UPProtocol.Transport.SomeIp

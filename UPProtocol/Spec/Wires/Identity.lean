@@ -1,0 +1,306 @@
+import UPProtocol.Spec.Wires.Profile
+
+/-!
+# Canonical Data-ID derivation and sender relations
+
+## Main definitions
+`deriveID` validates raw tuples. `configureRoute` checks relation and ID uniqueness.
+
+## Main theorems
+`membership_first` and `bound_id` separate raw admission from numeric declaration.
+
+## up-spec References
+* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc (req~wire-e2e-data-id-profile-v1~1)
+* up-l1/wires/e2e-profile-v1/sender-membership.adoc (req~wire-e2e-data-id-membership-exact~1)
+-/
+
+namespace UPProtocol.Wires.E2E
+
+/-- Exact domain separator at the start of the canonical Data-ID derivation tuple. -/
+def derivationTag : Bytes :=
+  [0x55,0x50,0x2d,0x45,0x32,0x45,0x2d,0x44,0x41,0x54,0x41,0x2d,0x49,0x44,0,1]
+
+/-- Five normalized fields for binary serialization after validation. -/
+structure Canonical where
+  /-- Authority component. -/
+  authority : String
+  /-- Entity type identifier. -/
+  typeId : Nat
+  /-- Concrete instance. -/
+  instanceId : Nat
+  /-- Major version. -/
+  major : Nat
+  /-- Resource identifier. -/
+  resource : Nat
+  deriving DecidableEq, Repr
+
+/-- A canonical authority and checked unsigned UUri fields, after validation and locality
+substitution in the Language Library. No display URI or protocol-buffer bytes are hashed. -/
+def uriBytes (u : Canonical) : Option Bytes :=
+  let name := u.authority.toUTF8.data.toList.map UInt8.toBitVec
+  if name.length ≤ 128 ∧ name.all (fun b => decide (b.toNat < 128)) ∧
+      u.typeId < 0xffff ∧ 1 ≤ u.instanceId ∧ u.instanceId < 0xffff ∧
+      u.major < 0xff ∧ u.resource < 0xffff then
+    some (writeBE 1 name.length ++ name ++ writeBE 2 u.typeId ++ writeBE 2 u.instanceId ++
+      writeBE 1 u.major ++ writeBE 2 u.resource)
+  else none
+
+/-- Only applicable fixed sinks participate. Derivation checks resource domains
+individually. Deployment tuple coherence is a separate setup check. -/
+def resourceDomain (kind : UMessageType) (src route : Nat) (sink : Option Canonical) : Bool :=
+  let topic := fun n => decide (0x8000 ≤ n ∧ n < 0xffff)
+  let method := fun n => decide (1 ≤ n ∧ n ≤ 0x7fff)
+  match kind, sink with
+  | .publish, none => topic src && topic route
+  | .notification, some dest => topic src && topic route && decide (dest.resource = 0)
+  | .request, some dest => decide (src = 0) && method route && method dest.resource
+  | .response, none => method src && method route
+  | _, _ => false
+
+/-- Versioned input to SHA-256, using canonicalized addresses supplied by the caller. -/
+def canonicalTuple (kind : UMessageType) (src : Canonical) (route : Nat)
+    (sink : Option Canonical) : Option Bytes := do
+  guard (resourceDomain kind src.resource route sink)
+  let tag : Octet := match kind with
+    | .publish => 1
+    | .request => 2
+    | .response => 3
+    | .notification => 4
+    | .unspecified => 0
+  let sender ← uriBytes src
+  let tail ← match sink with
+    | none => some [0]
+    | some dest => (uriBytes dest).map (1 :: ·)
+  return derivationTag ++ [tag] ++ sender ++ writeBE 2 route ++ tail
+
+/-- Network-order first four bytes of the externally supplied SHA-256 digest. -/
+def idPrefix (digest : BitVec 256) : Nat := (digest >>> 224).toNat
+
+private def initial : Array UInt32 :=
+  #[0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+   0x1f83d9ab, 0x5be0cd19]
+
+private def constants : Array UInt32 :=
+  #[0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+   0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+   0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+   0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+   0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+   0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+   0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+   0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+   0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+   0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+   0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+private def rotate (x n : UInt32) := (x >>> n) ||| (x <<< (32 - n))
+
+private def compress (h : Array UInt32) (block : Bytes) : Array UInt32 := Id.run do
+  let mut w : Array UInt32 := #[]
+  for i in [:16] do
+    w := w.push (readBE ((block.drop (4*i)).take 4)).toUInt32
+  for i in [16:64] do
+    let a := w[i-15]!
+    let b := w[i-2]!
+    let s := rotate a 7 ^^^ rotate a 18 ^^^ (a >>> 3)
+    let t := rotate b 17 ^^^ rotate b 19 ^^^ (b >>> 10)
+    w := w.push (w[i-16]! + s + w[i-7]! + t)
+  let mut v := h
+  for i in [:64] do
+    let a := v[0]!
+    let b := v[1]!
+    let c := v[2]!
+    let e := v[4]!
+    let ch := (e &&& v[5]!) ^^^ (~~~e &&& v[6]!)
+    let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+    let x := rotate e 6 ^^^ rotate e 11 ^^^ rotate e 25
+    let y := rotate a 2 ^^^ rotate a 13 ^^^ rotate a 22
+    let t := v[7]! + x + ch + constants[i]! + w[i]!
+    v := #[t + y + maj, a, b, c, v[3]! + t, e, v[5]!, v[6]!]
+  return h.zipWith (· + ·) v
+
+/-- SHA-256 over the bounded tuple domain, with big-endian length and digest words. -/
+def sha256 (bs : Bytes) : Bytes :=
+  let n := bs.length
+  let bytes := bs ++ [128] ++ List.replicate ((119 - n % 64) % 64) 0 ++ writeBE 8 (8*n)
+  let h := (List.range (bytes.length / 64)).foldl
+    (fun h i => compress h ((bytes.drop (64*i)).take 64)) initial
+  h.toList.flatMap fun x => writeBE 4 x.toNat
+
+private def hexChar (c : Char) : Bool :=
+  c.isDigit || ('a' ≤ c.toLower && c.toLower ≤ 'f')
+
+private def dotted (part : String) : Option (List String) := do
+  let [a,b,c,d] ← (part.splitOn ".").mapM fun x => do
+      let n ← x.toNat?
+      guard (toString n = x ∧ n < 256)
+      return n
+    | none
+  let digit := fun n => "0123456789abcdef".toList[n % 16]?.getD '0'
+  let hex := fun n => [digit (n / 16),digit n]
+  return [String.ofList (hex a ++ hex b), String.ofList (hex c ++ hex d)]
+
+private def groups (s : String) (atEnd : Bool) : Option (List String) := do
+  if s.isEmpty then return []
+  let parts := s.splitOn ":"
+  let mut result := []
+  for (x,i) in parts.zipIdx do
+    if atEnd && i + 1 == parts.length && x.contains '.' then
+      result := result ++ (← dotted x)
+    else
+      guard (1 ≤ x.length ∧ x.length ≤ 4 ∧ x.toList.all hexChar)
+      result := result ++ [String.ofList (List.replicate (4 - x.length) '0') ++ x.toLower]
+  return result
+
+private def literal (s : String) : Option String := do
+  if s.toLower.startsWith "v" then
+    let version := ((s.drop 1).toString.takeWhile (· != '.')).toString
+    let tail := (s.drop (version.length + 1)).toString
+    guard (!version.isEmpty && version.toList.all hexChar)
+    guard (tail.startsWith "." ∧ tail.length > 1)
+    guard (tail.toList.all fun c => c.isAlphanum || "-._~!$&'()*+,;=:".contains c)
+    return s.toLower
+  let parts ← match s.splitOn "::" with
+    | [x] => groups x true
+    | [x,y] => do
+      let left ← groups x false
+      let right ← groups y true
+      guard (left.length + right.length < 8)
+      pure <| left ++ List.replicate (8 - left.length - right.length) "0000" ++ right
+    | _ => none
+  guard (parts.length = 8)
+  return String.intercalate ":" parts
+
+/-- Preserve registered names, expand IPv6, and fold IPvFuture case. Never resolve DNS. -/
+def authority (name : String) : Option String := do
+  guard (name.length ≤ 128 ∧ name.toList.all (fun c => c.toNat < 128))
+  if name.startsWith "[" && name.endsWith "]" then
+    return "[" ++ (← literal ((name.drop 1).dropEnd 1).toString) ++ "]"
+  guard (name.toList.all fun c => c.isLower || c.isDigit || "-._~".contains c)
+  return name
+
+/-- Missing deployment data, explicit none and a possibly invalid name are distinct inputs. -/
+inductive Locality where
+  /-- Absent declaration. -/
+  | missing
+  /-- Explicit absence of a substitution. -/
+  | explicitNone
+  /-- Declared name subject to validation. -/
+  | named (name : String)
+  deriving DecidableEq, Repr
+
+/-- Canonical locality. Empty is the unique representation of explicit none after validation. -/
+def context : Locality → Option String
+  | .missing => none
+  | .explicitNone => some ""
+  | .named s => if s.isEmpty then none else authority s
+
+/-- Keep raw spelling and signed fields intact until admission and range checks. -/
+structure RawSource where
+  /-- Authority component. -/
+  authority : String
+  /-- Entity type identifier. -/
+  typeId : Int
+  /-- Concrete instance. -/
+  instanceId : Int
+  /-- Major version. -/
+  major : Int
+  /-- Resource identifier. -/
+  resource : Int
+  deriving DecidableEq, Repr
+
+private def normalize (ctx : String) (s : RawSource) : Option Canonical := do
+  let name ← authority s.authority
+  guard (0 ≤ s.typeId ∧ 1 ≤ s.instanceId ∧ 0 ≤ s.major ∧ 0 ≤ s.resource)
+  return ⟨if name.isEmpty then ctx else name, s.typeId.toNat, s.instanceId.toNat,
+    s.major.toNat, s.resource.toNat⟩
+
+/-- Route fields are constant for this method, including the applicable fixed sink only. -/
+structure RouteKey where
+  /-- Profile message kind. -/
+  kind : UMessageType
+  /-- Method or topic number. -/
+  resource : Nat
+  /-- Applicable fixed destination only. -/
+  sink : Option RawSource
+  /-- Explicit local completion rule. -/
+  locality : Locality
+  deriving DecidableEq, Repr
+
+/-- The receive domain allows individually valid differing resource numbers. -/
+def tuple (k : RouteKey) (s : RawSource) : Option Bytes := do
+  let ctx ← context k.locality
+  let src ← normalize ctx s
+  let sink ← k.sink.mapM (normalize ctx)
+  canonicalTuple k.kind src k.resource sink
+
+/-- Derive the numerical ID from these exact canonical bytes. -/
+def deriveID (k : RouteKey) (s : RawSource) : Option Nat :=
+  (tuple k s).map fun bs => readBE ((sha256 bs).take 4)
+
+/-- One sending role and the locality declared by that role for these exact route fields. -/
+structure Relation where
+  /-- Sending role label. -/
+  role : String
+  /-- Uncompleted sender metadata. -/
+  sender : RawSource
+  /-- Role-specific declaration. -/
+  key : RouteKey
+  deriving DecidableEq, Repr
+
+/-- An empty source or applicable fixed sink requires exact pre-substitution membership. -/
+def required (k : RouteKey) (s : RawSource) : Bool :=
+  s.authority.isEmpty || k.sink.any (fun dest => dest.authority.isEmpty)
+
+/-- A sending role may originate only coherent tuples with a complete locality declaration. -/
+def provision (k : RouteKey) (r : Relation) : Option Nat := do
+  guard ({r.key with locality := k.locality} = k)
+  let localName ← context k.locality
+  let peer ← context r.key.locality
+  guard (!required k r.sender || peer == localName)
+  let resource := if k.kind == .request then (k.sink.map RawSource.resource).getD 0
+    else r.sender.resource
+  guard (resource = k.resource)
+  deriveID r.key r.sender
+
+/-- Receiver configuration binds an ordered sender set to a single method or topic. -/
+structure Plan where
+  /-- Receiver declaration. -/
+  key : RouteKey
+  /-- Relations for this route only. -/
+  senders : List Relation
+  deriving Repr, DecidableEq
+
+/-- Check the whole declared set before allocating the fixed table. No salting on collision. -/
+def configureRoute (p : Plan) : Option (List Nat) := do
+  guard (context p.key.locality).isSome
+  guard (p.senders.map Relation.sender).Nodup
+  let ids ← p.senders.mapM (provision p.key)
+  guard ids.Nodup
+  return ids
+
+/-- Exact comparison of raw structured source fields before locality completion. -/
+def member (p : Plan) (s : RawSource) : Bool :=
+  !required p.key s || decide (s ∈ p.senders.map Relation.sender)
+
+/-- Record whether the expected ID was derived or admission stopped earlier. -/
+inductive Admission where
+  /-- Invalid route configuration. -/
+  | setup
+  /-- Required raw relation absent. -/
+  | undeclaredSource
+  /-- Tuple outside the derivation domain. -/
+  | invalidMetadata
+  /-- Derived and declared numbers. -/
+  | bound (numbers : Numbers)
+  deriving Repr, DecidableEq
+
+/-- Operate only after envelope, metadata, peer and (for replies) tenure admission. -/
+def bindSource (p : Plan) (s : RawSource) : Admission :=
+  if !member p s then .undeclaredSource
+  else match configureRoute p, deriveID p.key s with
+    | none, _ => .setup
+    | _, none => .invalidMetadata
+    | some ids, some n => .bound ⟨n,ids⟩
+
+end UPProtocol.Wires.E2E

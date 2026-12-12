@@ -1,6 +1,12 @@
 name = "up-spec-lean4"
-version = "0.1.0"
+version = "0.2.0"
 defaultTargets = ["UPProtocol"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+linter.unusedVariables = true
+linter.missingDocs = true
 
 [[lean_lib]]
 name = "UPProtocol"

@@ -1,0 +1,1461 @@
+import UPProtocol.Spec.Wires.Lease
+import UPProtocol.Spec.Wires.Native
+import UPProtocol.Spec.Wires.Serialized
+
+/-!
+# Wire examples and frozen vector checks
+
+## Main definitions
+The fixtures supply deployment declarations and raw octets. Each NV guard requires corrupt.
+
+## Main theorems
+Proofs live under UPProtocol.Thm.Wires. The checks below exercise concrete outcomes.
+
+## up-spec References
+* up-l1/wires/e2e-profile-v1-frame-vectors.json (PC, CS, WV, NV and SB records)
+* up-l1/wires/e2e-profile-v1-data-id-vectors.json (ID and RJ records)
+* up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-profile-v1~1)
+-/
+
+namespace UPProtocol.Wires.Examples
+open E2E
+
+private def repeatedName (n : Nat) := String.ofList (List.replicate n 'a')
+
+private def checkID (k : RouteKey) (src : RawSource) (expected digest : Bytes) (n : Nat) :=
+  tuple k src == some expected && sha256 expected == digest && deriveID k src == some n
+
+-- ID01 · Publish baseline
+private def id01Src : RawSource := ⟨"publisher.example",4660,1,1,32769⟩
+private def id01Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id01Key id01Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101117075626c69736865722e ++
+    writeBE 17 0x6578616d706c6512340001018001800100)
+  (writeBE 28 0x75b13ae921eff1b36259829a269773278dc1701ed4d9261cad135495 ++
+    writeBE 4 0x7f57e013) 0x75b13ae9
+
+-- ID02 · Notification destination A
+private def id02Src : RawSource := ⟨"publisher.example",4660,1,1,32769⟩
+private def id02Key : RouteKey :=
+  ⟨.notification,32769,some ⟨"listener.example",17476,4,1,0⟩,
+    .explicitNone⟩
+#guard checkID id02Key id02Src
+  (writeBE 28 0x55502d4532452d444154412d4944000104117075626c69736865722e ++
+    writeBE 28 0x6578616d706c6512340001018001800101106c697374656e65722e65 ++
+    writeBE 13 0x78616d706c6544440004010000)
+  (writeBE 28 0x8540dbf50b5616b8320393f5a48fd28dade5171ecc557f80dbd23374 ++
+    writeBE 4 0x4c019cc7) 0x8540dbf5
+
+-- ID03 · Notification destination B
+private def id03Src : RawSource := ⟨"publisher.example",4660,1,1,32769⟩
+private def id03Key : RouteKey :=
+  ⟨.notification,32769,some ⟨"other.example",17476,4,1,0⟩,
+    .explicitNone⟩
+#guard checkID id03Key id03Src
+  (writeBE 28 0x55502d4532452d444154412d4944000104117075626c69736865722e ++
+    writeBE 28 0x6578616d706c65123400010180018001010d6f746865722e6578616d ++
+    writeBE 10 0x706c6544440004010000)
+  (writeBE 28 0x2cb30f69ee45f8af470fe8c84ebd2bda76023fac5c75e3eedf68e2b6 ++
+    writeBE 4 0xec5cc6f9) 0x2cb30f69
+
+-- ID04 · Request client A
+private def id04Src : RawSource := ⟨"client.example",8738,2,1,0⟩
+private def id04Key : RouteKey :=
+  ⟨.request,257,some ⟨"server.example",13107,3,2,257⟩,
+    .explicitNone⟩
+#guard checkID id04Key id04Src
+  (writeBE 28 0x55502d4532452d444154412d49440001020e636c69656e742e657861 ++
+    writeBE 28 0x6d706c65222200020100000101010e7365727665722e6578616d706c ++
+    writeBE 8 0x6533330003020101)
+  (writeBE 28 0x7bf8989339a39829e56958494820155ab52e11ae32bf5ad79c8c527a ++
+    writeBE 4 0x16fdda57) 0x7bf89893
+
+-- ID05 · Request client B
+private def id05Src : RawSource := ⟨"client.example",8738,3,1,0⟩
+private def id05Key : RouteKey :=
+  ⟨.request,257,some ⟨"server.example",13107,3,2,257⟩,
+    .explicitNone⟩
+#guard checkID id05Key id05Src
+  (writeBE 28 0x55502d4532452d444154412d49440001020e636c69656e742e657861 ++
+    writeBE 28 0x6d706c65222200030100000101010e7365727665722e6578616d706c ++
+    writeBE 8 0x6533330003020101)
+  (writeBE 28 0x3929f5eeddd8c8217be958736776cbe3dccc1089d3911a9d92cf56fd ++
+    writeBE 4 0x00e0d14f) 0x3929f5ee
+
+-- ID06 · Response, independent of caller sink
+private def id06Src : RawSource := ⟨"server.example",13107,3,2,257⟩
+private def id06Key : RouteKey :=
+  ⟨.response,257,none,
+    .explicitNone⟩
+#guard checkID id06Key id06Src
+  (writeBE 28 0x55502d4532452d444154412d49440001030e7365727665722e657861 ++
+    writeBE 14 0x6d706c6533330003020101010100)
+  (writeBE 28 0xd3bf92a1cc547ac438682235def790edbc0ccf7e61ca67931e4a9c84 ++
+    writeBE 4 0xa93e45d2) 0xd3bf92a1
+
+-- ID07 · Empty authority under named context
+private def id07Src : RawSource := ⟨"",4660,1,1,32769⟩
+private def id07Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .named "publisher.example"⟩
+#guard checkID id07Key id07Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101117075626c69736865722e ++
+    writeBE 17 0x6578616d706c6512340001018001800100)
+  (writeBE 28 0x75b13ae921eff1b36259829a269773278dc1701ed4d9261cad135495 ++
+    writeBE 4 0x7f57e013) 0x75b13ae9
+
+-- ID08 · Empty authority with no context
+private def id08Src : RawSource := ⟨"",4660,1,1,32769⟩
+private def id08Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id08Key id08Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010012340001018001800100)
+  (writeBE 28 0x2224db21875de392f872c88e01628ab0c39833a15086f907f6927a3f ++
+    writeBE 4 0x7e31bbc6) 0x2224db21
+
+-- ID09 · Explicit authority with unrelated local context
+private def id09Src : RawSource := ⟨"publisher.example",4660,1,1,32769⟩
+private def id09Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .named "elsewhere.example"⟩
+#guard checkID id09Key id09Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101117075626c69736865722e ++
+    writeBE 17 0x6578616d706c6512340001018001800100)
+  (writeBE 28 0x75b13ae921eff1b36259829a269773278dc1701ed4d9261cad135495 ++
+    writeBE 4 0x7f57e013) 0x75b13ae9
+
+-- ID10 · IPv4 authority
+private def id10Src : RawSource := ⟨"192.0.2.1",4660,1,1,32769⟩
+private def id10Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id10Key id10Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101093139322e302e322e3112 ++
+    writeBE 9 0x340001018001800100)
+  (writeBE 28 0xc5e45c7d7656b5e5640dc5e6533ebf24e757c372cae45fe0cba8efa9 ++
+    writeBE 4 0xe3847640) 0xc5e45c7d
+
+-- ID11 · Numeric-looking registered name, no IPv4 reinterpretation
+private def id11Src : RawSource := ⟨"192.000.2.1",4660,1,1,32769⟩
+private def id11Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id11Key id11Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010b3139322e3030302e322e ++
+    writeBE 11 0x3112340001018001800100)
+  (writeBE 28 0xa6dde4c25ebe6843d96c46a5269707cfa4484ec00399883a3fc6f0bb ++
+    writeBE 4 0x1bc43113) 0xa6dde4c2
+
+-- ID12 · Compressed IPv6
+private def id12Src : RawSource := ⟨"[2001:db8::1]",4660,1,1,32769⟩
+private def id12Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id12Key id12Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101295b323030313a30646238 ++
+    writeBE 28 0x3a303030303a303030303a303030303a303030303a303030303a3030 ++
+    writeBE 13 0x30315d12340001018001800100)
+  (writeBE 28 0x6c5e75e2630bfbb65f106c445af7395a27a854fa07eb0d0b2b5d1e7a ++
+    writeBE 4 0x1103fdbf) 0x6c5e75e2
+
+-- ID13 · Same IPv6 in full uppercase spelling
+private def id13Src : RawSource := ⟨"[2001:0DB8:0000:0000:0000:0000:0000:0001]",4660,1,1,32769⟩
+private def id13Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id13Key id13Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101295b323030313a30646238 ++
+    writeBE 28 0x3a303030303a303030303a303030303a303030303a303030303a3030 ++
+    writeBE 13 0x30315d12340001018001800100)
+  (writeBE 28 0x6c5e75e2630bfbb65f106c445af7395a27a854fa07eb0d0b2b5d1e7a ++
+    writeBE 4 0x1103fdbf) 0x6c5e75e2
+
+-- ID14 · IPv4-embedded IPv6
+private def id14Src : RawSource := ⟨"[::ffff:192.0.2.1]",4660,1,1,32769⟩
+private def id14Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id14Key id14Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101295b303030303a30303030 ++
+    writeBE 28 0x3a303030303a303030303a303030303a666666663a633030303a3032 ++
+    writeBE 13 0x30315d12340001018001800100)
+  (writeBE 28 0x09b5f5ed646ba8acc4ffaf519900f728becca7cf095c05489b0aad24 ++
+    writeBE 4 0x1e0934ea) 0x09b5f5ed
+
+-- ID15 · Same IPv6 without dotted suffix
+private def id15Src : RawSource := ⟨"[0:0:0:0:0:ffff:c000:201]",4660,1,1,32769⟩
+private def id15Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id15Key id15Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101295b303030303a30303030 ++
+    writeBE 28 0x3a303030303a303030303a303030303a666666663a633030303a3032 ++
+    writeBE 13 0x30315d12340001018001800100)
+  (writeBE 28 0x09b5f5ed646ba8acc4ffaf519900f728becca7cf095c05489b0aad24 ++
+    writeBE 4 0x1e0934ea) 0x09b5f5ed
+
+-- ID16 · IPvFuture with uppercase characters
+private def id16Src : RawSource := ⟨"[vA.Foo:BAR]",4660,1,1,32769⟩
+private def id16Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id16Key id16Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010c5b76612e666f6f3a6261 ++
+    writeBE 12 0x725d12340001018001800100)
+  (writeBE 28 0xa4ce535b76c837795a0c415f30b755ca787adb9786715e7c5f0890db ++
+    writeBE 4 0x6100311b) 0xa4ce535b
+
+-- ID17 · Same IPvFuture lowercase spelling
+private def id17Src : RawSource := ⟨"[va.foo:bar]",4660,1,1,32769⟩
+private def id17Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id17Key id17Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010c5b76612e666f6f3a6261 ++
+    writeBE 12 0x725d12340001018001800100)
+  (writeBE 28 0xa4ce535b76c837795a0c415f30b755ca787adb9786715e7c5f0890db ++
+    writeBE 4 0x6100311b) 0xa4ce535b
+
+-- ID18 · Registered name trailing dot retained
+private def id18Src : RawSource := ⟨"publisher.example.",4660,1,1,32769⟩
+private def id18Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id18Key id18Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101127075626c69736865722e ++
+    writeBE 18 0x6578616d706c652e12340001018001800100)
+  (writeBE 28 0x146920b783b8f0533928e24068e126cd3341f97deb41e6c1bce75408 ++
+    writeBE 4 0x16030001) 0x146920b7
+
+-- ID19 · Maximum-length canonical request tuple
+private def id19Src : RawSource := ⟨repeatedName 128,4660,1,1,0⟩
+private def id19Key : RouteKey :=
+  ⟨.request,257,some ⟨String.ofList (List.replicate 128 'b'),4660,1,1,257⟩,
+    .explicitNone⟩
+#guard checkID id19Key id19Src
+  (writeBE 28 0x55502d4532452d444154412d49440001028061616161616161616161 ++
+    writeBE 28 0x61616161616161616161616161616161616161616161616161616161 ++
+    writeBE 28 0x61616161616161616161616161616161616161616161616161616161 ++
+    writeBE 28 0x61616161616161616161616161616161616161616161616161616161 ++
+    writeBE 28 0x61616161616161616161616161616161616161616161616161616161 ++
+    writeBE 28 0x61616161616112340001010000010101806262626262626262626262 ++
+    writeBE 28 0x62626262626262626262626262626262626262626262626262626262 ++
+    writeBE 28 0x62626262626262626262626262626262626262626262626262626262 ++
+    writeBE 28 0x62626262626262626262626262626262626262626262626262626262 ++
+    writeBE 28 0x62626262626262626262626262626262626262626262626262626262 ++
+    writeBE 12 0x626262626212340001010101)
+  (writeBE 28 0x1557397f81942c582aff1c75a0719cd58837245643adfc2edcb84c9d ++
+    writeBE 4 0x1fb3c60d) 0x1557397f
+
+-- ID20 · Named context applied to sender and fixed sink
+private def id20Src : RawSource := ⟨"",8738,2,1,0⟩
+private def id20Key : RouteKey :=
+  ⟨.request,257,some ⟨"",13107,3,2,257⟩,
+    .named "local.example"⟩
+#guard checkID id20Key id20Src
+  (writeBE 28 0x55502d4532452d444154412d49440001020d6c6f63616c2e6578616d ++
+    writeBE 28 0x706c65222200020100000101010d6c6f63616c2e6578616d706c6533 ++
+    writeBE 6 0x330003020101)
+  (writeBE 28 0x180878930da5ff30e050e50bd1c1d1d573ec638f529265aa4b1b512c ++
+    writeBE 4 0x01a7ebff) 0x18087893
+
+-- ID21 · Explicit equivalent of both contextual names
+private def id21Src : RawSource := ⟨"local.example",8738,2,1,0⟩
+private def id21Key : RouteKey :=
+  ⟨.request,257,some ⟨"local.example",13107,3,2,257⟩,
+    .explicitNone⟩
+#guard checkID id21Key id21Src
+  (writeBE 28 0x55502d4532452d444154412d49440001020d6c6f63616c2e6578616d ++
+    writeBE 28 0x706c65222200020100000101010d6c6f63616c2e6578616d706c6533 ++
+    writeBE 6 0x330003020101)
+  (writeBE 28 0x180878930da5ff30e050e50bd1c1d1d573ec638f529265aa4b1b512c ++
+    writeBE 4 0x01a7ebff) 0x18087893
+
+-- ID22 · IPvFuture version leading zeros retained
+private def id22Src : RawSource := ⟨"[v0a.foo:bar]",4660,1,1,32769⟩
+private def id22Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id22Key id22Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010d5b7630612e666f6f3a62 ++
+    writeBE 13 0x61725d12340001018001800100)
+  (writeBE 28 0x8ddc4a802321692c790143b380b2a26b448a5c15ff10ed8c611f7b5b ++
+    writeBE 4 0x9f9b68d1) 0x8ddc4a80
+
+-- ID23 · Collision witness sender A
+private def id23Src : RawSource := ⟨"n16531.example",4660,1,1,32769⟩
+private def id23Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id23Key id23Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010e6e31363533312e657861 ++
+    writeBE 14 0x6d706c6512340001018001800100)
+  (writeBE 28 0x42869db0f8adff0a32ea03cee89458b80d9cf761ae6adf94c810c1e8 ++
+    writeBE 4 0x2384f3a5) 0x42869db0
+
+-- ID24 · Collision witness sender B
+private def id24Src : RawSource := ⟨"n86120.example",4660,1,1,32769⟩
+private def id24Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id24Key id24Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010e6e38363132302e657861 ++
+    writeBE 14 0x6d706c6512340001018001800100)
+  (writeBE 28 0x42869db02230d7581a6d3f612092ed9f551e9274f60527b647b0c528 ++
+    writeBE 4 0xd32b9379) 0x42869db0
+
+-- ID25 · Short-octet IPv4-mapped IPv6
+private def id25Src : RawSource := ⟨"[::ffff:1.2.3.4]",4660,1,1,32769⟩
+private def id25Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id25Key id25Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101295b303030303a30303030 ++
+    writeBE 28 0x3a303030303a303030303a303030303a666666663a303130323a3033 ++
+    writeBE 13 0x30345d12340001018001800100)
+  (writeBE 28 0x141eaadadba12a8560c16bd4775d46107dd4ec740098756cd6925f1f ++
+    writeBE 4 0x5386780a) 0x141eaada
+
+-- ID26 · Uppercase V IPvFuture introducer
+private def id26Src : RawSource := ⟨"[VA.Foo:BAR]",4660,1,1,32769⟩
+private def id26Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id26Key id26Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010c5b76612e666f6f3a6261 ++
+    writeBE 12 0x725d12340001018001800100)
+  (writeBE 28 0xa4ce535b76c837795a0c415f30b755ca787adb9786715e7c5f0890db ++
+    writeBE 4 0x6100311b) 0xa4ce535b
+
+-- ID27 · Valid distinct topic source and established route resources
+private def id27Src : RawSource := ⟨"publisher.example",4660,1,1,32770⟩
+private def id27Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard checkID id27Key id27Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101117075626c69736865722e ++
+    writeBE 17 0x6578616d706c6512340001018002800100)
+  (writeBE 28 0x072edbdc067deb81ec54841033bb0085eeb4b16190102c36a160c322 ++
+    writeBE 4 0xf3bb4b6e) 0x072edbdc
+
+-- ID28 · Valid distinct response source and established route methods
+private def id28Src : RawSource := ⟨"server.example",13107,3,2,258⟩
+private def id28Key : RouteKey :=
+  ⟨.response,257,none,
+    .explicitNone⟩
+#guard checkID id28Key id28Src
+  (writeBE 28 0x55502d4532452d444154412d49440001030e7365727665722e657861 ++
+    writeBE 14 0x6d706c6533330003020102010100)
+  (writeBE 28 0xe5986b191f7e24b12166b6a7b43c0972b8ac85384f59bbb257e866c2 ++
+    writeBE 4 0x3bf0477e) 0xe5986b19
+
+-- ID29 · Valid distinct request sink and route methods for diagnostic derivation
+private def id29Src : RawSource := ⟨"client.example",8738,2,1,0⟩
+private def id29Key : RouteKey :=
+  ⟨.request,257,some ⟨"server.example",13107,3,2,258⟩,
+    .explicitNone⟩
+#guard checkID id29Key id29Src
+  (writeBE 28 0x55502d4532452d444154412d49440001020e636c69656e742e657861 ++
+    writeBE 28 0x6d706c65222200020100000101010e7365727665722e6578616d706c ++
+    writeBE 8 0x6533330003020102)
+  (writeBE 28 0x3199b72ec8347623623bcb1c33c28590bc4ca62629c4246be4dfec4d ++
+    writeBE 4 0xee004acb) 0x3199b72e
+
+-- ID30 · Topic lower resource boundary
+private def id30Src : RawSource := ⟨"publisher.example",4660,1,1,32768⟩
+private def id30Key : RouteKey :=
+  ⟨.publish,32768,none,
+    .explicitNone⟩
+#guard checkID id30Key id30Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101117075626c69736865722e ++
+    writeBE 17 0x6578616d706c6512340001018000800000)
+  (writeBE 28 0xfabfab48b60c593bd9e143d7a5ab78b2e8fa42fa16f329ab1dc32dc8 ++
+    writeBE 4 0xc4b68d8e) 0xfabfab48
+
+-- ID31 · Topic upper resource and maximum scalar boundaries
+private def id31Src : RawSource := ⟨"publisher.example",65534,65534,254,65534⟩
+private def id31Key : RouteKey :=
+  ⟨.publish,65534,none,
+    .explicitNone⟩
+#guard checkID id31Key id31Src
+  (writeBE 28 0x55502d4532452d444154412d4944000101117075626c69736865722e ++
+    writeBE 17 0x6578616d706c65fffefffefefffefffe00)
+  (writeBE 28 0x497231e80fbc23a95917597b166bb1f8acb13bebb001a07297b4f525 ++
+    writeBE 4 0x00c9ba0d) 0x497231e8
+
+-- ID32 · Method lower resource boundary
+private def id32Src : RawSource := ⟨"server.example",13107,3,2,1⟩
+private def id32Key : RouteKey :=
+  ⟨.response,1,none,
+    .explicitNone⟩
+#guard checkID id32Key id32Src
+  (writeBE 28 0x55502d4532452d444154412d49440001030e7365727665722e657861 ++
+    writeBE 14 0x6d706c6533330003020001000100)
+  (writeBE 28 0x6188166e7461d2b71268c17488588a054c520ddc230ea686fec71a84 ++
+    writeBE 4 0x1d5411d0) 0x6188166e
+
+-- ID33 · Method upper resource boundary
+private def id33Src : RawSource := ⟨"server.example",13107,3,2,32767⟩
+private def id33Key : RouteKey :=
+  ⟨.response,32767,none,
+    .explicitNone⟩
+#guard checkID id33Key id33Src
+  (writeBE 28 0x55502d4532452d444154412d49440001030e7365727665722e657861 ++
+    writeBE 14 0x6d706c6533330003027fff7fff00)
+  (writeBE 28 0x5547a00fbce464925b14aadc0ccf2a2f2187927c2a057578ea23015b ++
+    writeBE 4 0xa0a4a185) 0x5547a00f
+
+-- ID34 · Locality collision empty sender under context A
+private def id34Src : RawSource := ⟨"",4660,1,1,32769⟩
+private def id34Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .named "n16531.example"⟩
+#guard checkID id34Key id34Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010e6e31363533312e657861 ++
+    writeBE 14 0x6d706c6512340001018001800100)
+  (writeBE 28 0x42869db0f8adff0a32ea03cee89458b80d9cf761ae6adf94c810c1e8 ++
+    writeBE 4 0x2384f3a5) 0x42869db0
+
+-- ID35 · Locality collision empty sender under context B
+private def id35Src : RawSource := ⟨"",4660,1,1,32769⟩
+private def id35Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .named "n86120.example"⟩
+#guard checkID id35Key id35Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010e6e38363132302e657861 ++
+    writeBE 14 0x6d706c6512340001018001800100)
+  (writeBE 28 0x42869db02230d7581a6d3f612092ed9f551e9274f60527b647b0c528 ++
+    writeBE 4 0xd32b9379) 0x42869db0
+
+-- ID36 · Noncolliding locality control
+private def id36Src : RawSource := ⟨"",4660,1,1,32769⟩
+private def id36Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .named "n16532.example"⟩
+#guard checkID id36Key id36Src
+  (writeBE 28 0x55502d4532452d444154412d49440001010e6e31363533322e657861 ++
+    writeBE 14 0x6d706c6512340001018001800100)
+  (writeBE 28 0x1944f8efa46a552fc20efe24354b3593e8af84bca6c97c0cf4cb2343 ++
+    writeBE 4 0x11940d48) 0x1944f8ef
+
+-- ID37 · Explicit source and contextual Notification sink
+private def id37Src : RawSource := ⟨"publisher.example",4660,1,1,32769⟩
+private def id37Key : RouteKey :=
+  ⟨.notification,32769,some ⟨"",17476,4,1,0⟩,
+    .named "local.example"⟩
+#guard checkID id37Key id37Src
+  (writeBE 28 0x55502d4532452d444154412d4944000104117075626c69736865722e ++
+    writeBE 28 0x6578616d706c65123400010180018001010d6c6f63616c2e6578616d ++
+    writeBE 10 0x706c6544440004010000)
+  (writeBE 28 0x0ea515a0a7a008aad79909f0ee080640429a4784ae517615a2050577 ++
+    writeBE 4 0xf2252906) 0x0ea515a0
+
+-- ID38 · Explicit source and contextual Request method sink
+private def id38Src : RawSource := ⟨"client.example",8738,2,1,0⟩
+private def id38Key : RouteKey :=
+  ⟨.request,257,some ⟨"",13107,3,2,257⟩,
+    .named "local.example"⟩
+#guard checkID id38Key id38Src
+  (writeBE 28 0x55502d4532452d444154412d49440001020e636c69656e742e657861 ++
+    writeBE 28 0x6d706c65222200020100000101010d6c6f63616c2e6578616d706c65 ++
+    writeBE 7 0x33330003020101)
+  (writeBE 28 0xa58c0343498226c207db0813b99284d2710b1591f72c032e597d18af ++
+    writeBE 4 0x8aa03f6f) 0xa58c0343
+
+-- RJ01 · authority_domain
+private def rj01Src : RawSource := ⟨"*",4660,1,1,32769⟩
+private def rj01Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj01Key rj01Src).isNone
+
+-- RJ02 · authority_domain
+private def rj02Src : RawSource := ⟨"bad%2Eexample",4660,1,1,32769⟩
+private def rj02Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj02Key rj02Src).isNone
+
+-- RJ03 · authority_domain
+private def rj03Src : RawSource := ⟨"Upper.example",4660,1,1,32769⟩
+private def rj03Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj03Key rj03Src).isNone
+
+-- RJ04 · authority_domain
+private def rj04Src : RawSource := ⟨"[fe80::1%25eth0]",4660,1,1,32769⟩
+private def rj04Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj04Key rj04Src).isNone
+
+-- RJ05 · authority_domain
+private def rj05Src : RawSource := ⟨"name:123",4660,1,1,32769⟩
+private def rj05Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj05Key rj05Src).isNone
+
+-- RJ06 · authority_domain
+private def rj06Src : RawSource := ⟨"user@name",4660,1,1,32769⟩
+private def rj06Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj06Key rj06Src).isNone
+
+-- RJ07 · authority_domain
+private def rj07Src : RawSource := ⟨"é.example",4660,1,1,32769⟩
+private def rj07Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj07Key rj07Src).isNone
+
+-- RJ08 · authority_domain
+private def rj08Src : RawSource := ⟨repeatedName 129,4660,1,1,32769⟩
+private def rj08Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj08Key rj08Src).isNone
+
+-- RJ09 · numeric_domain
+private def rj09Src : RawSource := ⟨"valid.example",65535,1,1,32769⟩
+private def rj09Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj09Key rj09Src).isNone
+
+-- RJ10 · numeric_domain
+private def rj10Src : RawSource := ⟨"valid.example",4660,0,1,32769⟩
+private def rj10Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj10Key rj10Src).isNone
+
+-- RJ11 · numeric_domain
+private def rj11Src : RawSource := ⟨"valid.example",4660,1,255,32769⟩
+private def rj11Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj11Key rj11Src).isNone
+
+-- RJ12 · sink_presence
+private def rj12Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj12Key : RouteKey :=
+  ⟨.publish,32769,some ⟨"unused.example",4660,1,1,32769⟩,
+    .explicitNone⟩
+#guard (deriveID rj12Key rj12Src).isNone
+
+-- RJ13 · sink_presence
+private def rj13Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj13Key : RouteKey :=
+  ⟨.notification,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj13Key rj13Src).isNone
+
+-- RJ14 · empty_named_context
+private def rj14Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj14Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .named ""⟩
+#guard (deriveID rj14Key rj14Src).isNone
+
+-- RJ15 · authority_domain
+private def rj15Src : RawSource := ⟨"[v1.]",4660,1,1,32769⟩
+private def rj15Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj15Key rj15Src).isNone
+
+-- RJ16 · topic_resource_domain
+private def rj16Src : RawSource := ⟨"valid.example",4660,1,1,32767⟩
+private def rj16Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj16Key rj16Src).isNone
+
+-- RJ17 · topic_resource_domain
+private def rj17Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj17Key : RouteKey :=
+  ⟨.publish,32767,none,
+    .explicitNone⟩
+#guard (deriveID rj17Key rj17Src).isNone
+
+-- RJ18 · numeric_domain
+private def rj18Src : RawSource := ⟨"valid.example",4660,1,1,65535⟩
+private def rj18Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj18Key rj18Src).isNone
+
+-- RJ19 · numeric_domain
+private def rj19Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj19Key : RouteKey :=
+  ⟨.publish,65535,none,
+    .explicitNone⟩
+#guard (deriveID rj19Key rj19Src).isNone
+
+-- RJ20 · notification_sink_resource
+private def rj20Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj20Key : RouteKey :=
+  ⟨.notification,32769,some ⟨"sink.example",4660,1,1,1⟩,
+    .explicitNone⟩
+#guard (deriveID rj20Key rj20Src).isNone
+
+-- RJ21 · request_resource_domain
+private def rj21Src : RawSource := ⟨"client.example",4660,1,1,1⟩
+private def rj21Key : RouteKey :=
+  ⟨.request,1,some ⟨"server.example",4660,1,1,1⟩,
+    .explicitNone⟩
+#guard (deriveID rj21Key rj21Src).isNone
+
+-- RJ22 · request_resource_domain
+private def rj22Src : RawSource := ⟨"client.example",4660,1,1,0⟩
+private def rj22Key : RouteKey :=
+  ⟨.request,1,some ⟨"server.example",4660,1,1,0⟩,
+    .explicitNone⟩
+#guard (deriveID rj22Key rj22Src).isNone
+
+-- RJ23 · response_resource_domain
+private def rj23Src : RawSource := ⟨"server.example",4660,1,1,0⟩
+private def rj23Key : RouteKey :=
+  ⟨.response,1,none,
+    .explicitNone⟩
+#guard (deriveID rj23Key rj23Src).isNone
+
+-- RJ24 · response_resource_domain
+private def rj24Src : RawSource := ⟨"server.example",4660,1,1,32768⟩
+private def rj24Key : RouteKey :=
+  ⟨.response,1,none,
+    .explicitNone⟩
+#guard (deriveID rj24Key rj24Src).isNone
+
+-- RJ25 · method_resource_domain
+private def rj25Src : RawSource := ⟨"server.example",4660,1,1,1⟩
+private def rj25Key : RouteKey :=
+  ⟨.response,32768,none,
+    .explicitNone⟩
+#guard (deriveID rj25Key rj25Src).isNone
+
+-- RJ26 · numeric_domain
+private def rj26Src : RawSource := ⟨"valid.example",4660,65535,1,32769⟩
+private def rj26Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj26Key rj26Src).isNone
+
+-- RJ27 · numeric_domain
+private def rj27Src : RawSource := ⟨"valid.example",4660,1,-1,32769⟩
+private def rj27Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj27Key rj27Src).isNone
+
+-- RJ28 · message_kind
+private def rj28Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj28Key : RouteKey :=
+  ⟨.unspecified,32769,none,
+    .explicitNone⟩
+#guard (deriveID rj28Key rj28Src).isNone
+
+-- RJ29 · method_resource_domain
+private def rj29Src : RawSource := ⟨"client.example",4660,1,1,0⟩
+private def rj29Key : RouteKey :=
+  ⟨.request,0,some ⟨"server.example",4660,1,1,1⟩,
+    .explicitNone⟩
+#guard (deriveID rj29Key rj29Src).isNone
+
+-- RJ30 · tuple_fields
+private def rj30Src : RawSource := ⟨"valid.example",4660,1,1,32769⟩
+private def rj30Key : RouteKey :=
+  ⟨.publish,32769,none,
+    .missing⟩
+#guard (deriveID rj30Key rj30Src).isNone
+
+-- Different senders collide. Differing locality records must fail even before hashing.
+#guard (configureRoute ⟨id23Key,[⟨"A",id23Src,id23Key⟩,⟨"B",id24Src,id24Key⟩]⟩).isNone
+#guard (provision id34Key ⟨"B",id35Src,id35Key⟩).isNone
+#guard (provision id27Key ⟨"bad",id27Src,id27Key⟩).isNone
+
+private def plan (key : RouteKey) (src : RawSource) : Plan := ⟨key,[⟨"sender",src,key⟩]⟩
+private def policy (route : Replay.Route) : Replay.Policy :=
+  ⟨route,false,false,⟨2,by decide,by decide⟩⟩
+private def table (k : RouteKey) (src : RawSource) : Replay.Table :=
+  {plan := plan k src, policy := fun _ => policy (if k.kind == .request then .request else .topic)}
+private def sent : Stamp := ⟨0x000102030405,0x0102030405060708090a⟩
+private def tenure : Rpc.Tenure := ⟨257,7,1⟩
+private def client : Rpc.Client :=
+  {tenure, plan := plan id06Key id06Src, clientID := 0x7bf89893, sent, deadline := 30}
+
+-- PC01
+#guard crc (writeBE 9 0x313233343536373839) == 0x995dc9bbdf1939fa
+-- PC02
+#guard crc (writeBE 4 0x00000000) == 0xf4a586351e1b9f4b
+-- PC03
+#guard crc (writeBE 3 0xf20183) == 0x319c27668164f1c6
+-- PC04
+#guard crc (writeBE 4 0x0faa0055) == 0x54c5d0f7667c1575
+-- PC05
+#guard crc (writeBE 4 0x00ff5511) == 0xa63822be7e0704e6
+-- PC06
+#guard crc (writeBE 9 0x332255aabbccddeeff) == 0x701eceb219a8e5d5
+-- PC07
+#guard crc (writeBE 3 0x926b55) == 0x5faa96a9b59f3e4e
+-- PC08
+#guard crc (writeBE 4 0xffffffff) == 0xffffffff00000000
+
+-- CS01 · Common arithmetic only. The composition identifier is unspecified.
+private def cs01 : Bytes :=
+  writeBE 28 0x75b13ae9000000270001020304050102030405060708090a2d9201a6 ++
+    writeBE 11 0x615b93c008011203616263
+#guard verifySerialized .topic ⟨0x75b13ae9,[0x75b13ae9]⟩ cs01 == none
+#guard cs01.take 24 ++ cs01.drop 32 ==
+  (writeBE 28 0x75b13ae9000000270001020304050102030405060708090a08011203 ++
+    writeBE 3 0x616263)
+
+-- CS02 · Common arithmetic only. The composition identifier is unspecified.
+private def cs02 : Bytes :=
+  writeBE 28 0xd3bf92a1000000340001020304050102030405060708090a7bf89893 ++
+    writeBE 24 0x0300000000000000000000003cbe5d0d82100ceb082a1007
+#guard verifySerialized .response ⟨0xd3bf92a1,[0xd3bf92a1]⟩ cs02 == none
+#guard cs02.take 40 ++ cs02.drop 48 ==
+  (writeBE 28 0xd3bf92a1000000340001020304050102030405060708090a7bf89893 ++
+    writeBE 16 0x030000000000000000000000082a1007)
+#guard echoes ⟨0x7bf89893,sent,(UCode.ofNat? 0).getD .unknown⟩ cs02
+
+-- CS03 · Common arithmetic only. The composition identifier is unspecified.
+private def cs03 : Bytes :=
+  writeBE 28 0xd3bf92a10000003b0001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x03010003000000000000000088cd967a0c1cec650803120762616420 ++
+    writeBE 3 0x617267
+#guard verifySerialized .response ⟨0xd3bf92a1,[0xd3bf92a1]⟩ cs03 == none
+#guard cs03.take 40 ++ cs03.drop 48 ==
+  (writeBE 28 0xd3bf92a10000003b0001020304050102030405060708090a7bf89893 ++
+    writeBE 23 0x0301000300000000000000000803120762616420617267)
+#guard echoes ⟨0x7bf89893,sent,(UCode.ofNat? 3).getD .unknown⟩ cs03
+
+-- CS04 · Common arithmetic only. The composition identifier is unspecified.
+private def cs04 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0302000a010000000000000050ac0b317ee14bbb
+#guard verifySerialized .response ⟨0xd3bf92a1,[0xd3bf92a1]⟩ cs04 == none
+#guard cs04.take 40 ++ cs04.drop 48 ==
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0302000a0100000000000000)
+#guard echoes ⟨0x7bf89893,sent,(UCode.ofNat? 10).getD .unknown⟩ cs04
+
+-- CS05 · Common arithmetic only. The composition identifier is unspecified.
+private def cs05 : Bytes :=
+  writeBE 28 0xd3bf92a1000000340001020304050102030405060708090a7bf89893 ++
+    writeBE 24 0x0303000a0200000000000000cc36b08b05c08c6a0a026f6b
+#guard verifySerialized .response ⟨0xd3bf92a1,[0xd3bf92a1]⟩ cs05 == none
+#guard cs05.take 40 ++ cs05.drop 48 ==
+  (writeBE 28 0xd3bf92a1000000340001020304050102030405060708090a7bf89893 ++
+    writeBE 16 0x0303000a02000000000000000a026f6b)
+#guard echoes ⟨0x7bf89893,sent,(UCode.ofNat? 10).getD .unknown⟩ cs05
+
+open Native
+
+private def sampleLayout (n : Nat) : Layout :=
+  if n = 0 then .empty
+  else if n = 16 ∨ n = 64 then
+    .pair (.field "flag" 0 1 1 (.scalar .u8 1 1))
+      (.field "time" 8 8 8 (.scalar .u64 1 8))
+  else .scalar .u8 n n
+
+private def agreement (n align : Nat) (spans : List Span) : Agreement :=
+  let layout := if spans == [⟨0,n⟩] then Layout.scalar .u8 n n else sampleLayout n
+  let ident : Identity := ⟨"Sample",n,align,layout,"le64",true⟩
+  ⟨"route",ident,ident,0xf0e2,some ⟨ident,0xf0e2,spans⟩,1,none⟩
+
+private def mode : Nat → Mode
+  | 1 => .ingress (table id01Key id01Src)
+  | 4 => .ingress (table id02Key id02Src)
+  | 2 => .ingress (table id04Key id04Src)
+  | _ => .reply client tenure
+
+private def frame (k : Nat) (a : Agreement) (status : Nat) (bs : Bytes) : Frame :=
+  let src := if k = 3 then id06Src else if k = 2 then id04Src else id01Src
+  let pkt : Rpc.Packet := ⟨bs,src,(UCode.ofNat? status).getD .unknown,a.encoding,true⟩
+  ⟨pkt,4096,bs.length,some ⟨a.expected,1,none⟩,1,bs.length,true⟩
+
+private def accepted (k : Nat) (a : Agreement) (status : Nat) (bs logical : Bytes)
+    (expected : Shape) : Bool :=
+  let m := mode k
+  let h := header m
+  let suffix := if expected.value then meaningful a h bs else []
+  let r := assess m a (frame k a status bs) true
+  r.outcome.toOption == some expected && bs.take (h - 8) ++ suffix == logical
+
+private def corrupt (k : Nat) (a : Agreement) (status : Nat) (bs : Bytes) : Bool :=
+  match (assess (mode k) a (frame k a status bs) true).outcome with
+  | .error (.wire .corrupt) => true
+  | _ => false
+
+-- WV01 · Padded native topic; example inner ABI little endian
+private def wv01 : Bytes :=
+  writeBE 28 0x75b13ae9000000300001020304050102030405060708090a230f60b6 ++
+    writeBE 20 0x7fe2c96511a1a2a3a4a5a6a70807060504030201
+#guard accepted 1 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 wv01
+  (writeBE 28 0x75b13ae9000000300001020304050102030405060708090a11080706 ++
+    writeBE 5 0x0504030201) .topicValue
+
+-- WV02 · Same meaningful bytes, different padding
+private def wv02 : Bytes :=
+  writeBE 28 0x75b13ae9000000300001020304050102030405060708090a230f60b6 ++
+    writeBE 20 0x7fe2c96511b1b2b3b4b5b6b70807060504030201
+#guard accepted 1 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 wv02
+  (writeBE 28 0x75b13ae9000000300001020304050102030405060708090a11080706 ++
+    writeBE 5 0x0504030201) .topicValue
+
+-- WV03 · Protected native RPC request
+private def wv03 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000000000000009264b0d31df0718f11a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard accepted 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 wv03
+  (writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 21 0x020000000000000000000000110807060504030201) .requestValue
+
+-- WV04 · Protected native Value response
+private def wv04 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0300000000000000000000002e048d09819b025d11a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 wv04
+  (writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 21 0x030000000000000000000000110807060504030201) .responseValue
+
+-- WV05 · Protected Failed InvalidArgument response
+private def wv05 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x030100030000000000000000f257ec4386b95f86
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 3 wv05
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x030100030000000000000000) .failed
+
+-- WV06 · Application Aborted is Failed, not Control
+private def wv06 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0301000a000000000000000090ee8db1bc816582
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv06
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0301000a0000000000000000) .failed
+
+-- WV07 · Final stale Control response
+private def wv07 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0302000a010000000000000050ac0b317ee14bbb
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv07
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0302000a0100000000000000) .finalControl
+
+-- WV08 · Advisory repeat Control response
+private def wv08 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0303000a0200000000000000a41cebf065c46429
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv08
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0303000a0200000000000000) .advisoryControl
+
+-- WV09 · Zero-size Value with E=H
+private def wv09 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0300000000000000000000005749a2b8b6178e53
+#guard accepted 3 (agreement 0 1 []) 0 wv09
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x030000000000000000000000) .responseValue
+
+-- WV10 · Zero-size Control with E=H
+private def wv10 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0302000a010000000000000050ac0b317ee14bbb
+#guard accepted 3 (agreement 0 1 []) 10 wv10
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0302000a0100000000000000) .finalControl
+
+-- WV11 · Zero-size Failed with E=H
+private def wv11 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x030100030000000000000000f257ec4386b95f86
+#guard accepted 3 (agreement 0 1 []) 3 wv11
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x030100030000000000000000) .failed
+
+-- WV12 · Over-aligned zero-size Value; gap H..I
+private def wv12 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x030000000000000000000000e89036f7b10e88cd5a5a5a5a5a5a5a5a ++
+    writeBE 8 0x5a5a5a5a5a5a5a5a
+#guard accepted 3 (agreement 0 64 []) 0 wv12
+  (writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x030000000000000000000000) .responseValue
+
+-- WV13 · Same over-aligned zero-size Value, different initialized gap
+private def wv13 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x030000000000000000000000e89036f7b10e88cda5a5a5a5a5a5a5a5 ++
+    writeBE 8 0xa5a5a5a5a5a5a5a5
+#guard accepted 3 (agreement 0 64 []) 0 wv13
+  (writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x030000000000000000000000) .responseValue
+
+-- WV14 · Header-only Control has no over-alignment gap
+private def wv14 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0302000a010000000000000050ac0b317ee14bbb
+#guard accepted 3 (agreement 0 64 []) 10 wv14
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0302000a0100000000000000) .finalControl
+
+-- WV15 · Over-aligned 64-byte native topic
+private def wv15 : Bytes :=
+  writeBE 28 0x75b13ae9000000800001020304050102030405060708090aa94fb180 ++
+    writeBE 28 0xaf661cd13c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c ++
+    writeBE 28 0x3c3c3c3c3c3c3c3c000102030405060708090a0b0c0d0e0f10111213 ++
+    writeBE 28 0x1415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f ++
+    writeBE 16 0x303132333435363738393a3b3c3d3e3f
+#guard accepted 1 (agreement 64 64 [⟨0,64⟩]) 0 wv15
+  (writeBE 28 0x75b13ae9000000800001020304050102030405060708090a00010203 ++
+    writeBE 28 0x0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f ++
+    writeBE 28 0x202122232425262728292a2b2c2d2e2f303132333435363738393a3b ++
+    writeBE 4 0x3c3d3e3f) .topicValue
+
+-- WV16 · Native maximum extent, contiguous meaningful value
+private def wv16 : Bytes :=
+  writeBE 28 0x75b13ae9000020000001020304050102030405060708090a4d9e94fe ++
+    writeBE 4 0xb0a66eac ++
+    (List.range 8160).map (BitVec.ofNat 8)
+#guard accepted 1 (agreement 8160 1 [⟨0,8160⟩]) 0 wv16
+  (writeBE 24 0x75b13ae9000020000001020304050102030405060708090a ++
+    (List.range 8160).map (BitVec.ofNat 8)) .topicValue
+
+-- WV17 · Advisory out_of_window Control response
+private def wv17 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0303000a03000000000000007ea27e5fa2433b69
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv17
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0303000a0300000000000000) .advisoryControl
+
+-- WV18 · Advisory below_floor Control response
+private def wv18 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0303000a0400000000000000ccf2676c05c58426
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv18
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0303000a0400000000000000) .advisoryControl
+
+-- WV19 · Advisory contended Control response
+private def wv19 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0303000a0500000000000000164cf2c3c242db66
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv19
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0303000a0500000000000000) .advisoryControl
+
+-- WV20 · Advisory retired Control response
+private def wv20 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0303000a0600000000000000eb57e31825c52423
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv20
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0303000a0600000000000000) .advisoryControl
+
+-- WV21 · Advisory older Control response
+private def wv21 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0303000a070000000000000031e976b7e2427b63
+#guard accepted 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 wv21
+  (writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x0303000a0700000000000000) .advisoryControl
+
+-- WV22 · Native maximum method extent
+private def wv22 : Bytes :=
+  writeBE 28 0x7bf89893000020000001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x020000000000000000000000b85456d01836f618 ++
+    (List.range 8144).map (BitVec.ofNat 8)
+#guard accepted 2 (agreement 8144 1 [⟨0,8144⟩]) 0 wv22
+  (writeBE 28 0x7bf89893000020000001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x020000000000000000000000 ++
+    (List.range 8144).map (BitVec.ofNat 8)) .requestValue
+
+-- WV23 · Native Notification
+private def wv23 : Bytes :=
+  writeBE 28 0x8540dbf5000000300001020304050102030405060708090a3cec1b7c ++
+    writeBE 20 0x16d79a5311a1a2a3a4a5a6a70807060504030201
+#guard accepted 4 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 wv23
+  (writeBE 28 0x8540dbf5000000300001020304050102030405060708090a11080706 ++
+    writeBE 5 0x0504030201) .topicValue
+
+-- WV24 · Native maximum Value response extent
+private def wv24 : Bytes :=
+  writeBE 28 0xd3bf92a1000020000001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0300000000000000000000001483394c862a2210 ++
+    (List.range 8144).map (BitVec.ofNat 8)
+#guard accepted 3 (agreement 8144 1 [⟨0,8144⟩]) 0 wv24
+  (writeBE 28 0xd3bf92a1000020000001020304050102030405060708090a7bf89893 ++
+    writeBE 12 0x030000000000000000000000 ++
+    (List.range 8144).map (BitVec.ofNat 8)) .responseValue
+
+-- WV25 · Combined alignment gap and internal padding
+private def wv25 : Bytes :=
+  writeBE 28 0xd3bf92a1000000800001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x030000000000000000000000aa31bec9a2aedfe45a5a5a5a5a5a5a5a ++
+    writeBE 28 0x5a5a5a5a5a5a5a5a11a1a2a3a4a5a6a70807060504030201bbbbbbbb ++
+    writeBE 28 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ++
+    writeBE 16 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+#guard accepted 3 (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 0 wv25
+  (writeBE 28 0xd3bf92a1000000800001020304050102030405060708090a7bf89893 ++
+    writeBE 21 0x030000000000000000000000110807060504030201) .responseValue
+
+-- WV26 · Same meaningful bytes with changed gap and padding
+private def wv26 : Bytes :=
+  writeBE 28 0xd3bf92a1000000800001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x030000000000000000000000aa31bec9a2aedfe4a5a5a5a5a5a5a5a5 ++
+    writeBE 28 0xa5a5a5a5a5a5a5a511b1b2b3b4b5b6b70807060504030201cccccccc ++
+    writeBE 28 0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccc ++
+    writeBE 16 0xcccccccccccccccccccccccccccccccc
+#guard accepted 3 (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 0 wv26
+  (writeBE 28 0xd3bf92a1000000800001020304050102030405060708090a7bf89893 ++
+    writeBE 21 0x030000000000000000000000110807060504030201) .responseValue
+
+-- WV27 · Counter high octet is not truncated
+private def wv27 : Bytes :=
+  writeBE 28 0x75b13ae9000000308000000000010102030405060708090a4419a2fa ++
+    writeBE 20 0x6c35e7eb11a1a2a3a4a5a6a70807060504030201
+#guard accepted 1 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 wv27
+  (writeBE 28 0x75b13ae9000000308000000000010102030405060708090a11080706 ++
+    writeBE 5 0x0504030201) .topicValue
+
+-- NV01 · Failed cannot carry status Ok
+private def nv01 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0301000000000000000000005ee253a24ab55e84
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 3 nv01
+
+-- NV02 · Control status must be Aborted
+private def nv02 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x03020003010000000000000032156ac344d971bf
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 nv02
+
+-- NV03 · Control kind must be nonzero
+private def nv03 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0302000a00000000000000008a129e9eb96614fb
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 nv03
+
+-- NV04 · Control kind must be defined
+private def nv04 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0302000a080000000000000014848f4e396494ef
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 nv04
+
+-- NV05 · Undefined result
+private def nv05 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x030400030000000000000000dd53d9328890cc0d
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 3 nv05
+
+-- NV06 · Undefined status
+private def nv06 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x03010011000000000000000037252fa7f2c92b8e
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 3 nv06
+
+-- NV07 · Nonzero reserved octet (offset 33)
+private def nv07 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x02000000000100000000000072396444d7c94b6b11a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv07
+
+-- NV08 · Request Source ID differs from Data ID
+private def nv08 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090afff89893 ++
+    writeBE 28 0x0200000000000000000000005972bf97d5f4f64a11a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv08
+
+-- NV09 · Header length differs from physical extent
+private def nv09 : Bytes :=
+  writeBE 28 0x7bf89893000000410001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x02000000000000000000000006c832e9a7eac0e011a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv09
+
+-- NV10 · CRC mismatch
+private def nv10 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000000000000009264b0d31df0718e11a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv10
+
+-- NV11 · Value pair in H-only extent where E exceeds H
+private def nv11 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0300000000000000000000005749a2b8b6178e53
+#guard corrupt 3 (agreement 0 64 []) 10 nv11
+
+-- NV12 · Failed pair in Value extent where E exceeds H
+private def nv12 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x030100030000000000000000f83536797c39c62111a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv12
+
+-- NV13 · Undefined message type on RPC request (offset 28)
+private def nv13 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x040000000000000000000000218ea9b24b58f80711a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv13
+
+-- NV14 · Wrong message type on RPC response (offset 28 carries RpcRequest=2)
+private def nv14 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x020000000000000000000000971fec7f7dad346211a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv14
+
+-- NV15 · Nonzero high status byte (offset 30, status 256 undefined)
+private def nv15 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x0301010000000000000000000d05d2fa72313ab2
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 3 nv15
+
+-- NV16 · Nonzero refusal-kind byte (offset 32) on ordinary Value response
+private def nv16 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x03000000010000000000000003d92d7677fc212511a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv16
+
+-- NV17 · Nonzero refusal-kind byte (offset 32) on ordinary Failed response
+private def nv17 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x03010003010000000000000028e979ec413e00c6
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 3 nv17
+
+-- NV18 · Nonzero refusal-kind byte (offset 32) on RPC request
+private def nv18 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x020000000100000000000000bfb910aceb9752f711a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv18
+
+-- NV19 · Nonzero reserved octet (offset 34)
+private def nv19 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000100000000006211547d43f5cc7011a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv19
+
+-- NV20 · Nonzero reserved octet (offset 35)
+private def nv20 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000001000000009fbd04f715c78c1611a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv20
+
+-- NV21 · Nonzero reserved octet (offset 36)
+private def nv21 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000000010000004fcd42adfd73022211a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv21
+
+-- NV22 · Nonzero reserved octet (offset 37)
+private def nv22 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000000000100007e567f283e139cf211a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv22
+
+-- NV23 · Nonzero reserved octet (offset 38)
+private def nv23 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x0200000000000000000001009bcf41c9e152a15811a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv23
+
+-- NV24 · Nonzero reserved octet (offset 39)
+private def nv24 : Bytes :=
+  writeBE 28 0x7bf89893000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x020000000000000000000001c183318b257415b911a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 2 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv24
+
+-- NV25 · Advisory Control (result 3) with non-Aborted status (InvalidArgument)
+private def nv25 : Bytes :=
+  writeBE 28 0xd3bf92a1000000300001020304050102030405060708090a7bf89893 ++
+    writeBE 20 0x030300030200000000000000c6a58a025ffc5e2d
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 10 nv25
+
+-- NV26 · Ordinary success result (0) with non-Ok status (InvalidArgument)
+private def nv26 : Bytes :=
+  writeBE 28 0xd3bf92a1000000400001020304050102030405060708090a7bf89893 ++
+    writeBE 28 0x03000003000000000000000010bf3b752918181c11a1a2a3a4a5a6a7 ++
+    writeBE 8 0x0807060504030201
+#guard corrupt 3 (agreement 16 8 [⟨0,1⟩,⟨8,8⟩]) 0 nv26
+
+-- SB01
+#guard setup (agreement 8161 1 [⟨0,8161⟩]) 32 ==
+  some ⟨"route","Sample",.extent⟩
+-- SB02
+#guard setup (agreement 8145 1 [⟨0,8145⟩]) 48 ==
+  some ⟨"route","Sample",.extent⟩
+-- SB03
+#guard setup (agreement 8192 64 [⟨0,1⟩]) 48 ==
+  some ⟨"route","Sample",.extent⟩
+
+-- NV11 selects header only. NV12 reaches writer validation before tuple rejection.
+private def padded := agreement 16 8 [⟨0,1⟩,⟨8,8⟩]
+private def sample := frame 1 padded 0 wv01
+private def replyFrame := frame 3 padded 0 wv04
+private def reason (m : Mode) (a : Agreement) (f : Frame) : Option Refusal :=
+  match (assess m a f true).outcome with
+  | .error why => some why
+  | _ => none
+
+#guard selectResponse 64 nv11 == some .headerOnly
+#guard selectResponse 64 nv12 == some .value
+#guard reason (mode 3) padded {(frame 3 padded 3 nv12) with writer := none} == some .writer
+#guard reason (mode 3) padded {(frame 3 padded 0 wv05) with writer := none} == some .outerStatus
+#guard reason (.reply {client with clientID := 0} tenure) padded replyFrame == some .echo
+#guard reason (mode 1) padded {sample with base := 1} == some .storage
+#guard reason (mode 1) padded {sample with initialized := 1} == some .storage
+#guard reason (mode 1) padded {sample with exclusive := false} == some .storage
+#guard reason (mode 1) padded {sample with writer := some ⟨padded.expected,2,none⟩} == some .writer
+#guard reason (mode 1) padded
+  {sample with packet := {sample.packet with sender := id07Src, encoding := 0}} == some .membership
+#guard matchesWriter padded ⟨padded.expected,1,some 33⟩
+#guard !matchesWriter {padded with requiredHash := some 7} ⟨padded.expected,1,none⟩
+#guard !matchesWriter {padded with requiredHash := some 7} ⟨padded.expected,1,some 8⟩
+#guard !matchesWriter {padded with requiredHash := some 7}
+  ⟨{padded.expected with abi := "be64"},1,some 7⟩
+#guard !matchesWriter {padded with requiredHash := some 7}
+  ⟨{padded.expected with layout := .empty},1,some 7⟩
+#guard setup {padded with release := none} 48 == some ⟨"route","Sample",.spans⟩
+#guard setup {padded with encoding := 65535} 32 == some ⟨"route","Sample",.identifier⟩
+#guard setup {padded with built := {padded.built with size := 1}} 32 ==
+  some ⟨"route","Sample",.layout⟩
+#guard (flatten [] 0 1 (.scalar .u64 1 1)).isNone
+#guard (flatten [] 0 8 (.union (.scalar .u64 1 8) (.scalar .f64 1 8))).isSome
+#guard (flatten [] 0 8 (.union (.scalar .u64 1 8) .empty)).isNone
+#guard (flatten [] 0 8 (.pair (.scalar .u64 1 8) (.scalar .u64 1 8))).isNone
+#guard (assess .plain (agreement 0 1 [])
+  {(frame 1 (agreement 0 1 []) 0 []) with base := 0} true).outcome.toOption == some .plainValue
+
+-- Lease generation, deferred return, private copy and typed field interpretation.
+private def trusted : Path := .direct ⟨some 2,2,true,2⟩
+private def loan := borrow (mode 1) padded sample trusted (.bounded ⟨30,some 30⟩ none)
+#guard loan.isSome
+#guard (loan.bind fun v => readField v (acquireLease v) ["time"] 0) ==
+  some ⟨.u64,0x0102030405060708⟩
+#guard (loan.bind fun v => readField v (acquireLease v) ["padding"] 0).isNone
+#guard (loan.bind fun v => readField v (release (acquireLease v) false) ["time"] 0).isNone
+#guard (loan.bind fun v => readField v {(acquireLease v) with generation := 2} ["time"] 0).isNone
+#guard (borrow (mode 1) padded sample (.direct ⟨some 1,2,false,1⟩) .idle).isNone
+#guard (borrow (mode 1) padded sample (.direct ⟨some 2,2,true,1⟩) .idle).isNone
+#guard (borrow (mode 1) padded sample (.copy 4096 48 true) .idle).isSome
+#guard (borrow (mode 1) padded sample (.copy 4097 48 true) .idle).isNone
+#guard (borrow (mode 1) padded sample trusted (.bounded ⟨30,some 31⟩ none)).isNone
+#guard advance (.bounded ⟨12,some 12⟩ (some ⟨30,none⟩)) .accepted == .expired
+#guard advance (.bounded ⟨12,some 12⟩ (some ⟨30,some 31⟩)) .accepted == .expired
+#guard advance .idle .peerLoss == .reportedLoss
+#guard advance .idle .wake == .pending
+#guard advance .idle .cancel == .cancelled
+#guard (writeOnce (.granted .owned 3) [7,0,8] [0,2] [] []).isNone
+#guard (writeOnce (.granted .owned 3) [7,0,8] [0,2] [] [1]).bind transmit == some (.sent 1)
+#guard (transmit (.initialized (.forwarding 1 8 true) [7])).isNone
+#guard transmit (.initialized .zeroCopy [7]) == some (.sent 0)
+#guard (abandon .returned).isNone
+
+-- The exact common bytes can be emitted on native Value, Failed and Control paths.
+private def response (result : Nat) (status : UCode) (kind : Nat) : Reply :=
+  ⟨0xd3bf92a1,0x7bf89893,sent,result,status,kind⟩
+#guard (Native.emitReply padded (response 0 .ok 0) (some (wv04.drop 48))).toOption == some wv04
+#guard (Native.emitReply padded (response 1 .invalidArgument 0) none).toOption == some wv05
+#guard (Native.emitReply padded (response 2 .aborted 1) none).toOption == some wv07
+#guard (Native.emitReply padded (response 3 .aborted 2) none).toOption == some wv08
+#guard (Native.emitReply padded (response 0 .ok 0) none).toOption.isNone
+#guard (Native.emitReply padded (response 1 .ok 0) none).toOption.isNone
+#guard (Native.emitValue padded ⟨0x75b13ae9,0x010203040506,0x0708090a,
+  0x000102030406,true⟩ false (wv01.drop 32)).2.toOption == some wv01
+
+-- Counters are checked before narrowing and reservations are consumed once.
+private def sender : Sender := ⟨0x7bf89893,0,8,0,false⟩
+private def errorIs (r : Except SendError Sender) (why : SendError) :=
+  match r with
+  | .error cause => cause == why
+  | _ => false
+#guard errorIs (newSender 0 (2^48) 7) .start
+#guard errorIs (newSender (2^32) 0 7) .dataID
+#guard errorIs (newSender 0 0 (2^32)) .entropy
+#guard errorIs (reserve {sender with busy := true}) .overlap
+#guard errorIs (reserve {sender with next := 2^48}) .exhausted
+#guard ((reserve {sender with next := 2^48 - 1}).toOption.map Sender.next) == some (2^48)
+#guard (finish {sender with next := 7, busy := true} true none).1.next == 7
+
+namespace SerializedCases
+open Serialized
+private def counted : Format := ⟨.counted,0xf001,1,true,true⟩
+private def raw : Format := ⟨.raw,0xf002,1,false,false⟩
+private def composition : Composition := ⟨counted,0xf003,20000,.counted,.raw⟩
+private def grant : Grant := ⟨6,8,[9,9,9,9,9,9]⟩
+#guard (send counted grant [1,2] true).map Write.storage == some [2,0,0,0,1,2]
+#guard (send counted grant [1,2,3] true).bind Write.failure == some .tooLarge
+#guard (send counted grant [1] false).map Write.storage == some grant.storage
+#guard (send {raw with encoding := 65535} grant [] true).isNone
+#guard (send {raw with version := 2} grant [] true).isNone
+#guard (read raw 0xf002 (some []) [7] false).map Read.value == some []
+#guard (read raw 0xf002 none [7] false).isNone
+#guard (read counted 0xf001 (some [1,0,0,0,7,8]) [9] true) ==
+  some ⟨[9],some .invalidInput,false⟩
+#guard (read counted 0xf001 (some [1,0,0,0,7]) [9] false) ==
+  some ⟨[9],some .allocationFailed,false⟩
+#guard !Serialized.setup {composition with outer := 0xf001}
+#guard Serialized.setup composition
+
+-- Check both a forward and a late delivery with an invalid inner length.
+private def arrival (c : Nat) (body : Bytes) : Replay.Arrival :=
+  let lock := {sender with next := c + 1, busy := true}
+  ⟨id04Src,(finish lock true (some body)).2.toOption.getD [],true,true⟩
+private def deliver (t : Replay.Table) (a : Replay.Arrival) :=
+  receiveValue composition t a 0xf003 true true [99]
+private def first := deliver (table id04Key id04Src) (arrival 4 [1,0,0,0,7])
+private def forward := deliver first.receipt.table (arrival 6 [8])
+private def late := deliver forward.receipt.table (arrival 5 [])
+private def duplicate := deliver late.receipt.table (arrival 5 [])
+
+#guard first.readback.map Read.value == some [7]
+#guard forward.readback.bind Read.failure == some .invalidInput
+#guard (forward.receipt.table.cells 0x7bf89893).figures.pending == 1
+#guard late.readback.bind Read.failure == some .invalidInput
+#guard (late.receipt.table.cells 0x7bf89893).figures.late == 1
+#guard (late.receipt.table.cells 0x7bf89893).figures.pending == 0
+#guard (duplicate.receipt.table.cells 0x7bf89893).figures.refused .duplicate == 1
+#guard duplicate.readback.isNone
+#guard (deliver first.receipt.table
+  {(arrival 7 []) with sender := id07Src, onTime := false}).sourceCharge.map
+    Rpc.SourceRefusal.count == some 1
+
+-- Keep advisories distinct from later undeclared-source failures in the same tenure.
+private def pkt (r : Reply) (body : Bytes) : Rpc.Packet :=
+  ⟨(Serialized.emitReply composition r body).toOption.getD [],id06Src,r.status,0xf003,true⟩
+private def advisory := pkt (response 3 .aborted 2) [99]
+private def acceptedCall := receiveReply client tenure composition advisory 29
+private def missing := receiveReply acceptedCall.call tenure composition
+  {advisory with sender := id07Src} 29
+#guard acceptedCall.call.advisory == some 2
+#guard missing.call.last == some .membership
+#guard !missing.call.claimed && missing.call.openCall
+#guard Rpc.expire missing.call 30 == some (.advisory 2)
+#guard (receiveReply client {tenure with generation := 2} composition advisory 29).result.isNone
+#guard !(receiveReply client tenure composition (pkt (response 0 .ok 0) [1]) 30).call.openCall
+#guard (receiveReply client tenure composition {advisory with status := .ok} 29).call.last ==
+  some .outerStatus
+#guard (receiveReply client tenure composition {advisory with bytes := advisory.bytes ++ [1]}
+  29).call.last == some (.wire .corrupt)
+#guard (receiveReply client tenure composition {advisory with present := false} 29).call.last ==
+  some .encoding
+
+end SerializedCases
+
+namespace XcdrCases
+open XCDR2
+
+private def word : Field := {name := "count", kind := .u32}
+private def flag : Field := {name := "valid", kind := .boolean}
+private def code : Field := {name := "code", kind := .u16}
+private def old : Schema := [word,flag]
+private def extended : Schema := [word,flag,code]
+private def oldBits : Value := [[13,12,11,10],[1]]
+private def oldFrame : Bytes := [0,9,0,3,5,0,0,0,13,12,11,10,1,0,0,0]
+private def newFrame : Bytes := [0,9,0,0,8,0,0,0,13,12,11,10,1,0,0xef,0xbe]
+private def olderReader : Endpoint := ⟨old,[extended],16⟩
+private def newerReader : Endpoint := ⟨extended,[old],16⟩
+-- Worked examples in identity-versioning-and-examples.adoc, including a changed
+-- DHEADER with the same total payload length and a genuine fieldless type.
+#guard encode 8 [] [] == some [0,9,0,0,0,0,0,0]
+#guard decode ⟨[],[],8⟩ [0,9,0,0,0,0,0,0] == some []
+#guard encode 16 [{name := "wide", kind := .u64}] [writeLE 8 0x0102030405060708] ==
+  some [0,9,0,0,8,0,0,0,8,7,6,5,4,3,2,1]
+#guard encode 24 [{name := "tag", kind := .u8}, {code with dimensions := [2,3]}]
+  [[1],[1,1,2,1,3,1,1,2,2,2,3,2]] ==
+  some [0,9,0,2,14,0,0,0,1,0,1,1,2,1,3,1,1,2,2,2,3,2,0,0]
+#guard encode 16 old oldBits == some oldFrame
+#guard encode 16 extended (oldBits ++ [[0xef,0xbe]]) == some newFrame
+#guard decode olderReader newFrame == some oldBits
+#guard decode newerReader oldFrame == some (oldBits ++ [[0,0]])
+#guard decode ⟨[word,flag,{code with defaultBits := some [1,2]}],[old],16⟩ oldFrame ==
+  some (oldBits ++ [[1,2]])
+#guard decode newerReader (((newFrame.set 2 255).set 3 252).set 13 170) ==
+  some (oldBits ++ [[0xef,0xbe]])
+#guard decode olderReader (oldFrame.set 15 255) == some oldBits
+
+-- Refuse each malformed structural case and exercise the sixth check on skipped booleans.
+#guard (decode olderReader []).isNone
+#guard (decode olderReader (oldFrame.set 1 8)).isNone
+#guard (decode olderReader (oldFrame.set 7 255)).isNone
+#guard (decode olderReader ((oldFrame.set 3 2).take 15)).isNone
+#guard (decode olderReader (oldFrame.set 3 0 ++ [1,2,3,4])).isNone
+#guard (decode olderReader [0,9,0,0,4,0,0,0,13,12,11,10]).isNone
+#guard (decode olderReader (oldFrame.set 12 2)).isNone
+#guard (decode ⟨[word],[old],16⟩ (oldFrame.set 12 2)).isNone
+#guard (decode ⟨[word],[[word,{flag with dimensions := [2]}]],16⟩
+  [0,9,0,2,6,0,0,0,13,12,11,10,1,2,0,0]).isNone
+#guard (encode 16 old [[0,0,0,0],[2]]).isNone
+#guard !ready ⟨old,[[word,flag,{code with mandatory := true}]],16⟩
+#guard !ready ⟨old,[extended,[word,flag,{code with kind := .i16}]],16⟩
+#guard !ready ⟨old,[],15⟩
+#guard !compatible [] [word]
+#guard !compatible [{code with dimensions := [2,3]}] [{code with dimensions := [3,2]}]
+#guard !validSchema 100 [{flag with dimensions := [0]}]
+#guard !validSchema 100 [code,code]
+#guard maxInput newerReader == 16
+#guard (extract 8 1 [⟨"a",.u8,[],false,none⟩,code] [3,0,5,4]) == [[3]]
+#guard ordinal (.axis (⟨1,by decide⟩ : Fin 2) (.axis (⟨2,by decide⟩ : Fin 3) .scalar)) == 5
+#guard flatten (k := .f32) (ds := []) (fun _ => ⟨0x80000000,by simp⟩) == [0,0,0,128]
+#guard flatten (k := .f32) (ds := []) (fun _ => ⟨0x7fc00011,by simp⟩) == [17,0,192,127]
+#guard signed (k := .i8) ⟨0xff,by simp⟩ == -1
+end XcdrCases
+
+-- The geometry counterexample in Native concerns the two complete, passing WV25/26 frames.
+#guard crc (wv25.take 40 ++ meaningful (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 48 wv25) ==
+  0xaa31bec9a2aedfe4
+#guard (Native.receiveReply client tenure padded (frame 3 padded 10 wv08) 30).1.advisory == some 2
+#guard (Native.receiveReply client tenure padded
+  {replyFrame with packet := {replyFrame.packet with sender := id07Src}} 31).1.last ==
+    some .membership
+
+-- Strict and non-strict server decisions, separately from the numerical shape table.
+private def strict := {policy .request with strict := true, increasing := true}
+private def slot : Replay.Slot :=
+  {state := .synced ⟨8,Replay.start 100,8,some 7⟩, first := some 7, retiredHigh := some 4}
+#guard Rpc.answer strict slot ⟨5,7⟩ .retired == .control true 6
+#guard Rpc.answer strict slot ⟨4,7⟩ .retired == .control false 6
+#guard Rpc.answer strict slot ⟨5,6⟩ .older == .control false 7
+#guard Rpc.answer strict {slot with state := .synced ⟨8,Replay.start 100,8,none⟩}
+  ⟨5,6⟩ .older == .control true 7
+#guard Rpc.answer strict slot ⟨0,8⟩ (.early .undeclaredID) == .invalidArgument
+#guard Rpc.answer strict slot ⟨0,8⟩ (.early .identityMismatch) == .silent
+#guard Rpc.answer (policy .request) slot ⟨0,9⟩ .stale == .control true 1
+#guard Rpc.answer (policy .request) slot ⟨0,7⟩ .stale == .control false 1
+#guard (Replay.configure (some 0)).isNone && (Replay.configure (some 256)).isNone
+#guard (Replay.configure (some 255)).isSome
+#guard !Replay.eligible {strict with route := .topic}
+#guard (Replay.wireTrace strict 7 .init [2^48]).isNone
+#guard (Replay.wireTrace strict (2^80) .init [1]).isNone
+#guard (Replay.wireTrace (policy .request) 9 slot.state [1,0,2,3]).map Prod.fst ==
+  some [some .stale,some .stale,some .stale,none]
+#guard (Replay.judge .request (Replay.start 1) (2^48 - 1)).lost == 2^48 - 66
+#guard (Replay.judge .topic (Replay.slide (Replay.start 1) 65) 2).refusal == some .lateTopic
+#guard Replay.sat (2^48) == 2^32 - 1
+
+end UPProtocol.Wires.Examples

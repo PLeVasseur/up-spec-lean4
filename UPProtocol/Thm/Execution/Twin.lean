@@ -1,0 +1,173 @@
+import UPProtocol.Spec.Execution.Twin
+
+/-!
+# uTwin cache and response guarantees
+
+## Main theorems
+ `latest_arrival` characterizes a finite arrival trace by reverse search.
+`key_integrity` covers restores. `get_key` also covers arbitrary external maps.
+
+## up-spec References
+* up-l3/utwin/v2/README.adoc:96-114,121-145,170-188,203-218
+* up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-70
+* up-core-api/uprotocol/v1/{uri,umessage,uattributes,uuid,ustatus}.proto
+-/
+
+namespace UPProtocol.Execution.Twin
+
+/-- Cache keys agree with every stored source. -/
+def consistent (c : Cache) : Prop := ∀ k p, c k = some p → p.topic = k
+
+/-- Managed delivery preserves the key invariant. -/
+theorem ingest_key (ms : List Uri) (c : Cache) (valid : consistent c) (p : Publication) :
+    consistent (ingest ms c p) := by
+  intro k x hx
+  unfold ingest receive at hx
+  split at hx
+  · dsimp only at hx
+    split at hx
+    · cases hx
+      exact Eq.symm (by assumption)
+    · exact valid k x hx
+  · exact valid k x hx
+
+/-- A persistent image restored from empty is indexed by source. -/
+theorem restore_key (ms : List Uri) (ps : List Publication) (c : Cache)
+    (valid : consistent c) : consistent (ps.foldl (ingest ms) c) := by
+  induction ps generalizing c with
+  | nil => exact valid
+  | cons p _ ih => exact ih _ (ingest_key ms c valid p)
+
+/-- All finite event histories, including restart and eviction, preserve source keys. -/
+theorem key_integrity (ms : List Uri) (es : List Event) :
+    consistent (es.foldl (step ms) empty) := by
+  have start : consistent empty := by simp [consistent, empty]
+  suffices ∀ xs : List Event, consistent (xs.reverse.foldl (step ms) empty) by
+    simpa using this es.reverse
+  intro xs
+  induction xs with
+  | nil => exact start
+  | cons e es ih =>
+    rw [List.reverse_cons]
+    rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
+    cases e with
+    | ingress p => exact ingest_key ms _ ih p
+    | egress => exact ih
+    | restart => exact start
+    | restore ps => exact restore_key ms ps _ start
+    | evict k =>
+      intro u p h
+      simp only [step] at h
+      split at h <;> first | contradiction | exact ih _ _ h
+
+/-- Last matching input wins over every earlier publication and the prior cache. -/
+theorem latest_arrival (ps : List Publication) (c : Cache) (k : Uri) :
+    ps.foldl receive c k = (last k ps <|> c k) := by
+  suffices ∀ xs : List Publication, xs.reverse.foldl receive c k =
+      (last k xs.reverse <|> c k) by simpa using this ps.reverse
+  intro xs
+  induction xs with
+  | nil => rfl
+  | cons p ps ih =>
+    rw [List.reverse_cons, List.foldl_append, List.foldl_cons, List.foldl_nil]
+    change (if k = p.topic then some p else ps.reverse.foldl receive c k) = _
+    rw [ih]
+    by_cases h : k = p.topic
+    · simp [last, h]
+    · simp [last, h]
+
+/-- A floor on arrivals bounds the final timestamp relative only to that initial floor. -/
+theorem initial_floor (n : Nat) (ps : List Publication) (c : Cache) (k : Uri)
+    (old : ∀ p, c k = some p → n ≤ p.id.created)
+    (bound : ∀ p ∈ ps, n ≤ p.id.created) :
+    ∀ p, ps.foldl receive c k = some p → n ≤ p.id.created := by
+  induction ps generalizing c with
+  | nil => exact old
+  | cons p ps ih =>
+    apply ih
+    · intro x hx
+      unfold receive at hx
+      split at hx
+      · cases hx
+        exact bound _ (by simp)
+      · exact old _ hx
+    · exact fun x hx => bound x (by simp [hx])
+
+/-- Under pairwise nondecreasing timestamps every later same-topic write is nonregressing. -/
+theorem ordered_pair (p q : Publication) (c : Cache) (same : p.topic = q.topic)
+    (ordered : p.id.created ≤ q.id.created) :
+    keepNewest (receive c p) q p.topic = some q ∧
+    receive (receive c p) q p.topic = some q := by
+  simp [keepNewest, receive, same, Nat.not_lt.mpr ordered]
+
+/-- The optional consumer view refuses strictly older replacements. -/
+theorem old_ignored (p q : Publication) (c : Cache) (same : p.topic = q.topic)
+    (old : q.id.created < p.id.created) : keepNewest (receive c p) q = receive c p := by
+  simp [keepNewest, receive, same, old]
+
+private def event (t : Nat) : Publication :=
+  { topic := ⟨"b", 4, 1, 1, 32768⟩, id := ⟨(t * 65536 + 28672).toUInt64, 9223372036854775808⟩ }
+
+/-- An older event can arrive last, even when every arrival respects the initial lower bound. -/
+theorem delayed_overwrites :
+    let a := event 10
+    let b := event 12
+    let d := event 11
+    [b, d].foldl receive empty a.topic = some d ∧
+    [a, b, d].foldl receive empty a.topic = some d ∧
+    a.id.created ≤ d.id.created ∧ d.id.created < b.id.created := by decide
+
+/-- The validated fallback checks the publication's full topic too. -/
+theorem fallback_key (a : Access) (k : Uri) (p : Publication) (h : fallback a k = some p) :
+    p.topic = k := by
+  unfold fallback at h
+  cases hp : a.peer <;> simp [hp, Option.bind_eq_some_iff, Option.filter_eq_some_iff] at h
+  grind
+
+/-- Authorization comes before selection, with no payload in the denial branch. -/
+theorem denied (a : Access) (c : Cache) (k : Uri) (h : k ∉ a.permitted) :
+    get a c k = ⟨k, { code := .permissionDenied }, none⟩ := by simp [get, h]
+
+/-- Even externally supplied caches cannot return the wrong topic through get. -/
+theorem get_key (a : Access) (c : Cache) (k : Uri) (p : Publication)
+    (h : (get a c k).message = some p) : p.topic = k := by
+  unfold get at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  cases h
+  rename_i value chosen
+  simp only [choose] at chosen
+  generalize hl : (c k).filter (·.topic == k) = localValue at chosen
+  have localKey (x : Publication) (hx : localValue = some x) : x.topic = k := by
+    rw [hx] at hl
+    simp [Option.filter_eq_some_iff] at hl
+    exact hl.2
+  have remoteKey := fallback_key a k p
+  cases he : localValue <;> cases hf : fallback a k <;>
+    simp [he, hf] at chosen <;> grind
+
+/-- Successful batches preserve order, multiplicity and every individual lookup. -/
+theorem batch_lift (strict : Bool) (a : Access) (c : Cache) (ks : List Uri)
+    (rs : List Response) (ok : batch strict a c ks = .ok rs) :
+    rs.length = ks.length ∧ rs = ks.map (get a c) := by
+  unfold batch at ok
+  split at ok <;> try contradiction
+  cases ok
+  simp
+
+/-- Empty and repeated requests distinguish schema and set interpretations. -/
+theorem batch_ambiguity (a : Access) (c : Cache) (k : Uri) :
+    batch true a c [] = .error .invalidArgument ∧ batch false a c [] = .ok [] ∧
+    batch true a c [k, k] = .error .invalidArgument ∧
+    batch false a c [k, k] = .ok [get a c k, get a c k] := by
+  simp [batch]
+
+/-- Round trip at the decoded field boundary, including status and message presence. -/
+theorem field_round_trip (rs : List Response) : decode (encode rs) = some rs := by
+  induction rs with
+  | nil => rfl
+  | cons r rs ih =>
+    unfold decode encode at *
+    simp [List.mapM_cons, ih]
+
+end UPProtocol.Execution.Twin

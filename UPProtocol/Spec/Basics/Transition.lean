@@ -1,0 +1,127 @@
+import UPProtocol.Spec.Basics.Startup
+
+/-!
+# Per-transport handles and shared startup memories
+
+## Main definitions
+`prepare` takes only a setup handle. `start?`, `complete` and `return?` delimit a call.
+
+## Main theorems
+`cut_progress`, `earlier_survive`, `untouched_memory`, `stale_alias` and `return_order`.
+
+## up-spec References
+basics/resources/modes-and-lifetimes.adoc:331–419,447–472, `req~sdk-mode-no-setup-at-runtime~1`,
+basics/resources/startup-memory.adoc:434–467,
+`req~sdk-memory-sealed-on-enter-runtime-all-failure~1`,
+basics/resources/startup-capacities.adoc:49–145,273–350, `req~sdk-memory-sealed-earlier-survive~1`,
+basics/resources/startup-sealing.adoc:42–85,104–152.
+-/
+
+namespace UPProtocol.Basics.Transition
+
+open Startup
+
+/-- Distinct static capabilities. -/
+inductive Mode where
+  /-- Setup operations available. -/
+  | setup
+  /-- Only runtime operations available. -/
+  | runtime
+
+/-- A transport/setup pair backed by one shared startup memory. -/
+structure Input where
+  /-- Unique transport identity. -/
+  transport : Nat
+  /-- Unique setup identity, also distinguishing stale aliases. -/
+  setup : Nat
+  /-- Shared startup memory identifier. -/
+  memory : Nat
+  deriving DecidableEq
+
+/-- Mode is part of the handle type. -/
+structure Handle (mode : Mode) where
+  /-- Identity carried through the transition. -/
+  input : Input
+
+/-- Explicit inventory of live setups, runtime transports and shared backing. -/
+structure Fleet where
+  /-- Distinct registered inputs, each transport appearing once. -/
+  live : List Input
+  /-- Successful entries, never removed. -/
+  entered : List Input := []
+  /-- Index into the memory state machines. -/
+  memory : Nat → Memory
+  /-- Prepared route identifiers indexed by setup. -/
+  prepared : List (Nat × Nat) := []
+
+/-- Record one setup before sealing and reject duplicate live transport identities. -/
+def register? (f : Fleet) (x : Input) : Option Fleet :=
+  if (f.memory x.memory).phase = .openMemory ∧
+      (f.live ++ f.entered).all (fun y => y.transport != x.transport && y.setup != x.setup) then
+    some { f with live := x :: f.live }
+  else none
+
+/-- Static setup API with a dynamic stale-handle backstop. -/
+def prepare (f : Fleet) (h : Handle .setup) (route : Nat) : Fleet × Bool :=
+  if h.input ∈ f.live ∧ h.input ∉ f.entered ∧ (f.memory h.input.memory).phase = .openMemory then
+    ({ f with prepared := (h.input.setup, route) :: f.prepared }, true)
+  else (f, false)
+
+/-- Successes followed by the optional first failure. Later inputs stay with the caller. -/
+structure Plan where
+  /-- Ordered successful prefix. -/
+  succeeded : List Input
+  /-- The consumed, refused setup. -/
+  failed : Option Input := none
+  /-- Untaken suffix. -/
+  later : List Input := []
+  /-- A multi-transport call seals every touched memory. -/
+  multi : Bool := true
+
+/-- The exact inputs consumed before stopping. -/
+def taken (p : Plan) : List Input := p.succeeded ++ p.failed.toList
+
+/-- Required sealing set. A single entry leaves other live setups on shared memory alone. -/
+def targets (f : Fleet) (p : Plan) : List Nat :=
+  ((taken p).map (·.memory)).filter fun m =>
+    p.multi || !(f.live.any fun x => x.memory == m && !(taken p).contains x)
+
+/-- A transition cannot return until all required cuts have completed. -/
+structure Call where
+  /-- Fleet after consuming the prefix. -/
+  fleet : Fleet
+  /-- Memory identifiers whose sealing is owed. -/
+  required : List Nat
+  /-- Inputs and outcomes of this call. -/
+  plan : Plan
+
+/-- Consume the prefix, commit successes and begin every required seal. -/
+def start (f : Fleet) (p : Plan) : Call :=
+  let ms := targets f p
+  let memory := fun m => if m ∈ ms then step (f.memory m) .startSeal else f.memory m
+  ⟨{ f with
+     live := f.live.filter (fun x => !(taken p).contains x),
+     entered := p.succeeded ++ f.entered, memory }, ms, p⟩
+
+/-- Single successful transition or a multi-call with a nonempty, distinct consumed prefix. -/
+def start? (f : Fleet) (p : Plan) : Option Call :=
+  let inputs := taken p ++ p.later
+  if taken p ≠ [] ∧ inputs.Nodup ∧ (∀ i ∈ inputs, i ∈ f.live) ∧
+      (p.failed.isSome ∨ p.later = []) ∧
+      (p.multi ∨ (p.succeeded.length = 1 ∧ p.failed = none)) then some (start f p)
+  else none
+
+/-- Complete the cuts without waiting for callbacks or placements. -/
+def complete (c : Call) : Call :=
+  let memory := fun m =>
+    if m ∈ c.required then step (c.fleet.memory m) .complete else c.fleet.memory m
+  { c with fleet := { c.fleet with memory } }
+
+/-- Return successful runtime handles, failed input, untaken suffix and all still-live setups. -/
+def return? (c : Call) :
+    Option (List (Handle .runtime) × Option Input × List Input × List Input) :=
+  if c.required.all (fun m => decide ((c.fleet.memory m).phase = .frozen)) then
+    some (c.plan.succeeded.map (fun x => ⟨x⟩), c.plan.failed, c.plan.later, c.fleet.live)
+  else none
+
+end UPProtocol.Basics.Transition

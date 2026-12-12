@@ -1,31 +1,51 @@
-# Eclipse uProtocol — Lean 4 Formal Specification & Proofs (`up-spec-lean4`)
+# Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite (`v0.2.0`)
 
-A human-readable, machine-checked **Lean 4** specification and proof suite modeling
-the intended protocol semantics and ASIL B safety invariants of Eclipse uProtocol
-(`up-spec` baseline tree OID `c3ac9583e4410d10fb414bd87de44a0c53325c8e`).
+Machine-checked, human-readable Lean 4 (`v4.36.0`) formal specification, invariant proofs,
+machine-checked specification counterexamples, and executable `#guard` walkthroughs for
+the Eclipse uProtocol specification (`up-spec`, frozen baseline
+`tree_oid: c3ac9583e4410d10fb414bd87de44a0c53325c8e`).
 
-## Goals
-1. **Human-readable specification:** Every module pairs concise prose docstrings,
-   explicit `up-spec` file & `oft-sid` traceability tags, clean inductive state machines,
-   and named theorems an engineer can read alongside the AsciiDoc specification.
-2. **Machine-checked zero-`sorry` proofs:** Built with `Lean 4.36.0` / `lake build`
-   using only standard Lean kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
-3. **Executable bug-finding feedback loop:** Every ambiguity, missing precondition,
-   impossible transition, or cross-layer contradiction discovered while formalizing
-   the AsciiDoc text is logged explicitly (`-- SPEC-GAP:` comments + structured findings).
+## Architecture (Following `cedar-spec`, `Mathlib4`, `LNSym`, and `Veil`)
 
-## Module Architecture
-| Module | Scope | `up-spec` Sources |
-| --- | --- | --- |
-| `UPProtocol.Prelude` | Core enums (`UCode`, `UMessageType`, `UPriority`), monotonic time & unified deadline tie | `up-core-api/uprotocol/v1/*.proto` |
-| `UPProtocol.Basics` | `UUri`, `UUIDv7`, `UAttributes`, `UMessage`, `Ownership`, `StartupSealing`, `HeapClasses` | `basics/**` |
-| `UPProtocol.Transport` | `UTransport`, payload-path crossings, ZeroCopy & Owned lifecycles, SOME/IP, LoLa, iceoryx2 | `up-l1/utransport*`, `up-l1/payload-paths/**`, `up-l1/bindings/**` |
-| `UPProtocol.Wires` | E2E profile v1, replay-window precedence, CRC/Data-ID, Native & Serialized wires, XCDR2 | `up-l1/wires/**` |
-| `UPProtocol.Execution` | uP-L2 RPC execution, uStreamer gates & loss accounting, uP-L3 uSubscription v3/v4, uDiscovery, uTwin | `up-l2/**`, `up-l3/**` |
-| `UPProtocol.Safety` | Strict-Mode lattice, ASIL B profile, AoU timing bounds, pending cleanup, end-to-end FFI theorem | `safety/**` |
+The codebase strictly separates executable semantics from proof tactics and tutorials:
 
-## Building & Verifying
+- **`UPProtocol/Spec/`** — Pure, computable (`0` `noncomputable`), tactic-free protocol
+  data types, state machines, validators, and transition functions readable directly by
+  Rust and safety engineers.
+- **`UPProtocol/Thm/`** — Machine-checked safety/liveness invariants, boundary lemmas,
+  refusal-precedence theorems, and explicit counterexample + conditional-guarantee pairs
+  for genuine `up-spec` ambiguities.
+- **`UPProtocol/Examples/`** — Executable `#guard` / `by decide` regression and tutorial
+  traces exercising both happy-path deliveries and negative/fault/edge rejections.
+- **`docs/`** — Engineering guides linking directly to `Spec/`, `Thm/`, `Examples/`, and
+  exact `up-spec` `.adoc` / `oft-sid` citations with explicit proof-scope boundaries:
+  - [01 — Basics](docs/01-basics.md) (`UUri`, `UUID`, `UAttributes`, `Startup`, `Permits`, `HeapClasses`, `OwnershipAndResources`)
+  - [02 — Transport](docs/02-transport.md) (`PayloadPaths`, `Owned`, `ZeroCopy`, `SomeIp`, `LoLa`, `Iceoryx2`, `Bindings`)
+  - [03 — Wires](docs/03-wires.md) (`E2EProfile`, `ReplayWindow`, `NativeWire`, `SerializedAndXCDR2`)
+  - [04 — Execution](docs/04-execution.md) (`RpcExecution`, `Streamer`, `USubscription`, `UDiscoveryAndUTwin`)
+  - [05 — Safety & Composition](docs/05-safety.md) (`StrictMode`, `AssumptionsOfUse`, `PendingCleanup`, `ProtectedTopic`, `EndToEndFFI`)
+
+## Compiler Strictness & Verification
+
+`lakefile.toml` enforces:
+- `autoImplicit = false`
+- `relaxedAutoImplicit = false`
+- `linter.unusedVariables = true`
+- `linter.missingDocs = true`
+
+Run the full zero-warning build and kernel-level `Lean.collectAxioms` check locally:
+
 ```bash
-export PATH="$HOME/.elan/bin:$PATH"
-lake build
+./scripts/verify.sh
 ```
+
+CI (`.github/workflows/ci.yml`) runs `./scripts/verify.sh` on every push and pull request,
+requiring **0 errors, 0 warnings, 0 `sorry`, 0 `native_decide`, and 0 disallowed axioms**
+(only standard Lean 4 `[propext, Classical.choice, Quot.sound]`).
+
+## Scope & Honest Limitations
+
+This repository provides a machine-checked formal model and regression oracle for protocol
+semantics and safety-contract logic. It does **not** certify any Rust/C++ runtime
+implementation, compiler/ABI layout, hardware fault model, or cryptographic primitive
+(SHA-256 is modeled cleanly at the Language Library boundary).
