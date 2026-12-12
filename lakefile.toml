@@ -1,0 +1,6 @@
+name = "up-spec-lean4"
+version = "0.1.0"
+defaultTargets = ["UPProtocol"]
+
+[[lean_lib]]
+name = "UPProtocol"
