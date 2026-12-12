@@ -10,11 +10,12 @@ import UPProtocol.Spec.Basics.Transition
 `cut_progress`, `earlier_survive`, `untouched_memory`, `stale_alias` and `return_order`.
 
 ## up-spec References
-basics/resources/modes-and-lifetimes.adoc:331–419,447–472, `req~sdk-mode-no-setup-at-runtime~1`,
-basics/resources/startup-memory.adoc:434–467,
-`req~sdk-memory-sealed-on-enter-runtime-all-failure~1`,
-basics/resources/startup-capacities.adoc:49–145,273–350, `req~sdk-memory-sealed-earlier-survive~1`,
-basics/resources/startup-sealing.adoc:42–85,104–152.
+basics/resources/modes-and-lifetimes.adoc:444–472, `req~sdk-mode-no-setup-at-runtime~1`,
+`req~sdk-mode-stale-init-setup-refusal-named~1`,
+`req~sdk-mode-stale-init-setup-refusal-no-change~1`,
+basics/resources/startup-memory.adoc, `req~sdk-memory-sealed-on-enter-runtime-all-failure~1`,
+basics/resources/startup-capacities.adoc, `req~sdk-memory-sealed-earlier-survive~1`,
+basics/resources/startup-sealing.adoc, `req~sdk-memory-sealing-late-setup-refused~1`.
 -/
 
 namespace UPProtocol.Basics.Transition
@@ -23,7 +24,25 @@ open Startup
 
 /-- Retaining a setup alias cannot modify an entered transport or its memory. -/
 theorem stale_alias (f : Fleet) (h : Handle .setup) (route : Nat) (old : h.input ∈ f.entered) :
-    prepare f h route = (f, false) := by simp [prepare, old]
+    prepare f h route = (f, .stale) := by simp [prepare, old]
+
+/-- Even a fresh identity cannot register after sealing begins. -/
+theorem sealed_registration (f : Fleet) (x : Input) (h : (f.memory x.memory).phase ≠ .openMemory) :
+    register f x = (f, .sealed) := by simp [register, h]
+
+/-- Every named registration failure preserves every field. -/
+theorem registration_unchanged (f : Fleet) (x : Input) (h : (register f x).2 ≠ .recorded) :
+    (register f x).1 = f := by
+  unfold register at *
+  repeat' split at *
+  all_goals simp_all
+
+/-- Every named preparation failure preserves every field. -/
+theorem preparation_unchanged (f : Fleet) (x : Handle .setup) (route : Nat)
+    (h : (prepare f x route).2 ≠ .recorded) : (prepare f x route).1 = f := by
+  unfold prepare at *
+  repeat' split at *
+  all_goals simp_all
 
 /-- A consumed failure leaves earlier successes and previously running transports in runtime. -/
 theorem earlier_survive (f : Fleet) (p : Plan) (x : Input) (h : x ∈ p.succeeded ∨ x ∈ f.entered) :
@@ -49,7 +68,7 @@ theorem return_order (c : Call) (ok : (return? c).isSome) (m : Nat) (h : m ∈ c
 theorem cut_progress (f : Fleet) (p : Plan) : (return? (complete (start f p))).isSome := by
   have done (m : Nat) (h : m ∈ targets f p) :
       ((complete (start f p)).fleet.memory m).phase = .frozen := by
-    cases hm : (f.memory m).phase <;> simp [complete, start, step, h, hm]
+    cases hm : (f.memory m).phase <;> simp [complete, start, advance, step, h, hm]
   simp only [return?, apply_ite Option.isSome, Option.isSome_some, Option.isSome_none]
   have all : (complete (start f p)).required.all (fun m =>
       decide (((complete (start f p)).fleet.memory m).phase = .frozen)) = true :=

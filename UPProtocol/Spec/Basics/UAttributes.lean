@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Basics.Status
 
 /-!
 # Classic validation at the descriptor boundary
@@ -10,10 +11,11 @@ import UPProtocol.Spec.Basics.Proto
 `validation_iff` compares the decision to a separate relation. `invalid_first` orders refusal.
 
 ## up-spec References
-basics/uattributes.adoc:99–117,206–258,346,413,483,616,742–943,
-`def~umessage-send-validation-set~1`, `dsn~up-attributes-traceparent~2`.
-basics/upriority.adoc:69–109, up-core-api/uprotocol/v1/uattributes.proto:29–129,
-umessage.proto:27–34, up-l1/utransport.adoc:163–167,262, `dsn~utransport-send-refusal-order~1`.
+basics/uattributes.adoc:99–137,221–234,611–630,754–790,857–883,
+`def~umessage-send-validation-set~1`, `dsn~up-attributes-traceparent~2`,
+`dsn~up-attributes-request-priority~2`, basics/upriority.adoc:26–58,
+up-core-api/uprotocol/v1/uattributes.proto:29–129, umessage.proto:27–34,
+up-l1/utransport.adoc:252–310, `dsn~utransport-send-refusal-order~1`.
 -/
 
 namespace UPProtocol.Basics
@@ -87,6 +89,11 @@ def rebind {K E K' E' : Type} (a : Header K E) (kind : K') (enc : Option E') :
 def encode (a : UAttributes) : Raw :=
   rebind a (descriptor a.kind).1 (a.encoding.map fun n => Fin.ofNat _ n.val)
 
+/-- Optional pre-merge boundary for tag 12. No oversized occurrence may be overwritten. -/
+def readEncoding? (a : Raw) (values : List Scalar32) : Option Raw :=
+  if values.all (fun n => decide (n.val < 65536)) then some { a with encoding := values.getLast? }
+  else none
+
 /-- Unknown type or an over-wide ID fails conversion, even on an empty payload. -/
 def decode? (a : Raw) : Option UAttributes := do
   let k ← kind? a.kind
@@ -95,11 +102,10 @@ def decode? (a : Raw) : Option UAttributes := do
   | some n =>
     if h : n.val < 65536 then some (rebind a k (some ⟨n.val, h⟩)) else none
 
--- SPEC-GAP [A01-S06] Tag 6 has no presence bit in proto3.
+-- SPEC-GAP [A06-S05] Tag 6 has no presence bit in proto3.
 /-- Normalize a richer API through implicit presence and default elision. -/
 def wireTtl (t : Option Scalar32) : Option Scalar32 := t.filter (· != 0)
 
--- SPEC-GAP [A01-S02] Zero is unspecified on the wire. Only API omission gets CS4.
 /-- At request creation apply CS4 only for an omitted choice. -/
 def originatePriority (p : Option UPriority) : Int32 := Int32.ofNat (p.getD .cs4).rank
 
@@ -148,9 +154,12 @@ def shape (a : UAttributes) : Bool :=
     endpoint a.source UUri.method && endpoint a.sink UUri.reply && noAuth &&
     a.requestId.any UUID.isV7
 
+/-- W637 send validation accepts the unset sentinel or one of the seven classes. -/
+def priorityInDomain (n : Int32) : Bool := decide (0 ≤ n ∧ n ≤ 7)
+
 /-- Registry assignments and payload content are opaque at this stage. -/
 def valid (a : UAttributes) (hasPayload : Bool) : Bool :=
-  shape a && a.id.any UUID.isV7 &&
+  priorityInDomain a.priority && shape a && a.id.any UUID.isV7 &&
   a.traceparent.all (fun t => t.isEmpty || traceValue t) && a.encoding.isSome == hasPayload
 
 /-- The closed Classic first stage for a single submission. -/
@@ -161,11 +170,11 @@ inductive Decision where
   /-- Header or payload presence failed validation. -/
   | invalid
   /-- Earlier contract refusal, with cause identifier. -/
-  | earlier (code : UCode) (cause : Nat)
+  | earlier (code : RefusalCode) (cause : Nat)
   /-- Outside the intrinsic domain. -/
   | outOfRange
   /-- Later negotiated, runtime or delivery failure. -/
-  | runtime (code : UCode) (cause : Nat)
+  | runtime (code : RefusalCode) (cause : Nat)
   /-- Handover retains both attributes and payload. -/
   | handed (message : UMessage)
   deriving DecidableEq, BEq
@@ -173,17 +182,22 @@ inductive Decision where
 /-- Project only the operation status. -/
 def Decision.code : Decision → UCode
   | .invalid => .invalidArgument
-  | .earlier c _ | .runtime c _ => c
+  | .earlier c _ | .runtime c _ => c.val
   | .outOfRange => .outOfRange
   | .handed _ => .ok
 
 /-- Compose the first stage with supplied contract, mapping and handover outcomes. -/
-def send (m : UMessage) (early : Option (UCode × Nat)) (inside : Bool)
-    (failure : Option (UCode × Nat)) : Decision :=
+def send (m : UMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Decision :=
   if !canSend m then .invalid
   else if let some (c, cause) := early then .earlier c cause
   else if !inside then .outOfRange
   else if let some (c, cause) := failure then .runtime c cause
   else .handed m
+
+/-- Checked submission of a received header, including unrecognized raw numeric kinds. -/
+def sendRaw (a : Raw) (payload : Option Proto.Bytes) (early : Option (RefusalCode × Nat))
+    (inside : Bool) (failure : Option (RefusalCode × Nat)) : Decision :=
+  send ⟨decode? a, payload⟩ early inside failure
 
 end UPProtocol.Basics

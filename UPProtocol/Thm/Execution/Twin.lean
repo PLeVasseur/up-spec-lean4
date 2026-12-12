@@ -8,7 +8,7 @@ import UPProtocol.Spec.Execution.Twin
 `key_integrity` covers restores. `get_key` also covers arbitrary external maps.
 
 ## up-spec References
-* up-l3/utwin/v2/README.adoc:96-114,121-145,170-188,203-218
+* up-l3/utwin/v2/README.adoc:114-148,163-217,228-243
 * up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-70
 * up-core-api/uprotocol/v1/{uri,umessage,uattributes,uuid,ustatus}.proto
 -/
@@ -119,7 +119,7 @@ theorem delayed_overwrites :
 
 /-- The validated fallback checks the publication's full topic too. -/
 theorem fallback_key (a : Access) (k : Uri) (p : Publication) (h : fallback a k = some p) :
-    p.topic = k := by
+    p.topic = k ∧ p.valid = true := by
   unfold fallback at h
   cases hp : a.peer <;> simp [hp, Option.bind_eq_some_iff, Option.filter_eq_some_iff] at h
   grind
@@ -130,15 +130,15 @@ theorem denied (a : Access) (c : Cache) (k : Uri) (h : k ∉ a.permitted) :
 
 /-- Even externally supplied caches cannot return the wrong topic through get. -/
 theorem get_key (a : Access) (c : Cache) (k : Uri) (p : Publication)
-    (h : (get a c k).message = some p) : p.topic = k := by
+    (h : (get a c k).message = some p) : p.topic = k ∧ p.valid = true := by
   unfold get at h
   split at h <;> try contradiction
   split at h <;> try contradiction
   cases h
   rename_i value chosen
   simp only [choose] at chosen
-  generalize hl : (c k).filter (·.topic == k) = localValue at chosen
-  have localKey (x : Publication) (hx : localValue = some x) : x.topic = k := by
+  generalize hl : (c k).filter (fun m => m.topic == k && m.valid) = localValue at chosen
+  have localKey (x : Publication) (hx : localValue = some x) : x.topic = k ∧ x.valid = true := by
     rw [hx] at hl
     simp [Option.filter_eq_some_iff] at hl
     exact hl.2
@@ -146,21 +146,32 @@ theorem get_key (a : Access) (c : Cache) (k : Uri) (p : Publication)
   cases he : localValue <;> cases hf : fallback a k <;>
     simp [he, hf] at chosen <;> grind
 
-/-- Successful batches preserve order, multiplicity and every individual lookup. -/
-theorem batch_lift (strict : Bool) (a : Access) (c : Cache) (ks : List Uri)
-    (rs : List Response) (ok : batch strict a c ks = .ok rs) :
-    rs.length = ks.length ∧ rs = ks.map (get a c) := by
-  unfold batch at ok
-  split at ok <;> try contradiction
-  cases ok
-  simp
+/-- No choice of other attributes admits a mismatched encoding or body. -/
+theorem presence (p : Publication) (e : UInt16) (bs : Bytes) :
+    fromFields p none (some bs) = none ∧ fromFields p (some e) none = none ∧
+    fromFields p (some e) (some bs) = some { p with data := some (e, bs) } := by
+  exact ⟨rfl, rfl, rfl⟩
 
-/-- Empty and repeated requests distinguish schema and set interpretations. -/
-theorem batch_ambiguity (a : Access) (c : Cache) (k : Uri) :
-    batch true a c [] = .error .invalidArgument ∧ batch false a c [] = .ok [] ∧
-    batch true a c [k, k] = .error .invalidArgument ∧
+/-- Successful replies cannot be mistaken for remote errors with status OK. -/
+theorem malformed_ok (r : Response) (ok : r.status.code = .ok)
+    (bad : ∀ p, r.message = some p → p.topic ≠ r.topic ∨ p.valid = false) :
+    consume r = .error .malformed := by
+  unfold consume
+  split <;> simp_all <;> grind
+
+/-- Each occurrence selected by the server policy gets an independent lookup. -/
+theorem batch_lift (dedup reject : Bool) (a : Access) (c : Cache) (ks : List Uri)
+    (rs : List Response) (ok : batch dedup a c ks reject = .ok rs) :
+    rs = (if dedup then ks.eraseDups else ks).map (get a c) := by
+  unfold batch at ok
+  split at ok <;> simp_all
+
+/-- Independent empty and duplicate policies for the repeated descriptor. -/
+theorem batch_choices (a : Access) (c : Cache) (k : Uri) :
+    batch true a c [] = .error .invalidArgument ∧ batch true a c [] false = .ok [] ∧
+    batch true a c [k, k] = .ok [get a c k] ∧
     batch false a c [k, k] = .ok [get a c k, get a c k] := by
-  simp [batch]
+  simp [batch, List.eraseDups, List.eraseDupsBy, List.eraseDupsBy.loop]
 
 /-- Round trip at the decoded field boundary, including status and message presence. -/
 theorem field_round_trip (rs : List Response) : decode (encode rs) = some rs := by

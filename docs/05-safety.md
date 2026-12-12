@@ -1,121 +1,162 @@
-# 05 · Safety on a dedicated serialized Publish route
+# 05 · A protected Publish route
 
-Start with the [executable walkthrough](../UPProtocol/Examples/Safety.lean).
-The final scenario installs one route, rejects an outside writer, refuses a corrupted
-frame, accepts the value 7, then returns its storage. The matching
-[specification](../UPProtocol/Spec/Safety.lean) and [proofs](../UPProtocol/Thm/Safety.lean)
-import only Safety, the shared prelude and Lean facilities.
+This v0.3.0 model targets the sealed W637 up-spec tree
+`92fa3d1590e9fcaf66719a35d1197ec89a2db983`. Start with the
+[executable scenarios](../UPProtocol/Examples/Safety.lean). In the push example a sample
+created at 10 with TTL 5 expires at wall time 16. A fresh sample then occupies the sole
+queue slot and the application receives 8. The pull example records a binding arrival
+before the element can discover expiry on acquisition.
 
-## What the composition establishes
+The [executable definitions](../UPProtocol/Spec/Safety.lean) and
+[proofs](../UPProtocol/Thm/Safety.lean) cover one serialized Publish receiver, one publisher,
+a private contiguous snapshot and a separate decoded-owner pool. The inner tutorial schema
+decodes empty bytes to zero and `[1, x]` to the octet `x`. Native, RPC, multi-sender and
+allocator implementations are outside this composition. The request window in FG7 is a
+separate cross-check. This model grants zero SDK or certification credit.
 
-[Package and receiver](../UPProtocol/Spec/Safety/EndToEndFFI.lean) ·
-[Composition proofs](../UPProtocol/Thm/Safety/EndToEndFFI.lean)
+## Setup and evidence
 
-`install` compares the actual and approved packages and constructs an empty receiver
-indexed by the approved package. One queue position and a separate table of owner
-reservations are local choices. The application schema decodes empty inner bytes as
-zero and a pair `[1, x]` as the octet `x`. The outer header is still mandatory.
+[Strict mode](../UPProtocol/Spec/Safety/StrictMode.lean) distinguishes the shared route
+identifier from the endpoint key. Reliability, discard policy and history must agree on
+one transport. Each endpoint checks its own depth, required priority and deadline against
+its offered capability. This profile uses only drop-newest and drop-oldest. See
+`safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc`,
+`req~ssr-qos-consistent-declarations~1` and `req~ssr-qos-consistent-overflow~1`.
 
-* **Proved** · `freedom_from_interference` covers any finite sequence of modeled offers,
-  takes and owner operations, including arbitrary samples from the authorized peer.
-  It preserves charge accounting, carries release and admission evidence, separates
-  deferred resources and bounds one more scheduled operation. Every retry costs another
-  dispatch. An excluded writer can increment refusal statistics while leaving the queue,
-  replay state and owner cells intact.
-* **Proved conditionally** · `enabled_after_prefix` delivers a first valid queued value
-  after excluded writers when a free slot and a scheduled take are available.
-  A permitted peer can flood the queue or supply consistently wrong bytes. This model
-  gives no sustained availability, authenticity, failover or useful-data guarantee.
-* **Trusted** · The integrator supplies complete package records, actual graph and
-  image inventories, clock and placement evidence, stable acquisition, writer identity,
-  physical return events, dispatch fairness and worst-case costs. The `Boundaries`
-  interface represents Basics validation, Transport isolation and the Wires SHA-256
-  prefix. ID01 exercises one published hash row. There is no cross-module equivalence
-  proof, hardware proof, certification, SDK evidence or measured timing result.
+[Startup](../UPProtocol/Spec/Safety/Startup.lean) applies core checks in every mode.
+Duplicate endpoint keys fail normalization. Repeated policy records are reported separately.
+Off skips local strict checks. Report records them. Enforce and Locked also block forbidden
+and denied findings. ASIL and strict-build graph prerequisites are distinct. A declared
+empty graph differs from a missing one. Selection, admission, declared role, actual use
+and execution phase can each matter at the same site. A site retains any supplied
+replacement. Its rule names the requirement. A current acknowledgement can change the
+severity of a reached deviation. It cannot clear a known failure.
 
-## Following a decision
+* [Policy proofs](../UPProtocol/Thm/Safety/StrictMode.lean) cover RF2, RF3 and placement.
+  Production denials arise on routes. Non-route denials are synthetic dispatcher inputs.
+  See `safety/elements/up-rust/strict-mode/severities-and-refusals.adoc` and
+  `how-checks-run.adoc`, `req~ssr-strict-init-only~1`. This resolves A10-S01 and S04.
+* [Lifecycle proofs](../UPProtocol/Thm/Safety/Startup.lean) show that every pair of
+  admitted endpoints on one route agrees on the shared settings. The caller receives
+  the whole logical report with sufficient rows. A short sink remains empty, entry fails and
+  the diagnostic report retains the findings. Each requested claim records its endpoint
+  result, phases, reset domain, fault sets, configuration and evidence. An absent record
+  differs from one marked missing, failed or unknown. Package disclosures include supplier
+  authority. See `report-claims-and-packages.adoc` in the same directory,
+  `req~ssr-strict-report-claims-evidence-state~1`. Counts are logical rows. Fixed Rust
+  layout, inline capacity, graph completeness and supplier authority need independent evidence.
 
-1. [Policy](../UPProtocol/Spec/Safety/StrictMode.lean) and
-   [startup](../UPProtocol/Spec/Safety/Startup.lean) implement a four-state policy.
-   Off skips strict checks. Report records findings. Enforce and Locked also block
-   forbidden or denied findings. Ordinary failures always apply. Only normalized
-   endpoint keys enter runtime. Qualification records identify parts or packages and
-   revisions. Unknown facts cannot exclude known failures. Reports retain all reached
-   records and the first blocking cause per route. A short caller sink fails entry.
-   The logical report models row capacity, with fixed-size representation left to the
-   implementation. See [policy proofs](../UPProtocol/Thm/Safety/StrictMode.lean) and
-   [lifecycle proofs](../UPProtocol/Thm/Safety/Startup.lean).
-2. [Timing](../UPProtocol/Spec/Safety/Timing.lean) uses integral ticks and a positive
-   nanosecond scale. Admission requires D ≥ 1,024 ns, D ≥ L and 0 < 512r ≤ D + L.
-   Push requires L = 0. Pull requires arrival reports. For recorded gap g and T = D + L,
-   g ≤ T gives zero misses, T < g ≤ T + r allows zero or one and **g > T + r**
-   credits exactly once, subject to saturation. With ordered consecutive selected
-   reports and latency within contract, **true gap > D + 2L + r** suffices.
-   Aggregated reports cannot recover individual omitted arrival times.
-3. [Silence proofs](../UPProtocol/Thm/Safety/Timing.lean) start at runtime entry or
-   a recorded arrival. A competitor can credit the gap before the winning check.
-   J covers scheduling from the end of the band through visible publication on
-   every winning path. `installed_reaction` requires a silent interval, a selected
-   winner and the service contract. Later read and reaction have separate allowances.
-   Positive J and period plus jitter ≤ D are sufficient local restrictions. Missing
-   J leaves counting active. The [narrowed watchdog](../UPProtocol/Spec/Safety/Watchdog.lean)
-   has [separate proofs](../UPProtocol/Thm/Safety/Watchdog.lean) for per-entry reuse
-   and restart before resume. One-word tick monitoring is outside this full-width slice.
-4. [Ingress](../UPProtocol/Spec/Safety/ProtectedTopic.lean) checks physical extent,
-   metadata and raw empty-authority membership before TTL and encoding. The received
-   bytes contain a 24-octet prefix, eight CRC octets and the inner value.
-   [Checksum](../UPProtocol/Spec/Safety/Checksum.lean) and its
-   [injectivity proof](../UPProtocol/Thm/Safety/Checksum.lean) cover a single
-   substituted octet at any covered position with unchanged tag.
-   [Delivery proofs](../UPProtocol/Thm/Safety/ProtectedTopic.lean) tie that fault
-   to an earlier encoding. A failed inner decode keeps the accepted replay update.
-   [Replay](../UPProtocol/Spec/Safety/Replay.lean) and [its proofs](../UPProtocol/Thm/Safety/Replay.lean)
-   distinguish holes, repeats, retirement and resynchronization. High-water monotonicity
-   requires retained reference. A sender stops at exhaustion until a new instance.
-5. [Isolation](../UPProtocol/Spec/Safety/Isolation.lean) checks dependency closures,
-   per-slot reservations and named waits. [Isolation proofs](../UPProtocol/Thm/Safety/Isolation.lean)
-   require protected copying for unknown or lower writers. The profile uses two deferred
-   services. [Cleanup](../UPProtocol/Spec/Safety/PendingCleanup.lean) and
-   [its proofs](../UPProtocol/Thm/Safety/PendingCleanup.lean) keep a submitted,
-   blocked, failed or forgotten cell charged. A matched normal return updates both
-   reporting layers once. Only the decoded owner pool is attached to the queue model.
-   Binding-owned cells are exercised through the shared pool semantics. Queue entries
-   are private immutable copies. Their underlying physical acquisition is trusted.
+## Admission and wire checks
 
-## Frozen source map
+[ProtectedTopic](../UPProtocol/Spec/Safety/ProtectedTopic.lean) uses
+[Basics](../UPProtocol/Spec/Basics/UAttributes.lean) for UUIDv7, bounded TTL, concrete
+Publish source, optional authority-only sink and payload/encoding presence. The routing
+sink stays outside the Publish identity. A private deployment agreement assigns the wrapper
+`0xf001`, inner format `0xf002`, native counterpart `0xf003` and a different wrapper `0xf004`.
+The checked conversion rejects values beyond 16 bits before narrowing. Opaque carried
+identifiers do not confer permission to originate a format. See
+`up-l1/wires/e2e/headers-and-records.adoc`, `req~wire-e2e-serialized-distinct-encoding-id~1`.
 
-Paths and literal `oft-sid` values refer to up-spec tree
-`c3ac9583e4410d10fb414bd87de44a0c53325c8e`. A proof covers the stated abstraction.
-A check is executable. Trusted facts require deployment evidence.
+[Wires identity](../UPProtocol/Spec/Wires/Identity.lean) provisions the sending relation
+and checks explicit locality declarations. An empty source needs exact raw membership
+before substitution. Explicit none differs from missing. The element derives one numeric
+expected ID per wire invocation. ID14/15 and ID16/17 exercise equivalent IPv6 and IPvFuture
+names through delivery. The wire compares extent and CRC first, then declared and expected
+numbers. A colliding ID offers no authentication. See the W637 files under
+`safety/requirements/up-rust/up-l1/wires/e2e/` including `receiving-declarations.adoc`,
+`req~ssr-e2e-receiving-contexts-compared~1`, and `expected-data-id-and-setup.adoc`.
 
-| Scope | up-spec file | Anchor |
-| --- | --- | --- |
-| Trusted package identity | `safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc` | `req~ssr-element-configurations~1` |
-| Checked graph | `safety/elements/up-rust/strict-mode/declared-graph-findings.adoc` | `req~ssr-strict-declared-graph-finding-unadmitted~1` |
-| Proved report production | `safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc` | `req~ssr-strict-report~1` |
-| Proved fresh retry | `safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc` | `req~ssr-mode-fresh-checks-again~1` |
-| Proved ordinary refusal | `safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc` | `req~ssr-qos-invalid-below-arrival-latency~1` |
-| Proved gap latch | `safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc` | `req~ssr-qos-gap-counted-once~1` |
-| Proved restart exclusion | `safety/elements/up-rust/assumptions-of-use/timing-watchdogs-and-monitors.adoc` | `aou~seooc-watchdog-reaction~1` |
-| Checked protected acquisition | `safety/requirements/up-rust/up-l1/integrity/copy-route-acquisition.adoc` | `req~ssr-integrity-copy-acquire-own-storage~1` |
-| Proved return accounting | `safety/requirements/up-rust/up-l1/runtime/ownership-passing-and-no-replay.adoc` | `req~ssr-charge-restored-on-completion~1` |
-| Proved decode ordering | `up-l1/wires/e2e/frame-checks-and-refusals.adoc` | `req~wire-e2e-decode-failure-advances~1` |
-| Proved retained-window rule | `up-l1/wires/e2e/replay-window.adoc` | `req~wire-e2e-window-judges-frame~1` |
-| Outside scope, authentication | `safety/elements/up-rust/assumptions-of-use/e2e-threading-residuals-and-counters.adoc` | `aou~seooc-e2e-no-authentication-accepted~1` |
+Push checks physical size, metadata, raw membership, wall time and protection before queue
+admission. A positive TTL is valid at equality. Take rechecks expiry. Pull reports represent
+observed bounded queue entries and the element runs admission at acquisition. An absent
+payload with no identifier or a different format gives `unprotected` after earlier checks.
+Present zero-length protected bytes reach framing and fail as corrupt. The route records
+one loss category. E2E wire refusals share the E2E total, with the precise reason on the
+step. A failed owner poll consumes no sample. An observable overflow still ends a gap.
+See `refusals-and-unprotected.adoc`, `req~ssr-e2e-unprotected-topic~1`, and
+`safety/requirements/up-rust/up-l1/route-observation/ttl-checking-and-refusal-causes.adoc`,
+`req~ssr-qos-ttl-checked-at-arrival~1` and `req~ssr-qos-ttl-checked-at-take~1`.
 
-## Counterexamples to specification wording
+The [CRC proof](../UPProtocol/Thm/Safety/Checksum.lean) covers one substituted covered
+octet with the original tag. [Publisher and delivery proofs][topic] bind the fault to a
+prior encode. A publisher retains its channel and incarnation over serialized attempts.
+Contention precedes consumption. Later encode failure consumes the counter. Exhaustion
+persists. The caller must thread the unique returned state and supply fresh incarnation
+samples. The model does not enforce Rust ownership on arbitrary Lean terms.
 
-Search for `SPEC-GAP [A05-S` in Safety. These are wording or test-oracle issues.
-The independent assumptions and residuals above are separate. The frozen text is unchanged.
+## Replay and diagnostics
 
-| ID and frozen location | Counterexample and conditional result |
-| --- | --- |
-| S01 · `safety/elements/up-rust/strict-mode/severities-and-refusals.adoc` 429–441 | Real denials name declared routes. Inject non-route denials at the dispatcher. |
-| S02 · `safety/requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc` 437–452 | One tick to dispatch plus nine to publish needs ten. Include both in J. |
-| S03 · `safety/requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc` 78–84 | Indefinite blocking retains charge. Normal return after dispatch restores it. |
-| S04 · `safety/elements/up-rust/strict-mode/how-checks-run.adoc` 51–64 | Unconditional checks conflict with Off. Apply the placement rule to active policy. |
-| S05 · `up-l1/wires/e2e/incarnations-and-resync.adoc` 764–766 | Losing 1 from 0,1,2 prevents default adoption. Three eligible increasing arrivals give two refusals and adoption. |
-| S06 · Same file 869–874 | 1,0,2 leaves one increase. A further record high 3 completes the run. |
-| S07 · `safety/elements/up-rust/assumptions-of-use/e2e-senders-and-declarations.adoc` 539 | 0,2,1,3 adopts at 3. A non-increase preserves the run. |
-| S08 · `safety/requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc` 823–829 | A third epoch displaces the retired value. Blocking holds while the register still matches. |
-| S09 · `safety/requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc` 637–643 | Skipping 5 opens a pending hole. A late copy fills it. Eviction at 69 or reference replacement finalizes an unfilled hole. An unobserved tail can stay invisible. |
+[Replay](../UPProtocol/Spec/Safety/Replay.lean) and [its proofs][replay] implement the
+following W637 cases. A failed inner decode retains the accepted replay transition.
+
+* A10-S05 and S06 use RR6 and RR7 in `up-l1/wires/e2e/incarnations-and-resync.adoc`.
+  A declared increasing sender with a newer start is accepted immediately. For a sender
+  without that declaration, let k be the configured limit. Start with an empty run or
+  one for another incarnation and a different reference. Of k+1 uninterrupted qualifying
+  arrivals with increasing counters, the first k are refused without finalizing any
+  loss. The last is adopted. A run for the same incarnation needs only the remaining
+  record highs. A finite reordered prefix need not adopt.
+* A10-S07 and S08 use the sender guidance and OI1. At limit two, 0, 2, 1 retains count
+  one and high 2. Counter 3 completes the run. Retirement blocks while retained. After
+  A → B → C displaces A, a non-strict route can adopt A again. Without the declaration
+  there is no retirement. Strict older-request refusal belongs to RPC.
+* A10-S09 follows SS11 in `sending-state-and-counters.adoc`. A failed encode at 5 between
+  deliveries 4 and 6 opens one hole. Deliveries through 68 keep it pending. Counter 69
+  finalizes it. A reference change also flushes holes. A late fill needs an actual copy.
+* A10-S10 follows FG7 in `arrival-history.adoc`. The pending gauge has at most 63 holes.
+  From 4 to 68, then a first 30, it goes from 0 to 63 to 62. A request delivers 30.
+  Publish counts it late. Cumulative figures distinguish exact maximum from overflow.
+  Each adoption publishes a separate contribution. Eviction or contention can force
+  unknown for a nonempty prefix. An unknown cumulative contribution remains unknown.
+  See `req~ssr-e2e-saturation-not-exact~1` and `req~ssr-e2e-lost-history-safe~1`.
+
+## What the installed trace proves
+
+[Installation](../UPProtocol/Spec/Safety/EndToEndFFI.lean) checks the versioned package,
+image, provider-specific clock evidence, placement, graph, settings and budget.
+[Trace proofs](../UPProtocol/Thm/Safety/Trace.lean) trace a delivered octet back through
+take, the acquired bytes, ID and CRC judgment and an earlier authorized offer. The binding
+releases its private snapshot as the application acquires a charged owner cell.
+`freedom_from_interference` in [the composition proofs][ffi] preserves both ledgers over
+arbitrary mixed traces. `work_refinement` reconstructs the tariff from the input, prior
+queue and observable result. Logical probes and byte extents are abstract charges.
+Functional lookup chains and Lean evaluation have no proved machine-time bound.
+
+[Isolation](../UPProtocol/Spec/Safety/Isolation.lean) checks the supplied dependency
+graph and protected-copy declarations. [Cleanup](../UPProtocol/Thm/Safety/PendingCleanup.lean)
+retains charges on blocked, failed or forgotten returns. The platform must allocate a
+fresh serial and exclusive backing for each installation. Same-backing restart requires
+quiescence and advances the serial. Foreign tokens cannot submit, forget or return a cell.
+See `safety/requirements/up-rust/up-l1/runtime/setup-refusal-and-restart.adoc`,
+`req~ssr-restart-backing-preserved~1`. Inventory completeness, actual snapshot stability,
+peer identity, atomic publication, physical completion and scheduling remain assumptions.
+
+Two W637 wording qualifications remain. The proofs mark them with `SPEC-GAP`.
+
+* A10-S02 concerns `servicing-period-and-ttl-admission.adoc` in `route-observation/`,
+  `req~ssr-qos-detection-bound-stated~1`. [Timing](../UPProtocol/Thm/Safety/Timing.lean)
+  admits zero at the band end. Measuring J only from dispatch can omit one tick before
+  nine ticks of work. The sufficient contract includes scheduling from the band end
+  through visible publication. Detection then fits D + 2L + r + J. Reading and reaction
+  use separate allowances. `installed_reaction` requires an ordered service schedule after
+  a genuine reported arrival. Missing J still permits counting. The full-width monitor
+  and the separate [generation watchdog](../UPProtocol/Spec/Safety/Watchdog.lean) have
+  different assumptions. Neither proves a deployed scheduler meets its contract.
+* A10-S03 concerns `runtime/deferred-release-admission.adoc`,
+  `req~ssr-nonwaiting-release-service-destroys~1`. W637 acknowledges indefinite stalls.
+  Reading “destroy that value later” as unconditional completion fails for a non-returning
+  destructor. `no_eventual_return` covers an all-blocked execution. `fair_release` allows
+  arbitrary interference before a selected dispatch and requires a matched normal return.
+
+## Verification boundary
+
+The CI workflow runs on pull requests and pushes to `main`. The shared verifier audits
+theorem names under the project namespace. The Safety examples additionally check
+dependencies by defining module, including generated and private declarations, and reject
+empty coverage. The isolated export also checks source width, forbidden constructs and
+the complete imported module set. Passing these checks establishes the stated Lean
+properties only. Other configurations and deployed Rust behavior need their own evidence.
+
+[topic]: ../UPProtocol/Thm/Safety/ProtectedTopic.lean
+[replay]: ../UPProtocol/Thm/Safety/Replay.lean
+[ffi]: ../UPProtocol/Thm/Safety/EndToEndFFI.lean

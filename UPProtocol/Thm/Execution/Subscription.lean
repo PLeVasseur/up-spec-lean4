@@ -8,10 +8,11 @@ import UPProtocol.Spec.Execution.Subscription
 The witnesses use wire ids 2 and 3 for simultaneous renewals.
 
 ## up-spec References
-* up-l3/usubscription/v3/README.adoc, req~usubscription-v3-subscribe-remote-response~1
-* up-l3/usubscription/v4/overview-and-subscriber.adoc:323-383,451-549
-* up-l3/usubscription/v4/reset-objects-and-sequences.adoc:59-94,149-178,302-312
-* up-l3/usubscription/v4/topics-states-and-notifications.adoc:146-217,231-271
+* up-l3/usubscription/v3/README.adoc:189-204,281-291,687-710
+* req~usubscription-v3-subscribe-remote-response~1
+* up-l3/usubscription/v4/overview-and-subscriber.adoc:99-112,271-405,495-619
+* up-l3/usubscription/v4/reset-objects-and-sequences.adoc:35-112,152-214,307-356
+* up-l3/usubscription/v4/topics-states-and-notifications.adoc:166-258,274-315
 * up-core-api/uprotocol/core/usubscription/{v3,v4}/usubscription.proto
 -/
 
@@ -21,7 +22,7 @@ namespace UPProtocol.Execution.Subscription
 theorem client_round_trip (v : Version) (r : Relation) : decode v (some (tag v r)) = some r := by
   cases v <;> cases r <;> decide
 
-/-- Default decoding and confirmation-only code points expose the reply-domain gap. -/
+/-- Default decoding and confirmation-only code points follow the descriptor. -/
 theorem invalid_status_witness :
     decode .v3 none = some .off ∧ decode .v4 none = none ∧
     decode .v3 (some 3) = none ∧ decode .v4 (some 4) = none := by decide
@@ -29,9 +30,9 @@ theorem invalid_status_witness :
 /-- No v3 request contains the subscriber field, even when attributes are present. -/
 theorem v3_reserved (u : Uri) (k : Kind) (o : Options) :
     (fields .v3 u k o).map Prod.fst =
-      if k == .start && o.expiry.isSome then [1, 3] else [1] := by
+      if k == .start && (o.expiry.isSome || o.period.isSome) then [1, 3] else [1] := by
   cases k <;> cases o with
-  | mk expiry period => cases expiry <;> rfl
+  | mk expiry period => cases expiry <;> cases period <;> rfl
 
 /-- Successful relays select both exact endpoints, method and complete payload. -/
 theorem relay_exact (v : Version) (h : String) (a b : UInt16) (u : Uri) (k : Kind)
@@ -42,11 +43,11 @@ theorem relay_exact (v : Version) (h : String) (a b : UInt16) (u : Uri) (k : Kin
   cases v <;> cases k <;> simp [relay] at ok <;> obtain ⟨_, rfl⟩ := ok <;>
     exact ⟨rfl, rfl, rfl⟩
 
-/-- Under either last-member rule a remaining holder excludes every early stop. -/
+/-- Under v4 a remaining holder excludes every early stop. -/
 theorem remaining_prevents_stop (p : Policy) (r : Relation) (member : Bool)
-    (guarded : p.version = .v4 ∨ p.guarded = true) :
+    (guarded : p.version = .v4) :
     stopDue p r member false = false := by
-  cases r <;> rcases guarded with g | g <;> simp [stopDue, g]
+  cases r <;> simp [stopDue, guarded]
 
 /-- A refused relationship does not require a stop in the established-only reading. -/
 theorem refusal_no_stop (p : Policy) (m last : Bool) : stopDue p .off m last = false := by
@@ -66,19 +67,19 @@ theorem renewal_exception (p : Policy) (s : State) (remote : p.remote = true)
     (debt : s.debt = true) : needsStart p s = true := by
   simp [needsStart, remote, debt]
 
-/-- A fresh demand restarts stranded pending work in the recovery profile. -/
+/-- A fresh demand restarts stranded pending work in the absence of confirmation. -/
 theorem restart_idle (p : Policy) (s : State) (remote : p.remote = true)
-    (recover : p.recover = true) (pending : s.status = .pending) (idle : s.calls = []) :
+    (pending : s.status = .pending) (idle : s.calls = []) :
     needsStart p s = true := by
-  simp [needsStart, remote, recover, pending, idle]
+  simp [needsStart, remote, pending, idle]
 
 /-- A covered new holder gets the established status without a new request. -/
 theorem covered_join (p : Policy) (s : State) (id : Nat) (o : Options)
     (valid : validTopic p.version p.topic = true) (live : alive s.now o = true)
     (established : s.status = .active) (rows : s.holders.isEmpty = false)
-    (clear : s.debt = false) :
+    (clear : s.debt = false) (enough : covers s.promised o) :
     (join p s id o).read id = .active ∧ (join p s id o).next = s.next := by
-  simp [join, needsStart, valid, live, established, rows, clear, State.read, persist]
+  simp [join, needsStart, valid, live, established, rows, clear, enough, State.read, persist]
 
 /-- No timeout at equality. The first strictly late sample marks a live attempt. -/
 theorem timeout_boundary (c : Call) (live : c.phase = .live) :
@@ -91,7 +92,7 @@ def retryDue (s : State) (id : Nat) : Prop :=
     ((c.kind = .start ∧ c.episode = s.episode ∧ s.holders ≠ []) ∨
      (c.kind = .stop ∧ s.holders = []))
 
-/-- Simulation of the retry decision in both directions for the guarded stop profile. -/
+/-- Simulation of the retry decision in both directions for a queued command. -/
 theorem retry_simulates (p : Policy) (s : State) (id : Nat) :
     (step p s (.retry id)).next = s.next + 1 ↔ retryDue s id := by
   simp only [step, retry, retryDue]
@@ -132,12 +133,33 @@ theorem observer_survives (p : Policy) (s : State) (c : Change) (id : Nat)
     .observe id c ∈ notices p s c true false ∧ .notify c ∉ notices p s c true false := by
   simp [notices, v, registered]
 
-/-- A terminating bridge consumes the packet on a same-authority handoff. -/
-theorem bridge_terminates (p : Policy) (s : State) (id : Nat) (c : Call)
-    (found : s.transit.find? (·.id == id) = some c) (bridge : p.terminate = true) :
+/-- A rejected v4 renewal consumes its packet without touching prior coverage. -/
+theorem past_renewal (p : Policy) (s : State) (id : Nat) (c : Call)
+    (found : s.transit.find? (·.id == id) = some c) (v : p.version = .v4)
+    (start : c.kind = .start) (due : s.now ≤ c.due) (past : alive s.now c.options = false) :
+    (applyPeer p s id).peer = s.peer ∧ id ∈ (applyPeer p s id).rejected ∧
     (applyPeer p s id).transit = s.transit.filter (·.id != id) := by
-  simp [applyPeer, found, bridge]
-  split <;> rfl
+  simp [applyPeer, found, v, start, Nat.not_lt.mpr due, past]
+
+/-- A v3 join past its end neither issues a start nor leaves that client in storage. -/
+theorem expired_v3 (p : Policy) (s : State) (id : Nat) (o : Options)
+    (v : p.version = .v3) (topic : validTopic .v3 p.topic) (past : alive s.now o = false) :
+    let t := join p s id o
+    t.next = s.next ∧ ∀ h ∈ t.holders, h.client ≠ id := by
+  simp [join, v, topic, past, retire, persist]
+  split <;> simp
+
+/-- A covered active rejoin carries the previous sampling time into the new row. -/
+theorem rejoin_cursor (p : Policy) (s : State) (id : Nat) (o : Options)
+    (valid : validTopic p.version p.topic) (live : alive s.now o)
+    (same : needsStart p s = false) (enough : covers s.promised o) :
+    (join p s id o).holders.head? =
+      some ⟨id, o, (s.holders.find? (·.client == id)).bind Holder.last⟩ := by
+  simp [join, valid, live, same, enough, persist]
+
+/-- A cursor change alone cannot affect the subscription carried by a notice. -/
+theorem cursor_hidden (h : Holder) (t : Option Nat) :
+    ({ h with last := t } : Holder).visible = h.visible := rfl
 
 private def v3 : Policy := { version := .v3 }
 private def shared : List Event := [.join 1 {}, .peer 0, .join 2 {}]
@@ -145,10 +167,13 @@ private def cancel : List Event := shared ++ [.leave 1, .peer 1, .reply 0 (.succ
 private def overlap : List Event :=
   [.join 1 {}, .reply 0 (.success (some 3)), .leave 1, .join 2 {}, .join 3 {}]
 
-/-- Literal v3 permits peer teardown followed by apparent local establishment for C2. -/
+/-- W637's two orderings both ignore the superseded reply. A repeat restores coverage. -/
 theorem shared_teardown :
-    (run v3 cancel).read 2 = .active ∧ (run v3 cancel).peer = none ∧
-    (run { v3 with guarded := true } cancel).peer = some {} := by decide
+    let early := shared ++ [.leave 1, .reply 0 (.success (some 2)), .peer 1]
+    let again := [Event.reply 1 .confirmed, .join 2 {}, .peer 2, .reply 2 (.success (some 2))]
+    (run v3 cancel).read 2 = .pending ∧ (run v3 cancel).peer = none ∧
+    (run v3 early).read 2 = .pending ∧ (run v3 (cancel ++ again)).read 2 = .active ∧
+    (run v3 (early ++ again)).peer = some {} := by decide
 
 /-- Topic-level v3 even permits a stranger to trigger that stop. -/
 theorem nonmember_stop :
@@ -180,28 +205,30 @@ theorem earlier_retry :
     (run {} (overlap ++ tail)).calls.map Call.id = [4, 3] ∧
     (run {} (overlap ++ tail)).read 2 = .pending := by decide
 
-/-- No live RPC remains after failure even though status still says pending. -/
+/-- A new demand restarts an idle attempt after failure. Malformed success grants no resend. -/
 theorem idle_pending :
     let s := run {} [.join 1 {}, .reply 0 .failure, .join 2 {}]
-    s.status = .pending ∧ s.calls = [] ∧ s.failed = true := by decide
+    s.status = .pending ∧ s.next = 2 ∧
+      (run {} [.join 1 {}, .reply 0 (.success none), .recover]).next = 1 := by decide
 
 /-- Refusal keeps a row but removing it under the established-only policy sends no stop. -/
 theorem refused_last :
     let es := [Event.join 1 {}, .reply 0 (.success (some 1))]
     (run {} es).holders.length = 1 ∧ (run {} (es ++ [.leave 1])).next = 1 := by decide
 
-/-- Forwarding the first lease can lose coverage for a second permanent client. -/
+/-- Two subscribers share the faster upstream rate beyond the first local expiry. -/
 theorem mixed_expiry :
-    let es := [Event.join 1 { expiry := some 4, period := some 20 }, .peer 0, .join 2 {},
-      .reply 0 (.success (some 3)), .tick 5]
-    (run { fullRate := false } es).peer = none ∧
-    (run { fullRate := false } es).read 2 = .active ∧
-    (run {} es).peer = some {} ∧ (run {} es).read 1 = .off := by decide
+    let es := [Event.join 1 { expiry := some 4, period := some 20 }, .peer 0,
+      .reply 0 (.success (some 3)), .join 2 { expiry := some 8, period := some 50 }, .tick 5]
+    (run {} es).peer = some { period := some 20 } ∧ (run {} es).next = 1 ∧
+    (run {} es).read 1 = .off ∧ (run {} es).read 2 = .active := by decide
 
-/-- A service dispatching its own relay to itself can repeat without consuming the packet. -/
-theorem self_relay :
-    let p : Policy := { host := "b", sameNetwork := false, terminate := false }
-    (run p [.join 1 {}, .peer 0, .peer 0]).log.reverse.take 2 = [.loop, .loop] := by decide
+/-- Same-host bridging is local unless deployment selects a distinct peer instance. -/
+theorem shared_service :
+    let p : Policy := { host := "b", sameNetwork := false }
+    (run p [.join 1 {}]).next = 0 ∧
+    (run { p with peerInstance := 2 } [.join 1 {}]).next = 1 ∧
+    relay .v4 "b" 1 1 p.topic .start {} = none := by decide
 
 /-- An explicit leave ends holder traffic but retaining the observer role still emits. -/
 theorem dual_role :
@@ -239,9 +266,9 @@ theorem applicable_success (p : Policy) (s : State) (c : Call) (id : Nat)
     (field : Option Nat) (r : Relation) (found : s.calls.find? (·.id == id) = some c)
     (live : c.phase = .live) (sent : c.kind = .start) (time : s.now ≤ c.due)
     (same : c.episode = s.episode) (rows : s.holders ≠ [])
-    (valid : decode p.version field = some r) :
+    (accepted : id ∉ s.rejected) (valid : decode p.version field = some r) :
     (reply p s id (.success field)).status = r := by
-  simp [reply, found, live, sent, Nat.not_lt.mpr time, same, rows, valid, fanout, persist]
+  simp [reply, found, live, sent, Nat.not_lt.mpr time, same, rows, accepted, valid, fanout, persist]
 
 /-- A complete removal cancels every queued start of this episode, never resurrecting it. -/
 theorem ended_episode (s : State) (empty : s.holders = []) (c : Call)
@@ -273,6 +300,40 @@ theorem join_unique (p : Policy) (s : State) (id : Nat) (o : Options)
   · exact unique
   · have rows : ((s.holders.filter (·.client != id)).map Holder.client).Nodup := keep
     dsimp only
-    split <;> simp [issue, persist, rows]
+    split
+    · unfold retire
+      split <;> exact rows
+    · split <;> simp [issue, persist, rows]
+
+/-- The membership-qualified v3 interpretation never stops on a stranger's request. -/
+theorem member_guard (p : Policy) (r : Relation) (last : Bool) (guarded : p.memberOnly) :
+    stopDue p r false last = false := by cases r <;> simp [stopDue, guarded]
+
+/-- Different subscriber identities change the source, never v3 payload field 2. -/
+theorem identity_is_source (u : Uri) (k : Kind) (o : Options) (x y : Relay)
+    (a b dst : UInt16) (distinct : a ≠ b)
+    (first : relay .v3 "a" a dst u k o = some x)
+    (second : relay .v3 "a" b dst u k o = some y) :
+    x.source ≠ y.source ∧ x.bytes = y.bytes := by
+  obtain ⟨hx, _, bx⟩ := relay_exact _ _ _ _ _ _ _ _ first
+  obtain ⟨hy, _, by'⟩ := relay_exact _ _ _ _ _ _ _ _ second
+  simp [hx, hy, distinct, Relay.bytes, bx, by']
+
+/-- A stale success from another membership episode does not affect current holders. -/
+theorem stale_episode (p : Policy) (s : State) (id : Nat) (c : Call) (field : Option Nat)
+    (found : s.calls.find? (·.id == id) = some c) (old : c.episode ≠ s.episode) :
+    (reply p s id (.success field)).status = s.status := by
+  simp [reply, found, old]
+  repeat' first | rfl | split
+
+/-- Even an incoming success cannot turn a rejected start into new coverage. -/
+theorem rejected_reply (p : Policy) (s : State) (id : Nat) (field : Option Nat)
+    (bad : id ∈ s.rejected) :
+    (reply p s id (.success field)).status = s.status := by
+  unfold reply
+  split
+  · rfl
+  · simp [bad]
+    repeat' first | rfl | split
 
 end UPProtocol.Execution.Subscription

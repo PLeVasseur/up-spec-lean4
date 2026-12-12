@@ -8,10 +8,10 @@ The caller creates an invocation, hands off, accepts once, then observes.
 `drive` processes one tagged event. `step` connects two such slots to one server.
 
 ## up-spec References
-* up-l2/api.adoc:269-318,323-435 and basics/error_model.adoc:112-178
-* basics/uattributes.adoc:509-580,642-728
+* up-l2/api.adoc:303-483 and basics/error_model.adoc:112-183
+* basics/uattributes.adoc:509-580,642-790
 * up-l2/execution/notifications-abandonment-and-timers.adoc:49-128,269-390,521-587,660-682
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:466-472
+* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:469-484
 -/
 
 namespace UPProtocol.Execution.Rpc
@@ -94,7 +94,7 @@ structure Response where
   code : Option UCode
   /-- Raw bytes. -/
   body : Option Bytes
-  /-- Candidate rechecked against bytes and status. -/
+  /-- Trusted decode of body by the protobuf layer. Field order is immaterial. -/
   parsed : Option Status := none
   /-- Result of preceding protection checks. -/
   protectedReply : Bool := false
@@ -126,7 +126,7 @@ structure Delivery where
 /-- Generic consumers tolerate absent successful payloads. Failure is governed by commstatus. -/
 def consume (a : Response) : Delivery :=
   let code := a.code.getD .ok
-  let diag := a.parsed.filter fun d => decide (d.code = code ∧ a.body = some (Proto.status d))
+  let diag := a.parsed.filter fun d => a.body.isSome && decide (d.code = code)
   ⟨code, a.body, if code = .ok then none else diag⟩
 
 /-- Identity within a particular slot and tenure. -/
@@ -203,9 +203,18 @@ structure Slot where
   outcome : Option End := none
   /-- Later caller observation. -/
   observed : Option Delivery := none
+  /-- Explicit disposal is independent of the immutable decision. -/
+  dropped : Bool := false
+  /-- Advisory response status takes precedence over ordinary protection failures. -/
+  advisory : Option UCode := none
   /-- Unprotected answers. -/
   refused : Nat := 0
   deriving DecidableEq, Repr
+
+/-- Diagnostic for a deadline on a protected route. An advisory survives later ordinary
+refusals. The invocation itself still ends with DeadlineExceeded. -/
+def timeoutReason (s : Slot) : Option UCode :=
+  s.advisory <|> if s.refused > 0 then some .failedPrecondition else none
 
 /-- No action can install a caller-supplied request. -/
 def beginCall (tenure id now : Nat) (i : Invocation) : Slot :=
@@ -232,7 +241,9 @@ def progress (s : Slot) (r : Request) (a : Option Response) : Slot :=
     | none => s
     | some x =>
       if !s.sent || !correlated r x then s
-      else if r.protectedRoute && !x.protectedReply then { s with refused := s.refused + 1 }
+      else if r.protectedRoute && !x.protectedReply then
+        { s with refused := s.refused + 1
+                 advisory := (x.code.filter (· != .ok)).orElse fun _ => s.advisory }
       else finish s (.delivered (consume x))
 
 /-- Recheck the latched event after registration. Callback delivery consumes the latch. -/
@@ -269,26 +280,35 @@ inductive Action where
   /-- Deferred owner release. -/
   | cleanup (pass : Pass)
 
+/-- Install or replace the callback and its timer before returning pending.
+Only poll and register are external wait operations. Other events are runtime inputs. -/
+def waitStep (s : Slot) (r : Request) (target : Nat) : Slot :=
+  let g := s.serial + 1
+  progress (recheck { s with serial := g, reg := some ⟨g, target, true⟩ }) r none
+
 /-- A valid wake causes another progress step, preserving the authoritative deadline. -/
 def active (s : Slot) (r : Request) : Action → Slot
   | .submit code =>
-    if s.sent then s
-    else if s.now > r.start + r.ttl then progress s r none
+    if s.now > r.start + r.ttl then progress s r none
+    else if s.sent then s
     else if code = .ok then { s with sent := true }
     else finish s (.delivered { code })
-  | .response a => progress s r (some a)
-  | .poll => progress s r none
-  | .register target =>
-    let t := recheck { s with serial := s.serial + 1, reg := some ⟨s.serial + 1, target, false⟩ }
-    progress t r none
+  | .response a =>
+    if s.sent && correlated r a then progress (recheck { s with ready := true }) r (some a)
+    else progress s r none
+  | .poll => waitStep s r ((s.reg.map Registration.target).getD s.tenure)
+  | .register target => waitStep s r target
   | .notify => progress (recheck { s with ready := true }) r none
   | .arm n => { s with reg := s.reg.map fun g => if g.serial == n then
       { g with armed := true } else g }
   | .fire n =>
     if s.reg.any (fun g => g.serial == n && g.armed) then
-      progress { s with reg := s.reg.map fun g => { g with armed := false } } r none
+      progress (recheck { s with ready := true }) r none
     else s
-  | .peerDeath => if s.sent then finish s (.delivered { code := .unavailable }) else s
+  | .peerDeath =>
+    let t := recheck { s with ready := true }
+    if s.now > r.start + r.ttl then progress t r none
+    else if s.sent then finish t (.delivered { code := .unavailable }) else s
   | .abandon pass => release (finish s .abandoned) pass
   | .lose => finish s .lost
   | _ => s
@@ -296,9 +316,10 @@ def active (s : Slot) (r : Request) : Action → Slot
 /-- Terminal processing never changes the decision. A lost handle remains charged. -/
 def retired (s : Slot) (e : End) (a : Action) : Slot :=
   match e, a with
-  | .delivered d, .observe => { s with observed := some d }
+  | .delivered d, .observe => if s.dropped then s else { s with observed := some d }
+  | .delivered _, .abandon pass => release { s with dropped := true } pass
   | .abandoned, .cleanup pass => release s pass
-  | .delivered _, .cleanup pass => if s.observed.isSome then release s pass else s
+  | .delivered _, .cleanup pass => if s.dropped || s.observed.isSome then release s pass else s
   | _, _ => s
 
 /-- Refuse old samples and callback generations before touching the slot. -/

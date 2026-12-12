@@ -126,13 +126,13 @@ inductive UPriority where
   | cs0
   /-- Standard traffic (`2`). -/
   | cs1
-  /-- Standard traffic (`3`). -/
+  /-- Operations, Administration, and Management (OAM), tag 3. -/
   | cs2
-  /-- High-priority telemetry (`4`). -/
+  /-- Streaming of multimedia content, tag 4. -/
   | cs3
   /-- Minimum priority floor for RPC requests and responses (`5`). -/
   | cs4
-  /-- Real-time control traffic (`6`). -/
+  /-- Important traffic, with signaling as a typical use, tag 6. -/
   | cs5
   /-- Safety-critical / network control traffic (`7`). -/
   | cs6

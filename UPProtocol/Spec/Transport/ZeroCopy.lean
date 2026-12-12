@@ -29,8 +29,14 @@ See `UPProtocol.Thm.Transport.ZeroCopy` for proofs of the following results.
 
 namespace UPProtocol.Transport.ZeroCopy
 
-/-- Physical location is independent of writer, reader and generation. -/
-def address (r : Route) (i : Nat) : Nat := (i + 1) * r.stride
+/-- Relative offset within the arena of one prepared route. -/
+def offset (r : Route) (i : Nat) : Nat := (i + 1) * r.stride
+
+/-- Logical addresses include an arena identity. Embeddings must allocate distinct arenas. -/
+def address (r : Route) (i : Nat) : Nat × Nat := (r.number,offset r i)
+
+/-- The identity of any byte in a slot, also used by readers of a shared frame. -/
+def location (r : Route) (i byte : Nat) : Nat × Nat := (r.number,offset r i + byte)
 
 /-- A writer owns a fixed start and a possibly shortenable suffix. -/
 structure Slot where
@@ -61,17 +67,20 @@ def shorten (r : Route) (w : Slot) (n : Nat) : Option Slot :=
     let tail := List.replicate (w.extent - n) (0 : UInt8) ++ w.surrendered
     some { w with extent := n, surrendered := tail
                   sample := { s with message := m, library := s.library.filter (·.1 < n)
-                                     complement := s.complement.filter (· < n) } }
+                                     owned := some n } }
 
 /-- Apply the recorded logical length without manufacturing unwritten bytes. -/
 def materialize (w : Slot) : Message :=
   let m := w.sample.message
   { m with payload := w.length.map fun n => m.bytes.take n }
 
--- SPEC-GAP [A02-U08]: a rounded grant and an inexact request have different consequences.
+/-- Bind the physical obligation before any consumption, independently of logical length. -/
+def physical (w : Slot) : Sample :=
+  { w.sample with owned := some w.extent, message := materialize w }
+
 /-- The fixed-size rule constrains the requested length, independently of slot rounding. -/
 def exactSize (r : Route) (w : Slot) : Bool :=
-  w.requested ≤ r.maxBytes && w.extent + w.surrendered.length ≤ r.maxBytes &&
+  w.requested ≤ r.maxBytes && w.extent + w.surrendered.length == r.maxBytes &&
     w.surrendered.all (· == 0) &&
     w.length.getD 0 ≤ w.extent && w.length.getD 0 ≤ w.sample.message.bytes.length &&
     (!r.fixed || (w.extent ≥ w.requested && w.length.all (· == w.requested)))
@@ -86,9 +95,9 @@ inductive Custody where
   | shared (message : Message)
   deriving DecidableEq
 
-/-- A finite generation reaching the configured maximum retires on the next return. -/
+/-- Unbounded logical generation. A finite tag alone is never an identity. -/
 structure Cell where
-  /-- Current finite tenure. -/
+  /-- Fresh tenure, including the high epoch across low-word rollover. -/
   generation : Nat := 0
   /-- Exclusive or shared access state. -/
   owner : Custody := .free
@@ -97,7 +106,7 @@ structure Cell where
 /-- Physical cells and the route's ticket ledger are advanced together. -/
 structure Pool where
   /-- The declaration that owns these physical regions. -/
-  bound : Route
+  bound : Route × Capability
   /-- Physical regions in index order. -/
   cells : List Cell
   /-- Delivery and lease state. -/
@@ -109,37 +118,45 @@ structure Pool where
 /-- Allocate a fixed pool at setup, only for a Zero-Copy route. -/
 def initial (h : Handle) : Option Pool :=
   if h.route.storage != .zeroCopy then none
-  else some { bound := h.route, cells := List.replicate h.route.slots {} }
+  else some { bound := (h.route,h.capability), cells := List.replicate h.route.slots {} }
 
 /-- No exposed ticket can reference an older generation or another route. -/
 def lookup (h : Handle) (p : Pool) (k : Key) : Option Custody := do
-  guard (p.bound == h.route && k.route == h.route.number)
+  guard (p.bound == (h.route,h.capability) && k.route == h.route.number)
   let c ← p.cells[k.index]?
   guard (c.generation == k.generation)
   return c.owner
 
-/-- Eligibility excludes both charged and retired regions. -/
-def available (h : Handle) (c : Cell) : Bool :=
-  c.owner == .free && c.generation < h.capability.generationLimit
+/-- Low-word exhaustion increments the epoch without retiring reusable backing. -/
+def tenure (h : Handle) (c : Cell) : Nat × Nat :=
+  (c.generation / h.capability.generationLimit, c.generation % h.capability.generationLimit)
 
-/-- Available count is measured on this pool, never supplied by the application. -/
-def freeCount (h : Handle) (p : Pool) : Nat := (p.cells.filter (available h)).length
+/-- A physical vacancy is reusable regardless of the previous generation. -/
+def available (c : Cell) : Bool := c.owner == .free
+
+/-- A handle for another pool cannot spend these vacancies. -/
+def freeCount (h : Handle) (p : Pool) : Nat :=
+  if p.bound == (h.route,h.capability) then (p.cells.filter available).length else 0
 
 /-- Grant always starts absent, including a request for zero. -/
 def grant (h : Handle) (p : Pool) (requested : Nat) (attrs : Message) :
     Except UCode (Key × Pool) := do
-  if p.port.closed || h.route.storage != .zeroCopy || p.bound != h.route then throw .notFound
+  if p.port.closed || h.route.storage != .zeroCopy || p.bound != (h.route,h.capability) then
+    throw .notFound
   if requested > h.route.maxBytes then throw .invalidArgument
-  let some (c,i) := p.cells.zipIdx.find? (fun x => available h x.1) | throw .resourceExhausted
+  let some (c,i) := p.cells.zipIdx.find? (fun x => available x.1) | throw .resourceExhausted
   let k : Key := ⟨h.route.number, i, c.generation + 1⟩
-  let w : Slot := { requested, extent := h.route.maxBytes
-                    sample := { message := { attrs with payload := none } } }
+  let extent := h.route.maxBytes
+  let w : Slot := { requested, extent
+                    sample := { message := { attrs with payload := none }, owned := some extent } }
   return (k, { p with cells := p.cells.set i ⟨k.generation, .writer w⟩ })
 
 /-- Only these operations can touch an outstanding writer. -/
 inductive Edit where
   /-- Write directly into the slot. -/
   | write (bytes : Bytes)
+  /-- Initialize all unused writable bytes before recording a shorter logical body. -/
+  | initializeTail
   /-- Record presence or clear payload. -/
   | length (n : Option Nat)
   /-- Relinquish an unused suffix. -/
@@ -164,16 +181,22 @@ def editSlot (h : Handle) (w : Slot) (op : Edit) : Option Slot := do
     let origin := if h.route.wire == .serialized then Origin.wire else .fields
     let s ← w.sample.write m origin
     return { w with sample := s }
+  | .initializeTail =>
+    guard w.sample.consumed.isEmpty
+    let used := w.sample.message.bytes.length
+    let tail := (List.range w.extent).drop used
+    let evidence := tail.map (·,Origin.controlled)
+    return { w with sample := { w.sample with library := w.sample.library ++ evidence } }
   | .fill indices =>
     let s ← w.sample.fill h indices
     return { w with sample := s }
   | .observe path =>
-    let s ← consume h w.sample path
-    return { w with sample := s }
+    let s ← consume h (physical w) path
+    return { w with sample := { w.sample with consumed := s.consumed } }
 
 /-- A held writer remains writable after a local sweep until send or return. -/
 def edit (h : Handle) (p : Pool) (k : Key) (op : Edit) : Option Pool := do
-  guard (p.bound == h.route)
+  guard (p.bound == (h.route,h.capability))
   let some (.writer w) := lookup h p k | none
   let w' ← editSlot h w op
   return { p with cells := p.cells.set k.index ⟨k.generation,.writer w'⟩ }
@@ -201,22 +224,24 @@ def reconcile (p : Pool) (port : Port) : Pool :=
 def submit (h : Handle) (p : Pool) (k : Key) (route : Nat) (event : Signal) :
     UCode × Pool :=
   if p.port.closed then (.notFound, (giveBack h p k).getD p)
-  else if p.bound != h.route then (.notFound,p)
+  else if p.bound != (h.route,h.capability) then (.notFound,p)
   else match lookup h p k with
     | some (.writer w) =>
       let m := materialize w
-      let s := { w.sample with message := m }
+      let s := physical w
       if route != k.route || !exactSize h.route w || !h.route.accepts m ||
           (consume h s .send).isNone then (.invalidArgument, (giveBack h p k).getD p)
       else
         let result := publish h.route p.port k event
-        let cells := p.cells.set k.index ⟨k.generation,.shared m⟩
-        (result.code, reconcile { p with cells } result.port)
+        if result.exposed.isEmpty then (result.code, (giveBack h p k).getD p)
+        else
+          let cells := p.cells.set k.index ⟨k.generation,.shared m⟩
+          (result.code, reconcile { p with cells } result.port)
     | _ => (.failedPrecondition,p)
 
 /-- Read permission depends jointly on receiver, route, slot, generation and held phase. -/
 def read (h : Handle) (p : Pool) (t : Ticket) : Option Message := do
-  guard (p.bound == h.route && p.port.held.contains t)
+  guard (p.bound == (h.route,h.capability) && p.port.held.contains t)
   let some (.shared m) := lookup h p t.key | none
   return m
 
@@ -237,7 +262,8 @@ def encode (h : Handle) (p : Pool) (m : Message) (size : Nat)
         let bs ← codec size
         guard (bs.length == size)
         let a ← edit h q k (.write bs)
-        let b ← edit h a k (.length (some size))
+        let full ← edit h a k .initializeTail
+        let b ← edit h full k (.length (some size))
         edit h b k (.fill h.capability.complement)
       match written with
       | none => (.invalidArgument,(giveBack h q k).getD q)
@@ -279,16 +305,25 @@ def step (h : Handle) (p : Pool) : Event → Pool
   | .control cmd caller => reconcile p (control h p.port .library cmd caller).2
   | .returned => { p with port := finishCall h p.port }
 
+/-- A borrowed callback owns exactly its held ticket through return, even after detach. -/
+def callbacks (r : Route) (s : Port) : Bool :=
+  match r.delivery with
+  | .pull => s.running.isNone
+  | .borrowed => s.held == s.running.toList.map Callback.ticket
+  | .retained => true
+
 /-- Check distinct read authorities and the reverse obligation for every shared cell. -/
 def consistent (h : Handle) (p : Pool) : Bool :=
   let ts := p.port.tickets
-  (p.bound == h.route && p.cells.length == h.route.slots) && decide ts.Nodup &&
+  (p.bound == (h.route,h.capability) && p.cells.length == h.route.slots) &&
+    callbacks h.route p.port && decide ts.Nodup &&
+    h.route.receivers.all (fun i => (p.port.queue i).length ≤ h.route.depth) &&
     ts.all (fun t => h.route.receivers.contains t.receiver &&
       match lookup h p t.key with
       | some (.shared _) => true
       | _ => false) &&
     p.cells.zipIdx.all fun (c,i) =>
-      c.generation ≤ h.capability.generationLimit && match c.owner with
+      (c.owner == .free || 0 < c.generation) && match c.owner with
       | .shared _ => ts.any (·.key.index == i)
       | _ => true
 
@@ -300,6 +335,22 @@ def evolves (p q : Pool) : Bool :=
       | .free, .free | .writer _, _ | .shared _, .free => true
       | .shared x, .shared y => x == y
       | _, _ => false)
+
+/-- Distinguish refusal, invariant rejection and an applied transition. -/
+inductive Outcome where
+  /-- No operation could run. -/
+  | unchanged
+  /-- A proposed successor violated the ledger. -/
+  | rejected
+  /-- The update passed the ledger and changed state. -/
+  | applied
+  deriving DecidableEq
+
+/-- The diagnostic uses exactly the predicates of the commit boundary. -/
+def outcome (h : Handle) (p : Pool) (e : Event) : Outcome :=
+  let q := step h p e
+  if !(consistent h q && evolves p q) then .rejected
+  else if q == p then .unchanged else .applied
 
 /-- Fail closed at the ledger commit boundary, including a failed external completion. -/
 def advance (h : Handle) (p : Pool) (e : Event) : Pool :=

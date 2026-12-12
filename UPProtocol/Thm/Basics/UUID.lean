@@ -11,8 +11,8 @@ import UPProtocol.Thm.Basics.Hex
 `text_round_trip`, `valid_pack`, `fresh` and `history_unique` bound the claims.
 
 ## up-spec References
-basics/uuid.adoc:16–28,105–129, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
-basics/uattributes.adoc:206–243, `dsn~up-attributes-id~2`, `dsn~up-attributes-ttl-timeout~2`.
+basics/uuid.adoc:26–28,112–136, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
+basics/uattributes.adoc:232–273, `dsn~up-attributes-id~2`, `dsn~up-attributes-ttl-timeout~2`.
 -/
 
 namespace UPProtocol.Basics

@@ -16,6 +16,8 @@ See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
 
 * `up-l1/utransport.adoc`
   * `dsn~utransport-send-refusal-order~1`
+  * `dsn~utransport-unregisterlistener-error-notfound~2`
+  * `dsn~utransport-unregisterlistener-error-invalid-parameter~2`
   * `dsn~utransport-send-handed-over~1`
   * `dsn~utransport-receive-least-recent~1`
   * `dsn~utransport-registerlistener-idempotent~2`
@@ -102,11 +104,10 @@ def image (p : Mapping) (m : Message) : Bool :=
   | .mqttRemote => m.sink.isSome
   | _ => true
 
--- SPEC-GAP [A02-U07]: the MQTT destination clause does not state its precedence.
-/-- Evaluate both readings of the contractual destination check. -/
-def gate (c : Config) (m : Message) (priorDestination := true) : Option Refusal :=
+/-- Apply the remote MQTT destination rule after validation, before mapping limits. -/
+def gate (c : Config) (m : Message) : Option Refusal :=
   if !m.valid then some .validation
-  else if priorDestination && c.mapping == .mqttRemote && m.sink.isNone then some .destination
+  else if c.mapping == .mqttRemote && m.sink.isNone then some .destination
   else if !image c.mapping m then some .domain
   else if c.senders.any (fun names => !names.contains m.source.authority) then some .authority
   else if m.bytes.length > c.maxBytes then some .negotiated
@@ -154,7 +155,6 @@ structure Pattern where
   sink : Option Uri := none
   deriving DecidableEq
 
--- SPEC-GAP [A02-U06]: wildcard middleware subscriptions need stricter API filters.
 /-- All seven valid push resource combinations. -/
 def Pattern.valid (p : Pattern) : Bool :=
   let s := p.source.resource
@@ -263,15 +263,15 @@ def dispatch (s : Service) (now : Nat) : Option Invocation × Service :=
 def returned (s : Service) (i : Nat) : Service :=
   { s with running := s.running.filter (·.number != i) }
 
--- SPEC-GAP [A02-U09]: running-only waiting leaves a possible undischarged obligation.
+-- SPEC-GAP [A07-U02]: read the NotFound rule with its same-item invalid-filter exception.
 /-- A completed unregister drains commitments. None means completion must wait. -/
 def unregister (s : Service) (k : Registration) (caller : Option Nat)
-    (drain := true) : Option UCode × Service :=
+    : Option UCode × Service :=
   if !s.config.push then (some .unimplemented, s)
   else if !k.pattern.valid then (some .invalidArgument, s)
   else if !s.listeners.contains k then (some .notFound, s)
   else if s.running.any (fun i => i.key == k && some i.number != caller) ||
-      (drain && s.owed.any (·.key == k)) then (none, s)
+      s.owed.any (·.key == k) then (none, s)
   else (some .ok, { s with listeners := s.listeners.erase k })
 
 end UPProtocol.Transport.Classic

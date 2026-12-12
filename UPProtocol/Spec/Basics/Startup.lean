@@ -1,4 +1,4 @@
-import UPProtocol.Spec.Prelude
+import UPProtocol.Spec.Basics.Status
 
 /-!
 # Placement, sealing and outstanding backing
@@ -10,13 +10,32 @@ import UPProtocol.Spec.Prelude
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
 
 ## up-spec References
-basics/resources/startup-memory.adoc:108–213,296–307,434–575, `req~sdk-memory-within-region~1`,
-basics/resources/startup-sealing.adoc:42–85,104–251,365–497,590–727,
+basics/resources/startup-memory.adoc:105–211,294–307,479–492,559–582,
+`req~sdk-memory-within-region~1`, `req~sdk-memory-region-resident~1`,
+basics/resources/startup-sealing.adoc:95–98,689–769,
 `req~sdk-memory-sealing-found-refused~1`, `req~sdk-memory-sealing-unlinked-retained~1`,
-basics/resources/startup-capacities.adoc:49–145,418–504.
+`req~sdk-memory-sealing-fixed-figures-reported~1`,
+basics/resources/startup-capacities.adoc:416–546,702–716,
+`req~sdk-memory-placement-within-computation~1`, `req~sdk-memory-figures-unestablished~1`.
 -/
 
 namespace UPProtocol.Basics.Startup
+
+/-- Intake contract and platform observations supplied independently of object placement. -/
+structure Intake where
+  /-- Inclusive range admitted by the backing contract. -/
+  minimum : Nat
+  /-- Maximum contract size, independent of address space. -/
+  maximum : Nat
+  /-- Required alignment of the region base. -/
+  alignment : Nat
+  /-- Exclusive grant through the entire instance lifetime. -/
+  exclusiveLifetime : Bool
+  /-- Platform permits backing to be nonresident. -/
+  pageable : Bool
+  /-- Residency preparation has succeeded. -/
+  resident : Bool
+  deriving DecidableEq
 
 /-- Half-open physical address interval, with an initial bookkeeping reservation. -/
 structure Region where
@@ -28,6 +47,8 @@ structure Region where
   size : Nat
   /-- Bytes unavailable for object placement. -/
   overhead : Nat := 0
+  /-- Reviewed contract and observed grant metadata (RG1 and RG2). -/
+  grant : Intake
   deriving DecidableEq
 
 /-- One object in one chosen region. The placement ID is also the object ID. -/
@@ -44,17 +65,58 @@ structure Object where
   align : Nat
   deriving DecidableEq
 
+/-- Fixed layout from startup-capacities.adoc:538–546. Counts denote simultaneous maxima. -/
+structure Load where
+  /-- Disjoint queued frames. -/
+  queued : Nat
+  /-- Concurrent retained frame owners. -/
+  retained : Nat
+  /-- In-flight calls. -/
+  calls : Nat
+  /-- Configured peers. -/
+  peers : Nat
+  /-- Async registrations. -/
+  registrations : Nat
+  /-- Pending release entries. -/
+  releases : Nat
+  /-- Pending destructions priced by the deployment in bytes, including padding. -/
+  destructionBytes : Nat
+
+/-- Offline budget in bytes reserved in placed regions for this 16-byte-aligned layout. -/
+def placedBudget (load : Load) : Nat :=
+  let frames := (load.queued + load.retained) * 256
+  let work := load.registrations * 64 + load.releases * 32 + load.destructionBytes
+  let tables := load.calls * 48 + load.peers * 32 + 72
+  ((frames + work + tables + 15) / 16) * 16
+
+/-- Deployment forecast, distinct from an observed, possibly saturated, retained total. -/
+def retainedForecast (factors : List (Option Nat)) : Option Nat :=
+  (factors.mapM id).map List.sum
+
 /-- Measured physical holdings, distinct from a deployment demand calculation. -/
 structure Figures where
+  /-- Precomputed placement ceiling in bytes. An unconfigured memory admits zero bytes. -/
+  budget : Nat := 0
   /-- All linked backing, including bookkeeping. -/
   regions : List Region := []
   /-- Effective placements, including uninitialized reservations. -/
   objects : List Object := []
   deriving DecidableEq
 
+/-- Bookkeeping and reserved object extents count even before initialization. -/
+def reservedBytes (f : Figures) : Nat :=
+  (f.regions.map (·.overhead)).sum + (f.objects.map (·.size)).sum
+
+/-- Region intake, before any per-object checks (req~sdk-memory-region-checked~1). -/
+abbrev admitted (r : Region) : Prop :=
+  0 < r.base ∧ r.overhead < r.size ∧ r.base + r.size ≤ 2^64 ∧
+  r.grant.minimum ≤ r.size ∧ r.size ≤ r.grant.maximum ∧
+  0 < r.grant.alignment ∧ r.base % r.grant.alignment = 0 ∧
+  r.grant.exclusiveLifetime = true ∧ (r.grant.pageable = false ∨ r.grant.resident = true)
+
 /-- A nonwrapping, aligned and fully contained reservation in 64-bit address space. -/
 abbrev fits (o : Object) (r : Region) : Prop :=
-  r.id = o.region ∧ 0 < o.size ∧ 0 < o.align ∧ o.start % o.align = 0 ∧
+  admitted r ∧ r.id = o.region ∧ 0 < o.size ∧ 0 < o.align ∧ o.start % o.align = 0 ∧
     r.base + r.overhead ≤ o.start ∧ o.start + o.size ≤ r.base + r.size ∧
     r.base + r.size ≤ 2^64
 
@@ -65,13 +127,14 @@ abbrev separate (o p : Object) : Prop :=
 /-- Place only if one region fits and no live placement overlaps. -/
 def reserve? (f : Figures) (o : Object) : Option Figures :=
   if f.regions.any (fun r => decide (fits o r)) &&
-      f.objects.all (fun p => decide (separate o p)) then
+      f.objects.all (fun p => decide (separate o p)) &&
+      reservedBytes f + o.size ≤ f.budget then
     some { f with objects := o :: f.objects }
   else none
 
 /-- Link only fresh, nonoverlapping physical regions with valid bookkeeping. -/
 def linkable (f : Figures) (r : Region) : Bool :=
-  r.overhead < r.size && r.base + r.size ≤ 2^64 &&
+  decide (admitted r) && reservedBytes f + r.overhead ≤ f.budget &&
   f.regions.all fun t => r.id != t.id &&
     (r.base + r.size ≤ t.base || t.base + t.size ≤ r.base)
 
@@ -116,7 +179,7 @@ inductive Arrival where
   /-- No result yet. -/
   | outstanding
   /-- Explicit provider refusal. -/
-  | refusal (cause : UCode)
+  | refusal (cause : RefusalCode)
   /-- Region returned but not yet handled. -/
   | region (r : Region)
   deriving DecidableEq
@@ -137,9 +200,9 @@ structure Memory where
   phase : Phase := .openMemory
   /-- Physical storage. -/
   linked : Figures := {}
-  /-- Placement history. -/
+  /-- Per-call control history, outside the startup memory being measured. -/
   stage : Nat → Option Stage := fun _ => none
-  /-- Per-operation observations of sealing. -/
+  /-- Per-call observations, also private to the operation. -/
   seen : List Nat := []
   /-- Outstanding callbacks keyed by request ID, including returned but unhandled results. -/
   pending : List (Nat × Request) := []
@@ -152,9 +215,14 @@ structure Memory where
 def mark (s : Memory) (p : Nat) (status : Stage) : Memory :=
   { s with stage := fun id => if id = p then some status else s.stage id }
 
-/-- A new attempt after completion changes nothing. -/
-def beginPlacement (s : Memory) (p : Nat) : Memory × Stage :=
-  if s.phase = .frozen then (s, .sealed)
+/-- Observable startup memory excludes only per-call control histories. -/
+def recorded (s : Memory) : Phase × Figures × List (Nat × Request) × List Nat ×
+    List (Nat × Region) :=
+  (s.phase, s.linked, s.pending, s.handled, s.retained)
+
+/-- An ordered begin after start, or any begin after completion, changes nothing. -/
+def beginPlacement (s : Memory) (p : Nat) (unordered : Bool := false) : Memory × Stage :=
+  if s.phase = .frozen ∨ (s.phase = .sealing ∧ unordered = false) then (s, .sealed)
   else if (s.stage p).isSome then (s, .noSpace)
   else (mark s p .active, .active)
 
@@ -192,7 +260,7 @@ def resolve (s : Memory) (id : Nat) (q : Request) (abort : Bool) : Memory :=
   let refused := if abort then Stage.abnormal else .unlinked
   match q.arrival with
   | .outstanding => if abort then mark done q.owner .abnormal else s
-  | .refusal c => mark done q.owner (if abort then .abnormal else .denied c)
+  | .refusal c => mark done q.owner (if abort then .abnormal else .denied c.val)
   | .region r =>
     if s.phase = .frozen ∨ abort ∨ ¬linkable s.linked r then
       { mark done q.owner refused with retained := (id, r) :: s.retained }
@@ -213,8 +281,10 @@ inductive Event where
   | startSeal
   /-- Fix figures independently of outstanding work. -/
   | complete
-  /-- Begin placement. -/
+  /-- A call ordered with respect to sealing start. -/
   | beginOp (p : Nat)
+  /-- The platform establishes no order with sealing start. Observation still wins. -/
+  | raceBegin (p : Nat)
   /-- This particular operation observes sealing. -/
   | observe (p : Nat)
   /-- Request named backing. -/
@@ -230,19 +300,43 @@ inductive Event where
   /-- Stop an active or reserved placement without exposing it. -/
   | interrupt (p : Nat)
 
-/-- Ordered interleaving, with a separate no-wait completion transition. -/
-def step (s : Memory) : Event → Memory
-  | .startSeal => if s.phase = .openMemory then { s with phase := .sealing } else s
-  | .complete => if s.phase = .sealing then { s with phase := .frozen } else s
-  | .beginOp p => (beginPlacement s p).1
-  | .observe p => if s.phase = .openMemory then s else { s with seen := p :: s.seen }
-  | .request p i src => admitRequest s p i src
-  | .returned i src a => arrive s i src a
-  | .finish id abort => handle s id abort
-  | .place o => decidePlacement s o
-  | .initialize p => if s.stage p = some .reserved then mark s p .ready else s
+/-- Return the recorded outcome for events acting on an existing operation. -/
+def outcome (s : Memory) (p : Nat) : Memory × Option Stage := (s, s.stage p)
+
+/-- Keep even the refusal of a fresh begin, which cannot write into sealed memory. -/
+def beginResult (s : Memory) (p : Nat) (unordered : Bool) : Memory × Option Stage :=
+  let result := beginPlacement s p unordered
+  (result.1, some result.2)
+
+/-- One interleaving step with named placement outcomes, including refused begins. -/
+def step (s : Memory) : Event → Memory × Option Stage
+  | .startSeal => (if s.phase = .openMemory then { s with phase := .sealing } else s, none)
+  | .complete => (if s.phase = .sealing then { s with phase := .frozen } else s, none)
+  | .beginOp p => beginResult s p false
+  | .raceBegin p => beginResult s p true
+  | .observe p =>
+    (if s.phase = .openMemory then s else { s with seen := p :: s.seen }, none)
+  | .request p i src => outcome (admitRequest s p i src) p
+  | .returned i src a => (arrive s i src a, none)
+  | .finish id abort =>
+    let next := handle s id abort
+    (next, (s.pending.lookup id).bind fun q => next.stage q.owner)
+  | .place o => outcome (decidePlacement s o) o.id
+  | .initialize p => outcome (if s.stage p = some .reserved then mark s p .ready else s) p
   | .interrupt p =>
-    if s.stage p = some .active ∨ s.stage p = some .reserved then mark s p .abnormal else s
+    outcome (if s.stage p = some .active ∨ s.stage p = some .reserved then
+      mark s p .abnormal else s) p
+
+/-- State projection for trace invariants and transitions already tracking their own result. -/
+def advance (s : Memory) (e : Event) : Memory := (step s e).1
+
+/-- Preserve the result at each position, independently of writes to memory. -/
+def run (s : Memory) : List Event → Memory × List (Option Stage)
+  | [] => (s, [])
+  | e :: es =>
+    let (next, result) := step s e
+    let (last, results) := run next es
+    (last, result :: results)
 
 /-- Only initialized and recorded objects can be reached. -/
 def reachable (s : Memory) (p : Nat) : Bool :=
@@ -250,8 +344,8 @@ def reachable (s : Memory) (p : Nat) : Bool :=
 
 /-- A simultaneous report with a configured cap. Exactness and finality are independent. -/
 structure Report where
-  /-- Separate fixed or still-growing physical figures. -/
-  linked : Figures
+  /-- An open snapshot or fixed figures. A report observing a cut awaits completion. -/
+  linked : Option Figures
   /-- Reported retained bytes. -/
   bytes : Nat
   /-- Saturation threshold. -/
@@ -265,7 +359,8 @@ structure Report where
 /-- Count only retained backing and publish the finality signal on each report. -/
 def report (s : Memory) (cap : Nat) : Report :=
   let total := (s.retained.map (·.2.size)).sum
-  ⟨s.linked, min total cap, cap, decide (cap ≤ total),
+  ⟨if s.phase = .sealing then none else some s.linked, min total cap, cap,
+    decide (cap ≤ total),
     decide (s.phase ≠ .openMemory ∧ s.pending = [])⟩
 
 end UPProtocol.Basics.Startup

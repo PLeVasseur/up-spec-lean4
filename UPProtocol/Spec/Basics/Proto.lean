@@ -11,8 +11,9 @@ import UPProtocol.Spec.Basics.UUri
 `little_inverse` and `uuid_round_trip` check wire order and default elision.
 
 ## up-spec References
-basics/uuid.adoc:109–129, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
-basics/uri.adoc:85–184, `dsn~uri-schema-generation-adapter-explicit~1`.
+basics/uuid.adoc:116–124, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
+basics/uri.adoc:85–184, `dsn~uri-schema-generation-adapter-explicit~1`,
+`dsn~uri-schema-generation-no-default~1`, basics/error_model.adoc, `req~ustatus-data-model-impl~3`.
 up-core-api/uprotocol/v1/uri.proto:25–57, uuid.proto:24–26, ustatus.proto:27–38.
 -/
 
@@ -87,39 +88,6 @@ def uri (u : UUri) : Bytes :=
   host ++ scalar 16 u.typeId.val ++ scalar 24 u.instanceId.val ++
     scalar 32 u.major.val ++ scalar 40 u.resourceId.val
 
-/-- Unnarrowed wire fields. Keep presence for the explicitly selected ancestor conversion. -/
-structure Fields where
-  /-- Authority, defaulting to local. -/
-  host : String := ""
-  /-- Tag 2, packed only under the ancestor descriptor. -/
-  entity : Option Nat := none
-  /-- Instance or ancestor major. -/
-  third : Nat := 0
-  /-- Major or ancestor resource. -/
-  fourth : Nat := 0
-  /-- Current resource. -/
-  fifth : Nat := 0
-
-/-- Read the recognized fields without guessing their interpretation from the values. -/
-def fields? : Nat → Fields → Bytes → Option Fields
-  | _, f, [] => some f
-  | 0, _, _ :: _ => none
-  | fuel + 1, f, tag :: xs => do
-    if tag = 10 then
-      let (bs, rest) ← readBlock xs
-      let host ← string? bs
-      fields? fuel { f with host } rest
-    else
-      let (n, rest) ← readVar 5 xs
-      guard (n < 2^32)
-      let next ← match tag.toNat with
-        | 16 => some { f with entity := some n }
-        | 24 => some { f with third := n }
-        | 32 => some { f with fourth := n }
-        | 40 => some { f with fifth := n }
-        | _ => none
-      fields? fuel next rest
-
 /-- Descriptor choice comes from configuration before decoding. -/
 inductive Descriptor where
   /-- Type and instance are separate. -/
@@ -127,14 +95,63 @@ inductive Descriptor where
   /-- Packed low type and high instance, with no invented instance. -/
   | packedAdapter
 
-/-- Check numeric widths after descriptor interpretation. No retry with a different schema. -/
-def uri? (d : Descriptor) (bs : Bytes) : Option UUri := do
-  let f ← fields? bs.length {} bs
+-- SPEC-GAP [A06-S01] W637 does not settle repeated scalars. Check each occurrence.
+/-- Exclusive numeric bounds by selected descriptor and protobuf field key. -/
+def limit : Descriptor → Nat → Nat
+  | .current, 16 | .current, 24 | .current, 40 => 65536
+  | .current, 32 => 256
+  | .packedAdapter, 16 => 2^32
+  | .packedAdapter, 24 => 256
+  | .packedAdapter, 32 => 65536
+  | _, _ => 0
+
+/-- Retain presence through descriptor interpretation, including explicit zero values. -/
+structure Fields where
+  /-- Absent denotes local authority in the two-descriptor example at uri.adoc:150. -/
+  host : Option String := none
+  /-- Tag 2, packed only under the ancestor descriptor. -/
+  entity : Option Nat := none
+  /-- Instance or ancestor major. -/
+  third : Option Nat := none
+  /-- Major or ancestor resource. -/
+  fourth : Option Nat := none
+  /-- Current resource. -/
+  fifth : Option Nat := none
+
+/-- A missing width table is for comparing the merge-first interpretation only. -/
+def fields? (widths : Option Descriptor) : Nat → Fields → Bytes → Option Fields
+  | _, f, [] => some f
+  | 0, _, _ :: _ => none
+  | fuel + 1, f, tag :: xs => do
+    if tag = 10 then
+      let (bs, rest) ← readBlock xs
+      let host ← string? bs
+      fields? widths fuel { f with host := some host } rest
+    else
+      let (n, rest) ← readVar 5 xs
+      guard (n < 2^32 && widths.all (fun d => decide (n < limit d tag.toNat)))
+      let next ← match tag.toNat with
+        | 16 => some { f with entity := some n }
+        | 24 => some { f with third := some n }
+        | 32 => some { f with fourth := some n }
+        | 40 => some { f with fifth := some n }
+        | _ => none
+      fields? widths fuel next rest
+
+-- SPEC-GAP [A06-S02] Ancestor scalar elision is not defined. Require all numeric tags.
+/-- Only current fields have implicit numeric defaults. Both layouts may be local. -/
+def convert? (d : Descriptor) (f : Fields) : Option UUri := do
+  let host := f.host.getD ""
   match d with
-  | .current => UUri.fromFields? f.host (f.entity.getD 0) f.third f.fourth f.fifth
+  | .current =>
+    UUri.fromFields? host (f.entity.getD 0) (f.third.getD 0) (f.fourth.getD 0) (f.fifth.getD 0)
   | .packedAdapter =>
     let n ← f.entity
-    UUri.fromFields? f.host (n % 65536) (n / 65536) f.third f.fourth
+    UUri.fromFields? host (n % 65536) (n / 65536) (← f.third) (← f.fourth)
+
+/-- Select before reading. Reject over-wide occurrences without retrying a different layout. -/
+def uri? (d : Descriptor) (bs : Bytes) : Option UUri :=
+  (fields? (some d) bs.length {} bs).bind (convert? d)
 
 /-- UUriBatch is a sequence of length-delimited tag-1 messages. -/
 def batch (us : List UUri) : Bytes := us.flatMap (fun u => block 10 (uri u))

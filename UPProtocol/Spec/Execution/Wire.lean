@@ -27,9 +27,12 @@ structure Uri where
   resource : UInt16
   deriving DecidableEq, Repr
 
+/-- Checked-use rule after host and width decoding, even for filters (uri.adoc §instance). -/
+def Uri.valid (u : Uri) : Bool := u.instanceId != 0
+
 /-- No wildcard component. Empty authority refers to the local system. -/
 def Uri.concrete (u : Uri) : Bool :=
-  u.host != "*" && u.service != 65535 && u.instanceId != 65535 &&
+  u.valid && u.host != "*" && u.service != 65535 && u.instanceId != 65535 &&
     u.major != 255 && u.resource != 65535
 
 /-- RPC method address. -/
@@ -44,7 +47,7 @@ def Uri.topic (u : Uri) : Bool := u.concrete && u.resource ≥ 32768
 
 /-- Match a pattern against an address in a common authority context. -/
 def Uri.accepts (p u : Uri) : Bool :=
-  (p.host == "*" || p.host == u.host) &&
+  p.valid && u.valid && (p.host == "*" || p.host == u.host) &&
   (p.service == 65535 || p.service == u.service) &&
   (p.instanceId == 65535 || p.instanceId == u.instanceId) &&
   (p.major == 255 || p.major == u.major) &&

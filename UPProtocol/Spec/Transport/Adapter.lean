@@ -122,7 +122,8 @@ def reasons (h : Handle) (d : Direction) (m : Message) (offers : List Offer) : L
      else if copies.isEmpty then [.undeclaredCopy]
      else if !copies.any (·.allocations ≥ 1) then [.undeclaredAllocation] else [])
 
-/-- Preserve original ownership on refusal. A successful crossing ends only its input. -/
+/-- Local refusal preserves the input. After crossing, a failed downstream copy is ended
+by this adapter, which has already consumed the input. -/
 def cross (h : Handle) (a : Ledger) (id : Nat) (selected : Option (List Offer))
     (outcome : Outcome) : Result × Ledger :=
   match selected, a.live.lookup id with
@@ -140,7 +141,8 @@ def cross (h : Handle) (a : Ledger) (id : Nat) (selected : Option (List Offer))
           { copied with live := copied.live.filter (·.1 != id), ended := id :: a.ended })
       else
         (.downstream outcome none,
-          { charged with next := a.next + 1, ended := a.next :: a.ended })
+          { charged with next := a.next + 1, ended := a.next :: id :: a.ended
+                         live := a.live.filter (·.1 != id) })
 where
   idByte (b : UInt8) := b
 

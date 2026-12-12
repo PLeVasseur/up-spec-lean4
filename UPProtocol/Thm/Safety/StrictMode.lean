@@ -7,7 +7,7 @@ import UPProtocol.Spec.Safety.StrictMode
 `inspectRoute` expands qualification records and `dispatch` handles strict findings.
 
 ## Main theorems
-`denied_is_declared`, `off_counterexample`, `mandatory_refusal` and `below_latency_all_modes`.
+`denied_is_declared`, `off_schedules_nothing`, `mandatory_refusal` and `below_latency_all_modes`.
 
 ## up-spec References
 * safety/elements/up-rust/strict-mode/states.adoc `req~ssr-strict-states~1`
@@ -47,16 +47,16 @@ theorem report_preserves_ordinary (r : Route) (e : Evidence) :
 
 /-- Canonical expansion keeps one record per source, kind and identifier in each route. -/
 theorem unique_reached (rs : List Route) (e : Evidence) (r : Route)
-    (h : normalized rs e = true) :
+    (keys : normalized rs = true) (h : uniqueIssues e = true) :
     (rs.map Route.key).Nodup ∧
       ((e.issues.filter (reached r)).map fun i => (i.source, i.failure, i.id)).Nodup := by
-  simp [normalized] at h
-  exact ⟨h.1, h.2.sublist (List.filter_sublist.map _)⟩
+  simp [normalized, uniqueIssues] at keys h
+  exact ⟨keys, h.sublist (List.filter_sublist.map _)⟩
 
 /-- Unknown scope cannot exclude a failing revision. No acknowledgement can change that. -/
 theorem unknown_failure (r : Route) (i : Issue) (acks : List Ack) (used : i.source ∈ r.sources)
     (unknown : r.fact = none) (failure : i.failure = true) :
-    reached r i = true ∧ (finding r.key acks i).severity = .forbidden := by
+    reached r i = true ∧ (finding r.routeId acks i).severity = .forbidden := by
   cases q : i.qualifier <;> simp [reached, used, q, unknown, finding, failure]
 
 /-- A matching current record anywhere defeats missing or stale alternatives. -/
@@ -70,63 +70,76 @@ theorem current_anywhere (r : Nat) (i : Issue) (acks : List Ack) (a : Ack)
 
 /-- Every route-level finding refers to the route being built. -/
 theorem route_subject (m : Mode) (r : Route) (e : Evidence) (f : Finding)
-    (h : f ∈ inspectRoute m r e) : f.subject = .route r.key := by
+    (h : f ∈ inspectRoute m r e) : f.subject = .route r.routeId := by
+  have issues (g : Finding) (mem : g ∈ (e.issues.filter (reached r)).map
+      (finding r.routeId e.acks)) : g.subject = .route r.routeId := by
+    obtain ⟨i, _, rfl⟩ := List.mem_map.mp mem
+    unfold finding
+    split <;> rfl
+  have checks (gs : List Trigger) (mem : f ∈ gs.map (Trigger.place (.route r.routeId))) :
+      f.subject = .route r.routeId := by
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
+    rfl
   unfold inspectRoute at h
   split at h
   · contradiction
   split at h
   · rcases List.mem_cons.mp h with eq | tail
     · rw [eq]
-    · obtain ⟨i, _, rfl⟩ := List.mem_map.mp tail
-      unfold finding
-      split <;> rfl
-  · obtain ⟨i, _, rfl⟩ := List.mem_map.mp h
-    unfold finding
-    split <;> rfl
+    · exact (List.mem_append.mp tail).elim (issues f) (checks _)
+  · exact (List.mem_append.mp h).elim (issues f) (checks _)
 
--- SPEC-GAP [A05-S01]: RF2 and RF3 ask for impossible production denials.
-/-- No transition rule generates a denied setup or transport finding. -/
-theorem denial_counterexample (m : Mode) (e : Evidence) (f : Finding)
+/-- RF2 and RF3 production checks can forbid or warn, while denials require a route. -/
+theorem transition_severity (m : Mode) (e : Evidence) (f : Finding)
     (h : f ∈ transition m e) : f.severity ≠ .denied := by
-  have graph : ∀ g ∈ graphFindings e, g.severity ≠ .denied := by
-    intro g hg
-    obtain ⟨site, _, ok⟩ := List.mem_filterMap.mp hg
-    split at ok <;> simp at ok
-    subst g
-    simp
+  have aux (s : Subject) (xs : List Trigger) (mem : f ∈ xs.map (Trigger.place s)) :
+      f.severity ≠ .denied := by
+    obtain ⟨x, _, rfl⟩ := List.mem_map.mp mem
+    cases hx : x.warning <;> simp [Trigger.place, hx]
   unfold transition at h
   split at h
   · contradiction
-  split at h
-  · rcases List.mem_cons.mp h with eq | tail
-    · simp [eq]
-    · exact graph f tail
-  · exact graph f h
+  · exact (List.mem_append.mp h).elim (aux _ _) (aux _ _)
 
 /-- A real denial names a member of the declared set, including in Report. -/
 theorem denied_is_declared (m : Mode) (rs : List Route) (e : Evidence) (f : Finding)
     (h : f ∈ rs.flatMap (fun r => inspectRoute m r e) ++ transition m e)
-    (denial : f.severity = .denied) : ∃ r ∈ rs, f.subject = .route r.key := by
+    (denial : f.severity = .denied) : ∃ r ∈ rs, f.subject = .route r.routeId := by
   rcases List.mem_append.mp h with route | other
   · obtain ⟨r, mem, hf⟩ := List.mem_flatMap.mp route
     exact ⟨r, mem, route_subject m r e f hf⟩
-  · exact (denial_counterexample m e f other denial).elim
+  · exact (transition_severity m e f other denial).elim
 
 /-- Synthetic non-route denial tests remain meaningful at the dispatcher. -/
 theorem synthetic_denial (f : Finding) (h : f.severity = .denied) :
     dispatch .report f = none ∧ dispatch .locked f = some f.subject := by
   simp [dispatch, h]
 
-/-- A literal unconditional rule invocation conflicts with Off's empty check schedule. -/
-theorem off_counterexample (r : Route) (e : Evidence) (bad : overBudget r = true) :
-    inspectRoute .off r e = [] ∧ inspectRoute .report r e ≠ [] := by
-  simp [inspectRoute, bad]
+/-- Off has no local strict checks at either placement. -/
+theorem off_schedules_nothing (r : Route) (e : Evidence) :
+    inspectRoute .off r e = [] ∧ transition .off e = [] := by
+  simp [inspectRoute, transition]
+
+/-- Independent selection and phase rules both fire for an unselected runtime helper. -/
+theorem helper_findings (e : Evidence) (u : UseSite) (kind : u.kind = .helper)
+    (miss : u.selected = false) (phase : u.runtime = true) :
+    let rules := (siteTriggers e u).map Trigger.rule
+    "req~ssr-strict-declared-graph-finding-misused-helper~1" ∈ rules ∧
+    "req~ssr-strict-declared-graph-finding-helper-out-of-phase~1" ∈ rules := by
+  simp [siteTriggers, kind, miss, phase]
+
+/-- Agreement is exactly on the three shared settings, independent of endpoint overrides. -/
+theorem route_agreement (a b : Route) (same : a.routeId = b.routeId) :
+    disagreements a b = [] ↔ a.requested.reliable = b.requested.reliable ∧
+      a.requested.dropOldest = b.requested.dropOldest ∧
+      a.requested.history = b.requested.history := by
+  simp [disagreements, same]
 
 /-- In active states the same budget rule runs and is enforced only where required. -/
 theorem active_budget (m : Mode) (r : Route) (e : Evidence)
     (active : m ≠ .off) (bad : overBudget r = true) :
     ∃ f ∈ inspectRoute m r e, f.severity = .forbidden ∧
-      (dispatch m f = some (.route r.key) ↔ m = .enforce ∨ m = .locked) := by
+      (dispatch m f = some (.route r.routeId) ↔ m = .enforce ∨ m = .locked) := by
   simp only [inspectRoute, active, bad, ite_false, ite_true]
   refine ⟨_, List.mem_cons_self, rfl, ?_⟩
   cases m <;> simp [dispatch]
@@ -134,13 +147,13 @@ theorem active_budget (m : Mode) (r : Route) (e : Evidence)
 /-- Every reached record enters the report, even if a separate mandatory check failed. -/
 theorem reached_reported (m : Mode) (r : Route) (e : Evidence) (i : Issue)
     (active : m ≠ .off) (mem : i ∈ e.issues) (hit : reached r i = true) :
-    finding r.key e.acks i ∈ (buildRoute m r e).findings := by
-  have present := List.mem_map_of_mem (f := finding r.key e.acks)
+    finding r.routeId e.acks i ∈ (buildRoute m r e).findings := by
+  have present := List.mem_map_of_mem (f := finding r.routeId e.acks)
     (List.mem_filter.mpr ⟨mem, hit⟩)
   simp only [buildRoute, inspectRoute, active, ite_false]
   split
-  · exact List.mem_cons_of_mem _ present
-  · exact present
+  · exact List.mem_cons_of_mem _ (List.mem_append_left _ present)
+  · exact List.mem_append_left _ present
 
 /-- Every requested functional setting of an admitted route matches the capability. -/
 theorem no_downgrade (m : Mode) (r : Route) (e : Evidence)

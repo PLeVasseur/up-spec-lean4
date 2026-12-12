@@ -6,6 +6,7 @@ import UPProtocol.Spec.Transport.Delivery
 import UPProtocol.Spec.Transport.Iceoryx2
 import UPProtocol.Spec.Transport.LoLa
 import UPProtocol.Spec.Transport.Message
+import UPProtocol.Spec.Transport.Metadata
 import UPProtocol.Spec.Transport.Owned
 import UPProtocol.Spec.Transport.ReturnBank
 import UPProtocol.Spec.Transport.Routes

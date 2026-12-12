@@ -1,150 +1,168 @@
 # Transport from validation to release
 
-Start with the [executable rules](../UPProtocol/Spec/Transport.lean),
-[proofs](../UPProtocol/Thm/Transport.lean) or [worked traces](../UPProtocol/Examples/Transport.lean).
-Use `import UPProtocol.Spec.Transport` for evaluation. Run `lake build` and
-`./scripts/verify.sh` from the Lean project root to check the examples and theorem dependencies.
+This chapter uses the sealed W637 up-spec tree
+`92fa3d1590e9fcaf66719a35d1197ec89a2db983`. Start with the
+[executable rules](../UPProtocol/Spec/Transport.lean),
+[proofs](../UPProtocol/Thm/Transport.lean) and
+[worked traces](../UPProtocol/Examples/Transport.lean).
+Import `UPProtocol.Spec.Transport` to evaluate the model. Run `./scripts/verify.sh` from the
+Lean project root to build the traces and audit theorem dependencies. A `#guard` checks one
+calculation. A theorem covers its stated premises. Neither establishes SDK conformance.
 
-References use paths, line numbers and `oft-sid` values in frozen up-spec tree
-`c3ac9583e4410d10fb414bd87de44a0c53325c8e`. A theorem quantifies over its stated
-Lean inputs. A `#guard` checks one calculation. Some proofs, including the two retry
-and restart witnesses, are also concrete calculations. Neither constitutes SDK evidence.
+## Classic delivery and binding projections
 
-## Reading a trace
+Follow the [validation and listener traces](../UPProtocol/Examples/Transport.lean#L37).
+[Message.valid](../UPProtocol/Spec/Transport/Message.lean#L219) distinguishes absent payload
+from present empty bytes. The encoding must agree with presence.
+[Classic.gate](../UPProtocol/Spec/Transport/Classic.lean#L108) checks validation before any
+earlier destination requirement, intrinsic mapping domain, authority and negotiated limits.
+A successful asynchronous completion establishes handover. An error can follow exposure.
+Pull scans in arrival order. Unregistration waits for owed calls and other running invocations.
+The caller can finish its own callback after successful unregistration.
 
-| Question | Executable model | Proofs | Examples |
-| --- | --- | --- | --- |
-| What can be handed over? | [Message](../UPProtocol/Spec/Transport/Message.lean), [Classic](../UPProtocol/Spec/Transport/Classic.lean), [Bindings](../UPProtocol/Spec/Transport/Bindings.lean) | [Classic](../UPProtocol/Thm/Transport/Classic.lean) | [Listeners and binding vectors](../UPProtocol/Examples/Transport.lean#L37) |
-| Who owns the value? | [Routes](../UPProtocol/Spec/Transport/Routes.lean), [Adapter](../UPProtocol/Spec/Transport/Adapter.lean), [Delivery](../UPProtocol/Spec/Transport/Delivery.lean), [Owned](../UPProtocol/Spec/Transport/Owned.lean) | [Custody](../UPProtocol/Thm/Transport/Custody.lean) | [Transfers and callbacks](../UPProtocol/Examples/Transport.lean#L119) |
-| Can storage be reused? | [ZeroCopy](../UPProtocol/Spec/Transport/ZeroCopy.lean) | [Slot invariants](../UPProtocol/Thm/Transport/ZeroCopy.lean) | [Two receivers and close](../UPProtocol/Examples/Transport.lean#L210) |
-| Which bytes reach the Library? | [LoLa](../UPProtocol/Spec/Transport/LoLa.lean), [Iceoryx2](../UPProtocol/Spec/Transport/Iceoryx2.lean), [ReturnBank](../UPProtocol/Spec/Transport/ReturnBank.lean) | [LoLa](../UPProtocol/Thm/Transport/LoLa.lean), [iceoryx2](../UPProtocol/Thm/Transport/Iceoryx2.lean) | [Samples and return workers](../UPProtocol/Examples/Transport.lean#L290) |
-| Which request does an answer claim? | [SomeIp](../UPProtocol/Spec/Transport/SomeIp.lean), [Correlation](../UPProtocol/Spec/Transport/Correlation.lean), [Translator](../UPProtocol/Spec/Transport/Translator.lean) | [Correlation and reuse](../UPProtocol/Thm/Transport/SomeIp.lean) | [Wire and cache](../UPProtocol/Examples/Transport.lean#L426) |
+The [binding vectors](../UPProtocol/Examples/Transport.lean#L82) check signed CloudEvents limits,
+content type, MQTT properties, TTL conversion and resubscription. Zenoh uses one buffer with
+version byte 1 followed immediately by the protobuf attributes. The 40-byte W637 fixture tests
+framing in both directions using a supplied codec. Classic iceoryx2 derives the method name
+from the sink. Its shared-memory type and release evidence comes from the deployment.
+Authentication, complete protobuf codecs, discovery, broker operation and QoS scheduling
+remain external inputs.
 
-### Classic and bindings
+## Ownership, crossings and teardown
 
-`validate` checks decoded fields. For example, `some []` with encoding 65535 is a
-present empty payload. Removing the encoding makes it invalid. `gate` applies validation,
-any prior destination rule, mapping limits, authority and negotiated limits. `send` may
-return a pending call. Only `complete` with a transfer event can succeed. `scan` skips
-bad and expired entries in arrival order. `unregister` distinguishes owed and running
-callbacks, including a caller unregistering itself.
+A [route handle](../UPProtocol/Spec/Transport/Routes.lean#L273) carries setup evidence.
+The [copy adapter](../UPProtocol/Spec/Transport/Adapter.lean#L127) preserves the source on
+local refusal. This implementation consumes the source on crossing, ends a lost downstream
+copy and reports the original downstream outcome. The
+[Owned traces](../UPProtocol/Examples/Transport.lean#L149) distinguish this choice from a
+lost acknowledgement on direct send, which can expose a copy while permitting a retry.
+[consume_once](../UPProtocol/Thm/Transport/Custody.lean#L184) bounds the number of successes
+on the same handle. Releasing a frame ends its read authority.
 
-`Bindings` covers iceoryx2 ServiceName and layout compatibility, Zenoh keys, priority
-and attachments, MQTT 5 topics, properties, expiry and session resubscription, and
-CloudEvents fields and signed limits. `restoreTtl` prefers the original milliseconds.
-With only a positive legacy interval it selects the conservative seconds conversion.
-The checks stop at those fields. They omit broker operation, complete packet codecs,
-discovery, cryptography and QoS scheduling. Authentication, authorization data, local
-names, decoded protobuf enums, metadata codecs and middleware events are external.
+In the [loan traces](../UPProtocol/Examples/Transport.lean#L246), recording one byte in an
+eight-byte grant leaves seven bytes to initialize or surrender. Shortening transfers the
+suffix to the binding, which zeroes it here. `send_initialized` covers every writable index.
+Fixed sizing requires the recorded present length to equal the request even on a rounded
+grant. A 64-byte grant can carry a 48-byte request recorded as 48.
+[submit](../UPProtocol/Spec/Transport/ZeroCopy.lean#L224) exposes only the logical body.
+Before exposure, link failure frees the grant for reuse on the same open route.
 
-### Ownership and close
+A pool binds its route and capability. Generations are unbounded, with an epoch and tag
+projection. Logical byte addresses pair a route arena with a relative offset. A concrete
+embedding must allocate disjoint arenas and avoid reusing a live identity. A stale route
+fails lookup. An unknown receiver on an open route gives `InvalidArgument`.
+Pending cleanup and each remaining receiver ticket keep backing pinned through close.
 
-`admitRoute` returns a handle only after `setup` succeeds. `consume` checks the
-requested path's initialized indices. The first consumption freezes further writes.
-`Adapter.cross` uses a copy-only offer, records costs and preserves downstream losses.
-`Owned.send` consumes the caller handle on success. A lost acknowledgement can expose
-a copy and still leave that handle available. `consume_once` bounds successes over
-retries of one handle. `release_final` proves loss of read and release authority.
-The copy log counts nonempty byte transfers. Addresses, identities and codec calls
-are logical observations. The model gives no allocator, compiler or hardware guarantee.
+[raw_history_pins](../UPProtocol/Thm/Transport/ZeroCopy.lean#L426) preserves the borrowed
+callback invariant through raw events.
+[callback_progress](../UPProtocol/Thm/Transport/ZeroCopy.lean#L190)
+proves that a running borrowed return commits and moves its ticket to pending.
+`history_consistent` covers the full ledger on checked `advance`. Inspect `outcome` to distinguish
+a rejected successor from an unchanged state. `cooperative_schedule` supplies one cleanup
+sequence under its premises. Fairness and real memory isolation require separate evidence.
 
-On a loan, follow `grant → edit → submit → receive → drop → complete`. After Alice
-drops her ticket, Bob can still read. Pending cleanup still pins the publication.
-`advance` commits an event only if the resulting ledger passes `consistent` and
-`evolves`. `history_consistent` applies to that checked machine. `never_publish` and
-`never_callback` apply after close, including histories with held writers. Zeroing
-the surrendered suffix on every shrink and retiring a slot at its generation limit
-are implementation choices. `cooperative_schedule` constructs one sequence of raw
-`step` events with no queued work or running callback. It assumes cooperative drops
-and cleanup and bounds ticket work, with no wall-clock latency or fairness claim.
+## Physical samples and metadata
 
-### Envelope and return workers
+The binding first validates the physical envelope. Only metadata bytes and the verified
+physical length cross the [transfer boundary](../UPProtocol/Spec/Transport/Metadata.lean#L26).
+The selected format requires explicit payload presence and wire, family and layout identifiers.
+[admission](../UPProtocol/Spec/Transport/Metadata.lean#L78) checks decoding, required fields,
+physical presence, route compatibility and filters in that order. A failed decision cannot
+yield a payload view. The decoder is external. Counts identify the binding or the element.
 
-LoLa emits a 24-byte header, UTF-8 URI hints, opaque metadata, padding and payload.
-`envelope_round_trip` requires bounded fields, valid geometry and parsable hints.
-`handBack` separately checks the metadata result. `revisit` and `discard` act on
-retained whole samples. An owner shortage and an exhausted work allowance are distinct.
+The [LoLa traces](../UPProtocol/Examples/Transport.lean#L353) exercise the 24-byte header,
+alignment, UTF-8 hints, whole-sample retention and later delivery. Receive and revisit use
+the same setup. Hints can steer retention. Metadata determines the delivered addresses.
+The neutral profile allows shortening. [rust_length](../UPProtocol/Thm/Transport/LoLa.lean#L115)
+ties Rust emission to the acquired request, including the distinction between absent and empty.
 
-iceoryx2 uses a 40-byte native-order header. The writer zeroes its gap and tail.
-`checkLayout` admits a wider valid gap on receipt. Only `library` decodes metadata.
-In `ReturnBank`, transport T debits H before reservation, then pins the endpoint.
-A worker commits, finishes, releases producer authority, disarms, decrements the pin
-count and publishes DONE in separate steps. Sealing checks all pins. Replacement
-requires the destruction manager's acknowledgement. H counts charged cells and S
-bounds endpoint slots. The tally wraps at 32 bits. Tenures identify work independently.
-`arrivals_accounted` and `repayment_unique` concern histories of checked `step`.
-Arrival, return and repayment histories are proof records. The model assumes atomic
-interleavings and the stated visibility of events. A scheduled grantee can commit
-under `grantee_progress`. No weak-memory or eventual scheduling proof follows.
+The [iceoryx2 traces](../UPProtocol/Examples/Transport.lean#L443) use a 40-byte native-order
+header. [configure](../UPProtocol/Spec/Transport/ReturnBank.lean#L196) checks uniform queue
+storage for S endpoints, submission capacity Q, publisher slots N and completion capacity
+Kc ≥ N, with 64-bit bounds on the modeled arithmetic. The smaller `initial` fixtures isolate
+the return machine. Endpoint provisioning, memory mappings, allocator overhead, activation
+resources, ABI and the release pin for iceoryx2 0.9.3 require external evidence.
 
-### SOME/IP
+T debits H before reservation and pins the endpoint before removing the queue head.
+[receiveHead](../UPProtocol/Spec/Transport/ReturnBank.lean#L536) assumes the supplied frame
+lookup is immutable for the sample identity. A refusal counts once and publishes READY
+with the pin and credit intact. The lower-level `pop` event models custody alone.
+The worker commits the return, releases producer authority, disarms, removes the pin and
+publishes DONE in separate steps. Collection frees a publisher position. The 32-bit tally
+wraps independently of the tenure. Histories record observations outside the finite queues.
 
-For one deployed method or event agreement, `checkContract` validates identifier
-tables and slots. `ingest` dispatches a framed unit through IN1–4. `judge` handles
-inbound requests at IN5. `prepare` assigns an outbound session. `activate` fixes the
-deadline from the UUIDv7 Unix milliseconds and TTL. `settle` applies a transfer result.
-`forward` claims an answer, `offer` attempts delivery, `endOffer` handles the outcome,
-and `tick` handles expiry. `reversePreflight` checks complete addresses. The separate
-`providerReply` predicate checks the provider's cross-message duties.
+[grantee_progress](../UPProtocol/Thm/Transport/Iceoryx2.lean#L304) proves the checked commit
+updates both records given real lookups, matching tenure and grant, a valid bank and space.
+`commit_valid` proves preservation before the final check. Raw proposal histories preserve
+[repayment uniqueness](../UPProtocol/Thm/Transport/Iceoryx2.lean#L392) and
+[queue bounds](../UPProtocol/Thm/Transport/Iceoryx2.lean#L469).
+`history_valid` covers the full checked machine. These are atomic interleaving results.
+They assume the stated visibility of events and do not establish eventual scheduling.
 
-`retry_claims` issues one request twice, first with indeterminate transfer. Two
-live keys recover one UUID and both answers can be claimed. `live_keys_unique`
-proves uniqueness of scoped keys in the materialized journal. `cycle_counterexample`
-decodes identical response bytes before and after a cycle-policy restart with lost
-sequence state. The bytes then claim a different UUID. This is a concrete reuse
-hazard under those assumptions. Runtime inputs include nondecreasing Unix milliseconds,
-connection identity, discovery state, reassembly and transfer outcomes. The journal
-retains historical rows for reasoning. Capacity bounds live and prepared entries.
+## SOME/IP
 
-## Frozen source map
+Follow the [wire traces](../UPProtocol/Examples/Transport.lean#L574) for one deployed address.
+[deploy](../UPProtocol/Spec/Transport/Correlation.lean#L276) checks actual delivery support,
+an explicit RPC reuse boundary and identifier tables. Answer affinity selects association.
+The deployed direct identifier joins any sibling uses supplied by the deployment before
+collision checks. Request preparation requires a checked deployment. The lower-level `assign`
+operation isolates session choice. A held candidate blocks the call without skipping.
 
-Each module header carries further exact anchors. The entries below identify the
-rules behind the main examples.
+The first four bytes identify an SD candidate before application framing. The SD header
+precedes the stack's remaining checks. Only an admitted subscription NACK is counted.
+Stack checks, reassembly, association identity, monotonic observations of Unix time and
+transfer outcomes are inputs. Inbound Publish always omits the sink. Event priority defaults
+to CS1 and request priority to CS4. Notification requires peer availability and subscription
+before session advance. Publish permits zero subscribers.
 
-- `basics/uattributes.adoc:915` · `def~umessage-send-validation-set~1`
-- `up-l1/utransport.adoc:258` · `dsn~utransport-send-refusal-order~1`
-- `up-l1/utransport.adoc:471` · `dsn~utransport-receive-least-recent~1`
-- `up-l1/bindings/iceoryx2.adoc:134` · `dsn~up-transport-iceoryx2-service-name~2`
-- `up-l1/bindings/zenoh.adoc:159` · `dsn~up-transport-zenoh-key-expr~2`
-- `up-l1/bindings/mqtt_5.adoc:258` · `dsn~up-transport-mqtt5-ttl-receiver-expiry~1`
-- `up-l1/bindings/cloudevents.adoc:257` · `dsn~ce-ttl-plevel-sender-range~1`
-- `up-l1/payload-paths/classic-coexistence-and-crossings.adoc:735` · `req~sdk-owned-frame-adapter-loss-not-delivery~1`
-- `up-l1/bindings/common.adoc:73` · `req~binding-lending-initialized-extent~1`
-- `up-l1/utransport-owned/overview-and-send.adoc:467` · `req~utransport-owned-send-one-copy~1`
-- `up-l1/utransport-owned/receive-and-teardown.adoc:44` · `req~utransport-owned-receive-one-copy~1`
-- `up-l1/utransport-zerocopy/overview-slots-and-send.adoc:837` · `req~utransport-zerocopy-send-multi-receiver-overflow~1`
-- `up-l1/utransport-zerocopy/receive-and-teardown.adoc:716` · `req~utransport-zerocopy-teardown-held-loan-send-not-found~1`
+Each activation fixes a deadline. `retry_claims` demonstrates two live attempts for one UUID.
+`cycle_counterexample` demonstrates aliasing after an explicitly chosen cycle restart with lost
+sequence state. [settleRequest](../UPProtocol/Spec/Transport/Translator.lean#L230) and `tick`
+both drain a pending FW11 offer through actual delivery. A full FIFO gives one counted
+failure. [timeout_not_retried](../UPProtocol/Thm/Transport/SomeIp.lean#L284) proves that a
+second offer for that tenure leaves the resulting service unchanged.
+
+## W637 decisions from A07
+
+Paths below are relative to `up-l1/` unless a safety prefix is specified. Each Lean module
+header also lists exact `oft-sid` references. Two observations need care when reading W637.
+
+- **U02** — `utransport.adoc:772-781`. The two MUST conditions overlap literally. Line 776
+  explicitly selects `InvalidArgument` for an invalid filter pair. The
+  [witness and laws](../UPProtocol/Thm/Transport/Classic.lean#L119) reserve `NotFound` for
+  a valid unknown tuple on a push-capable transport.
+- **U05** — `bindings/mqtt_5.adoc:109-113,180-185` omits empty token and traceparent.
+  `utransport.adoc:183` requires preservation. Both protobuf strings have optional presence.
+  [Two valid Publish inputs](../UPProtocol/Thm/Transport/Classic.lean#L166) give the same
+  packet. `mqtt_strings` proves exact property lookup when neither field is present empty.
+
+The other seven observations have a direct W637 disposition.
+
+- **U01** — `bindings/someip/reverse-entry-lifecycle.adoc:740-749` permits a reconnect
+  claim at equality under cycle or bound D. Expiry requires a strictly later observation.
+- **U03** — Under `safety/requirements/up-rust/up-l1/bindings/iceoryx2/`,
+  `pre-pop-and-drop-publication.adoc:76` debits H first. An empty pop rolls back without DONE.
+- **U04** — `bindings/cloudevents.adoc:38-42` preserves explicit zero TTL when known.
+  An implicit proto3 zero maps to omission.
+- **U06** — `bindings/mqtt_5.adoc:145-190` conditions formatting on presence. A sinkless
+  Publish omits property 4.
+- **U07** — `bindings/iceoryx2.adoc:259-265` uses source resource zero for a specific method.
+- **U08** — `utransport-owned/receive-and-teardown.adoc:791-792` leaves unsupported direct
+  calls on missing routes outside mandatory status rules. This binding uses the suggested
+  `Unimplemented`. The Library checks missing routes first.
+- **U09** — `bindings/lola/routing-hints-and-general-rules.adoc:236-272` requires envelope
+  checks independently of steering. A short header always fails.
+
+## Selected W637 source anchors
+
+- `basics/uattributes.adoc:857` · `def~umessage-send-validation-set~1`
+- `up-l1/utransport.adoc:252` · `dsn~utransport-send-refusal-order~1`
+- `up-l1/bindings/common.adoc:77` · `req~binding-lending-initialized-extent~1`
 - `up-l1/bindings/zerocopy.adoc:762` · `req~binding-lending-loan-surrendered-zeroed~1`
-- `up-l1/bindings/lola/profile-and-sample-envelope.adoc:157` · `dsn~up-transport-lola-envelope-layout~1`
-- `safety/requirements/up-rust/up-l1/bindings/lola/sample-envelope-and-refusals.adoc:61` · `req~ssr-binding-lola-envelope-checks~1`
-- `safety/requirements/up-rust/up-l1/bindings/iceoryx2/sample-layout-checks.adoc:63` · `req~ssr-binding-iceoryx2-frame-checks~1`
-- `safety/requirements/up-rust/up-l1/bindings/iceoryx2/cell-reuse-and-teardown.adoc:156` · `req~ssr-binding-iceoryx2-t-reserves-h-before-reserved~1`
-- `safety/requirements/up-rust/up-l1/bindings/iceoryx2/producer-release-and-accounting.adoc:380` · `req~ssr-binding-iceoryx2-four-distinct-milestones~1`
-- `up-l1/bindings/someip/inbound-admission.adoc:366` · `dsn~up-transport-someip-request-list~1`
-- `up-l1/bindings/someip/uuids.adoc:124` · `dsn~up-transport-someip-session-candidate-order~1`
-- `up-l1/bindings/someip/forward-entry-lifecycle.adoc:365` · `dsn~up-transport-someip-fw4-caller-retry-permitted~1`
-- `up-l1/bindings/someip/reverse-entry-lifecycle.adoc:402` · `dsn~up-transport-someip-rv8-entry-reopened~1`
-- `up-l1/bindings/someip/uuids.adoc:423` · `dsn~up-transport-someip-live-uniqueness~1`
-- `up-l1/bindings/someip/uuids.adoc:660` · `dsn~up-transport-someip-restart-cycle-reset~1`
-
-## English specification issues
-
-These A02 observations remain separate from the model corrections. The first
-column locates the audited passage, including examples that have no item identifier.
-The final column links the witness and the law under the stated interpretation.
-The choices here leave the frozen text unchanged.
-
-| Passage | Interpretation and limit | Checked witness and law |
-| --- | --- | --- |
-| A02-U01 · `safety/requirements/up-rust/up-l1/bindings/iceoryx2/pre-pop-and-drop-publication.adoc:76` | The empty-pop example reverses two steps. The normative rule requires T to debit H before RESERVED. | [`example_order_counterexample`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L66) and [`reserve_requires_debit`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L70) |
-| A02-U02 · `up-l1/utransport-owned/receive-and-teardown.adoc:768-785` | A missing direct pull-only control has two readings. Library lookup returns NotFound for either policy. | [`unknown_control_counterexample`](../UPProtocol/Thm/Transport/Custody.lean#L92) and [`library_lookup_first`](../UPProtocol/Thm/Transport/Custody.lean#L97) |
-| A02-U03 · `up-l1/bindings/lola/routing-hints-and-general-rules.adoc:295` | An unused hint can satisfy the neutral implication on an empty sample. The positive safety gate rejects every short header. | [`unused_hint_counterexample`](../UPProtocol/Thm/Transport/LoLa.lean#L86) and [`no_short_envelope`](../UPProtocol/Thm/Transport/LoLa.lean#L91) |
-| A02-U04 · `up-l1/bindings/lola/profile-and-sample-envelope.adoc:561-564` | Both presence states can request zero bytes. This binding adds an intent bit and checks it against the final slot. | [`zero_presence_counterexample`](../UPProtocol/Thm/Transport/LoLa.lean#L103) and [`intent_required`](../UPProtocol/Thm/Transport/LoLa.lean#L111) |
-| A02-U05 · `up-l1/bindings/someip/reverse-entry-lifecycle.adoc:698-699,740-749` | At 1500 ms the strict reconnect reading rejects the claim. The inclusive default accepts equality and expires strictly later. | [`reconnect_counterexample`](../UPProtocol/Thm/Transport/SomeIp.lean#L163) and [`reconnect_claim_tie`](../UPProtocol/Thm/Transport/SomeIp.lean#L285) and [`inclusive_partition`](../UPProtocol/Thm/Transport/SomeIp.lean#L168) |
-| A02-U06 · `up-l1/bindings/iceoryx2.adoc:259-269` | The middleware wildcard example fails as an API filter. A specific method needs source resource zero. | [`wildcard_method_counterexample`](../UPProtocol/Thm/Transport/Classic.lean#L106) and [`method_filter`](../UPProtocol/Thm/Transport/Classic.lean#L110) |
-| A02-U07 · `up-l1/bindings/mqtt_5.adoc:521-531,549` | Remote MQTT can yield InvalidArgument or OutOfRange. An explicit earlier destination check gives InvalidArgument. | [`destination_counterexample`](../UPProtocol/Thm/Transport/Classic.lean#L117) and [`destination_precedes_domain`](../UPProtocol/Thm/Transport/Classic.lean#L123) |
-| A02-U08 · `up-l1/bindings/zerocopy.adoc:674-677` | The example conflates grant and recording. A 64-byte grant can record the requested 48 bytes exactly. | [`rounding_counterexample`](../UPProtocol/Thm/Transport/ZeroCopy.lean#L51) and [`fixed_exact`](../UPProtocol/Thm/Transport/ZeroCopy.lean#L57) |
-| A02-U09 · `up-l1/utransport.adoc:629,786-806` | Waiting only for running calls can strand an owed callback. The default waits for committed work too. | [`cutoff_counterexample`](../UPProtocol/Thm/Transport/Classic.lean#L129) and [`unregister_drains`](../UPProtocol/Thm/Transport/Classic.lean#L135) |
-| A02-U10 · `up-l1/bindings/cloudevents.adoc:36-37,53,64` | A proto3 scalar accessor loses explicit zero TTL. Excluding explicit zero makes the accessor invertible. | [`ttl_presence_counterexample`](../UPProtocol/Thm/Transport/Classic.lean#L142) and [`canonical_ttl`](../UPProtocol/Thm/Transport/Classic.lean#L149) |
-| A02-U11 · `up-l1/bindings/mqtt_5.adoc:47,52,104-110` | MQTT drops present empty traceparent and token. The optional string projection preserves values outside that case. | [`empty_string_counterexample`](../UPProtocol/Thm/Transport/Classic.lean#L154) and [`nonempty_round_trip`](../UPProtocol/Thm/Transport/Classic.lean#L160) |
-| A02-U12 · `up-l1/bindings/mqtt_5.adoc:147,152,162,172,177,182` | A sinkless Publish conflicts with unconditional property 4. The guarded mapping includes it exactly when a sink exists. | [`required_sink_counterexample`](../UPProtocol/Thm/Transport/Classic.lean#L164) and [`sink_property`](../UPProtocol/Thm/Transport/Classic.lean#L169) |
+- `up-l1/bindings/zenoh.adoc:54` · `dsn~up-transport-zenoh-attributes-version-order~1`
+- `up-l1/bindings/someip/uuids.adoc:717` · `dsn~up-transport-someip-boundary-missing-refused~1`
+- `safety/requirements/up-rust/up-l1/bindings/storage/issued-storage-and-metadata-admission.adoc`
+  at line 463
+  · `req~ssr-metadata-checks-ordered~1`
+- `safety/requirements/up-rust/up-l1/bindings/iceoryx2/setup-envelope.adoc:134`
+  · `req~ssr-binding-iceoryx2-completion-queue-bound~1`

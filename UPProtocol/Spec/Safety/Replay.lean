@@ -7,9 +7,11 @@ import UPProtocol.Spec.Prelude
 `judgeWindow`, `replay`, `remember` and `observeRun` implement a Publish sender slot.
 
 ## Main theorems
-See `Thm.Safety.Replay` for reference continuity and recovery counterexamples.
+See `Thm.Safety.Replay` for reference continuity and conditional recovery.
 
 ## up-spec References
+* safety/requirements/up-rust/up-l1/wires/e2e/arrival-history.adoc
+  `req~ssr-e2e-saturation-not-exact~1`, `req~ssr-e2e-lost-history-safe~1`
 * up-l1/wires/e2e/replay-window.adoc `req~wire-e2e-window-judges-frame~1`
   `req~wire-e2e-window-late-bit-set~1`, `req~wire-e2e-reference-change-lost~1`
 * up-l1/wires/e2e/incarnations-and-resync.adoc `req~wire-e2e-run-extended~1`
@@ -42,6 +44,8 @@ structure Window where
 inductive Fault where
   /-- Bad envelope. -/
   | metadata
+  /-- No matching outer protection selector. -/
+  | unprotected
   /-- TTL exceeded. -/
   | expired
   /-- Unreadable wall time. -/
@@ -76,6 +80,8 @@ inductive Fault where
   | encode
   /-- Capacity exhausted. -/
   | pressure
+  /-- Invalid binding evidence for a report. -/
+  | arrivalReport
   /-- Unauthorized writer. -/
   | excluded
   deriving DecidableEq
@@ -97,7 +103,8 @@ def judgeWindow (w : Window) (c : Nat) : Judgment :=
   if w.high < c then
     let d := c - w.high
     let kept := w.holes.filter fun x => c - x < 64
-    let added := (List.range (min 63 (d - 1))).map fun i => c - 1 - i
+    let width := min 63 (d - 1)
+    let added := List.range' (c - width) width
     { window := ⟨w.floor, c, added ++ kept⟩,
       lost := w.holes.length - kept.length + (d - 64), gap := decide (1 < d) }
   else if c < w.floor then { window := w, refusal := some .belowFloor }
@@ -198,22 +205,52 @@ def replay (increasing : Bool) (limit : Nat) (state : Option Reference) (s : Sta
 /-- Increment a diagnostic figure without wrapping. -/
 def saturating (n add : Nat) : Nat := min (2^32 - 1) (n + add)
 
+/-- The maximum itself can be exact. An attempted increment beyond it is visible. -/
+inductive Figure where
+  /-- Proven, representable count. -/
+  | exact (value : Nat)
+  /-- A known contribution exceeded the arithmetic ceiling. -/
+  | saturated
+  /-- Necessary distinct-arrival evidence was lost. -/
+  | unknown
+  deriving DecidableEq
+
+/-- Apply the 32-bit arithmetic ceiling after addition. -/
+def figure (n : Nat) : Figure :=
+  if n < 2^32 then .exact n else .saturated
+
+/-- Incompleteness is sticky, even if a different contribution saturated. -/
+def Figure.add : Figure → Figure → Figure
+  | .unknown, _ | _, .unknown => .unknown
+  | .saturated, _ | _, .saturated => .saturated
+  | .exact a, .exact b => figure (a + b)
+
+/-- The last adoption's publication is separate from both cumulative figures. -/
+structure Adoption where
+  /-- Incarnation and counter at the change. -/
+  stamp : Stamp
+  /-- Number of counters before adoption, irrespective of observed arrivals. -/
+  undelivered : Figure
+  /-- Number in that prefix with no distinct arrival. -/
+  missing : Figure
+  deriving DecidableEq
+
 /-- Per-sender diagnostic projection. Pending is derived from the current holes. -/
 structure History where
   /-- Current sender slot. -/
   ref : Option Reference := none
   /-- Evicted or flushed holes. -/
-  lost : Nat := 0
+  lost : Figure := .exact 0
   /-- Skipped runs. -/
-  gaps : Nat := 0
+  gaps : Figure := .exact 0
   /-- First late arrivals. -/
-  late : Nat := 0
+  late : Figure := .exact 0
   /-- Immediate replacements. -/
-  restarts : Nat := 0
+  restarts : Figure := .exact 0
   /-- Completed candidate runs. -/
-  resyncs : Nat := 0
+  resyncs : Figure := .exact 0
   /-- Counters before adoption. -/
-  undelivered : Nat := 0
+  undelivered : Figure := .exact 0
   /-- First accepted stamp, never replaced on restart. -/
   joinedAt : Option Stamp := none
   /-- Up to 64 distinct observed stamps for pre-adoption diagnostics. -/
@@ -221,40 +258,45 @@ structure History where
   /-- Once lost, history completeness is never inferred again in this instance. -/
   complete : Bool := true
   /-- Unknown differs from a proven zero, including after contention. -/
-  neverArrived : Option Nat := some 0
+  neverArrived : Figure := .exact 0
+  /-- Publication retained until the next reference change. -/
+  adoption : Option Adoption := none
   /-- Saturating totals per refusal kind. -/
-  refused : Fault → Nat := fun _ => 0
+  refused : Fault → Figure := fun _ => .exact 0
 
 /-- Credit one named diagnostic without changing replay state. -/
 def refuse (h : History) (why : Fault) : History :=
-  { h with refused := fun k => if k = why then saturating (h.refused k) 1 else h.refused k }
+  { h with refused := fun k => if k = why then (h.refused k).add (.exact 1) else h.refused k }
 
 /-- Current missing bits, separate from finalized loss. -/
 def pending (h : History) : Nat :=
   (h.ref.map fun r => r.window.holes.length).getD 0
 
-/-- On replacement, record the missing prefix only if the bounded history proves it. -/
-def missingPrefix (h : History) (s : Stamp) (change : Change) : Option Nat :=
-  if change = .same then h.neverArrived
-  else if !h.complete then none
+/-- Count distinct observations before this adoption. An empty prefix needs no history. -/
+def missingPrefix (h : History) (s : Stamp) : Figure :=
+  if s.counter = 0 then .exact 0
+  else if !h.complete then .unknown
   else
     let seen := h.observed.countP fun x =>
       decide (x.incarnation = s.incarnation ∧ x.counter < s.counter)
-    h.neverArrived.map fun total => saturating total (s.counter - seen)
+    figure (s.counter - seen)
 
-/-- Commit replay and observations once, including refused late frames. -/
+/-- Commit diagnostics once, including refused late frames. Capture history before insertion. -/
 def remember (h : History) (s : Stamp) (d : Decision) : History :=
   let stamps := if s ∈ h.observed then h.observed else s :: h.observed
+  let event := if d.change = .same then none
+               else some (Adoption.mk s (figure s.counter) (missingPrefix h s))
   let updated := { h with
     joinedAt := if d.change = .joined then some s else h.joinedAt,
     observed := stamps.take 64, complete := h.complete && stamps.length ≤ 64,
-    neverArrived := missingPrefix h s d.change,
-    ref := d.next, lost := saturating h.lost d.lost,
-    gaps := saturating h.gaps d.gap.toNat,
-    late := saturating h.late (decide (d.refusal = some .late)).toNat,
-    restarts := saturating h.restarts (decide (d.change = .restart)).toNat,
-    resyncs := saturating h.resyncs (decide (d.change = .resync)).toNat,
-    undelivered := saturating h.undelivered (if d.change = .same then 0 else s.counter) }
+    adoption := event.orElse fun _ => h.adoption,
+    neverArrived := h.neverArrived.add ((event.map Adoption.missing).getD (.exact 0)),
+    undelivered := h.undelivered.add ((event.map Adoption.undelivered).getD (.exact 0)),
+    ref := d.next, lost := h.lost.add (figure d.lost),
+    gaps := h.gaps.add (.exact d.gap.toNat),
+    late := h.late.add (.exact (decide (d.refusal = some .late)).toNat),
+    restarts := h.restarts.add (.exact (decide (d.change = .restart)).toNat),
+    resyncs := h.resyncs.add (.exact (decide (d.change = .resync)).toNat) }
   match d.refusal with
   | none => updated
   | some why => refuse updated why

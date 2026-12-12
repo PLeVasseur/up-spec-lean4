@@ -79,7 +79,7 @@ structure Requirement where
   path : Path
   /-- Binding-owned bytes consumed by this operation. -/
   complement : List Nat
-  /-- Optional subset of Library indices for tracing or inspection. Send covers the body. -/
+  /-- Optional subset of Library indices for tracing or inspection. Send adds the whole grant. -/
   library : Option (List Nat) := none
   deriving DecidableEq
 
@@ -95,6 +95,12 @@ structure Route where
   storage : Storage
   /-- Representation chosen at setup. -/
   wire : Wire := .serialized
+  /-- Selected metadata decoder identity. -/
+  metadataFormat : Nat := 0
+  /-- Permitted metadata layout. -/
+  metadataLayout : Nat := 0
+  /-- Permitted payload family. -/
+  family : Nat := 0
   /-- Encoding expected for a typed read. -/
   encoding : Nat := 0
   /-- Largest logical payload. -/
@@ -157,7 +163,7 @@ structure Capability where
   middlewarePermit : Option Nat := none
   /-- Release can enqueue pending cleanup. -/
   deferredReturn : Bool := true
-  /-- Last finite generation before retirement. -/
+  /-- Finite low-word radix. Logical tenures include the epoch above this word. -/
   generationLimit : Nat := 65535
   deriving DecidableEq
 
@@ -299,6 +305,8 @@ inductive Origin where
 structure Sample where
   /-- Attributes and logical payload. -/
   message : Message
+  /-- Current Library grant. Private copies default to the logical byte length. -/
+  owned : Option Nat := none
   /-- Library-owned byte indices paired with their writer. -/
   library : List (Nat × Origin) := []
   /-- Initialized binding-owned byte indices. -/
@@ -317,14 +325,18 @@ def Sample.fill (s : Sample) (h : Handle) (indices : List Nat) : Option Sample :
   if !s.consumed.isEmpty || !indices.all h.capability.complement.contains then none
   else some { s with complement := indices ++ s.complement }
 
-/-- Every logical byte and every selected path's complementary bytes need separate evidence. -/
+/-- Proof records distinguish Library and binding coordinates, even with the same index. -/
+def initialized (s : Sample) (i : Nat) : Bool :=
+  (s.library.lookup i).any (· != .binding)
+
+/-- Send consumes every writable byte, plus each additional declared requirement. -/
 def ready (r : Route) (s : Sample) (p : Path) : Bool :=
   let needs := r.paths.filter (·.path == p)
-  let written := fun i => (s.library.lookup i).any (· != .binding)
-  let allBytes := List.range s.message.bytes.length
-  !needs.isEmpty && needs.all fun q =>
-    let required := if p == .send then allBytes else q.library.getD allBytes
-    required.all written && q.complement.all s.complement.contains
+  let extent := max s.message.bytes.length (s.owned.getD 0)
+  let full := (List.range extent).all (initialized s)
+  (p != .send || full) && !needs.isEmpty && needs.all fun q =>
+    (q.library.getD (List.range extent)).all (initialized s) &&
+      q.complement.all s.complement.contains
 
 /-- Trace, inspection and send each check their own required extent, even after freezing. -/
 def consume (h : Handle) (s : Sample) (p : Path) : Option Sample :=

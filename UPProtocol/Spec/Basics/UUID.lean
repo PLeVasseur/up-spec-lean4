@@ -10,8 +10,8 @@ import UPProtocol.Spec.Basics.Hex
 `text_round_trip`, `valid_pack`, `fresh` and `history_unique` bound the claims.
 
 ## up-spec References
-basics/uuid.adoc:16–28,105–129, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
-basics/uattributes.adoc:206–243, `dsn~up-attributes-id~2`, `dsn~up-attributes-ttl-timeout~2`.
+basics/uuid.adoc:26–28,112–136, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
+basics/uattributes.adoc:232–273, `dsn~up-attributes-id~2`, `dsn~up-attributes-ttl-timeout~2`.
 -/
 
 namespace UPProtocol.Basics
@@ -91,7 +91,7 @@ def next? (previous : V7) (now : Fin (2^48)) (entropy : Fin (2^62)) : Option V7 
 
 end V7
 
--- SPEC-GAP [A01-S01] Freshness scope across issuers and restart horizons is unspecified.
+-- SPEC-GAP [A06-S10] Freshness scope across issuers and restart horizons is unspecified.
 /-- Persist the complete newest-first log here. A successful commit is atomic. -/
 abbrev History := List V7
 

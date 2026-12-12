@@ -19,8 +19,11 @@ See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
   * `dsn~up-transport-mqtt5-ttl-receiver-expiry~1`
 * `up-l1/bindings/zenoh.adoc`
   * `dsn~up-transport-zenoh-key-expr~2`
+  * `dsn~up-transport-zenoh-attributes-version-order~1`
+  * `dsn~up-transport-zenoh-attributes-protobuf-encoding~1`
 * `up-l1/bindings/cloudevents.adoc`
   * `dsn~ce-ttl-plevel-sender-range~1`
+  * `dsn~ce-payload-opaque-carriage-datacontenttype~1`
   * `dsn~ce-ttl-plevel-receiver-negative~1`
   * `dsn~cloudevents-uattributes-mapping-table~1`
 * `up-l1/bindings/iceoryx2.adoc`
@@ -86,6 +89,10 @@ def iceCompatible (sender receiver : List Member) (pubSub : Bool) : Bool :=
     | .inlineBytes _ => true
     | _ => false
 
+/-- W637 also requires evidence against the deployed middleware release and shared memory ABI. -/
+def iceAdmitted (sender receiver : List Member) (pubSub typeContract relocatable : Bool) : Bool :=
+  iceCompatible sender receiver pubSub && typeContract && relocatable
+
 /-- Zenoh priority in ascending order, with the default class left to the deployment. -/
 def zenohPriority (p : UPriority) : Option String :=
   ["BACKGROUND", "DATA_LOW", "DATA", "DATA_HIGH", "INTERACTIVE_LOW",
@@ -95,25 +102,42 @@ def zenohPriority (p : UPriority) : Option String :=
 structure Resource where
   /-- Zenoh key expression. -/
   key : String
-  /-- Ordered version and metadata attachments. -/
-  attachments : List Bytes
+  /-- One Zenoh v1 buffer, with no inner delimiter. -/
+  attachment : Bytes
   /-- Zenoh traffic class. -/
   priority : Option String
   /-- Opaque transport payload. -/
   body : Bytes
   deriving DecidableEq
 
-/-- Construct a pub/sub Resource with exactly two attachments using the supplied codec. -/
+/-- Read the version first and require at least one attribute byte. -/
+def zenohAttributes : Option Bytes → Option Bytes
+  | some (1 :: x :: xs) => some (x :: xs)
+  | _ => none
+
+/-- Hand decoded attributes to validation without changing their payload encoding. -/
+def zenohReceive (attachment : Option Bytes) (body : Bytes) (parse : Bytes → Option Message) :
+    Option Message := do
+  let raw ← zenohAttributes attachment
+  let m ← parse raw
+  guard (m.payload.isNone && (m.encoding.isSome || body.isEmpty))
+  Option.guard Message.valid { m with payload := m.encoding.map (fun _ => body) }
+
+/-- Build the single version-prefixed Zenoh v1 buffer using the supplied codec. -/
 def zenoh (encodeAttrs : Message → Bytes) (name : String) (m : Message) : Option Resource :=
   if !m.valid then none else
     let pad := if m.kind == .publish then "/{}/{}/{}/{}/{}" else ""
+    let attrs := encodeAttrs { m with payload := none }
+    if attrs.isEmpty then none else
     some { key := "up/" ++ topic name m ++ pad
-           attachments := [[1], encodeAttrs { m with payload := none }]
+           attachment := 1 :: attrs
            priority := zenohPriority m.priority, body := m.bytes }
 
--- SPEC-GAP [A02-U10]: proto3's implicit uint32 loses explicit zero.
 /-- Generated protobuf accessor for field 6. -/
 def ttlAccessor (x : Option Nat) : Nat := x.getD 0
+
+/-- A proto3 scalar has already lost presence. W637 omits zero at this boundary. -/
+def implicitTtl (n : Nat) : Option Nat := if n == 0 then none else some n
 
 /-- CloudEvent core strings, optional extension strings and typed CE Integer properties. -/
 structure CloudEvent where
@@ -138,7 +162,9 @@ def cloud (m : Message) : Except UCode CloudEvent :=
   if !m.valid then .error .invalidArgument
   else if !image .cloudEvents m then .error .outOfRange
   else
-    let ss := [("specversion","1.0"), ("id",idText m.id), ("type",typeText m.kind),
+    let content := m.payload.map fun _ => "application/octet-stream"
+    let ss := property "datacontenttype" content ++ [("specversion","1.0"),
+      ("id",idText m.id), ("type",typeText m.kind),
       ("source",m.source.render)] ++ property "sink" (m.sink.map Uri.render) ++
       property "priority" (priorityText m.priority) ++ property "token" m.token ++
       property "reqid" (m.requestId.map idText) ++ property "traceparent" m.trace
@@ -146,7 +172,11 @@ def cloud (m : Message) : Except UCode CloudEvent :=
       property "commstatus" (m.status.map UCode.toNat) ++ property "pformat" m.encoding
     .ok ⟨ss, ns, m.payload⟩
 
--- SPEC-GAP [A02-U11]: MQTT omits even present empty optional strings.
+/-- Convert from an implicit-presence source, retaining all positive TTL scalars. -/
+def cloudProto (m : Message) : Except UCode CloudEvent :=
+  cloud { m with ttl := implicitTtl (ttlAccessor m.ttl) }
+
+-- SPEC-GAP [A07-U05]: MQTT omits even present empty optional strings.
 /-- MQTT's lossy string mapping. -/
 def nonempty (x : Option String) : Option String := x.filter (!·.isEmpty)
 
@@ -166,7 +196,6 @@ structure Packet where
   body : Bytes
   deriving DecidableEq
 
--- SPEC-GAP [A02-U12]: unconditional property clauses conflict with the presence table.
 /-- Map attributes using the presence table as a guard on the formatting clauses. -/
 def properties (m : Message) : List (String × String) :=
   [("uP","1"), ("1",idText m.id), ("2",typeText m.kind), ("3",m.source.render)] ++

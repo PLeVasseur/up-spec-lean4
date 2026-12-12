@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.Ownership
 `run_safe`, `lease_protects`, `release_revokes`, `other_slot` and `owned_failure`.
 
 ## up-spec References
-basics/ownership.adoc:35–46,70–125, `req~sdk-owned-frame-held-not-reused~1`,
-up-l1/bindings/zerocopy.adoc:411–477, up-l1/utransport-zerocopy/overview-slots-and-send.adoc:
-688–690,707–751,809–818, up-l1/utransport-owned/overview-and-send.adoc:458–480,617–628,
-`req~utransport-owned-send-no-access-after~1`.
+basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~1`,
+`req~sdk-owned-frame-held-not-ended~1`, up-l1/bindings/zerocopy.adoc,
+up-l1/utransport-zerocopy/overview-slots-and-send.adoc:815–826,
+`req~utransport-zerocopy-send-failure-slot-back~1`,
+up-l1/utransport-owned/overview-and-send.adoc, `req~utransport-owned-send-no-access-after~1`.
 -/
 
 namespace UPProtocol.Basics.Ownership
@@ -145,5 +146,24 @@ theorem reuse_after_return (k : Key) (s : Slot) (a : Nat) (idle : s.phase = .idl
     ∃ u, apply? k s (.grant a) = some u ∧ u.generation = s.generation + 1 ∧
       u.phase = .writing a ∧ u.decoded = s.decoded := by
   simp [apply?, reusable, idle, empty, returned, queue]
+
+/-- With queues drained, W637 permits the next grant exactly after leases and returns end. -/
+theorem failed_reuse (k : Key) (s : Slot) (c : RefusalCode) (a : Nat)
+    (pub : s.phase = .publishing) (drained : s.queued = 0) :
+    (run k s [.finish s.generation c.val, .grant a]).isSome ↔ s.live = [] ∧ s.pending = [] := by
+  simp [run, List.foldlM_cons, apply?, pub, reusable, drained, apply_ite Option.isSome]
+
+/-- A06-S07. After failure no lease or return exists yet, but delivery is still possible. -/
+theorem queued_after_failure :
+    let key : Key := ⟨1, 2⟩
+    let msg : UMessage := ⟨some {
+      kind := .publish, id := some ⟨28672, 2^63⟩,
+      source := some ⟨"", 1, 1, 1, 32768⟩, encoding := some 0 }, some [42]⟩
+    let visible := [Event.grant 2, .write 2 1 msg, .expose 2 1 1, .finish 1 .unavailable]
+    canSend msg ∧
+    (run key {} visible).any (fun s => s.live.isEmpty && s.pending.isEmpty && !reusable s) ∧
+    (run key {} (visible ++ [.deliver 9])).any
+      (fun s => decide (read? s 9 ⟨key, 1, 0, 9⟩ = some msg)) ∧
+    (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
 
 end UPProtocol.Basics.Ownership

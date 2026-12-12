@@ -4,7 +4,7 @@ import UPProtocol.Spec.Wires.Slots
 # Response admission, call tenure and server refusal classes
 
 ## Main definitions
-answer implements the Rust finality specialization. correlate and expire model live calls.
+answer implements the Rust finality specialization. correlate and step model live calls.
 
 ## Main theorems
 final_excludes_delivery and advisory_precedes separate server and client decisions.
@@ -32,16 +32,32 @@ inductive Failure where
   | invalidMetadata
   /-- Expired response. -/
   | ttl
-  /-- Wrong identifier, presence or size. -/
+  /-- Missing payload or another encoding on a protected route. -/
+  | unprotected
+  /-- Serialized extent or carrier admission. -/
   | encoding
+  /-- Native extent outside the admitted set. -/
+  | nativeShape
+  /-- Failed native access preflight. -/
+  | storage
+  /-- Rejected writer evidence. -/
+  | writer
+  /-- Stateful request or topic refusal. -/
+  | replay (why : Cause)
   /-- E2E verification failure. -/
   | wire (why : Fault)
-  /-- Wrong request ID or stamp. -/
-  | echo
+  /-- Echoed Source ID differs. -/
+  | misaddressed
+  /-- Echoed incarnation differs. -/
+  | stale
+  /-- Echoed request counter differs. -/
+  | wrongCall
   /-- Outer and protected status differ. -/
   | outerStatus
-  /-- Unusable detail encoding. -/
-  | detail
+  /-- Ill-formed inner encoding after wire acceptance. -/
+  | invalidInput
+  /-- Declared fallible resource unavailable. -/
+  | allocationFailed
   deriving Repr, DecidableEq
 
 /-- An admitted frame has a present outer payload, even when the inner extent is zero. -/
@@ -60,9 +76,63 @@ structure Packet where
 
 /-- Check request counter, incarnation and client ID independently of the outer status. -/
 def checkEcho (call : Call) (bs : Bytes) : Option Failure :=
-  if field bs 24 4 ≠ call.clientID ∨ stamp bs ≠ call.sent then some .echo
+  if field bs 24 4 ≠ call.clientID then some .misaddressed
+  else if (stamp bs).incarnation ≠ call.sent.incarnation then some .stale
+  else if (stamp bs).counter ≠ call.sent.counter then some .wrongCall
   else if field bs 30 2 ≠ call.commstatus.toNat then some .outerStatus
   else none
+
+/-- A deployment lists one identifier per distinct selected serialized composition.
+See req~wire-e2e-serialized-distinct-encoding-id~1. -/
+structure Deployment where
+  /-- Agreed native protection identifier if selected. -/
+  native : Option Nat
+  /-- One entry per distinct serialized composition in this agreement. -/
+  serialized : List Nat
+  deriving DecidableEq, Repr
+
+/-- Private-use scope. A colliding registry cannot enable either composition. -/
+def Deployment.valid (d : Deployment) : Bool :=
+  let ids := d.native.toList ++ d.serialized
+  decide ids.Nodup && ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe))
+
+/-- Trace of the common gates following metadata and, for replies, tenure admission. -/
+inductive Gate where
+  /-- Check raw membership. -/
+  | membership
+  /-- Check the applicable clocks. -/
+  | time
+  /-- Check presence and the protected identifier. -/
+  | protection
+  /-- Enter composition-specific processing. -/
+  | composition
+  deriving Repr, DecidableEq
+
+/-- A refusal stops before the continuation. The trace records only entered gates. -/
+inductive Screen (α : Type) where
+  /-- No clocks or payload inspection. -/
+  | missing
+  /-- No format inspection. -/
+  | expired
+  /-- No wire access. -/
+  | unprotected
+  /-- The continuation ran. -/
+  | checked (result : α)
+
+/-- Observable gate prefix from the actual execution branch. -/
+def Screen.trace {α : Type} : Screen α → List Gate
+  | .missing => [.membership]
+  | .expired => [.membership,.time]
+  | .unprotected => [.membership,.time,.protection]
+  | .checked _ => [.membership,.time,.protection,.composition]
+
+/-- Use delayed computations even in strict execution (req~ssr-e2e-membership-check-order~1). -/
+def screen {α : Type} (plan : Plan) (sender : RawSource) (timed protectedID : Unit → Bool)
+    (check : Unit → α) : Screen α :=
+  if !member plan sender then .missing
+  else if !timed () then .expired
+  else if !protectedID () then .unprotected
+  else .checked (check ())
 
 /-- Immutable call identity including a generation to disambiguate slot reuse. -/
 structure Tenure where
@@ -137,19 +207,51 @@ def returnOwner (o : Owner) (immediate : Bool) : Owner :=
   | .returned => .returned
   | _ => if immediate then .returned else .deferred
 
-/-- One exclusive outcome for a membership failure, with no E2E state or later effects. -/
-structure SourceRefusal where
-  /-- Affected receiver route. -/
-  route : RouteKey
-  /-- One debit for this frame. -/
-  count : Nat
-  /-- Return disposition. -/
-  owner : Owner
-  deriving DecidableEq, Repr
+/-- A single route counter is selected per debit. E2E bins use the exact error name. -/
+inductive Counter where
+  /-- Pre-substitution source refusal. -/
+  | membership
+  /-- Missing E2E header. -/
+  | unprotected
+  /-- Ordinary E2E refusal. -/
+  | e2e
+  /-- Other element preflight or inner processing. -/
+  | element (why : Failure)
+  deriving Repr, DecidableEq
 
-/-- Charge one undeclared-source event to this route and transfer the entire frame. -/
-def rejectSource (k : RouteKey) (immediate : Bool) : SourceRefusal :=
-  ⟨k,1,returnOwner .held immediate⟩
+/-- One accounting delta and disposition for the whole refused frame. -/
+structure Charge where
+  /-- Affected route. -/
+  route : RouteKey
+  /-- Exact bin name. -/
+  cause : Failure
+  /-- Only one counter family. -/
+  counter : Counter
+  /-- One increment. -/
+  count : Nat
+  /-- Transfer to the reserved return path. -/
+  owner : Owner
+  deriving Repr, DecidableEq
+
+/-- Preflight is separate from wire refusal accounting (req~ssr-e2e-e2e-counter-once~1). -/
+def counterFor : Failure → Counter
+  | .membership => .membership
+  | .unprotected => .unprotected
+  | .wire _ | .replay _ | .misaddressed | .stale | .wrongCall | .outerStatus => .e2e
+  | why => .element why
+
+/-- Transfer the charged frame intact. A later return completion restores credit. -/
+def debit (k : RouteKey) (why : Failure) : Charge :=
+  ⟨k,why,counterFor why,1,returnOwner .held false⟩
+
+/-- Logical route counters. All names in the E2E family share that route total. -/
+abbrev Counters := RouteKey → Counter → Nat
+
+/-- Apply a returned delta exactly once to the receiver's current route totals. -/
+def post (counts : Counters) (d : Charge) : Counters :=
+  fun k bin =>
+    if k = d.route ∧ bin = d.counter then sat (counts k bin + d.count)
+    else counts k bin
 
 /-- Release the arrival claim in the same tenure and retain separate refusal records. -/
 def refuse {c : Client} (token : Claim c) (why : Failure) : Client :=
@@ -165,18 +267,81 @@ inductive Timeout where
   | deadline
   deriving Repr, DecidableEq
 
-/-- TTL is evaluated on the call, independently of the frame's replay state. -/
-def expire (c : Client) (now : Nat) : Option Timeout :=
-  if !c.openCall || now < c.deadline then none
-  else some (match c.advisory with
-    | some k => .advisory k
-    | none => (c.last.map Timeout.refusal).getD .deadline)
+/-- Only ordinary success carries an application value. Final refusal implies Aborted.
+See req~ssr-e2e-final-completes-kind-named~1 and req~ssr-e2e-advisory-call-open~1. -/
+inductive Outcome (α : Type) where
+  /-- Application value, or a verified Value label on native routes. -/
+  | value (result : α)
+  /-- Ordinary failure with status and optional serialized detail. -/
+  | ordinary (status : UCode) (detail : Option Bytes)
+  /-- Terminal Aborted with the protected refusal kind. -/
+  | finalRejection (kind : Nat)
+  /-- Nonterminal advice, never a successful value. -/
+  | advisory (kind : Nat)
+  deriving Repr, DecidableEq
 
-/-- Advisory acceptance keeps the call open. Normal success, failure and final all close it. -/
-def accept {c : Client} (token : Claim c) (bs : Bytes) : Client :=
-  if field bs 29 1 = 3 then
-    {claimed token with claimed := false, advisory := some (field bs 32 1)}
-  else {claimed token with claimed := false, openCall := false}
+/-- Publication of an application value is restricted to a successful result. -/
+def Outcome.application {α : Type} : Outcome α → Option α
+  | .value v => some v
+  | _ => none
+
+/-- Completion status at the client boundary. Only advice leaves the call pending. -/
+def Outcome.completionStatus {α : Type} : Outcome α → Option UCode
+  | .value _ => some .ok
+  | .ordinary status _ => some status
+  | .finalRejection _ => some .aborted
+  | .advisory _ => none
+
+/-- Classify a verified row without asking a consumer to reinterpret the packet. -/
+def outcome {α : Type} (p : Packet) (value : α) (detail : Option Bytes) : Outcome α :=
+  match field p.bytes 29 1 with
+  | 0 => .value value
+  | 1 => .ordinary p.status detail
+  | 2 => .finalRejection (field p.bytes 32 1)
+  | _ => .advisory (field p.bytes 32 1)
+
+/-- Release the tied arrival. Advice is the only accepted nonterminal case. -/
+def accept {α : Type} {c : Client} (token : Claim c) : Outcome α → Client
+  | .advisory k => {claimed token with claimed := false, advisory := some k}
+  | _ => {claimed token with claimed := false, openCall := false}
+
+/-- Last admitted advisory takes precedence at expiry. -/
+def timeoutName (c : Client) : Timeout :=
+  match c.advisory with
+  | some k => .advisory k
+  | none => (c.last.map Timeout.refusal).getD .deadline
+
+/-- A timer and an arrival at one instant form a single event, carrying the current claim.
+A missing wall reading expires the bound. The caller supplies a timer only without an arrival. -/
+inductive Event (c : Client) (α : Type) where
+  /-- No arrival competes at this instant. -/
+  | timer
+  /-- A tied, checked arrival. -/
+  | arrival (token : Claim c) (decision : Except Failure (Outcome α))
+
+/-- Return the terminal state along with its timeout indication, if any. -/
+structure Update where
+  /-- New tenure state. -/
+  call : Client
+  /-- Terminal timer event. -/
+  timeout : Option Timeout := none
+
+/-- Acceptance at equality precedes expiry. A refused arrival releases its claim.
+Only an idle timer or the time gate can expire a call. Earlier refusals never run the clock. -/
+def step {α : Type} (c : Client) (now : Option Nat) (event : Event c α) : Update :=
+  let stop := fun x : Client => Update.mk {x with openCall := false} (some (timeoutName x))
+  match event with
+  | .timer =>
+    if c.openCall && !c.claimed && now.all (fun t => c.deadline ≤ t) then stop c
+    else {call := c}
+  | .arrival _ (.error .ttl) => stop {c with claimed := false}
+  | .arrival token (.error why) => {call := refuse token why}
+  | .arrival token (.ok result) =>
+    if now.any (fun t => t ≤ c.deadline) then {call := accept token result}
+    else stop {c with claimed := false}
+
+/-- Serialized idle event. Reusing the returned state prevents repeat timeout reports. -/
+def expire (c : Client) (now : Nat) : Update := step (α := Unit) c (some now) .timer
 
 /-- Server-side wire disposition, separate from the client's numerical validation. -/
 inductive Answer where

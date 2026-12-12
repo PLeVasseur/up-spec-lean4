@@ -7,8 +7,8 @@ import UPProtocol.Spec.Execution.Wire
 `relay` builds the envelope and serialized payload. `decode` isolates client states.
 
 ## up-spec References
-* up-l3/usubscription/v3/README.adoc:162-178,264,389-415
-* up-l3/usubscription/v4/topics-states-and-notifications.adoc:62-92,165-168
+* up-l3/usubscription/v3/README.adoc:162-191,269-286
+* up-l3/usubscription/v4/topics-states-and-notifications.adoc:65-103,166-184
 * up-core-api/uprotocol/core/usubscription/{v3,v4}/usubscription.proto
 -/
 
@@ -44,7 +44,7 @@ inductive Kind where
 structure Options where
   /-- Absolute end, inclusive. -/
   expiry : Option Nat := none
-  /-- Requested sampling interval in v4. -/
+  /-- Requested sampling interval in either version. -/
   period : Option UInt32 := none
   deriving DecidableEq, Repr
 
@@ -52,7 +52,7 @@ structure Options where
 def validTopic (v : Version) (u : Uri) : Bool :=
   match v with
   | .v3 => u.topic
-  | .v4 => u.host != "" && u.host != "*" && u.service != 65535 &&
+  | .v4 => u.valid && u.host != "" && u.host != "*" && u.service != 65535 &&
     u.resource ≥ 32768 && u.resource != 65535
 
 /-- Versioned client code point. -/
@@ -62,7 +62,6 @@ def tag (v : Version) (r : Relation) : Nat :=
     | .pending => 1
     | .active => 2
 
--- SPEC-GAP [A04-S24]: Default decoding differs. Reject non-client states explicitly.
 /-- Decode a present status object or v4 scalar. Missing v3 inner state defaults to zero. -/
 def decode (v : Version) (field : Option Nat) : Option Relation :=
   let n := field.getD 0
@@ -80,17 +79,34 @@ def statusBytes (v : Version) (r : Relation) : Bytes :=
 def timestamp (ms : Nat) : Bytes :=
   Proto.scalar 1 (ms / 1000) ++ Proto.scalar 2 (ms % 1000 * 1000000)
 
--- SPEC-GAP [A04-S08]: v3 comments mention identity. Field 2 is reserved in both requests.
+/-- Nested v3 attributes. Any details are pre-encoded by the caller. -/
+structure V3Attributes where
+  /-- Common time and sampling options. -/
+  options : Options
+  /-- Producer-specific details, excluded from the directory's shared relay policy. -/
+  details : List Bytes := []
+
+/-- Preserve present zero. An entirely absent attribute set needs no wrapper. -/
+def v3Fields (a : V3Attributes) : List (Nat × Bytes) :=
+  let body := a.options.expiry.toList.flatMap (fun t => Proto.blob 1 (timestamp t)) ++
+    a.details.flatMap (Proto.blob 2) ++
+    a.options.period.toList.flatMap (fun p => Proto.scalar 3 p.toNat)
+  if a.options.expiry.isSome || !a.details.isEmpty || a.options.period.isSome then
+    [(3, Proto.blob 3 body)] else []
+
+/-- V4 uses direct scalar fields, without a details list. -/
+def v4Fields (o : Options) : List (Nat × Bytes) :=
+  (o.expiry.toList.map fun t => (2, Proto.blob 2 (timestamp t))) ++
+    o.period.toList.map fun p => (3, Proto.scalar 3 p.toNat)
+
+-- SPEC-GAP [A09-S06]: v3 comments mention identity. Field 2 is reserved in both requests.
 /-- Tag list is derived from the same fields that form the payload. -/
 def fields (v : Version) (u : Uri) (k : Kind) (o : Options) : List (Nat × Bytes) :=
   let topic := [(1, Proto.blob 1 (Proto.uri u))]
   match k, v with
   | .stop, _ => topic
-  | .start, .v3 =>
-    topic ++ o.expiry.toList.map fun t => (3, Proto.blob 3 (Proto.blob 1 (timestamp t)))
-  | .start, .v4 =>
-    topic ++ (o.expiry.toList.map fun t => (2, Proto.blob 2 (timestamp t))) ++
-      o.period.toList.map fun p => (3, Proto.scalar 3 p.toNat)
+  | .start, .v3 => topic ++ v3Fields { options := o }
+  | .start, .v4 => topic ++ v4Fields o
 
 /-- Checked remote request projection. -/
 structure Relay where
@@ -111,7 +127,8 @@ def relay (v : Version) (host : String) (src dst : UInt16) (u : Uri) (k : Kind)
   let major := if v == .v3 then 3 else 4
   let a : Uri := ⟨host, 0, src, major, 0⟩
   let b : Uri := ⟨u.host, 0, dst, major, if k == .start then 1 else 2⟩
-  if a.reply && b.method && validTopic v u && host != "" && u.host != "" then
+  if a.reply && b.method && validTopic v u && host != "" && u.host != "" &&
+      (host != u.host || src != dst) then
     some ⟨a, b, fields v u k o⟩
   else none
 

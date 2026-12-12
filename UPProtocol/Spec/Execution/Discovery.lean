@@ -8,8 +8,8 @@ An operation has one deadline. Only `finish` exposes a completed search.
 `replicate` and `reconcile` act on child-owned rows independently of recursive cache copies.
 
 ## up-spec References
-* up-l3/udiscovery/v3/client.adoc:89-116,139,167-182
-* up-l3/udiscovery/v3/service.adoc:48-158,185-250,278-350
+* up-l3/udiscovery/v3/client.adoc:57-139,162-212
+* up-l3/udiscovery/v3/service.adoc:48-174,201-282,315-393
 * up-core-api/uprotocol/core/udiscovery/v3/{udiscovery,udiscovery_replicator}.proto
 -/
 
@@ -19,17 +19,23 @@ namespace UPProtocol.Execution.Discovery
 structure Topic where
   /-- Topic URI. -/
   uri : Uri
-  /-- Topic name, with id given by the resource. -/
+  /-- UServiceTopic.id, checked independently against the URI. -/
+  id : UInt32
+  /-- Topic name. -/
   name : String
   /-- Protobuf message name. -/
   message : String
-  /-- Minimum read permission. -/
-  permission : UInt32
-  /-- Payload format tag. -/
-  format : UInt32
+  /-- Repeated descriptor field 4, in wire order. -/
+  resources : List String
+  /-- Optional minimum read permission, distinct from explicit zero. -/
+  permission : Option UInt32
   /-- Seconds. Zero is indefinite. -/
   ttl : UInt32
   deriving DecidableEq, Repr
+
+-- SPEC-GAP [A09-S09] uoptions.proto:220-290 has no payload format field.
+/-- Cross-check the decoded service descriptor against its concrete topic key. -/
+def Topic.valid (t : Topic) : Bool := t.uri.topic && t.id.toNat == t.uri.resource.toNat
 
 /-- A service result has no metadata TTL. -/
 inductive Item where
@@ -60,11 +66,13 @@ structure Entry where
   item : Item
   /-- No hit before receipt. -/
   received : Nat
-  /-- Absolute inclusive expiry. -/
+  /-- Local cache residence including any RPC cap. -/
   untilMs : Option Nat
+  /-- Independent metadata horizon retained for emission. -/
+  metadataUntil : Option Nat
   deriving DecidableEq, Repr
 
--- SPEC-GAP [A04-S09,A04-S20]: Separate transport residence from the defensive zero case.
+-- SPEC-GAP [A09-S11] W637 leaves the recursive transit origin open.
 /-- Parent cache input. The origin policy optionally charges transit against both bounds. -/
 def fromParent (chargeTransit : Bool) (sent received : Nat) (ttl : UInt32) (i : Item) :
     Entry :=
@@ -72,7 +80,7 @@ def fromParent (chargeTransit : Bool) (sent received : Nat) (ttl : UInt32) (i : 
   let inner := match i with
     | .service _ => none
     | .topic t => limit base (t.ttl.toNat * 1000)
-  ⟨i, received, earlier (limit base ttl.toNat) inner⟩
+  ⟨i, received, earlier (limit base ttl.toNat) inner, inner⟩
 
 /-- A conforming parent copies the request's positive TTL. -/
 def produced (request response : UInt32) : Bool := request > 0 && response == request
@@ -81,7 +89,7 @@ def produced (request response : UInt32) : Bool := request > 0 && response == re
 def fresh (now : Nat) (e : Entry) : Bool :=
   e.received ≤ now && e.untilMs.all (now ≤ ·)
 
--- SPEC-GAP [A04-S12]: Never convert a finite subsecond remainder to the forever sentinel.
+-- SPEC-GAP [A09-S11] Never convert a finite subsecond remainder to the forever sentinel.
 /-- Conservative metadata re-export. Withhold if no whole positive second remains. -/
 def exportTopic (now : Nat) (t : Topic) (bound : Option Nat) : Option Topic :=
   match bound with
@@ -113,36 +121,41 @@ structure Query where
   level : UInt32
   /-- Invocation budget in ms. -/
   ttl : UInt32
+  /-- Per-key decisions for service or topic visibility under wildcard queries. -/
+  hidden : List Uri := []
   deriving DecidableEq, Repr
 
 /-- Service-level restrictions. Reject the empty FindServices URI too. -/
 def valid (q : Query) : Bool :=
   q.ttl != 0 && q.pattern.any fun u =>
-    q.method == .topics || (u.service != 65535 && u != ⟨"", 0, 0, 0, 0⟩)
+    u.valid && (q.method == .topics || u.service != 65535)
 
 /-- Recursive traversal requires an exact wildcard authority. -/
 def ascends (q : Query) : Bool := q.recursive && q.pattern.any (·.host == "*")
 
 /-- The stub checks the caller rule before dispatch. -/
 def stub (q : Query) : Option UCode :=
-  if !valid q || (q.recursive && !ascends q) then some .invalidArgument
+  if !valid q || (q.method == .find && q.recursive && !ascends q) then some .invalidArgument
   else if !q.permitted then some .permissionDenied else none
 
 /-- Type and URI match. FindServices ignores the resource on the search URI. -/
 def matchesItem (q : Query) (i : Item) : Bool :=
   q.pattern.any fun u => match q.method, i with
     | .find, .service a => ({ u with resource := a.resource } : Uri).accepts a
-    | .topics, .topic t => u.accepts t.uri
+    | .topics, .topic t => t.valid && u.accepts t.uri
     | _, _ => false
 
-/-- Authorization on a selected record. -/
-def allowed (q : Query) : Item → Bool
-  | .service _ => q.permitted
-  | .topic t => q.permitted && q.level ≥ t.permission
+/-- Local policy defaults an absent permission level to zero only at authorization. -/
+def allowed (q : Query) (x : Item) : Bool :=
+  q.permitted && !q.hidden.contains x.key && match x with
+    | .service _ => true
+    | .topic t => q.level ≥ t.permission.getD 0
 
--- SPEC-GAP [A04-S10]: Retain whole records in local-first order. Reversing gives root-first.
+/-- Key of a timed selection, before any TTL narrowing. -/
+def Entry.key (e : Entry) : Uri := e.item.key
+
 /-- Deduplicate by key before authorization, without blending metadata. -/
-def unique : List Item → List Item
+def unique : List Entry → List Entry
   | [] => []
   | i :: rest => i :: (unique rest).filter (·.key != i.key)
 
@@ -154,17 +167,27 @@ inductive Result where
   | data (items : List Item)
   deriving DecidableEq, Repr
 
--- SPEC-GAP [A04-S11]: Validate, check invocation rights, then deny a restricted union.
-/-- Resolve the complete list under the selected consistency and authorization policy. -/
-def resolve (q : Query) (items : List Item) : Result :=
+/-- Serialize only the remaining metadata lifetime. A residence cap stays local. -/
+def emit (now : Nat) (e : Entry) : Option Item :=
+  match e.item with
+  | .service u => some (.service u)
+  | .topic t => (exportTopic now t e.metadataUntil).map Item.topic
+
+/-- Return every visible result. Do not substitute an older copy for a restricted local one.
+A live subsecond limit cannot be represented, so fail the response without a false miss. -/
+def resolve (q : Query) (now : Nat) (items : List Entry) : Result :=
+  let visible := items.filter (fun e => allowed q e.item)
   if !valid q then .error .invalidArgument
   else if !q.permitted then .error .permissionDenied
   else if items.isEmpty then .error .notFound
-  else if items.all (allowed q) then .data items else .error .permissionDenied
+  else if visible.isEmpty then .error .permissionDenied
+  else match visible.mapM (emit now) with
+    | none => .error .unavailable
+    | some xs => .data xs
 
-/-- Evaluate the pattern against live results after completing the search. -/
-def select (q : Query) (now : Nat) (es : List Entry) : List Item :=
-  unique (((es.filter (fresh now)).map Entry.item).filter (matchesItem q))
+/-- Keep the nearest complete live record, including its absolute metadata bound. -/
+def select (q : Query) (now : Nat) (es : List Entry) : List Entry :=
+  unique (es.filter fun e => fresh now e && matchesItem q e.item)
 
 /-- One parent step or explicit termination at the root. -/
 inductive Hop where
@@ -203,7 +226,10 @@ def start (q : Query) (now : Nat) (rows : List Entry) (root : Bool) : Search :=
 /-- Milliseconds remaining to visit the next node. -/
 def remaining (s : Search) : Nat := s.deadline - s.now
 
--- SPEC-GAP [A04-S22]: Propagate failure instead of answering from incomplete data.
+/-- Start a parent request only with a positive remainder of the original budget. -/
+def outbound (s : Search) : Option Nat :=
+  if s.result.isSome || s.complete || remaining s == 0 then none else some (remaining s)
+
 /-- Keep one total deadline and defer an early return even after a local hit. -/
 def visit (s : Search) (now : Nat) (e : Hop) : Search :=
   let t := { s with now }
@@ -211,7 +237,7 @@ def visit (s : Search) (now : Nat) (e : Hop) : Search :=
   else if now > s.deadline then { t with result := some (.error .deadlineExceeded) }
   else if s.complete then
     match e with
-    | .finish => { t with result := some (resolve s.query (select s.query now s.rows)) }
+    | .finish => { t with result := some (resolve s.query now (select s.query now s.rows)) }
     | _ => t
   else match e with
     | .parent rows => { t with rows := s.rows ++ rows }
@@ -240,12 +266,12 @@ def reexport (now : Nat) (r : Row) : Option Topic :=
   let inner := limit r.invoked (r.info.ttl.toNat * 1000)
   if current now r then exportTopic now r.info (earlier r.expires inner) else none
 
-/-- Actor scoped to one authenticated authority. -/
+/-- Actor with a separately authenticated subtree grant. -/
 structure Writer where
   /-- Provenance. -/
   id : Nat
-  /-- Writable authority. -/
-  host : String
+  /-- Writable authorities independent of service identity. -/
+  authorities : List String
   /-- Authenticated adjacent service in the hierarchy. -/
   directChild : Bool
   /-- Deployment-specific authorization. -/
@@ -255,7 +281,7 @@ structure Writer where
 /-- One RPC status, with Unit representing the empty success response. -/
 abbrev Mutation := Except UCode Unit × List Row
 
--- SPEC-GAP [A04-S18]: Atomic and best-effort readings differ for mixed removal.
+-- W637 explicitly permits implementation-defined rollback for a mixed delete.
 /-- Check the complete request before mutating the selected writer slice. -/
 def replicate (atomic : Bool) (w : Writer) (now : Nat) (ttl : Option UInt32)
     (batch : List Topic) (old : List Row) : Mutation :=
@@ -264,14 +290,17 @@ def replicate (atomic : Bool) (w : Writer) (now : Nat) (ttl : Option UInt32)
   let live := old.filter (current now)
   let missing := keys.any fun k => !live.any (fun r => r.child == w.id && r.info.uri == k)
   let other := live.filter fun r => !owns r
-  if keys.isEmpty || !keys.all Uri.topic || !decide keys.Nodup then (.error .invalidArgument, old)
-  else if !(w.directChild || w.grant) || !keys.all (·.host == w.host) then
+  if keys.isEmpty || !batch.all Topic.valid || !decide keys.Nodup then
+    (.error .invalidArgument, old)
+  else if !(w.directChild || w.grant) || !keys.all (fun k => w.authorities.contains k.host) then
     (.error .permissionDenied, old)
   else if ttl == some 0 then
     if missing then (.error .notFound, if atomic then old else other) else (.ok (), other)
   else
     let stop := ttl.map fun n => now + n.toNat * 1000
-    (.ok (), batch.map (fun i => ⟨w.id, i, now, stop⟩) ++ other)
+    let installed := batch.map fun i =>
+      Row.mk w.id i now (earlier stop (limit now (i.ttl.toNat * 1000)))
+    (.ok (), installed ++ other)
 
 /-- Child topic query for a parent reconciliation. -/
 structure Sync where
@@ -288,46 +317,68 @@ inductive Refresh where
   /-- Query failed. -/
   | failure (code : UCode)
 
+/-- A concrete one-record upward mutation, retaining original absolute validity. -/
+inductive Delta where
+  /-- Metadata insertion or change. -/
+  | put (row : Row)
+  /-- Remove a formerly transmitted topic. -/
+  | remove (info : Topic)
+  deriving DecidableEq, Repr
+
+/-- Apply one upward update at the destination invocation time under the domain grant. -/
+def propagate (w : Writer) (now : Nat) (old : List Row) (d : Delta) : Mutation :=
+  match d with
+  | .remove t => replicate true w now (some 0) [t] old
+  | .put row =>
+    match reexport now row with
+    | none => (.error .deadlineExceeded, old)
+    | some t => replicate true w now (if t.ttl == 0 then none else some t.ttl) [t] old
+
+
 /-- Persistent cache, resynchronization schedule and diagnostics. -/
 structure Registry where
   /-- Child data. -/
   rows : List Row := []
   /-- Failure log. -/
   errors : List UCode := []
-  /-- Next periodic poll. -/
-  next : Nat := 0
+  /-- Next periodic poll by child. -/
+  next : Nat → Nat := fun _ => 0
   /-- Configured reconciliation interval. -/
   frequency : Nat := 1000
-  /-- Parent resync requests by originating child. -/
-  upward : List Nat := []
-  deriving Repr
+  /-- Parent-bound changes in emission order. -/
+  upward : List Delta := []
 
 /-- Test child and pattern together, independently of other provenances. -/
 def owned (q : Sync) (r : Row) : Bool :=
   r.child == q.child && q.pattern.accepts r.info.uri
 
--- SPEC-GAP [A04-S19]: A complete snapshot also removes absent members of the queried slice.
-/-- Reconcile returned records or log a failure and flush only an authoritative miss. -/
-def reconcile (snapshot : Bool) (q : Sync) (now : Nat) (s : Registry) (r : Refresh) :
-    Registry :=
+/-- Compute deletions by key and forward the new snapshot with its actual data. -/
+def changes (old freshRows : List Row) : List Delta :=
+  let removed := old.filter fun x => !freshRows.any (·.info.uri == x.info.uri)
+  removed.map (fun x => .remove x.info) ++ freshRows.map Delta.put
+
+/-- Replace exactly the authenticated child slice. A miss flushes it and logs the error. -/
+def reconcile (q : Sync) (now : Nat) (s : Registry) (r : Refresh) : Registry :=
+  let old := s.rows.filter (owned q)
   let other := s.rows.filter fun x => !owned q x
   match r with
   | .failure code =>
-    { s with errors := code :: s.errors, rows := if code = .notFound then other else s.rows }
+    { s with
+      errors := code :: s.errors
+      rows := if code = .notFound then other else s.rows
+      upward := if code = .notFound then s.upward ++ changes old [] else s.upward }
   | .success items =>
-    let validRows := items.filter fun i => q.pattern.accepts i.uri
-    let keep := s.rows.filter fun x =>
-      !owned q x || (!snapshot && !validRows.any (·.uri == x.info.uri))
+    let validRows := items.filter fun i => i.valid && q.pattern.accepts i.uri
     let updated := validRows.map fun i =>
       Row.mk q.child i now (limit now (i.ttl.toNat * 1000))
-    { s with rows := updated ++ keep }
+    { s with rows := updated ++ other, upward := s.upward ++ changes old updated }
 
-/-- A change forces an immediate upward refresh. Otherwise respect the deployment interval. -/
-def resync (changed snapshot : Bool) (q : Sync) (now : Nat) (s : Registry) (r : Refresh) :
+/-- Change-driven or periodic reconciliation. Only the queried child's due time advances. -/
+def resync (changed : Bool) (q : Sync) (now : Nat) (s : Registry) (r : Refresh) :
     Registry :=
-  if changed || now ≥ s.next then
-    reconcile snapshot q now
-      { s with next := now + s.frequency, upward := s.upward ++ [q.child] } r
+  if changed || now ≥ s.next q.child then
+    let next := fun i => if i == q.child then now + s.frequency else s.next i
+    reconcile q now { s with next } r
   else s
 
 end UPProtocol.Execution.Discovery

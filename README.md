@@ -1,9 +1,9 @@
-# Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite (`v0.2.0`)
+# Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite (`v0.3.0`)
 
 Machine-checked, human-readable Lean 4 (`v4.36.0`) formal specification, invariant proofs,
 machine-checked specification counterexamples, and executable `#guard` walkthroughs for
 the Eclipse uProtocol specification (`up-spec`, frozen baseline
-`tree_oid: c3ac9583e4410d10fb414bd87de44a0c53325c8e`).
+`tree_oid: 92fa3d1590e9fcaf66719a35d1197ec89a2db983`, sealed Round 2 `W637`).
 
 ## Architecture (Following `cedar-spec`, `Mathlib4`, `LNSym`, and `Veil`)
 
@@ -39,8 +39,9 @@ Run the full zero-warning build and kernel-level `Lean.collectAxioms` check loca
 ./scripts/verify.sh
 ```
 
-CI (`.github/workflows/ci.yml`) runs `./scripts/verify.sh` on every push and pull request,
-requiring **0 errors, 0 warnings, 0 `sorry`, 0 `native_decide`, and 0 disallowed axioms**
+CI (`.github/workflows/ci.yml`) runs `./scripts/verify.sh` on pushes to `main` and on pull requests,
+requiring **0 errors, 0 warnings, 0 `sorry`, 0 `native_decide`, 0 `noncomputable` in `Spec/`,
+max line length <= 100, and 0 disallowed axioms** across every declaration defined in `UPProtocol.*`
 (only standard Lean 4 `[propext, Classical.choice, Quot.sound]`).
 
 ## Scope & Honest Limitations

@@ -11,9 +11,9 @@ import UPProtocol.Thm.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:85–122,309–331,374–521,685–756, `dsn~uri-path-mapping~4`,
-`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`.
-basics/uattributes.adoc:372,440,530,642, basics/namespace.adoc:47,
+basics/uri.adoc:85–122,188–213,266–283,393–527,692–756, `dsn~uri-path-mapping~4`,
+`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
+basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
 basics/versioning.adoc:34–40,85–91, up-core-api/uprotocol/uoptions.proto:55–64,90–92,222–224.
 -/
 
@@ -135,7 +135,21 @@ theorem normalized (s : String) (u : UUri) (h : parse? s = some u) :
   have ht : u.canonical? = some _ := ite_eq_left (parse_valid s u h)
   exact ⟨_, ht, parse_canonical _ _ ht⟩
 
-/-- A01-S04. The documented endpoints can be unusable even with a documented service name. -/
+/-- Future allocations and the wildcard have no current service-author category. -/
+theorem reserved_unassigned (n : Id16) :
+    eligible n = none ↔ (0x1000 ≤ n.val ∧ n.val < 0x8000) ∨ n.val = 0xFFFF := by
+  unfold eligible
+  repeat' split
+  all_goals simp <;> omega
+
+/-- Only the vendor-specific interval is eligible for a vendor assignment. -/
+theorem vendor_range (n : Id16) :
+    eligible n = some .vendor ↔ 0x8000 ≤ n.val ∧ n.val ≤ 0xFFFE := by
+  unfold eligible
+  repeat' split
+  all_goals simp <;> omega
+
+/-- A06-S03. The documented endpoints can be unusable even with a documented service name. -/
 theorem option_edges :
     described 65535 0 65535 ∧ ¬ (UUri.mk "" 65535 1 0 0).method ∧
     ¬ all.topic ∧ ¬ all.concrete ∧ hasCategory "MyService" = false := by
@@ -153,7 +167,7 @@ theorem option_roles (u : UUri) (m t : Id16) (h : described u.typeId.val m.val t
   simp only [described, method, topic] at *
   omega
 
-/-- A01-S05. Both successor versions fit uint32 but neither names a concrete major. -/
+/-- A06-S04. Both successor versions fit uint32 but neither names a concrete major. -/
 theorem version_exhaustion :
     256 < 2^32 ∧ version? 255 = none ∧ version? 256 = none ∧
     fromFields? "" 1 1 255 1 = some ⟨"", 1, 1, anyVersion, 1⟩ ∧

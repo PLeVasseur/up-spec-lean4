@@ -1,5 +1,7 @@
+import UPProtocol.Spec.Basics.UAttributes
 import UPProtocol.Spec.Safety.Checksum
 import UPProtocol.Spec.Safety.Replay
+import UPProtocol.Spec.Wires.Identity
 
 /-!
 # Serialized protected Publish from metadata to application value
@@ -11,6 +13,17 @@ import UPProtocol.Spec.Safety.Replay
 See `Thm.Safety.ProtectedTopic` for corruption, membership, decode and exhaustion.
 
 ## up-spec References
+* basics/uattributes.adoc, basics/payload_encoding_registry.adoc
+  `req~payload-encoding-range-private-use~1`
+* up-l1/wires/e2e/headers-and-records.adoc `req~wire-e2e-serialized-distinct-encoding-id~1`
+* safety/requirements/up-rust/up-l1/wires/e2e/serialized-inner-wire.adoc
+  `req~ssr-e2e-serialized-format-id-originatable~1`
+* safety/requirements/up-rust/up-l1/wires/e2e/expected-data-id-and-setup.adoc
+  `req~ssr-e2e-undeclared-id-refused~1`
+* safety/requirements/up-rust/up-l1/wires/e2e/receiving-declarations.adoc
+  `req~ssr-e2e-receiving-contexts-compared~1`
+* safety/requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc
+  `req~ssr-e2e-unprotected-refusal-named~1`
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc `req~wire-e2e-decode-failure-advances~1`
 * up-l1/wires/e2e-profile-v1/data-id-derivation.adoc `req~wire-e2e-data-id-profile-v1~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/sender-membership-checks.adoc
@@ -21,75 +34,88 @@ See `Thm.Safety.ProtectedTopic` for corruption, membership, decode and exhaustio
 
 namespace UPProtocol.Safety
 
-/-- Raw pre-substitution address. Explicit authorities arrive in canonical spelling. -/
-structure Uri where
-  /-- Uncompleted authority. -/
-  authority : String
-  /-- Entity type. -/
-  typeId : Nat
-  /-- Entity instance. -/
-  instanceId : Nat
-  /-- Major version. -/
-  major : Nat
-  /-- Topic resource. -/
-  resource : Nat
+/-- In this private deployment one agreement names the inner, native and other formats. -/
+structure Formats where
+  /-- Originated serialized protected format. -/
+  outer : Basics.Id16
+  /-- Wrapped serialized format. -/
+  inner : Basics.Id16
+  /-- Native counterpart reserved by the agreement. -/
+  native : Basics.Id16
+  /-- All other serialized protection formats in this scope. -/
+  others : List Basics.Id16
+  /-- Deployment explicitly agreed to the assignments. -/
+  agreed : Bool
   deriving DecidableEq
 
-/-- One configured SHA-256 prefix for a canonical Publish input, verified externally. -/
-structure Derivation where
-  /-- Canonical tuple. -/
-  input : List UInt8
-  /-- First four SHA-256 octets in network order. -/
-  dataId : UInt32
-  deriving DecidableEq
+/-- Check before narrowing descriptor or configuration input. Carrying needs no agreement. -/
+def carriedId (n : Nat) : Option Basics.Id16 :=
+  if h : n < 65536 then some ⟨n, h⟩ else none
 
-/-- Single-sender, contiguous, protected serialized Publish configuration. -/
+/-- Local origination policy for the private example schema and its protected wrapper. -/
+def originatable (f : Formats) : Bool :=
+  f.agreed && decide (0xf000 ≤ f.outer.val ∧ f.outer.val ≤ 0xfffe ∧
+    0xf000 ≤ f.inner.val ∧ f.inner.val ≤ 0xfffe ∧
+    f.outer ≠ f.inner ∧ f.outer ≠ f.native ∧ f.outer ∉ f.others)
+
+/-- Single publisher. The optional Publish routing sink never enters this identity. -/
 structure Channel where
   /-- Declared raw sender. -/
-  source : Uri
-  /-- Publish topic. -/
+  source : Basics.UUri
+  /-- Receiver's fixed route resource. -/
   resource : Nat
-  /-- Explicit locality substitution. -/
-  locality : Option String
-  /-- Language Library hash witness. -/
-  derivation : Derivation
+  /-- Receiver's explicit locality. -/
+  locality : Wires.E2E.Locality
+  /-- Locality declared for this exact publisher and tuple. -/
+  peer : Wires.E2E.Locality
+  /-- Installation rederives this identifier before admitting it. -/
+  dataId : UInt32
   /-- Largest admitted serialized payload. -/
   maxInner : Nat
-  /-- Configured payload format. -/
-  encoding : Nat
+  /-- Configured formats. -/
+  formats : Formats
   /-- Increasing-start declaration. -/
   increasing : Bool
   /-- Required strict increases. -/
   limit : Nat
   deriving DecidableEq
 
-/-- Publish tuple for Data-ID derivation 1, without a sink. -/
-def tuple (c : Channel) (u : Uri) : List UInt8 :=
-  let text := if u.authority.isEmpty then c.locality.getD "" else u.authority
-  let name := text.toUTF8.data.toList
-  "UP-E2E-DATA-ID".toUTF8.data.toList ++ [0, 1, 1, UInt8.ofNat name.length] ++ name ++
-    bigEndian 2 u.typeId ++ bigEndian 2 u.instanceId ++ bigEndian 1 u.major ++
-    bigEndian 2 u.resource ++ bigEndian 2 c.resource ++ [0]
+/-- Structural translation before substitution, preserving every raw authority octet. -/
+def rawSource (u : Basics.UUri) : Wires.E2E.RawSource :=
+  ⟨u.authorityName, u.typeId.val, u.instanceId.val, u.major.val, u.resourceId.val⟩
 
-/-- Concrete widths and resource range for a canonical, already validated address. -/
-def validSource (u : Uri) : Bool :=
-  decide (u.authority.utf8ByteSize ≤ 128 ∧ u.typeId < 65535 ∧
-    0 < u.instanceId ∧ u.instanceId < 65535 ∧ u.major < 255 ∧
-    32768 ≤ u.resource ∧ u.resource < 65535)
+/-- The receiver fixes kind and resource. Publish has no fixed sink. -/
+def routeKey (c : Channel) : Wires.E2E.RouteKey := ⟨.publish, c.resource, none, c.locality⟩
 
-/-- Bind the hash row to this sender, and prove the full outer extent fits before traffic. -/
+/-- The single relationship binds the sender's declaration to the configured tuple. -/
+def publisherRelation (c : Channel) : Wires.E2E.Relation :=
+  ⟨"publisher", rawSource c.source, { routeKey c with locality := c.peer }, c.peer⟩
+
+/-- Single-publisher route plan pairing the receiver declaration with the sender relation. -/
+def channelPlan (c : Channel) : Wires.E2E.Plan :=
+  ⟨routeKey c, [publisherRelation c], c.locality⟩
+
+/-- Wires validates both contexts and compares them before hashing for local sources. -/
 def channelReady (c : Channel) : Bool :=
-  validSource c.source && c.locality.all (fun s => !s.isEmpty && s.utf8ByteSize ≤ 128) &&
-    decide (c.source.resource = c.resource ∧ c.derivation.input = tuple c c.source ∧
+  originatable c.formats && Basics.endpoint (some c.source) Basics.UUri.topic &&
+    decide (Wires.E2E.configureRoute (channelPlan c) = some [c.dataId.toNat] ∧
       1 ≤ c.limit ∧ c.limit ≤ 255 ∧ 32 + c.maxInner < 2^32)
 
-/-- A distinct out-of-band state prevents counter wrap. -/
-inductive Sender where
-  /-- Next counter value. -/
-  | ready (next : Nat)
-  /-- No further sends before restart. -/
-  | exhausted
+/-- Publish is the only sending role. All calls use the original channel and incarnation. -/
+structure Sender where
+  /-- Immutable role configuration, including the declared numerical ID. -/
+  channel : Channel
+  /-- One 48-bit start and 32-bit entropy sample, packed in network order. -/
+  epoch : Fin (2^80)
+  /-- First unused counter. The one-past value is a persistent exhaustion sentinel. -/
+  next : Nat
   deriving DecidableEq
+
+/-- The public construction path checks the sample before conversion and starts at zero. -/
+def openPublisher (c : Channel) (epoch : Nat) : Option Sender :=
+  if h : epoch < 2^80 then
+    if channelReady c then some ⟨c, ⟨epoch, h⟩, 0⟩ else none
+  else none
 
 /-- Result of a sequence-originating encode, including the consumed counter on failure. -/
 structure Emission where
@@ -102,56 +128,83 @@ structure Emission where
 
 /-- A 24-byte prefix contains the big-endian data ID, extent, counter and incarnation. -/
 def header (c : Channel) (s : Stamp) (len : Nat) : List UInt8 :=
-  bigEndian 4 c.derivation.dataId.toNat ++ bigEndian 4 (32 + len) ++
+  bigEndian 4 c.dataId.toNat ++ bigEndian 4 (32 + len) ++
     bigEndian 6 s.counter ++ bigEndian 10 s.incarnation
 
 /-- Consumption precedes inner failure or transmission loss. Contention consumes nothing. -/
-def encode (c : Channel) (epoch : Nat) (sender : Sender) (payload : List UInt8)
-    (busy fail : Bool) : Emission :=
-  if busy then ⟨sender, none, some .busy⟩ else
-  match sender with
-  | .exhausted => ⟨.exhausted, none, some .exhausted⟩
-  | .ready n =>
-    if 2^48 ≤ n then ⟨.exhausted, none, some .exhausted⟩ else
-    let next := if n + 1 = 2^48 then Sender.exhausted else .ready (n + 1)
-    if fail || c.maxInner < payload.length || 2^80 ≤ epoch then
-      ⟨next, none, some .encode⟩
-    else ⟨next, some (sealBlock (header c ⟨epoch, n⟩ payload.length) payload), none⟩
+def encode (s : Sender) (payload : List UInt8) (busy fail : Bool) : Emission :=
+  if busy then ⟨s, none, some .busy⟩
+  else if 2^48 ≤ s.next then ⟨s, none, some .exhausted⟩
+  else
+    let next := { s with next := s.next + 1 }
+    if fail || s.channel.maxInner < payload.length then ⟨next, none, some .encode⟩
+    else
+      let hdr := header s.channel ⟨s.epoch.val, s.next⟩ payload.length
+      ⟨next, some (sealBlock hdr payload), none⟩
 
-/-- Metadata and outer UMessage payload, with extent obtained from the acquired array. -/
+/-- One attempted encode in a serialized trace. -/
+structure SendAttempt where
+  /-- Inner encoding. -/
+  bytes : List UInt8
+  /-- Lock unavailable before consumption. -/
+  busy : Bool
+  /-- Failure after consumption. -/
+  fail : Bool
+
+/-- Callers thread the unique post-state. There is no per-call identity input. -/
+def sendTrace (s : Sender) (xs : List SendAttempt) : Sender :=
+  xs.foldl (fun state x => (encode state x.bytes x.busy x.fail).sender) s
+
+/-- Typed descriptor fields and independent payload presence at the acquisition boundary. -/
 structure Envelope where
-  /-- Message kind. -/
-  kind : UMessageType
-  /-- Admitted address before substitution. -/
-  source : Uri
-  /-- Absent on Publish. -/
-  sink : Option Uri
-  /-- Payload format. -/
-  encoding : Nat
-  /-- Creation time from message ID. -/
-  idTimeMs : Nat
-  /-- Lifetime in milliseconds. -/
-  ttlMs : Nat
+  /-- Extracted header, before message-specific validation. -/
+  attributes : Basics.UAttributes
   /-- Declared payload length. -/
   metadataBytes : Nat
-  /-- Complete protected bytes. -/
-  outer : Array UInt8
+  /-- Absent, present empty, and present nonempty are distinct. -/
+  payload : Option (Array UInt8)
   deriving DecidableEq
 
-/-- Pre-queue physical and metadata validation, then raw empty-authority membership. -/
+/-- Raw outer bytes. Admission checks presence separately. -/
+def Envelope.outer (e : Envelope) : Array UInt8 := e.payload.getD #[]
+
+/-- Milliseconds extracted from the checked UUIDv7, never supplied as an independent time. -/
+def Envelope.idTimeMs (e : Envelope) : Nat :=
+  (e.attributes.id.map Basics.UUID.timestamp).getD 0
+
+/-- Structural validation includes UUID, source, legal optional sink and paired presence. -/
+def metadataOK (e : Envelope) : Bool :=
+  e.attributes.kind == .publish && Basics.valid e.attributes e.payload.isSome &&
+    e.metadataBytes == e.outer.size
+
+/-- Physical size and metadata precede the raw, pre-substitution membership test. -/
 def preflight (c : Channel) (e : Envelope) : Option Fault :=
   if 32 + c.maxInner < e.outer.size then some .oversized
-  else if e.kind ≠ .publish ∨ e.sink ≠ none ∨ e.source.resource ≠ c.resource ∨
-      e.metadataBytes ≠ e.outer.size ∨ ¬validSource e.source then some .metadata
-  else if e.source.authority.isEmpty ∧ e.source ≠ c.source then some .undeclaredSource
-  else none
+  else if !metadataOK e then some .metadata
+  else match e.attributes.source with
+    | none => some .metadata
+    | some u =>
+      if Wires.E2E.member (channelPlan c) (rawSource u) then none
+      else some .undeclaredSource
 
-/-- A positive whole-millisecond TTL expires strictly past the ID-based deadline. -/
+/-- A positive TTL expires strictly past the ID-based deadline. -/
 def expiry (e : Envelope) (wall : Option Nat) : Option Fault :=
-  if e.ttlMs = 0 then none else
+  let ttl := e.attributes.ttl.val
+  if ttl = 0 then none else
   match wall with
   | none => some .clock
-  | some now => if e.idTimeMs + e.ttlMs < now then some .expired else none
+  | some now => if e.idTimeMs + ttl < now then some .expired else none
+
+/-- Test the protection selector only after time checks. Zero bytes still select framing. -/
+def protection (c : Channel) (e : Envelope) : Option Fault :=
+  if e.payload.isSome ∧ e.attributes.encoding = some c.formats.outer then none
+  else some .unprotected
+
+/-- The element derives the expected number exactly once, after preflight. -/
+def expectedId (c : Channel) (e : Envelope) : Option UInt32 := do
+  let u ← e.attributes.source
+  let id ← Wires.E2E.deriveID (routeKey c) (rawSource u)
+  if id < 2^32 then some id.toUInt32 else none
 
 /-- Split raw bytes only after the constant-time extent check. Empty inner data is present. -/
 def parseBlock (raw : Array UInt8) : Option Block :=
@@ -159,12 +212,11 @@ def parseBlock (raw : Array UInt8) : Option Block :=
   let bytes := raw.toList
   some ⟨bytes.take 24, UInt64.ofNat (number ((bytes.drop 24).take 8)), bytes.drop 32⟩
 
-/-- Corruption precedes undeclared ID and then identity mismatch. -/
-def checkBlock (c : Channel) (e : Envelope) (b : Block) : Option Fault :=
-  if number ((b.header.drop 4).take 4) ≠ e.outer.size ∨ crc (covered b) ≠ b.tag then
-    some .corrupt
-  else if number (b.header.take 4) ≠ c.derivation.dataId.toNat then some .undeclaredId
-  else if tuple c e.source ≠ c.derivation.input then some .mismatch
+/-- Wire entry uses two numbers and the acquired bytes. A URI never crosses this boundary. -/
+def checkBlock (declared expected : UInt32) (size : Nat) (b : Block) : Option Fault :=
+  if number ((b.header.drop 4).take 4) ≠ size ∨ crc (covered b) ≠ b.tag then some .corrupt
+  else if number (b.header.take 4) ≠ declared.toNat then some .undeclaredId
+  else if declared ≠ expected then some .mismatch
   else none
 
 /-- Decode the stamp from a fixed-size header. -/
@@ -206,16 +258,21 @@ def takeSample (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
   match expiry e wall with
   | some why => ⟨h, some why, none, none⟩
   | none =>
-    if e.encoding ≠ c.encoding then ⟨h, some .metadata, none, none⟩ else
-    match parseBlock e.outer with
-    | none => ⟨h, some .corrupt, none, none⟩
-    | some b =>
-      match checkBlock c e b with
-      | some why => ⟨h, some why, none, none⟩
-      | none =>
-        if busy then
-          ⟨refuse { h with complete := false } .busy, some .busy, none, none⟩
-        else deliver c h b
+    match protection c e with
+    | some why => ⟨h, some why, none, none⟩
+    | none =>
+      match expectedId c e with
+      | none => ⟨h, some .metadata, none, none⟩
+      | some expected =>
+        match parseBlock e.outer with
+        | none => ⟨h, some .corrupt, none, none⟩
+        | some b =>
+          match checkBlock c.dataId expected e.outer.size b with
+          | some why => ⟨h, some why, none, none⟩
+          | none =>
+            if busy then
+              ⟨refuse { h with complete := false } .busy, some .busy, none, none⟩
+            else deliver c h b
 
 /-- Immediate delivery opportunity, composing preflight with take. -/
 def receive (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
@@ -230,8 +287,6 @@ structure Transit where
   sentAt : Nat
   /-- Later observation timestamp. -/
   receivedAt : Nat
-  /-- Sending incarnation. -/
-  epoch : Nat
   /-- State before consumption. -/
   sender : Sender
   /-- Application encoding before transmission. -/
@@ -241,8 +296,8 @@ structure Transit where
 
 /-- Fault model on the parsed bytes of a prior successful encode, with unchanged tag. -/
 def OctetTransit (c : Channel) (x : Transit) : Prop :=
-  x.sentAt < x.receivedAt ∧ ∃ sent observed,
-    (encode c x.epoch x.sender x.original false false).block = some sent ∧
+  x.sentAt < x.receivedAt ∧ x.sender.channel = c ∧ ∃ sent observed,
+    (encode x.sender x.original false false).block = some sent ∧
     parseBlock x.received.outer = some observed ∧ observed.tag = sent.tag ∧
     OctetFault (covered sent) (covered observed)
 

@@ -22,24 +22,47 @@ theorem membership_first (p : Plan) (s : RawSource) (empty : required p.key s = 
     (missing : s ∉ p.senders.map Relation.sender) : bindSource p s = .undeclaredSource := by
   simp [bindSource, member, empty, missing]
 
+private theorem collected_distinct (p : Plan) (rs : List Relation)
+    (seen : List RawSource) (ids ns : List Nat) (old : ids.Nodup)
+    (ok : collectIDs p seen ids rs = .ok ns) : ns.Nodup := by
+  induction rs generalizing ids seen with
+  | nil =>
+    simp [collectIDs] at ok
+    subst ns
+    exact List.pairwise_reverse.mpr (old.imp (fun h => Ne.symm h))
+  | cons r rs ih =>
+    simp only [collectIDs, bind, Except.bind] at ok
+    split at ok
+    · contradiction
+    split at ok
+    · contradiction
+    split at ok
+    · contradiction
+    exact ih _ _ (List.nodup_cons.mpr ⟨‹_›,old⟩) ok
+
 /-- Every enabled table has unique IDs. Colliding SHA-256 prefixes prevent setup. -/
 theorem ids_distinct (p : Plan) (ids : List Nat) (ok : configureRoute p = some ids) :
     ids.Nodup := by
-  unfold configureRoute at ok
-  cases localOk : (context p.key.locality).isSome
-  · simp [localOk,guard] at ok; contradiction
-  rw [localOk] at ok
-  by_cases h : (p.senders.map Relation.sender).Nodup
-  · cases a : p.senders.mapM (provision p.key) with
-    | none => simp [h, a, guard] at ok
-    | some ns =>
-      by_cases nd : ns.Nodup
-      · simp [h, a, nd, guard] at ok
-        exact ok ▸ nd
-      · simp [h, a, nd, guard] at ok
-        contradiction
-  · simp [h, guard] at ok
-    contradiction
+  unfold configureRoute enable at ok
+  split at ok
+  · contradiction
+  rename_i ns valid
+  cases ok
+  unfold validate at valid
+  split at valid
+  · contradiction
+  split at valid
+  · contradiction
+  exact collected_distinct _ _ _ _ _ (by simp) valid
+
+/-- Applicable empty inputs require independent agreement at both ends. -/
+theorem locality_bound (p : Plan) (r : Relation) (id : Nat)
+    (applies : required p.key r.sender = true) (ok : checkRelation p r = .ok id) :
+    ∃ name, context p.key.locality = some name ∧ context r.key.locality = some name ∧
+      context p.configured = some name ∧ context r.configured = some name := by
+  unfold checkRelation at ok
+  simp only [applies,bind,Except.bind,throw,throwThe,MonadExceptOf.throw,pure,Except.pure] at ok
+  grind
 
 /-- Admission ties the actual raw metadata to the method, tuple digest and enabled table. -/
 theorem bound_id (p : Plan) (s : RawSource) (n : Numbers) (id : Nat)

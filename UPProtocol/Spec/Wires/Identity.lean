@@ -246,22 +246,13 @@ structure Relation where
   sender : RawSource
   /-- Role-specific declaration. -/
   key : RouteKey
+  /-- Independently configured authority at this sender. -/
+  configured : Locality
   deriving DecidableEq, Repr
 
 /-- An empty source or applicable fixed sink requires exact pre-substitution membership. -/
 def required (k : RouteKey) (s : RawSource) : Bool :=
   s.authority.isEmpty || k.sink.any (fun dest => dest.authority.isEmpty)
-
-/-- A sending role may originate only coherent tuples with a complete locality declaration. -/
-def provision (k : RouteKey) (r : Relation) : Option Nat := do
-  guard ({r.key with locality := k.locality} = k)
-  let localName ← context k.locality
-  let peer ← context r.key.locality
-  guard (!required k r.sender || peer == localName)
-  let resource := if k.kind == .request then (k.sink.map RawSource.resource).getD 0
-    else r.sender.resource
-  guard (resource = k.resource)
-  deriveID r.key r.sender
 
 /-- Receiver configuration binds an ordered sender set to a single method or topic. -/
 structure Plan where
@@ -269,15 +260,97 @@ structure Plan where
   key : RouteKey
   /-- Relations for this route only. -/
   senders : List Relation
+  /-- Configured receiver authority, independent of the route declaration. -/
+  configured : Locality
   deriving Repr, DecidableEq
 
-/-- Check the whole declared set before allocating the fixed table. No salting on collision. -/
-def configureRoute (p : Plan) : Option (List Nat) := do
-  guard (context p.key.locality).isSome
-  guard (p.senders.map Relation.sender).Nodup
-  let ids ← p.senders.mapM (provision p.key)
-  guard ids.Nodup
-  return ids
+/-- Named failures distinguish malformed declarations, conflicting roles and collisions. -/
+inductive Problem where
+  /-- No declaration. -/
+  | missingLocality
+  /-- Invalid locality spelling. -/
+  | invalidLocality
+  /-- Configured and declared contexts disagree. -/
+  | authorityMismatch
+  /-- Canonical locality differs across roles. -/
+  | localityConflict
+  /-- Route fields disagree. -/
+  | routeMismatch
+  /-- Wrong route resource. -/
+  | incoherentResource
+  /-- Invalid derivation input. -/
+  | invalidTuple
+  /-- Duplicate raw source. -/
+  | duplicateSender
+  /-- Numerical ID already assigned. -/
+  | collision
+  deriving DecidableEq, Repr
+
+/-- The failing route and role, with the affected sender when checking a relation. -/
+structure Issue where
+  /-- Receiving route. -/
+  route : RouteKey
+  /-- Receiver or named sending role. -/
+  role : String
+  /-- Raw sender. -/
+  sender : Option RawSource
+  /-- Refusal by name. -/
+  problem : Problem
+  deriving DecidableEq, Repr
+
+/-- Compare complete canonical authority values on exactly the empty-input relations.
+See req~ssr-e2e-authority-context-checked~1 and req~ssr-e2e-locality-agreement-checked~1. -/
+def checkRelation (p : Plan) (r : Relation) : Except Issue Nat := do
+  let bad := fun why => Issue.mk p.key r.role (some r.sender) why
+  let receiver := fun why => Issue.mk p.key "receiver" (some r.sender) why
+  if {r.key with locality := p.key.locality} ≠ p.key then throw (bad .routeMismatch)
+  if r.key.locality = .missing then throw (bad .missingLocality)
+  let some peer := context r.key.locality | throw (bad .invalidLocality)
+  let some here := context p.key.locality | throw (receiver .invalidLocality)
+  if required p.key r.sender then
+    if context p.configured ≠ some here then throw (receiver .authorityMismatch)
+    if context r.configured ≠ some peer then throw (bad .authorityMismatch)
+    if peer ≠ here then throw (bad .localityConflict)
+  let resource := if p.key.kind == .request then (p.key.sink.map RawSource.resource).getD 0
+    else r.sender.resource
+  if resource ≠ p.key.resource then throw (bad .incoherentResource)
+  let some id := deriveID r.key r.sender | throw (bad .invalidTuple)
+  return id
+
+/-- Accumulate names and numerical IDs in declaration order, refusing the first conflict. -/
+def collectIDs (p : Plan) (seen : List RawSource) (ids : List Nat) :
+    List Relation → Except Issue (List Nat)
+  | [] => .ok ids.reverse
+  | r :: rs => do
+    let bad := fun why => Issue.mk p.key r.role (some r.sender) why
+    let n ← checkRelation p r
+    if r.sender ∈ seen then throw (bad .duplicateSender)
+    if n ∈ ids then throw (bad .collision)
+    collectIDs p (r.sender :: seen) (n :: ids) rs
+
+/-- Validate all inputs together, including missing receiver declarations on empty tables. -/
+def validate (p : Plan) : Except Issue (List Nat) :=
+  let receiver := fun why => Issue.mk p.key "receiver" (p.senders.head?.map Relation.sender) why
+  if p.key.locality = .missing then .error (receiver .missingLocality)
+  else if (context p.key.locality).isNone then .error (receiver .invalidLocality)
+  else collectIDs p [] [] p.senders
+
+/-- An enabled route binds the validated plan to its exact list of IDs. -/
+structure Enabled (p : Plan) where
+  /-- Numerical checks never consult other methods. -/
+  ids : List Nat
+  /-- Preserve validation evidence under use. -/
+  valid : validate p = .ok ids
+
+/-- Reject with full context before enabling the table. -/
+def enable (p : Plan) : Except Issue (Enabled p) :=
+  match h : validate p with
+  | .error why => .error why
+  | .ok ids => .ok ⟨ids,h⟩
+
+/-- Internal projection for the byte-driven receiver. -/
+def configureRoute (p : Plan) : Option (List Nat) :=
+  (enable p).toOption.map Enabled.ids
 
 /-- Exact comparison of raw structured source fields before locality completion. -/
 def member (p : Plan) (s : RawSource) : Bool :=

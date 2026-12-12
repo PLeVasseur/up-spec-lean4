@@ -676,11 +676,17 @@ private def rj30Key : RouteKey :=
 #guard (deriveID rj30Key rj30Src).isNone
 
 -- Different senders collide. Differing locality records must fail even before hashing.
-#guard (configureRoute ⟨id23Key,[⟨"A",id23Src,id23Key⟩,⟨"B",id24Src,id24Key⟩]⟩).isNone
-#guard (provision id34Key ⟨"B",id35Src,id35Key⟩).isNone
-#guard (provision id27Key ⟨"bad",id27Src,id27Key⟩).isNone
+private def relation (name : String) (k : RouteKey) (s : RawSource) : Relation :=
+  ⟨name,s,k,k.locality⟩
 
-private def plan (key : RouteKey) (src : RawSource) : Plan := ⟨key,[⟨"sender",src,key⟩]⟩
+private def plan (key : RouteKey) (src : RawSource) : Plan :=
+  ⟨key,[relation "sender" key src],key.locality⟩
+
+#guard (configureRoute ⟨id23Key,[relation "A" id23Key id23Src,relation "B" id24Key id24Src],
+  .explicitNone⟩).isNone
+#guard (checkRelation (plan id34Key id34Src) (relation "B" id35Key id35Src)).toOption.isNone
+#guard (checkRelation (plan id27Key id27Src) (relation "bad" id27Key id27Src)).toOption.isNone
+
 private def policy (route : Replay.Route) : Replay.Policy :=
   ⟨route,false,false,⟨2,by decide,by decide⟩⟩
 private def table (k : RouteKey) (src : RawSource) : Replay.Table :=
@@ -766,10 +772,13 @@ private def sampleLayout (n : Nat) : Layout :=
       (.field "time" 8 8 8 (.scalar .u64 1 8))
   else .scalar .u8 n n
 
+private def registry : Rpc.Deployment := ⟨some 0xf0e2,[0xf003,0xf005]⟩
+private def trusted : Path := .direct ⟨some 2,2,true,2⟩
+
 private def agreement (n align : Nat) (spans : List Span) : Agreement :=
   let layout := if spans == [⟨0,n⟩] then Layout.scalar .u8 n n else sampleLayout n
   let ident : Identity := ⟨"Sample",n,align,layout,"le64",true⟩
-  ⟨"route",ident,ident,0xf0e2,some ⟨ident,0xf0e2,spans⟩,1,none⟩
+  ⟨"route",ident,ident,0xf0e2,some ⟨ident,0xf0e2,spans,"e2e-native-v1"⟩,1,registry,trusted,none⟩
 
 private def mode : Nat → Mode
   | 1 => .ingress (table id01Key id01Src)
@@ -782,16 +791,19 @@ private def frame (k : Nat) (a : Agreement) (status : Nat) (bs : Bytes) : Frame 
   let pkt : Rpc.Packet := ⟨bs,src,(UCode.ofNat? status).getD .unknown,a.encoding,true⟩
   ⟨pkt,4096,bs.length,some ⟨a.expected,1,none⟩,1,bs.length,true⟩
 
+private def at30 (m : Mode) (a : Agreement) (f : Frame) : Report :=
+  assess m a f (some 30) (fun _ => true)
+
 private def accepted (k : Nat) (a : Agreement) (status : Nat) (bs logical : Bytes)
     (expected : Shape) : Bool :=
   let m := mode k
   let h := header m
   let suffix := if expected.value then meaningful a h bs else []
-  let r := assess m a (frame k a status bs) true
+  let r := at30 m a (frame k a status bs)
   r.outcome.toOption == some expected && bs.take (h - 8) ++ suffix == logical
 
 private def corrupt (k : Nat) (a : Agreement) (status : Nat) (bs : Bytes) : Bool :=
-  match (assess (mode k) a (frame k a status bs) true).outcome with
+  match (at30 (mode k) a (frame k a status bs)).outcome with
   | .error (.wire .corrupt) => true
   | _ => false
 
@@ -1218,7 +1230,7 @@ private def padded := agreement 16 8 [⟨0,1⟩,⟨8,8⟩]
 private def sample := frame 1 padded 0 wv01
 private def replyFrame := frame 3 padded 0 wv04
 private def reason (m : Mode) (a : Agreement) (f : Frame) : Option Refusal :=
-  match (assess m a f true).outcome with
+  match (at30 m a f).outcome with
   | .error why => some why
   | _ => none
 
@@ -1226,7 +1238,7 @@ private def reason (m : Mode) (a : Agreement) (f : Frame) : Option Refusal :=
 #guard selectResponse 64 nv12 == some .value
 #guard reason (mode 3) padded {(frame 3 padded 3 nv12) with writer := none} == some .writer
 #guard reason (mode 3) padded {(frame 3 padded 0 wv05) with writer := none} == some .outerStatus
-#guard reason (.reply {client with clientID := 0} tenure) padded replyFrame == some .echo
+#guard reason (.reply {client with clientID := 0} tenure) padded replyFrame == some .misaddressed
 #guard reason (mode 1) padded {sample with base := 1} == some .storage
 #guard reason (mode 1) padded {sample with initialized := 1} == some .storage
 #guard reason (mode 1) padded {sample with exclusive := false} == some .storage
@@ -1240,6 +1252,10 @@ private def reason (m : Mode) (a : Agreement) (f : Frame) : Option Refusal :=
   ⟨{padded.expected with abi := "be64"},1,some 7⟩
 #guard !matchesWriter {padded with requiredHash := some 7}
   ⟨{padded.expected with layout := .empty},1,some 7⟩
+#guard (setup {padded with
+    release := padded.release.map
+      (fun r => {r with profile := "up-rust-e2e-native-v1"})} 48).map SetupIssue.cause ==
+  some .spans
 #guard setup {padded with release := none} 48 == some ⟨"route","Sample",.spans⟩
 #guard setup {padded with encoding := 65535} 32 == some ⟨"route","Sample",.identifier⟩
 #guard setup {padded with built := {padded.built with size := 1}} 32 ==
@@ -1248,23 +1264,47 @@ private def reason (m : Mode) (a : Agreement) (f : Frame) : Option Refusal :=
 #guard (flatten [] 0 8 (.union (.scalar .u64 1 8) (.scalar .f64 1 8))).isSome
 #guard (flatten [] 0 8 (.union (.scalar .u64 1 8) .empty)).isNone
 #guard (flatten [] 0 8 (.pair (.scalar .u64 1 8) (.scalar .u64 1 8))).isNone
-#guard (assess .plain (agreement 0 1 [])
-  {(frame 1 (agreement 0 1 []) 0 []) with base := 0} true).outcome.toOption == some .plainValue
+#guard (at30 .plain (agreement 0 1 [])
+  {(frame 1 (agreement 0 1 []) 0 []) with base := 0}).outcome.toOption == some .plainValue
 
--- Lease generation, deferred return, private copy and typed field interpretation.
-private def trusted : Path := .direct ⟨some 2,2,true,2⟩
-private def loan := borrow (mode 1) padded sample trusted (.bounded ⟨30,some 30⟩ none)
+-- End of the fixed-vector suite. The following scenarios vary admission and state.
+-- Every view uses the current lease of the checked allocation.
+private def loan := (borrow (mode 1) padded sample (.bounded ⟨30,some 30⟩ none)).loan
 #guard loan.isSome
-#guard (loan.bind fun v => readField v (acquireLease v) ["time"] 0) ==
-  some ⟨.u64,0x0102030405060708⟩
-#guard (loan.bind fun v => readField v (acquireLease v) ["padding"] 0).isNone
-#guard (loan.bind fun v => readField v (release (acquireLease v) false) ["time"] 0).isNone
-#guard (loan.bind fun v => readField v {(acquireLease v) with generation := 2} ["time"] 0).isNone
-#guard (borrow (mode 1) padded sample (.direct ⟨some 1,2,false,1⟩) .idle).isNone
-#guard (borrow (mode 1) padded sample (.direct ⟨some 2,2,true,1⟩) .idle).isNone
-#guard (borrow (mode 1) padded sample (.copy 4096 48 true) .idle).isSome
-#guard (borrow (mode 1) padded sample (.copy 4097 48 true) .idle).isNone
-#guard (borrow (mode 1) padded sample trusted (.bounded ⟨30,some 31⟩ none)).isNone
+#guard (loan.bind fun (v,l) => readField v l ["time"] 0) == some ⟨.u64,0x0102030405060708⟩
+#guard (loan.bind fun (v,l) => readField v l ["padding"] 0).isNone
+#guard (loan.bind fun (v,l) => readField v (release l false) ["time"] 0).isNone
+#guard (loan.bind fun (v,l) => readField v (release l true) ["time"] 0).isNone
+private def secondLoan (base generation : Nat) :=
+  (borrow (mode 1) padded {sample with base,generation} .idle).loan.map Prod.snd
+#guard (secondLoan 8192 1).isSome && (secondLoan 4096 2).isSome
+#guard (loan.bind fun (v,_) => (secondLoan 8192 1).bind (readField v · ["time"] 0)).isNone
+#guard (loan.bind fun (v,_) => (secondLoan 4096 2).bind (readField v · ["time"] 0)).isNone
+private def canBorrow (path : Path) :=
+  (borrow (mode 1) {padded with path} sample .idle).loan.isSome
+#guard !canBorrow (.direct ⟨some 1,2,false,1⟩)
+#guard !canBorrow (.direct ⟨some 2,2,true,1⟩)
+#guard !canBorrow (.direct ⟨some 3,2,true,2⟩)
+#guard !canBorrow (.copy 4096 48 true true) && !canBorrow (.copy 4104 48 true true)
+#guard !canBorrow (.copy 4097 48 true true) && !canBorrow (.copy 8192 48 true false)
+#guard !canBorrow (.copy 8192 48 false true)
+#guard canBorrow (.copy 8192 48 true true)
+#guard (borrow (mode 1) padded sample (.bounded ⟨30,some 31⟩ none)).loan.isNone
+
+-- The claim and table updates are part of the transaction that granted the view.
+private def timedLoan (limit now : Nat) :=
+  borrow (.reply client tenure) padded replyFrame
+    (.bounded ⟨12,some 12⟩ (some ⟨limit,some now⟩))
+#guard (timedLoan 40 31).loan.isNone && (timedLoan 30 31).loan.isNone
+#guard (timedLoan 30 30).loan.isSome
+#guard (timedLoan 40 30).loan.isSome
+#guard (timedLoan 40 31).report.client.any (!·.call.openCall)
+#guard (timedLoan 30 30).loan.any fun (v,l) => (readField v l ["flag"] 0).isSome
+#guard (timedLoan 30 30).report.client.map (·.call.openCall) == some false
+#guard (timedLoan 30 30).report.client.bind Rpc.Update.timeout == none
+#guard (timedLoan 40 31).report.client.bind Rpc.Update.timeout == some .deadline
+#guard (borrow (mode 3) padded replyFrame .idle).loan.isNone
+#guard (loan.bind fun (v,_) => v.report.update.map (·.stage)).isSome
 #guard advance (.bounded ⟨12,some 12⟩ (some ⟨30,none⟩)) .accepted == .expired
 #guard advance (.bounded ⟨12,some 12⟩ (some ⟨30,some 31⟩)) .accepted == .expired
 #guard advance .idle .peerLoss == .reportedLoss
@@ -1306,7 +1346,10 @@ namespace SerializedCases
 open Serialized
 private def counted : Format := ⟨.counted,0xf001,1,true,true⟩
 private def raw : Format := ⟨.raw,0xf002,1,false,false⟩
-private def composition : Composition := ⟨counted,0xf003,20000,.counted,.raw⟩
+private def composition : Composition Bytes :=
+  ⟨bytesContract counted,registry,0xf003,.request,20000,20000,none,none⟩
+private def replies : Composition Bytes :=
+  {composition with kind := .response, errorDetail := some counted, controlDetail := some raw}
 private def grant : Grant := ⟨6,8,[9,9,9,9,9,9]⟩
 #guard (send counted grant [1,2] true).map Write.storage == some [2,0,0,0,1,2]
 #guard (send counted grant [1,2,3] true).bind Write.failure == some .tooLarge
@@ -1326,44 +1369,50 @@ private def grant : Grant := ⟨6,8,[9,9,9,9,9,9]⟩
 private def arrival (c : Nat) (body : Bytes) : Replay.Arrival :=
   let lock := {sender with next := c + 1, busy := true}
   ⟨id04Src,(finish lock true (some body)).2.toOption.getD [],true,true⟩
+private def failure {α : Type} : Except Rpc.Failure α → Option Rpc.Failure
+  | .error why => some why
+  | .ok _ => none
+
 private def deliver (t : Replay.Table) (a : Replay.Arrival) :=
-  receiveValue composition t a 0xf003 true true [99]
+  receiveValue composition t a 0xf003 true true
 private def first := deliver (table id04Key id04Src) (arrival 4 [1,0,0,0,7])
 private def forward := deliver first.receipt.table (arrival 6 [8])
 private def late := deliver forward.receipt.table (arrival 5 [])
 private def duplicate := deliver late.receipt.table (arrival 5 [])
 
-#guard first.readback.map Read.value == some [7]
-#guard forward.readback.bind Read.failure == some .invalidInput
+#guard first.readback.bind Except.toOption == some [7]
+#guard forward.readback.bind failure == some .invalidInput
 #guard (forward.receipt.table.cells 0x7bf89893).figures.pending == 1
-#guard late.readback.bind Read.failure == some .invalidInput
+#guard late.readback.bind failure == some .invalidInput
 #guard (late.receipt.table.cells 0x7bf89893).figures.late == 1
 #guard (late.receipt.table.cells 0x7bf89893).figures.pending == 0
 #guard (duplicate.receipt.table.cells 0x7bf89893).figures.refused .duplicate == 1
 #guard duplicate.readback.isNone
 #guard (deliver first.receipt.table
-  {(arrival 7 []) with sender := id07Src, onTime := false}).sourceCharge.map
-    Rpc.SourceRefusal.count == some 1
+  {(arrival 7 []) with sender := id07Src, onTime := false}).charge.map
+    Rpc.Charge.count == some 1
 
 -- Keep advisories distinct from later undeclared-source failures in the same tenure.
 private def pkt (r : Reply) (body : Bytes) : Rpc.Packet :=
-  ⟨(Serialized.emitReply composition r body).toOption.getD [],id06Src,r.status,0xf003,true⟩
+  let input := if r.result == 0 then Body.value body else .detail (some body)
+  ⟨(Serialized.emitReply replies r input true).toOption.getD [],id06Src,r.status,0xf003,true⟩
+private def rx (p : Rpc.Packet) (t : Nat := 29) (available : Bool := true) :=
+  receiveReply client tenure replies p t available
 private def advisory := pkt (response 3 .aborted 2) [99]
-private def acceptedCall := receiveReply client tenure composition advisory 29
-private def missing := receiveReply acceptedCall.call tenure composition
-  {advisory with sender := id07Src} 29
-#guard acceptedCall.call.advisory == some 2
-#guard missing.call.last == some .membership
-#guard !missing.call.claimed && missing.call.openCall
-#guard Rpc.expire missing.call 30 == some (.advisory 2)
-#guard (receiveReply client {tenure with generation := 2} composition advisory 29).result.isNone
-#guard !(receiveReply client tenure composition (pkt (response 0 .ok 0) [1]) 30).call.openCall
-#guard (receiveReply client tenure composition {advisory with status := .ok} 29).call.last ==
-  some .outerStatus
-#guard (receiveReply client tenure composition {advisory with bytes := advisory.bytes ++ [1]}
-  29).call.last == some (.wire .corrupt)
-#guard (receiveReply client tenure composition {advisory with present := false} 29).call.last ==
-  some .encoding
+private def acceptedCall := rx advisory
+private def missing := receiveReply acceptedCall.update.call tenure replies
+  {advisory with sender := id07Src} 29 true
+#guard acceptedCall.update.call.advisory == some 2
+#guard missing.update.call.last == some .membership
+#guard !missing.update.call.claimed && missing.update.call.openCall
+#guard (Rpc.expire missing.update.call 30).timeout == some (.advisory 2)
+#guard (Rpc.expire (Rpc.expire missing.update.call 30).call 30).timeout.isNone
+#guard (receiveReply client {tenure with generation := 2} replies advisory 29 true).result.isNone
+#guard !(rx (pkt (response 0 .ok 0) [1]) 30).update.call.openCall
+#guard (rx {advisory with status := .ok}).update.call.last == some .outerStatus
+#guard (rx {advisory with bytes := advisory.bytes ++ [1]}).update.call.last ==
+  some (.wire .corrupt)
+#guard (rx {advisory with present := false}).update.call.last == some .unprotected
 
 end SerializedCases
 
@@ -1426,13 +1475,17 @@ private def newerReader : Endpoint := ⟨extended,[old],16⟩
 #guard signed (k := .i8) ⟨0xff,by simp⟩ == -1
 end XcdrCases
 
--- The geometry counterexample in Native concerns the two complete, passing WV25/26 frames.
+-- The second geometry in the profile is the WV25/26 pair.
 #guard crc (wv25.take 40 ++ meaningful (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 48 wv25) ==
   0xaa31bec9a2aedfe4
-#guard (Native.receiveReply client tenure padded (frame 3 padded 10 wv08) 30).1.advisory == some 2
+private def nativeResult (f : Frame) := Native.receiveReply client tenure padded f 30
+#guard (nativeResult (frame 3 padded 10 wv08)).completion == some (.advisory 2)
+#guard (nativeResult (frame 3 padded 10 wv07)).completion == some (.finalRejection 1)
+#guard (nativeResult (frame 3 padded 3 wv05)).completion == some (.ordinary .invalidArgument none)
+#guard (nativeResult replyFrame).completion == some (.value .responseValue)
 #guard (Native.receiveReply client tenure padded
-  {replyFrame with packet := {replyFrame.packet with sender := id07Src}} 31).1.last ==
-    some .membership
+  {replyFrame with packet := {replyFrame.packet with sender := id07Src}} 31).gates ==
+    [.membership]
 
 -- Strict and non-strict server decisions, separately from the numerical shape table.
 private def strict := {policy .request with strict := true, increasing := true}
@@ -1457,5 +1510,270 @@ private def slot : Replay.Slot :=
 #guard (Replay.judge .request (Replay.start 1) (2^48 - 1)).lost == 2^48 - 66
 #guard (Replay.judge .topic (Replay.slide (Replay.start 1) 65) 2).refusal == some .lateTopic
 #guard Replay.sat (2^48) == 2^32 - 1
+
+
+-- Regression checks with independently varied setup, timing, storage and byte inputs.
+-- Named setup diagnostics include the affected source, even for a missing receiver declaration.
+private def problem (p : Plan) : Option Issue :=
+  match enable p with
+  | .error why => some why
+  | .ok _ => none
+
+private def emptyPlan := plan id01Key id07Src
+private def named : Locality := .named "publisher.example"
+#guard (problem emptyPlan).isNone
+#guard problem {emptyPlan with configured := named} ==
+  some ⟨id01Key,"receiver",some id07Src,.authorityMismatch⟩
+#guard problem {emptyPlan with senders := [⟨"peer",id07Src,id01Key,named⟩]} ==
+  some ⟨id01Key,"peer",some id07Src,.authorityMismatch⟩
+#guard problem {emptyPlan with senders := [relation "peer" id07Key id07Src]} ==
+  some ⟨id01Key,"peer",some id07Src,.localityConflict⟩
+#guard (problem {emptyPlan with key := {id01Key with locality := .missing}}).bind
+  Issue.sender == some id07Src
+#guard (problem {emptyPlan with key := {id01Key with locality := .missing}}).map
+  Issue.problem == some .missingLocality
+#guard (problem {emptyPlan with key := {id01Key with locality := .named ""}}).map
+  Issue.problem == some .invalidLocality
+#guard problem ⟨id23Key,[relation "A" id23Key id23Src,relation "B" id24Key id24Src],
+  .explicitNone⟩ == some ⟨id23Key,"B",some id24Src,.collision⟩
+#guard (problem {(plan id01Key id01Src) with configured := named}).isNone
+
+namespace Diagnostics
+open Replay
+
+private def record (x : Slot) (s : Stamp) :=
+  account x s (dispatch (policy .request) x.state s)
+private def run (c : Nat) (xs : List Nat) :=
+  (xs.map (fun n => Stamp.mk n 9)).foldl record (record {} ⟨c,8⟩)
+
+-- The two equalities in the audit now fail for the intended diagnostic reason.
+private def repeated := run 4 [0,0,2,3]
+private def complete := run 4 [1,0,2,3]
+#guard repeated.state == complete.state
+#guard repeated.figures.join == some ⟨4,8⟩
+#guard (run 5 [0,0,2,3]).figures.join == some ⟨5,8⟩
+#guard repeated.figures.neverArrived == some (.exact 1)
+#guard complete.figures.neverArrived == some (.exact 0)
+#guard (run 0 [1,1,3,5]).figures.notDelivered == .exact 5
+#guard (run 0 [1,1,3,5]).figures.neverArrived == some (.exact 3)
+#guard (run 0 [0,0,4,4,5]).figures.neverArrived == some (.exact 3)
+#guard reading (2^32 - 1) == .saturated
+#guard accumulate (.exact (2^32 - 2)) (.exact 3) == .saturated
+#guard accumulate .unknown (.exact 0) == .unknown
+
+-- A lost sole observation versus a redundant duplicate during contention.
+private def loser (n : Nat) :=
+  let x := run 0 [1,3]
+  let t := table id04Key id04Src
+  let held := put t 0x7bf89893 {x with held := some ⟨5,9⟩}
+  let after := (transact held 0x7bf89893 ⟨n,9⟩).table
+  ((commit after 0x7bf89893).map (fun r => r.table.cells 0x7bf89893)).getD {}
+#guard (loser 1).figures.neverArrived == some (.exact 3)
+#guard (loser 2).figures.neverArrived == some .unknown
+#guard (loser 2).figures.refused .contended == 1 && (loser 2).state == (loser 1).state
+private def next := [0,1,2].foldl (fun x n => record x ⟨n,10⟩) (loser 2)
+#guard next.figures.neverArrived == some (.exact 0) && next.figures.cumulative == .unknown
+private def evictedRun :=
+  [⟨0,8⟩,⟨1,9⟩,⟨3,9⟩,⟨5,9⟩].foldl record {evidence := {budget := 1}}
+#guard evictedRun.figures.neverArrived == some .unknown
+#guard evictedRun.figures.resyncs == 1 && evictedRun.figures.lost == 0
+#guard evictedRun.evidence.seen.length == 1 && evictedRun.evidence.overflow
+
+-- SS11, after the retry at 6 and delivery of every counter from 7 through 69.
+private def atSix := record (record {} ⟨4,8⟩) ⟨6,8⟩
+private def at68 := (List.range' 7 62).foldl (fun x n => record x ⟨n,8⟩) atSix
+#guard atSix.figures.gaps == 1 && atSix.figures.pending == 1 && atSix.figures.lost == 0
+#guard at68.figures.pending == 1 && at68.figures.lost == 0
+#guard (record at68 ⟨69,8⟩).figures.lost == 1 && (record at68 ⟨69,8⟩).figures.pending == 0
+
+end Diagnostics
+
+-- Keep the declared client's policy fixed. The default elsewhere is deliberately wrong.
+private def nonuniform : Replay.Table :=
+  {plan := plan id04Key id04Src,
+    policy := fun i => policy (if i = 0x7bf89893 then .request else .topic)}
+private def asB (bs : Bytes) :=
+  let f := frame 2 padded 0 bs
+  {f with packet := {f.packet with sender := id05Src}}
+private def bSender : Sender := {sender with dataID := 0x3929f5ee, busy := true, next := 1}
+private def bFrame := (Native.emitValue padded bSender true (wv03.drop 48)).2.toOption.getD []
+#guard reason (.ingress nonuniform) padded (asB nv10) == some (.wire .corrupt)
+#guard reason (.ingress nonuniform) padded (asB bFrame) == some (.wire .undeclaredID)
+#guard reason (.ingress nonuniform) padded (asB wv03) == some (.wire .identityMismatch)
+
+-- Isolate echo failures using new headers and valid CRCs on both compositions.
+private def good := response 0 .ok 0
+private def address := {good with client := 0}
+private def stale := {good with sent := {sent with incarnation := 0}}
+private def wrong := {good with sent := {sent with counter := 0}}
+private def multiple := {good with client := 0, sent := ⟨0,0⟩}
+private def echoCases : List (Reply × Rpc.Failure) :=
+  [(address,.misaddressed),(stale,.stale),(wrong,.wrongCall),(multiple,.misaddressed),
+    ({good with sent := ⟨0,0⟩},.stale)]
+
+private def retained (u : Rpc.Update) (why : Rpc.Failure) :=
+  u.call.last == some why && u.call.openCall && !u.call.claimed &&
+    (Rpc.expire u.call 30).timeout == some (.refusal why)
+private def nativeEcho (r : Reply) :=
+  let bs := (Native.emitReply padded r (some (wv04.drop 48))).toOption.getD []
+  nativeResult (frame 3 padded 0 bs)
+#guard echoCases.all fun (r,why) =>
+  (nativeEcho r).client.any (retained · why) &&
+    (nativeEcho r).charge == some (Rpc.debit id06Key why)
+#guard (nativeResult (frame 3 padded 10 wv08)).client.any (·.call.openCall)
+#guard (nativeResult (frame 3 padded 10 wv07)).client.any (!·.call.openCall)
+#guard (nativeResult (frame 3 padded 10 wv06)).completion == some (.ordinary .aborted none)
+#guard (borrow (mode 3) padded (frame 3 padded 10 wv08)
+  (.bounded ⟨1,some 1⟩ (some ⟨30,some 30⟩))).loan.isNone
+
+-- Covered payload and stored CRC faults both produce a single named E2E debit.
+#guard (at30 (mode 2) padded (frame 2 padded 0 nv10)).charge ==
+  some (Rpc.debit id04Key (.wire .corrupt))
+#guard (at30 (mode 2) padded (frame 2 padded 0 (wv03.set 48 0xff))).charge ==
+  some (Rpc.debit id04Key (.wire .corrupt))
+#guard (at30 (mode 2) padded (frame 2 padded 0 (wv03.set 49 0xff))).charge.isNone
+
+-- Exercise missing protection on all four route kinds plus empty protected payloads.
+private def nativeAdmission (k : Nat) (pkt : Rpc.Packet) (onTime : Bool) :=
+  let f := frame k padded 0 pkt.bytes
+  (assess (mode k) padded {f with packet := pkt} (some 30) (fun _ => onTime)).charge
+private def routes : List (Nat × RouteKey × RawSource) :=
+  [(1,id01Key,id01Src),(4,id02Key,id02Src),(2,id04Key,id04Src),(3,id06Key,id06Src)]
+#guard routes.all fun (k,key,src) =>
+  let p : Rpc.Packet := ⟨[],src,.ok,padded.encoding,true⟩
+  nativeAdmission k {p with present := false} true == some (Rpc.debit key .unprotected) &&
+  nativeAdmission k {p with encoding := 0} true == some (Rpc.debit key .unprotected) &&
+  nativeAdmission k p true == some (Rpc.debit key .nativeShape) &&
+  nativeAdmission k {p with present := false} false == some (Rpc.debit key .ttl) &&
+  nativeAdmission k {p with sender := id07Src, present := false} false ==
+    some (Rpc.debit key .membership)
+#guard (nativeResult (frame 3 padded 0 [])).client.any (retained · .nativeShape)
+
+namespace SerializedCases
+open Serialized
+
+-- A raw, present empty detail is distinct from a header-only answer.
+private def emptyRows : Composition Bytes :=
+  {replies with inner := bytesContract raw, errorDetail := some raw}
+private def emptyResult (r : Reply) :=
+  let body := if r.result == 0 then Body.value [] else .detail (some [])
+  let bs := (Serialized.emitReply emptyRows r body true).toOption.getD []
+  let p : Rpc.Packet := ⟨bs,id06Src,r.status,0xf003,true⟩
+  receiveReply client tenure emptyRows p 30 true
+private def outcomeOf (r : Reply) := (emptyResult r).result.bind Except.toOption
+#guard outcomeOf good == some (.value [])
+#guard outcomeOf (response 1 .invalidArgument 0) == some (.ordinary .invalidArgument (some []))
+#guard outcomeOf (response 2 .aborted 1) == some (.finalRejection 1)
+#guard outcomeOf (response 2 .aborted 6) == some (.finalRejection 6)
+#guard ((outcomeOf (response 2 .aborted 6)).bind Rpc.Outcome.completionStatus) == some .aborted
+#guard outcomeOf (response 3 .aborted 2) == some (.advisory 2)
+#guard ((outcomeOf (response 3 .aborted 2)).bind Rpc.Outcome.application).isNone
+#guard (emptyResult (response 3 .aborted 2)).update.call.openCall
+#guard [good,response 1 .invalidArgument 0,response 2 .aborted 1].all fun r =>
+  !(emptyResult r).update.call.openCall && (emptyResult r).update.timeout.isNone
+#guard echoCases.all fun (r,why) =>
+  retained (rx (pkt r [])).update why && (rx (pkt r [])).charge == some (Rpc.debit id06Key why)
+#guard (rx {(pkt multiple []) with status := .invalidArgument}).update.call.last ==
+  some .misaddressed
+#guard (rx {advisory with bytes := []}).charge == some (Rpc.debit id06Key (.wire .corrupt))
+#guard (rx {advisory with encoding := 0}).charge == some (Rpc.debit id06Key .unprotected)
+#guard (rx {advisory with present := false}).charge == some (Rpc.debit id06Key .unprotected)
+#guard (rx {advisory with present := false} 31).charge == some (Rpc.debit id06Key .ttl)
+#guard (rx {advisory with sender := id07Src, present := false} 31).gates == [.membership]
+#guard (rx advisory 31).update.timeout == some .deadline
+
+#guard (routes.filter (fun r => r.1 != 3)).all fun (_,key,src) =>
+  let d := {composition with kind := Replay.incoming key}
+  let t := table key src
+  let a : Replay.Arrival := ⟨src,[],true,true⟩
+  let test := fun x id b => (receiveValue d t x id b true).charge
+  test a 0xf003 false == some (Rpc.debit key .unprotected) &&
+  test a 0 true == some (Rpc.debit key .unprotected) &&
+  test a 0xf003 true == some (Rpc.debit key (.wire .corrupt)) &&
+  test {a with onTime := false} 0 false == some (Rpc.debit key .ttl) &&
+  test {a with sender := id07Src, onTime := false} 0 false ==
+    some (Rpc.debit key .membership)
+
+private def asClientB (bs : Bytes) :=
+  (deliver nonuniform ⟨id05Src,bs,true,true⟩).charge.map Rpc.Charge.cause
+#guard asClientB [] == some (.wire .corrupt)
+#guard asClientB ((finish bSender true (some [])).2.toOption.getD []) ==
+  some (.wire .undeclaredID)
+#guard asClientB (arrival 4 []).payload == some (.wire .identityMismatch)
+
+-- Shared agreement, route minima, private identifiers and independent operational limit.
+private def conflict : Rpc.Deployment := ⟨some 0xf003,[0xf003]⟩
+#guard !Serialized.setup {composition with deployment := conflict}
+#guard !Serialized.setup {composition with deployment := ⟨none,[0xf003,0xf003]⟩}
+#guard (Native.setup {padded with deployment := conflict, encoding := 0xf003} 48).isSome
+#guard !Serialized.setup {composition with maxExtent := 0}
+#guard !Serialized.setup {composition with maxExtent := 51}
+#guard Serialized.setup {composition with maxExtent := 52}
+#guard !Serialized.setup {composition with routeBound := 51}
+#guard Serialized.setup {emptyRows with kind := .topic, maxExtent := 32}
+#guard !Serialized.setup {emptyRows with kind := .response, maxExtent := 32}
+#guard (sendProtected {composition with maxExtent := 2} sender [] true).1 == sender
+
+private def sendCause {α : Type} : Except SendError α → Option SendError
+  | .error e => some e
+  | .ok _ => none
+private def failed := sendProtected composition {sender with next := 5} [1] false
+private def retry := sendProtected composition failed.1 [1] true
+#guard ((sendCause failed.2).bind sendRefusal).map Failure.status == some .resourceExhausted
+#guard ((rx (pkt good [1]) 29 false).update.call.last.bind readRefusal).map Failure.status ==
+  some .resourceExhausted
+#guard sendCause failed.2 == some .allocationFailed && failed.1.next == 6 && !failed.1.busy
+#guard (retry.2.toOption.map stamp) == some ⟨6,8⟩
+#guard sendCause (sendProtected {composition with routeBound := 52} sender [1] true).2 ==
+  some .extent
+#guard sendCause (Serialized.emitReply replies good (.value []) false) == some .allocationFailed
+#guard (rx (pkt good [1]) 29 false).update.call.last == some .allocationFailed
+#guard (rx (pkt (response 1 .invalidArgument 0) [1]) 29 false).update.call.last ==
+  some .allocationFailed
+private def finalAttempt := sendProtected composition {sender with next := 2^48 - 1} [] false
+#guard sendCause finalAttempt.2 == some .allocationFailed
+#guard sendCause (sendProtected composition finalAttempt.1 [] true).2 == some .exhausted
+private def noHeap := receiveValue composition first.receipt.table
+  (arrival 6 [0,0,0,0]) 0xf003 true false
+#guard noHeap.readback.bind failure == some .allocationFailed
+#guard (noHeap.receipt.table.cells 0x7bf89893).figures.pending == 1
+#guard (deliver noHeap.receipt.table (arrival 6 [0,0,0,0])).charge ==
+  some (Rpc.debit id04Key (.replay .duplicate))
+
+-- A physical arrival at 4 finishes preflight, pauses, then loses to the arrival at 6.
+private def initialRace : Bool := Id.run do
+  let a := arrival 4 [0,0,0,0]
+  let b := arrival 6 [0,0,0,0]
+  let .ok i := Replay.preflight nonuniform a | return false
+  let .ok j := Replay.preflight nonuniform b | return false
+  let winner := Replay.acquire nonuniform j (stamp b.payload)
+  let loser := Replay.transact winner.table i (stamp a.payload)
+  let some done := Replay.commit loser.table j | return false
+  return i == j && loser.stage == .contended &&
+    (done.table.cells i).figures.join == some ⟨6,8⟩
+#guard initialRace
+
+-- Same valid CRC, different contracts. An invalid inner value is distinct from a forbidden body.
+private def emptySuccess := (Serialized.emitReply emptyRows good (.value []) true).toOption.getD []
+#guard (rx ⟨emptySuccess,id06Src,.ok,0xf003,true⟩).update.call.last == some .invalidInput
+#guard (receiveReply client tenure {replies with controlDetail := none} advisory 29 true).charge ==
+  some (Rpc.debit id06Key (.wire .corrupt))
+
+-- Reuse the real XCDR2 endpoint with a declared read and write allocation point.
+private def xc : Composition XCDR2.Value :=
+  ⟨xcdrContract ⟨[],[],8⟩ 0xf004 true true,registry,0xf005,.request,56,56,none,none⟩
+private def xsend := sendProtected xc sender [] true
+#guard Serialized.setup xc && !Serialized.setup {xc with maxExtent := 55}
+#guard sendCause (sendProtected xc sender [] false).2 == some .allocationFailed
+private def xarrival : Replay.Arrival := ⟨id04Src,xsend.2.toOption.getD [],true,true⟩
+#guard (receiveValue xc nonuniform xarrival 0xf005 true true).readback.bind Except.toOption ==
+  some []
+private def xr := {xc with kind := .response}
+private def xp : Rpc.Packet :=
+  ⟨(Serialized.emitReply xr good (.value []) true).toOption.getD [],id06Src,.ok,0xf005,true⟩
+#guard (receiveReply client tenure xr xp 30 true).result.bind Except.toOption == some (.value [])
+#guard (receiveReply client tenure xr xp 30 false).update.call.last == some .allocationFailed
+
+end SerializedCases
 
 end UPProtocol.Wires.Examples

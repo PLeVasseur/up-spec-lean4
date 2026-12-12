@@ -223,22 +223,32 @@ private def known : Reference := ⟨8,start 100,8,none⟩
 private def observe (i : Nat) (cs : List Nat) :=
   (wireTrace requests i (.synced known) cs).map Prod.fst
 
--- SPEC-GAP [A03-S01]: a lost send makes no judgment. Duplicates do not extend the run.
-/-- Sending 0,1,2 with only 0 admitted costs one stale. Duplicating 0 instead costs three. -/
+-- SPEC-GAP [A08-S02]: W637 requires arrivals but leaves "qualifying" undefined for duplicates.
+/-- An ordered duplicate adds a stale refusal even with three distinct qualifying arrivals. -/
 theorem restart_cost_counterexample :
-    observe 9 [0] = some [some .stale] ∧
+    observe 9 [0,1,2] = some [some .stale,some .stale,none] ∧
     observe 9 [0,0,1,2] = some [some .stale,some .stale,some .stale,none] := by decide
 
--- SPEC-GAP [A03-S02]: RR7's finite premise supplies too few strict record highs.
-/-- An adjacent swap defeats the finite N+1 test. A further high recovers. -/
-theorem adjacent_swap_counterexample :
+-- SPEC-GAP [A08-S02]: the last old-reference arrival need not reset an already active run.
+/-- The old reference's duplicate at 100 does not reset the candidate. Even three strictly
+increasing new counters after that copy then cost only one further stale refusal. -/
+theorem active_restart_counterexample :
+    let active := (dispatch requests (.synced known) ⟨0,9⟩).next
+    let old := dispatch requests active ⟨100,8⟩
+    old.refusal = some .duplicate ∧ old.next = active ∧
+      (wireTrace requests 9 old.next [1,2,3]).map Prod.fst =
+        some [some .stale,none,none] := by decide
+
+/-- RR7 checks exact prefixes. Only the next record high completes either reordered run. -/
+theorem reordered_recovery :
+    wireTrace requests 9 (.synced known) [0,2,1] =
+      some (List.replicate 3 (some .stale),.resyncing known ⟨9,1,2⟩) ∧
+    observe 9 [0,2,1,3] = some [some .stale,some .stale,some .stale,none] ∧
     observe 9 [1,0,2] = some (List.replicate 3 (some .stale)) ∧
-    observe 9 [2,0,1] = some (List.replicate 3 (some .stale)) ∧
     observe 9 [1,0,2,3] = some [some .stale,some .stale,some .stale,none] := by decide
 
--- SPEC-GAP [A03-S07]: entropy is finite. Repeating the pair does not signal a restart.
-/-- A restarted sender with the same pair cannot use the distinct-candidate guarantee. -/
-theorem repeated_pair_counterexample :
+/-- Repeating Start and Entropy is outside the new-incarnation premise. -/
+theorem same_pair_below_floor :
     observe 8 [0,1,2] = some (List.replicate 3 (some .belowFloor)) ∧
     observe 9 [0,1,2] = some [some .stale,some .stale,none] := by decide
 
@@ -249,9 +259,8 @@ theorem readoption_counterexample :
     a.refusal = none ∧ b.1 = [some .stale,some .stale,none] ∧
       (trace requests 8 b.2 [0,1,2]).1 = [some .stale,some .stale,none] := by decide
 
--- SPEC-GAP [A03-S04]: the generic NI4 stale expectation misses the strict branch.
 /-- NI4 gives retired byte 6 for strict RPC and stale byte 1 otherwise. -/
-theorem retired_counterexample :
+theorem retired_by_policy :
     let ref := {known with retired := some 7}
     let answer := fun strict =>
       (against {requests with increasing := true, strict} ref none ⟨0,7⟩).refusal
@@ -268,9 +277,8 @@ theorem retirement_blocks (p : Policy) (r : Reference) (o : Option Run) (s : Sta
   obtain ⟨lt,ne,_⟩ := ok.retired _ old
   simp [against, classify, ne, inc, old, Nat.not_lt.mpr (Nat.le_of_lt lt)]
 
--- SPEC-GAP [A03-S10]: first acceptance sets the floor even at an anomalously high counter.
 /-- An unseen counter one below a new join is below floor, even at age one. -/
-theorem upward_join_counterexample :
+theorem join_floor_control :
     (judge .request (start 100) 99).refusal = some .belowFloor := by decide
 
 /-- Exactly an eligible hole is marked and delivered late on the request path. -/
@@ -329,9 +337,8 @@ theorem bulk_loss (w : Window) (c : Nat) (ahead : w.high < c) :
   simp [judge, ahead]
   omega
 
--- SPEC-GAP [A03-S08]: SS11 confuses a skipped transmission with a posted loss.
-/-- Lost 5 after H=4 remains pending until H=69. Before joining at 6 it never counts. -/
-theorem retry_loss_counterexample :
+/-- Skipped 5 after H=4 remains pending until H=69. Before joining at 6 it never counts. -/
+theorem retry_gap_lifetime :
     let gap := judge .request (start 4) 6
     let later := history .request gap.window [68]
     gap.gap = true ∧ gap.lost = 0 ∧ missing gap.window 5 = true ∧

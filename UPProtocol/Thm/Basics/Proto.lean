@@ -10,8 +10,9 @@ import UPProtocol.Spec.Basics.Proto
 `little_inverse` and `uuid_round_trip` check wire order and default elision.
 
 ## up-spec References
-basics/uuid.adoc:109–129, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
-basics/uri.adoc:85–184, `dsn~uri-schema-generation-adapter-explicit~1`.
+basics/uuid.adoc:116–124, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
+basics/uri.adoc:85–184, `dsn~uri-schema-generation-adapter-explicit~1`,
+`dsn~uri-schema-generation-no-default~1`, basics/error_model.adoc, `req~ustatus-data-model-impl~3`.
 up-core-api/uprotocol/v1/uri.proto:25–57, uuid.proto:24–26, ustatus.proto:27–38.
 -/
 
@@ -97,5 +98,43 @@ theorem varint_inverse (fuel n : Nat) (tail : Bytes) (pos : 0 < fuel) (fits : n 
 theorem uri_default_elision :
     uri? .current [10, 0, 16, 0, 24, 0, 32, 0, 40, 0] = uri? .current [] ∧
     uri ⟨"", 0, 0, 0, 0⟩ = [] := by decide
+
+/-- Diagnostic only. Ordinary last-value merging can conceal an earlier width violation. -/
+private def merged (bs : Bytes) : Option UUri :=
+  (fields? none bs.length {} bs).bind (convert? .current)
+
+/-- A06-S01. All four overwritten values survive merge-first reading but fail strict reading. -/
+theorem repeated_widths :
+    let xtype : Bytes := [16, 128, 128, 4, 16, 1, 24, 1]
+    let instanceId : Bytes := [24, 128, 128, 4, 24, 1]
+    let version : Bytes := [32, 128, 2, 32, 1, 24, 1]
+    let resource : Bytes := [40, 128, 128, 4, 40, 1, 24, 1]
+    merged xtype = some ⟨"", 1, 1, 0, 0⟩ ∧ merged instanceId = some ⟨"", 0, 1, 0, 0⟩ ∧
+    merged version = some ⟨"", 0, 1, 1, 0⟩ ∧ merged resource = some ⟨"", 0, 1, 0, 1⟩ ∧
+    merged [16, 1, 16, 128, 128, 4, 24, 1] = none ∧
+    [xtype, instanceId, version, resource].all (fun bs => (uri? .current bs).isNone) := by
+  decide
+
+/-- At any scanner position a bad numeric occurrence fails independently of its suffix. -/
+theorem width_at_cursor (d : Descriptor) (fuel : Nat) (f : Fields) (tag : UInt8) (xs rest : Bytes)
+    (n : Nat) (numeric : tag ≠ 10) (read : readVar 5 xs = some (n, rest))
+    (wide : limit d tag.toNat ≤ n) :
+    fields? (some d) (fuel + 1) f (tag :: xs) = none := by
+  simp [fields?, numeric, read, Nat.not_lt.mpr wide, guard, failure, Alternative.failure]
+
+/-- A06-S02. The ancestor reading separates omitted scalars from explicit zero. -/
+theorem ancestor_presence :
+    uri? .packedAdapter [16, 129, 128, 4] = none ∧
+    uri? .packedAdapter [16, 129, 128, 4, 24, 0, 32, 0] = some ⟨"", 1, 1, 0, 0⟩ ∧
+    uri? .packedAdapter [24, 1, 32, 1] = none ∧
+    uri? .current [] = uri? .current [24, 0, 32, 0] := by decide
+
+/-- Successful conversion witnesses actual packed ID, major and resource occurrences. -/
+theorem packed_present (bs : Bytes) (u : UUri) (h : uri? .packedAdapter bs = some u) :
+    ∃ f, fields? (some .packedAdapter) bs.length {} bs = some f ∧
+      f.entity.isSome ∧ f.third.isSome ∧ f.fourth.isSome := by
+  obtain ⟨f, parsed, mapped⟩ := Option.bind_eq_some_iff.mp h
+  simp [convert?, Option.bind_eq_some_iff] at mapped
+  exact ⟨f, parsed, by grind⟩
 
 end UPProtocol.Basics.Proto

@@ -7,6 +7,7 @@ import UPProtocol.Thm.Safety.Replay
 import UPProtocol.Thm.Safety.Startup
 import UPProtocol.Thm.Safety.StrictMode
 import UPProtocol.Thm.Safety.Timing
+import UPProtocol.Thm.Safety.Trace
 import UPProtocol.Thm.Safety.Watchdog
 
 /-!

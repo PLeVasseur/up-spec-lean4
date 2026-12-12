@@ -10,9 +10,10 @@ import UPProtocol.Spec.Prelude
 `exact_identity`, `configured_bounds` and `measured_refused` separate evidence from observation.
 
 ## up-spec References
-basics/resources/heap-classes-and-permits.adoc:48–49,638–833, `req~sdk-heap-class2-permit~1`,
-basics/resources/heap-policies.adoc:152–805, `req~sdk-heap-five-part-policy~1`,
-basics/resources/heap-allocators-and-cleanup.adoc:61–116,170–239.
+basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-class2-permit~1`,
+`req~sdk-heap-class2-permit-envelope-no-count-only~1`,
+basics/resources/heap-policies.adoc, `req~sdk-heap-five-part-policy~1`,
+basics/resources/heap-allocators-and-cleanup.adoc (allocator contract and cleanup).
 -/
 
 namespace UPProtocol.Basics.Heap

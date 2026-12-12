@@ -30,12 +30,27 @@ namespace UPProtocol.Transport.ZeroCopy
 
 /-- Distinct slots cannot alias when their rounded stride is positive. -/
 theorem regions_separate (r : Route) (i j : Nat) (lt : i < j) (pos : 0 < r.stride) :
-    0 < address r i ∧ address r i + r.stride ≤ address r j := by
-  unfold address
+    0 < offset r i ∧ offset r i + r.stride ≤ offset r j := by
+  unfold offset
   constructor
   · exact Nat.mul_pos (by omega) pos
   · rw [← Nat.succ_mul]
     exact Nat.mul_le_mul_right _ (by omega)
+
+/-- No two distinct route arenas share a byte, including through a held frame view. -/
+theorem arenas_separate (r s : Route) (i j x y : Nat) (ne : r.number ≠ s.number) :
+    address r i ≠ address s j ∧ location r i x ≠ location s j y := by
+  simp [address, location, ne]
+
+/-- Any admissible publication discharges the whole current grant before exposure. -/
+theorem send_initialized (h : Handle) (w : Slot) (s : Sample)
+    (accepted : consume h (physical w) .send = some s) (i : Nat) (inside : i < w.extent) :
+    initialized w.sample i = true := by
+  unfold consume at accepted
+  split at accepted <;> try contradiction
+  rename_i ok
+  simp [ready,physical,List.all_eq_true] at ok
+  exact ok.1.1 i (by omega)
 
 /-- A stale generation cannot obtain even the custody descriptor. -/
 theorem stale_rejected (h : Handle) (p : Pool) (k : Key) (c : Cell)
@@ -47,13 +62,13 @@ theorem stale_rejected (h : Handle) (p : Pool) (k : Key) (c : Cell)
 theorem length_atomic (w : Slot) (n : Nat) (big : n > w.extent) :
     record w (some n) = (.invalidArgument,w) := by simp [record,big]
 
-/-- U08. A 64-byte grant can accommodate a request and recording of 48 bytes. -/
-theorem rounding_counterexample (r : Route) (m : Message) (bound : r.maxBytes = 64)
+/-- A 64-byte grant can accommodate a request and recording of 48 bytes. -/
+theorem rounded_grant (r : Route) (m : Message) (bound : r.maxBytes = 64)
     (bytes : m.bytes.length = 48) :
     exactSize { r with fixed := true } ⟨48,64,some 48,{ message := m },[]⟩ = true := by
   simp [exactSize, bound, bytes]
 
-/-- U08. A successful present fixed frame records the request, even with rounding. -/
+/-- A successful present fixed frame records the request, even with rounding. -/
 theorem fixed_exact (r : Route) (w : Slot) (n : Nat) (fixed : r.fixed)
     (present : w.length = some n) (ok : exactSize r w) : n = w.requested := by
   simp [exactSize, fixed, present] at ok
@@ -86,8 +101,43 @@ theorem give_back_once (h : Handle) (p q : Pool) (k : Key)
     by_cases eq : k.route = h.route.number <;> simp [lookup,guard,eq,empty] at owner
   simp at ok
   subst q
-  by_cases bound : p.bound = h.route <;> by_cases eq : k.route = h.route.number <;>
+  by_cases bound : p.bound = (h.route,h.capability) <;> by_cases eq : k.route = h.route.number <;>
     simp [giveBack,lookup,guard,bound,eq,List.getElem?_set_self lt] <;> rfl
+
+/-- A free index suffices for an actual grant in any open correctly bound pool. -/
+theorem vacancy_grants (h : Handle) (p : Pool) (i gen n : Nat) (m : Message)
+    (bound : p.bound = (h.route,h.capability)) (openRoute : p.port.closed = false)
+    (zc : h.route.storage = .zeroCopy) (fits : n ≤ h.route.maxBytes)
+    (free : p.cells[i]? = some ⟨gen,.free⟩) : (grant h p n m).toOption.isSome := by
+  have mem : (⟨gen,.free⟩,i) ∈ p.cells.zipIdx :=
+    List.mem_iff_getElem?.mpr ⟨i,by simp [free]⟩
+  cases found : p.cells.zipIdx.find? (fun x => available x.1) with
+  | none => exact False.elim ((List.find?_eq_none.mp found _ mem) rfl)
+  | some x =>
+    obtain ⟨c,j⟩ := x
+    simp [grant,openRoute,zc,bound,Nat.not_lt.mpr fits,found]
+    rfl
+
+/-- Link failure before any exposure returns the writer and permits an immediate new grant. -/
+theorem link_failure_reusable (h : Handle) (p : Pool) (k : Key) (w : Slot)
+    (bound : p.bound = (h.route,h.capability)) (openRoute : p.port.closed = false)
+    (zc : h.route.storage = .zeroCopy) (route : k.route = h.route.number)
+    (cell : p.cells[k.index]? = some ⟨k.generation,.writer w⟩)
+    (size : exactSize h.route w) (valid : h.route.accepts (materialize w))
+    (ready : (consume h (physical w) .send).isSome) :
+    let failed := submit h p k k.route .linkDown
+    failed.1 = .unavailable ∧ (grant h failed.2 w.requested w.sample.message).toOption.isSome := by
+  have lt := (List.getElem?_eq_some_iff.mp cell).choose
+  have small : w.requested ≤ h.route.maxBytes := by
+    simp [exactSize] at size
+    exact size.1.1.1.1.1
+  have owner : lookup h p k = some (.writer w) := by simp [lookup,guard,bound,route,cell]
+  have miss : (consume h (physical w) .send).isNone = false := by
+    cases eq : consume h (physical w) .send <;> simp_all
+  simp only [submit,openRoute,bound,owner,size,valid,miss,publish,route]
+  simp [giveBack,owner,Signal.code]
+  exact vacancy_grants h _ k.index k.generation _ _ bound openRoute zc small
+    (List.getElem?_set_self lt)
 
 /-- Size known to exceed the bound leaves every slot untouched. -/
 theorem exact_oversize (h : Handle) (p : Pool) (m : Message) (n : Nat)
@@ -101,13 +151,56 @@ theorem initial_consistent (h : Handle) (p : Pool) (ok : initial h = some p) :
   unfold initial at ok
   split at ok <;> simp at ok
   subst p
-  simp [consistent, Port.tickets, List.all_eq_true]
+  have idle : callbacks h.route {} = true := by
+    unfold callbacks
+    cases h.route.delivery <;> rfl
+  simp [consistent, idle, Port.tickets, Port.queue, List.all_eq_true]
   intro c i mem
   have m := List.mem_zipIdx mem
   have cell : c ∈ List.replicate h.route.slots ({} : Cell) := m.2.2 ▸ List.getElem_mem _
   have eq := (List.mem_replicate.mp cell).2
   subst c
   simp
+
+/-- A raw borrowed return transfers its unique ticket to pending, preserving all charges. -/
+theorem raw_callback_return (h : Handle) (p : Pool) (c : Callback)
+    (borrowed : h.route.delivery = .borrowed) (running : p.port.running = some c)
+    (ok : consistent h p) :
+    let q := step h p .returned
+    q.port.pending = c.ticket :: p.port.pending ∧ q.port.running = none ∧
+      q.port.tickets = p.port.tickets ∧ consistent h q = true := by
+  have held : p.port.held = [c.ticket] := by
+    simp [consistent, callbacks, borrowed, running] at ok
+    exact ok.1.1.1.1.2
+  simp only [step,finishCall,running,borrowed,beq_self_eq_true,ite_true]
+  simp [consistent,callbacks,Port.tickets,Port.queue,lookup,borrowed,running,held] at ok ⊢
+  exact ok
+
+private theorem unchanged_evolves (p q : Pool) (cells : q.cells = p.cells)
+    (closed : q.port.closed = p.port.closed) : evolves p q = true := by
+  simp [evolves,cells,closed,List.all_eq_true]
+  intro x y mem
+  obtain ⟨i,lt,eq⟩ := List.mem_iff_getElem.mp mem
+  rw [List.getElem_zip] at eq
+  have same : x = y := (congrArg Prod.fst eq).symm.trans (congrArg Prod.snd eq)
+  subst y
+  cases x.owner <;> simp
+
+/-- Every enabled borrowed return commits, with no rejected successor or silent stutter. -/
+theorem callback_progress (h : Handle) (p : Pool) (c : Callback)
+    (borrowed : h.route.delivery = .borrowed) (running : p.port.running = some c)
+    (ok : consistent h p) :
+    outcome h p .returned = .applied ∧
+      (advance h p .returned).port.pending = c.ticket :: p.port.pending := by
+  obtain ⟨moved,idle,_,pass⟩ := raw_callback_return h p c borrowed running ok
+  have ev : evolves p (step h p .returned) := by
+    refine unchanged_evolves p (step h p .returned) rfl ?_
+    simp [step,finishCall,running,borrowed]
+  have changed : step h p .returned ≠ p := by
+    intro eq
+    rw [eq,running] at idle
+    contradiction
+  simp [advance,outcome,pass,ev,changed,moved]
 
 /-- Every accepted transaction preserves unique custody, pinned generations and pool size. -/
 theorem advance_consistent (h : Handle) (p : Pool) (e : Event) (ok : consistent h p) :
@@ -212,13 +305,14 @@ theorem cooperative_schedule (h : Handle) (p : Pool) (idle : p.port.running = no
 theorem grant_has_return (h : Handle) (p q : Pool) (n : Nat) (m : Message) (k : Key)
     (granted : grant h p n m = .ok (k,q)) :
     ∃ after, giveBack h q k = some after ∧ after.returns = p.returns + 1 := by
-  by_cases closed : p.port.closed || h.route.storage != .zeroCopy || p.bound != h.route
+  by_cases closed : p.port.closed || h.route.storage != .zeroCopy ||
+      p.bound != (h.route,h.capability)
   · simp [grant, closed] at granted
     contradiction
   by_cases big : n > h.route.maxBytes
   · simp [grant, closed, big] at granted
     contradiction
-  cases found : p.cells.zipIdx.find? (fun x => available h x.1) with
+  cases found : p.cells.zipIdx.find? (fun x => available x.1) with
   | none =>
     simp [grant, closed, big, found] at granted
   | some x =>
@@ -227,7 +321,7 @@ theorem grant_has_return (h : Handle) (p q : Pool) (n : Nat) (m : Message) (k : 
     simp at lt
     simp [grant, closed, big, found] at granted
     cases granted
-    have bound : p.bound = h.route := by simp at closed; exact closed.2
+    have bound : p.bound = (h.route,h.capability) := by simp at closed; exact closed.2
     simp [giveBack, lookup, guard, bound, List.getElem?_set_self lt]
 
 /-- Any failing encoder after a successful grant returns the writer once, still unexposed. -/
@@ -249,8 +343,8 @@ theorem unheld_no_decode (h : Handle) (p : Pool) (t : Ticket)
   rfl
 
 /-- Every slot starts on an alignment multiple, including an empty payload's slot. -/
-theorem aligned_address (r : Route) (i : Nat) : address r i % r.alignment = 0 := by
-  simp [address, Route.stride, ← Nat.mul_assoc]
+theorem aligned_address (r : Route) (i : Nat) : offset r i % r.alignment = 0 := by
+  simp [offset, Route.stride, ← Nat.mul_assoc]
 
 /-- Closure prevents callback entry even after later edits, cancellations or cleanup. -/
 theorem never_callback (h : Handle) (p : Pool) (es : List Event) (i : Nat)
@@ -271,5 +365,68 @@ theorem shortened_tail (r : Route) (w v : Slot) (n : Nat)
   split at ok <;> simp_all
   subst v
   exact ⟨rfl,rfl⟩
+
+/-! ## Callback custody across raw event histories -/
+private theorem back_port (h : Handle) (p : Pool) (k : Key) :
+    ((giveBack h p k).getD p).port = p.port := by
+  unfold giveBack
+  split <;> rfl
+
+private theorem publication_callbacks (r : Route) (s : Port) (k : Key) (e : Signal) :
+    callbacks r (publish r s k e).port = callbacks r s := by
+  unfold publish
+  dsimp only
+  split <;> try rfl
+  split <;> try rfl
+  split <;> rfl
+
+private theorem submit_callbacks (h : Handle) (p : Pool) (k : Key) (r : Nat) (e : Signal) :
+    callbacks h.route (submit h p k r e).2.port = callbacks h.route p.port := by
+  simp only [submit]
+  repeat' first | rfl | rw [back_port] | exact publication_callbacks _ _ _ _ | split
+
+private theorem receive_callbacks (h : Handle) (s : Port) (i : Nat) (push : Bool) (ev : Signal)
+    (ok : callbacks h.route s) :
+    callbacks h.route ((takeNext h s i push ev).toOption.map Prod.snd |>.getD s) := by
+  cases mode : h.route.delivery <;> cases push <;>
+    simp [takeNext,mode,callbacks] at ok ⊢
+  all_goals
+    repeat' first | exact ok | rfl | split
+  all_goals simp_all
+  cases eq : s.sink <;> simp_all [Except.toOption]
+
+/-- The raw event function preserves the callback pin without consulting the ledger checker. -/
+theorem raw_pins (h : Handle) (p : Pool) (e : Event) (ok : callbacks h.route p.port) :
+    callbacks h.route (step h p e).port := by
+  cases e with
+  | returned =>
+    cases mode : h.route.delivery <;> cases active : p.port.running <;>
+      simp_all [callbacks,step,finishCall]
+  | control cmd caller =>
+    simp only [step,reconcile,control]
+    repeat' first | exact ok | split
+  | complete t =>
+    simp only [step,reconcile,cleanup]
+    split <;> exact ok
+  | drop t =>
+    cases mode : h.route.delivery <;> cases active : p.port.running <;>
+      simp_all [callbacks,step,drop]
+    all_goals split <;> simp_all <;> grind
+  | receive i push ev => exact receive_callbacks _ _ _ _ _ ok
+  | giveBack k => simpa only [step,back_port] using ok
+  | send k r ev => simpa only [step,submit_callbacks] using ok
+  | grant n m =>
+    simp only [step,grant,Bind.bind,Except.bind]
+    repeat' first | exact ok | split
+  | edit k op =>
+    simp only [step,edit,Bind.bind,Option.bind,guard]
+    repeat' first | exact ok | split
+
+/-- Raw histories cannot manufacture an unpinned borrowed invocation. -/
+theorem raw_history_pins (h : Handle) (p : Pool) (es : List Event)
+    (ok : callbacks h.route p.port) : callbacks h.route (es.foldl (step h) p).port := by
+  induction es generalizing p with
+  | nil => exact ok
+  | cons e es ih => exact ih _ (raw_pins h p e ok)
 
 end UPProtocol.Transport.ZeroCopy

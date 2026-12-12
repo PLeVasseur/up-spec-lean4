@@ -85,18 +85,30 @@ theorem bypass_unchanged (h : Handle) (a : Adapter.Ledger) (id : Nat) (ev : Adap
 theorem loss_preserved (h : Handle) (a : Adapter.Ledger) (id : Nat)
     (xs : List Adapter.Offer) (d : Adapter.Direction) (m : Message) (why : String)
     (owner : a.live.lookup id = some (d,m)) (ok : Adapter.reasons h d m xs = []) :
-    (Adapter.cross h a id (some xs) (.lost why)).1 = .downstream (.lost why) none := by
-  simp [Adapter.cross, owner, ok]
+    (Adapter.cross h a id (some xs) (.lost why)).1 = .downstream (.lost why) none ∧
+      (Adapter.cross h a id (some xs) (.lost why)).2.live.lookup id = none := by
+  simp [Adapter.cross, owner, ok, List.lookup_eq_none_iff]
+  grind
 
-/-- U02. Direct unsupported activation has two readings. -/
-theorem unknown_control_counterexample :
-    unknown .binding false .activate true = .unimplemented ∧
-    unknown .binding false .activate false = .notFound := by decide
+/-- Missing direct controls on a pull-only binding use the optional W637 convention. -/
+theorem unsupported_controls :
+    unknown .binding false .activate = .unimplemented ∧
+    unknown .binding false .detach = .unimplemented := by decide
 
-/-- U02. Library lookup settles both readings for every missing handle. -/
-theorem library_lookup_first (push policy : Bool) :
-    unknown .library push .activate policy = .notFound ∧
-    unknown .library push .detach policy = .notFound := by simp [unknown]
+/-- Library lookup settles the result for every missing handle. -/
+theorem library_lookup_first (push : Bool) :
+    unknown .library push .activate = .notFound ∧
+    unknown .library push .detach = .notFound := by simp [unknown]
+
+/-- Invalid receiver IDs and middleware faults cannot impersonate a stale route. -/
+theorem not_found_closed (h : Handle) (s : Port) (i : Nat) (push : Bool) (ev : Signal)
+    (missing : takeNext h s i push ev .library = .error .notFound) : s.closed = true := by
+  cases closed : s.closed with
+  | true => rfl
+  | false =>
+    simp [takeNext, closed] at missing
+    repeat' first | split at missing | cases missing
+    all_goals cases ev <;> cases missing
 
 /-- The transport-level self-call refusal tears down zero routes. -/
 theorem in_sink_refused (ports : List Port) (c : Callback) :

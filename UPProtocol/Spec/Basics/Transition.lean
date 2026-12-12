@@ -10,11 +10,12 @@ import UPProtocol.Spec.Basics.Startup
 `cut_progress`, `earlier_survive`, `untouched_memory`, `stale_alias` and `return_order`.
 
 ## up-spec References
-basics/resources/modes-and-lifetimes.adoc:331–419,447–472, `req~sdk-mode-no-setup-at-runtime~1`,
-basics/resources/startup-memory.adoc:434–467,
-`req~sdk-memory-sealed-on-enter-runtime-all-failure~1`,
-basics/resources/startup-capacities.adoc:49–145,273–350, `req~sdk-memory-sealed-earlier-survive~1`,
-basics/resources/startup-sealing.adoc:42–85,104–152.
+basics/resources/modes-and-lifetimes.adoc:444–472, `req~sdk-mode-no-setup-at-runtime~1`,
+`req~sdk-mode-stale-init-setup-refusal-named~1`,
+`req~sdk-mode-stale-init-setup-refusal-no-change~1`,
+basics/resources/startup-memory.adoc, `req~sdk-memory-sealed-on-enter-runtime-all-failure~1`,
+basics/resources/startup-capacities.adoc, `req~sdk-memory-sealed-earlier-survive~1`,
+basics/resources/startup-sealing.adoc, `req~sdk-memory-sealing-late-setup-refused~1`.
 -/
 
 namespace UPProtocol.Basics.Transition
@@ -54,18 +55,31 @@ structure Fleet where
   /-- Prepared route identifiers indexed by setup. -/
   prepared : List (Nat × Nat) := []
 
-/-- Record one setup before sealing and reject duplicate live transport identities. -/
-def register? (f : Fleet) (x : Input) : Option Fleet :=
-  if (f.memory x.memory).phase = .openMemory ∧
-      (f.live ++ f.entered).all (fun y => y.transport != x.transport && y.setup != x.setup) then
-    some { f with live := x :: f.live }
-  else none
+/-- Named setup outcomes. A failed call leaves the fleet unchanged. -/
+inductive SetupResult where
+  /-- A setup or preparation was recorded. -/
+  | recorded
+  /-- Reused transport or setup identity. -/
+  | duplicate
+  /-- The handle is no longer live. -/
+  | stale
+  /-- Registration or preparation failed at the sealing boundary. -/
+  | sealed
+  deriving DecidableEq
+
+/-- Check the memory before attempting to register either identity. -/
+def register (f : Fleet) (x : Input) : Fleet × SetupResult :=
+  if (f.memory x.memory).phase ≠ .openMemory then (f, .sealed)
+  else if (f.live ++ f.entered).any (fun y => y.transport == x.transport || y.setup == x.setup)
+    then (f, .duplicate)
+  else ({ f with live := x :: f.live }, .recorded)
 
 /-- Static setup API with a dynamic stale-handle backstop. -/
-def prepare (f : Fleet) (h : Handle .setup) (route : Nat) : Fleet × Bool :=
-  if h.input ∈ f.live ∧ h.input ∉ f.entered ∧ (f.memory h.input.memory).phase = .openMemory then
-    ({ f with prepared := (h.input.setup, route) :: f.prepared }, true)
-  else (f, false)
+def prepare (f : Fleet) (h : Handle .setup) (route : Nat) : Fleet × SetupResult :=
+  if h.input ∈ f.entered ∨ h.input ∉ f.live then (f, .stale)
+  else if (f.memory h.input.memory).phase ≠ .openMemory then (f, .sealed)
+  else if (h.input.setup, route) ∈ f.prepared then (f, .duplicate)
+  else ({ f with prepared := (h.input.setup, route) :: f.prepared }, .recorded)
 
 /-- Successes followed by the optional first failure. Later inputs stay with the caller. -/
 structure Plan where
@@ -98,7 +112,7 @@ structure Call where
 /-- Consume the prefix, commit successes and begin every required seal. -/
 def start (f : Fleet) (p : Plan) : Call :=
   let ms := targets f p
-  let memory := fun m => if m ∈ ms then step (f.memory m) .startSeal else f.memory m
+  let memory := fun m => if m ∈ ms then advance (f.memory m) .startSeal else f.memory m
   ⟨{ f with
      live := f.live.filter (fun x => !(taken p).contains x),
      entered := p.succeeded ++ f.entered, memory }, ms, p⟩
@@ -114,7 +128,7 @@ def start? (f : Fleet) (p : Plan) : Option Call :=
 /-- Complete the cuts without waiting for callbacks or placements. -/
 def complete (c : Call) : Call :=
   let memory := fun m =>
-    if m ∈ c.required then step (c.fleet.memory m) .complete else c.fleet.memory m
+    if m ∈ c.required then advance (c.fleet.memory m) .complete else c.fleet.memory m
   { c with fleet := { c.fleet with memory } }
 
 /-- Return successful runtime handles, failed input, untaken suffix and all still-live setups. -/

@@ -4,8 +4,10 @@ import UPProtocol.Spec.Basics.Ledger
 import UPProtocol.Spec.Basics.Ownership
 import UPProtocol.Spec.Basics.Permits
 import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Basics.Registry
 import UPProtocol.Spec.Basics.Rpc
 import UPProtocol.Spec.Basics.Startup
+import UPProtocol.Spec.Basics.Status
 import UPProtocol.Spec.Basics.Transition
 import UPProtocol.Spec.Basics.UAttributes
 import UPProtocol.Spec.Basics.UUID
@@ -21,6 +23,7 @@ Addresses, identifiers, messages, invocation clocks, ownership, startup, permits
 See `UPProtocol.Thm.Basics` for round trips, transport validation, conservation and gap witnesses.
 
 ## up-spec References
+W637, tree `92fa3d1590e9fcaf66719a35d1197ec89a2db983`.
 basics/uri.adoc `dsn~uri-path-mapping~4`, basics/uuid.adoc `dsn~uuid-spec~2`,
 basics/uattributes.adoc `def~umessage-send-validation-set~1`,
 basics/ownership.adoc `req~sdk-owned-frame-held-not-reused~1`,

@@ -146,14 +146,10 @@ inductive Control where
   | close
   deriving DecidableEq
 
--- SPEC-GAP [A02-U02]: direct unsupported activate/detach on an unknown handle.
-/-- Apply the two possible readings only to the underspecified direct-call case. -/
-def unknown (b : Boundary) (push : Bool) (cmd : Control) (preferMethod := true) : UCode :=
+/-- Unsupported direct sink operations follow W637's optional Unimplemented convention. -/
+def unknown (b : Boundary) (push : Bool) (cmd : Control) : UCode :=
   if cmd == .close then .ok
-  else if b == .library || push then .notFound
-  else match cmd with
-    | .attach _ => .unimplemented
-    | _ => if preferMethod then .unimplemented else .notFound
+  else if b == .library || push then .notFound else .unimplemented
 
 /-- Closing removes admission and only unhanded tickets. -/
 def Port.close (s : Port) : Port :=
@@ -190,17 +186,21 @@ def teardown (ports : List Port) (caller : Option Callback) : Option UCode × Li
 
 /-- Push and pull both take only the oldest entry for this receiver. -/
 def takeNext (h : Handle) (s : Port) (receiver : Nat) (push : Bool)
-    (event := Signal.normal) (b := Boundary.library) : Except UCode (Option Ticket × Port) := do
+    (event := Signal.normal) (b := Boundary.library) : Except UCode (Option Ticket × Port) :=
   let supported := push || h.capability.methods.contains .pull
-  if b == .binding && !supported then throw .unimplemented
-  if s.closed || !h.route.receivers.contains receiver then throw .notFound
-  if !supported then throw .unimplemented
-  if push == (h.route.delivery == .pull) then throw .failedPrecondition
-  if push && (!s.active || s.running.isSome || s.sink.isNone) then throw .failedPrecondition
-  if event != .normal then throw event.code
-  let some t := (s.queue receiver).head? | return (none,s)
-  let call := if push then s.sink.map (⟨·, t⟩) else none
-  return (some t, { s with queued := s.queued.erase t, held := t :: s.held, running := call })
+  if b == .binding && !supported then .error .unimplemented
+  else if s.closed then .error .notFound
+  else if !h.route.receivers.contains receiver then .error .invalidArgument
+  else if !supported then .error .unimplemented
+  else if push == (h.route.delivery == .pull) then .error .failedPrecondition
+  else if push && (!s.active || s.running.isSome || s.sink.isNone) then .error .failedPrecondition
+  else if event != .normal then .error event.code
+  else
+    match (s.queue receiver).head? with
+    | none => .ok (none,s)
+    | some t =>
+      let call := if push then s.sink.map (⟨·, t⟩) else none
+      .ok (some t, { s with queued := s.queued.erase t, held := t :: s.held, running := call })
 
 /-- Borrowed frames end with the callback. Retained frames await explicit drop. -/
 def finishCall (h : Handle) (s : Port) : Port :=

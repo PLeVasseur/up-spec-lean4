@@ -197,6 +197,10 @@ inductive SendError where
   | overlap
   /-- Outer length exceeds u32. -/
   | extent
+  /-- Inner value cannot be represented. -/
+  | unrepresentable
+  /-- Exhaustion at a declared writing allocation point. -/
+  | allocationFailed
   /-- Inner encoding or setup failed. -/
   | encoding
   /-- No active reservation. -/

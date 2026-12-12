@@ -15,9 +15,13 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
 ## up-spec References
 
 * `up-l1/bindings/someip/uuids.adoc`
+  * `dsn~up-transport-someip-boundary-missing-refused~1`
   * `dsn~up-transport-someip-session-candidate-order~1`
   * `dsn~up-transport-someip-live-uniqueness~1`
   * `dsn~up-transport-someip-restart-cycle-reset~1`
+* `up-l1/bindings/someip/service-translation-delivery.adoc`
+  * `req~up-transport-someip-rpc-scope-delivery-required~1`
+  * `req~up-transport-someip-rpc-scope-delivery-refusal-named~1`
 * `up-l1/bindings/someip/entry-lifecycle-rules.adoc`
   * `dsn~up-transport-someip-entry-lifecycles~1`
 * `up-l1/bindings/someip/forward-entry-lifecycle.adoc`
@@ -75,7 +79,7 @@ inductive Key where
 
 /-- Connection-neutral scopes continue under cycle and bound D. -/
 def scope (c : Contract) (ctx : Context) (client : UInt16) : Scope :=
-  ⟨client,ctx.server,if c.boundary == .association then ctx.association else none⟩
+  ⟨client,ctx.server,if c.reuse == .association then ctx.association else none⟩
 
 /-- Private reservations have no deadline and cannot match answers. -/
 structure Draft where
@@ -217,11 +221,62 @@ structure Cache where
   counts : List Count := []
   /-- One-shot wire reply offers. -/
   generatedOffers : List Wire := []
+  /-- Generated but not yet offered FW11 responses, indexed by attempt. -/
+  due : List (Nat × Message) := []
+  /-- Terminal offer outcomes, recorded once on the actual delivery path. -/
+  outcomes : List (Nat × Transfer) := []
   /-- One-shot FW11 response offers. -/
   timeouts : List Message := []
   /-- Last active event session. -/
   eventSession : UInt16 := 0
   deriving DecidableEq
+
+/-- Acceptance chooses exactly one mechanism, including in dual-mode deployments. -/
+inductive Mechanism where
+  /-- Commit every matching invocation. -/
+  | push
+  /-- Retain in a bounded pull store. -/
+  | pull
+  /-- Send on a documented UTransport leg. -/
+  | leg (outcome : Transfer)
+  deriving DecidableEq
+
+/-- The translator's committed callback set and retained pull FIFO share Classic matching. -/
+structure Service where
+  /-- Attempt and count history. -/
+  cache : Cache := {}
+  /-- Listener commitments and pull store. -/
+  classic : Classic.Service
+  /-- Documented acceptance mechanism. -/
+  mechanism : Mechanism
+  /-- Local pull or callback capacity. -/
+  bound : Nat
+  deriving DecidableEq
+
+/-- Check the selected acceptance mechanism against the actual advertised scope. -/
+def setupError (c : Contract) (s : Service) : Option SetupError :=
+  (checkContract c).orElse fun _ =>
+    let cfg := s.classic.config
+    let usable := match s.mechanism with
+      | .push => cfg.push
+      | .pull => cfg.pull
+      | .leg _ => cfg.push || cfg.pull
+    if usable then none else some (.delivery c.address)
+
+/-- Bind the exact service to the checked deployment before any request is assigned. -/
+structure Deployment where
+  /-- Declared agreement. -/
+  contract : Contract
+  /-- Actual delivery configuration and state. -/
+  service : Service
+  /-- No missing scope, method, boundary or mapping. -/
+  checked : setupError contract service = none
+
+/-- Setup failures name the affected scope independently of invocation statuses. -/
+def deploy (c : Contract) (s : Service) : Except SetupError Deployment :=
+  match e : setupError c s with
+  | some why => .error why
+  | none => .ok ⟨c,s,e⟩
 
 /-- Increment one classified event without changing any attempt. -/
 def count (s : Cache) (why : Count) : Cache := { s with counts := why :: s.counts }
@@ -264,14 +319,14 @@ def candidate (s : Cache) (sc : Scope) : UInt16 := successor ((s.cursor.lookup s
 def excluded (boundary : Boundary) (now released : Nat) : Bool :=
   match boundary with
   | .cycle => false
-  | .association => true
+  | .missing | .association => true
   | .bound delay => now ≤ released + delay
 
 /-- Live, prepared, unsettled and deployment-wide holds all prevent assignment. -/
 def blocked (c : Contract) (s : Cache) (k : Key) (now : Nat) : Bool :=
   s.wider.contains k || s.assignments.any (·.key == k) || (find s k).isSome ||
     s.pending.any (·.key == k) || s.blockedUntil.any (now ≤ ·) ||
-    (s.releases.lookup k).any (excluded c.boundary now)
+    (s.releases.lookup k).any (excluded c.reuse now)
 
 /-- The stock translator's row 2 uses an authenticated allowlist when available. -/
 structure Runtime where
@@ -299,7 +354,7 @@ def assign (c : Contract) (s : Cache) (r : Runtime) (m : Message)
   let session := candidate s sc
   let k := Key.outgoing sc session
   if full s || blocked c s k r.now then throw .resourceExhausted
-  if !r.offered || (c.boundary == .association && sc.connection.isNone) ||
+  if !r.offered || (c.reuse == .association && sc.connection.isNone) ||
       r.ctx.association.any s.lost.contains then throw .unavailable
   let w : Wire := { service := ids.service, resource := ids.resource, major := ids.major
                     kind := 0, client := client.id, session, body := m.bytes
@@ -309,13 +364,15 @@ def assign (c : Contract) (s : Cache) (r : Runtime) (m : Message)
                      next := s.next + 1 })
 
 /-- Caller rows 1–7 for a new request. No row can skip a held candidate. -/
-def prepare (c : Contract) (s : Cache) (r : Runtime) (m : Message) :
+def prepare (d : Deployment) (r : Runtime) (m : Message) :
     Except UCode (Draft × Cache) := do
+  let c := d.contract
+  let s := d.service.cache
   if !m.valid || m.kind != .request then throw .invalidArgument
   if forbidden r m then throw .permissionDenied
   let some client := c.clients.find? (·.uri == m.source) | throw .outOfRange
   let some ids := image c | throw .outOfRange
-  if (checkContract c).isSome || c.kind != .request || c.server != r.ctx.server ||
+  if c.kind != .request || c.server != r.ctx.server ||
       m.sink != some c.address || !c.input.accepts m ||
       (!c.lossDeclared && (m.token.isSome || m.permission.isSome)) ||
       (!c.segment && m.bytes.length > c.maxBody) || m.bytes.length + 8 ≥ 2^32 then
@@ -361,8 +418,7 @@ def timeout (c : Contract) (s : Cache) (e : Entry) (now : Nat) (result : Transfe
     | none => count a .timeoutFailed
     | some id =>
       let m := reply e.draft.request id .deadlineExceeded
-      let b := { a with timeouts := m :: a.timeouts, next := s.next + 1 }
-      if result == .accepted then b else count b .timeoutFailed
+      { a with due := (e.draft.tenure,m) :: a.due, next := s.next + 1 }
 
 /-- Unknown exposure waits for settlement. Reverse offers wait even after expiry. -/
 def expire (c : Contract) (s : Cache) (n now : Nat) (result := Transfer.accepted) : Cache :=
@@ -412,29 +468,18 @@ def restart (c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cache
   let closed := scopes.filterMap fun k => match k with
     | .outgoing sc _ => sc.connection
     | _ => none
-  let quarantine := match c.boundary with
+  let quarantine := match c.reuse with
     | .bound d => some (now + d)
     | _ => none
   { s with cursor := if keepSequence then s.cursor else []
            journal := [], assignments := [], pending := [], blockedUntil := quarantine
            lost := closed ++ s.lost }
 
-/-- The two readings of the TCP-loss timing clause differ at a single tick. -/
-inductive Timing where
-  /-- Strict reconnect table wording. -/
-  | before
-  /-- Inclusive lifecycle comparison. -/
-  | through
-  deriving DecidableEq
-
--- SPEC-GAP [A02-U05]: reconnect table says before, FW5 and the general deadline include ties.
-/-- Evaluate the selected wording only after connection loss. -/
-def eligibleAt (timing : Timing) (now deadline : Nat) : Bool :=
-  if timing == .before then now < deadline else now ≤ deadline
+/-- W637 keeps the original inclusive deadline across loss of a TCP connection. -/
+def eligibleAt (now deadline : Nat) : Bool := now ≤ deadline
 
 /-- Parse and claim a complete answer against its activated scoped key. -/
-def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire)
-    (timing := Timing.through) : Cache :=
+def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire) : Cache :=
   let sc := scope c r.ctx w.client
   let k := Key.outgoing sc w.session
   match find s k with
@@ -444,7 +489,7 @@ def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire)
     let original := e.draft.wire
     let reconnect := e.draft.connection.any s.lost.contains
     if !matchable e r.now || r.ctx.association.any s.lost.contains ||
-        (reconnect && (r.ctx.association.isNone || !eligibleAt timing r.now e.deadline)) then
+        (reconnect && (r.ctx.association.isNone || !eligibleAt r.now e.deadline)) then
       count s .unmatched
     else if w.service != original.service || w.resource != original.resource ||
         w.major != original.major then count s .mismatched

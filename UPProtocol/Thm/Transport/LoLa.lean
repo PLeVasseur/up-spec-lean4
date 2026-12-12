@@ -82,12 +82,19 @@ theorem emitted_parts (p : Parts) (base a : Nat) :
   rw [first]
   simp [f, header]
 
-/-- U03. An unused corrupt sample satisfies the neutral implication alone. -/
-theorem unused_hint_counterexample (r : Limits) (base : Nat) :
-    hintRestriction false r base [] = true ∧ checkEnvelope r base [] = none := by
-  exact ⟨rfl,rfl⟩
+/-- Check two wins even when the physical length or the route also conflicts. -/
+theorem fields_first (r : Route) (parse : Bytes → Option Metadata.Decoded)
+    (t : Metadata.Transfer) (d : Metadata.Decoded) (parsed : parse t.metadata = some d)
+    (format : d.format = r.metadataFormat) (invalid : Metadata.fields d = false) :
+    handBack r parse t = .error .required := by
+  simp [handBack,Metadata.admission,parsed,format,invalid]
 
-/-- U03. With positive admission, truncation cannot be rescued by non-use of hints. -/
+/-- Every refusal propagates without requesting a view, independently of payload bytes. -/
+theorem refusal_hides_payload (d : Except Metadata.Failure Metadata.Decoded)
+    (c : Metadata.Failure) (bad : d = .error c) (slice : Unit → Bytes) :
+    Metadata.view d slice = .error c := by rw [bad]; rfl
+
+/-- Truncation fails even when hint steering and retention are disabled. -/
 theorem no_short_envelope (r : Limits) (base : Nat) (bs : Bytes) (lt : bs.length < 24) :
     checkEnvelope r base bs = none := by
   have bad : decode (bs.take 24) = none := by
@@ -97,21 +104,22 @@ theorem no_short_envelope (r : Limits) (base : Nat) (bs : Bytes) (lt : bs.length
     split
     · simp at small
     · rfl
-  simp [checkEnvelope,bad]
+  simp [checkEnvelope,inspect,bad]
 
-/-- U04. Same absent fresh slot, same zero request, two final presence states. -/
-theorem zero_presence_counterexample (m : Message) :
-    let w : ZeroCopy.Slot := { requested := 0, extent := 0, sample := { message := m } }
-    (ZeroCopy.record w none).2.requested = (ZeroCopy.record w (some 0)).2.requested ∧
-    (ZeroCopy.materialize (ZeroCopy.record w none).2).payload = none ∧
-    (ZeroCopy.materialize (ZeroCopy.record w (some 0)).2).payload = some [] := by
-  exact ⟨rfl,rfl,rfl⟩
+/-- Reject changed intent on both sizing branches. -/
+theorem intent_required (cfg : Setup) (a : Acquisition cfg)
+    (bad : a.request.isSome ≠ a.slot.length.isSome) : encode a = none := by
+  simp [encode, agrees, bad, guard]
 
-/-- U04. With an explicit intent bit disagreeing with the final slot, emission is refused. -/
-theorem intent_required (r : Limits) (b : Nat) (rs : List Nat) (h : Handle)
-    (w : ZeroCopy.Slot) (signal : Bool) (serialize : Message → Bytes)
-    (bad : signal ≠ w.length.isSome) : encode r b rs h w signal serialize = none := by
-  simp [encode, bad, guard]
+/-- The Rust admission evidence forces the fixed branch and the original length. -/
+theorem rust_length (cfg : Setup) (a : Acquisition cfg) (rust : cfg.profile = .rust)
+    (ok : (encode a).isSome) : a.slot.length = a.request := by
+  have fixed := cfg.checked
+  simp [supported, rust] at fixed
+  by_cases same : a.slot.length = a.request
+  · exact same
+  · simp [encode, agrees, fixed.2, same, guard] at ok
+    contradiction
 
 /-- The last byte of a canonical emission is exactly the end of the logical payload. -/
 theorem assembled_extent (p : Parts) (base a : Nat) :
@@ -128,13 +136,22 @@ theorem envelope_round_trip (p : Parts) (base : Nat) (r : Limits)
     (source : (hintUri p.source).isSome)
     (sink : p.sink.isEmpty || (hintUri p.sink).isSome) :
     checkEnvelope r base (assemble p (header p base r.alignment)) = some p := by
-  unfold checkEnvelope
+  let f := header p base r.alignment
+  let bs := assemble p f
+  have src : (bs.drop 24).take f.sourceHint = p.source :=
+    congrArg Parts.source (emitted_parts p base r.alignment)
+  have dst : (bs.drop (24 + f.sourceHint)).take f.sinkHint = p.sink := by
+    rw [← List.drop_drop]
+    exact congrArg Parts.sink (emitted_parts p base r.alignment)
+  unfold checkEnvelope inspect
   rw [emitted_header _ _ width]
-  simp at sink
-  simp [assembled_extent, emitted_parts, geometry, source, sink, guard]
+  unfold bs f at src dst
+  simp only [assembled_extent, Bind.bind, Option.bind, geometry, src, dst, source, sink,
+    Bool.true_and, guard, ite_true, pure]
+  exact congrArg some (emitted_parts p base r.alignment)
 
 /-- Discard removes the identity and charges the holding route, regardless of the hint. -/
-theorem discard_once (s : Receiver) (id route : Nat) (bs : Bytes)
+theorem discard_once {cfg : Setup} (s : Receiver cfg) (id route : Nat) (bs : Bytes)
     (kept : s.retained.lookup id = some (route,bs)) :
     ∃ a, discard s id = some a ∧ a.counts = (route,.retainedLoss) :: s.counts ∧
       discard a id = none := by

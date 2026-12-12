@@ -1,4 +1,4 @@
-import UPProtocol.Spec.Transport.Routes
+import UPProtocol.Spec.Transport.Metadata
 
 /-!
 # iceoryx2 native header and ordered frame checks
@@ -112,7 +112,7 @@ inductive Failure where
 def bounded (r : Limits) (base size : Nat) (h : Layout) : Bool :=
   let last := h.offset.toNat + h.payload.toNat
   decide (h.metadata.toNat ≤ r.metadata ∧ h.payload.toNat ≤ r.payload ∧
-    size ≤ r.metadata + r.payload + r.alignment - 1 ∧ last ≤ r.addressMax ∧
+    last < 2^64 ∧ size ≤ r.metadata + r.payload + r.alignment - 1 ∧ last ≤ r.addressMax ∧
     last ≤ size ∧ base + last ≤ r.addressMax)
 
 /-- Checks three through seven, independent of any padding contents. -/
@@ -122,7 +122,8 @@ def checkLayout (r : Limits) (base size : Nat) (h : Layout) : Option Failure :=
   else if !alignmentOk a || a < r.alignment then some .alignment
   else if h.offset < h.metadata then some .overlap
   else if !bounded r base size h then some .extent
-  else if (base + h.offset.toNat) % a != 0 then some .mappedAddress
+  else if base + h.offset.toNat == 0 || (base + h.offset.toNat) % a != 0 then
+    some .mappedAddress
   else none
 
 /-- Seven checks run in order. The gap need not be minimal on receive. -/
@@ -134,20 +135,35 @@ def check (r : Limits) (f : Frame) : Option Failure :=
   else if (bs.drop 1 |>.take 7).any (· != 0) then some .reserved
   else checkLayout r f.base f.region.length (layout r.order bs)
 
-/-- Physical admission hands bounded metadata and payload slices to the Library. -/
-def physical (r : Limits) (f : Frame) : Except Failure (Bytes × Bytes) :=
+/-- Physical admission exports only metadata and a length. -/
+def physical (r : Limits) (f : Frame) : Except Failure Metadata.Transfer :=
   match check r f with
   | some reason => .error reason
   | none =>
     let h := layout r.order f.headerBytes
-    .ok (f.region.take h.metadata.toNat, (f.region.drop h.offset.toNat).take h.payload.toNat)
+    .ok ⟨f.region.take h.metadata.toNat,h.payload.toNat⟩
 
-/-- Only the Library interprets metadata and decides presence, including length zero. -/
-def library (h : Handle) (decode : Bytes → Option Message) (parts : Bytes × Bytes) :
-    Option Message := do
-  let m ← decode parts.1
-  guard (m.encoding.isSome || parts.2.isEmpty)
-  Option.guard h.route.accepts { m with payload := m.encoding.map (fun _ => parts.2) }
+/-- The Library returns the first cause or admitted facts without seeing the payload. -/
+def library (h : Handle) (decode : Bytes → Option Metadata.Decoded) (t : Metadata.Transfer) :=
+  Metadata.admission h.route decode t
+
+/-- Exactly one actor owns the first refusal. -/
+inductive Refusal where
+  /-- Binding's physical check. -/
+  | binding (why : Failure)
+  /-- Element's metadata check. -/
+  | element (why : Metadata.Failure)
+  deriving DecidableEq
+
+/-- The same checked frame supplies both transfer facts and the later bounded view. -/
+def receive (r : Limits) (h : Handle) (decode : Bytes → Option Metadata.Decoded)
+    (f : Frame) : Except Refusal Message :=
+  match physical r f with
+  | .error why => .error (.binding why)
+  | .ok t =>
+    let slice := fun _ : Unit => (f.region.drop (layout r.order f.headerBytes).offset.toNat).take
+      t.length
+    (Metadata.view (library h decode t) slice).mapError Refusal.element
 
 /-- Writer chooses a short gap, emits zero padding and checks width before narrowing. -/
 def write (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)

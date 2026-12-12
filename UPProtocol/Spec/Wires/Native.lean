@@ -132,6 +132,28 @@ structure Release where
   encoding : Nat
   /-- Released merged span map. -/
   spans : List Span
+  /-- Normative profile name, independent of the fixture metadata label. -/
+  profile : String
+  deriving DecidableEq, Repr
+
+/-- Direct sharing requires a known sufficient writer and bilateral service agreement. -/
+structure Trust where
+  /-- Known level or unknown writer. -/
+  writerLevel : Option Nat
+  /-- Receiving port integrity. -/
+  readerLevel : Nat
+  /-- Shared state written both ways. -/
+  bilateral : Bool
+  /-- Service's recorded integrity. -/
+  serviceLevel : Nat
+  deriving DecidableEq, Repr
+
+/-- A receiver uses a setup-fixed direct path or private, aligned reserved storage. -/
+inductive Path where
+  /-- Shared loan with integrity evidence. -/
+  | direct (trust : Trust)
+  /-- Private destination and stable-copy observation. -/
+  | copy (destination capacity : Nat) (privateReserved raceFree : Bool)
   deriving DecidableEq, Repr
 
 /-- Agreement fixed at setup. A selector hash is checked only under a declared policy. -/
@@ -148,6 +170,10 @@ structure Agreement where
   release : Option Release
   /-- Current peer generation. -/
   peerGeneration : Nat
+  /-- One shared identifier registry for this deployment. -/
+  deployment : Rpc.Deployment
+  /-- Setup selects either a direct route or one reserved private destination. -/
+  path : Path
   /-- Optional deployment hash requirement. -/
   requiredHash : Option Nat := none
   deriving DecidableEq, Repr
@@ -191,14 +217,15 @@ def ordered (size next : Nat) : List Span → Bool
 
 /-- The released coverage agrees exactly with the checked leaves in increasing offset order. -/
 def complete (a : Agreement) (r : Release) (fs : List Leaf) : Bool :=
-  decide (r.identity = a.expected ∧ r.encoding = a.encoding) &&
+  decide (r.identity = a.expected ∧ r.encoding = a.encoding ∧ r.profile = "e2e-native-v1") &&
     ordered a.expected.size 0 r.spans && decide (r.spans.flatMap positions = readable fs)
 
 /-- Zero denotes a plain contract, with no E2E span requirement or 8192 ceiling. -/
 def setup (a : Agreement) (h : Nat) : Option SetupIssue :=
   let bad := fun why => some (SetupIssue.mk a.route a.expected.typeID why)
   if a.expected ≠ a.built ∨ a.expected.alignment = 0 then bad .layout
-  else if ¬(0xf000 ≤ a.encoding ∧ a.encoding ≤ 0xfffe ∨ (h = 0 ∧ a.encoding = 0)) then
+  else if (h = 0 ∧ ¬(0xf000 ≤ a.encoding ∧ a.encoding ≤ 0xfffe ∨ a.encoding = 0)) ∨
+      (h ≠ 0 ∧ (¬a.deployment.valid ∨ a.deployment.native ≠ some a.encoding)) then
     bad .identifier
   else if h ≠ 0 ∧ extent a h > 8192 then bad .extent
   else match flatten [] 0 a.expected.size a.expected.layout with
@@ -309,6 +336,8 @@ inductive Refusal where
   | metadata
   /-- Missed acceptance event. -/
   | deadline
+  /-- Missing payload or wrong identifier on a protected route. -/
+  | unprotected
   /-- Incorrect payload identifier. -/
   | encoding
   /-- Storage check failed. -/
@@ -319,8 +348,12 @@ inductive Refusal where
   | writer
   /-- E2E integrity or identity failure. -/
   | wire (fault : Fault)
-  /-- Request echo mismatch. -/
-  | echo
+  /-- Mismatched echoed client. -/
+  | misaddressed
+  /-- Mismatched incarnation. -/
+  | stale
+  /-- Mismatched request counter. -/
+  | wrongCall
   /-- Status echo mismatch. -/
   | outerStatus
   /-- Sender slot refusal. -/
@@ -333,8 +366,14 @@ structure Report where
   outcome : Except Refusal Shape
   /-- Optional replay transaction. -/
   update : Option Replay.Receipt := none
-  /-- Exclusive source debit and return. -/
-  sourceCharge : Option Rpc.SourceRefusal := none
+  /-- Exclusive refusal debit and whole-frame return. -/
+  charge : Option Rpc.Charge := none
+  /-- Ordered admission gate observations. -/
+  gates : List Rpc.Gate := []
+  /-- State after a response, including terminal expiry. -/
+  client : Option Rpc.Update := none
+  /-- Accepted RPC outcome. The native success label alone grants no access. -/
+  completion : Option (Rpc.Outcome Shape) := none
 
 /-- A refusal has no replay update unless it follows an actual attempt. -/
 def reject (why : Refusal) : Report := {outcome := .error why}
@@ -350,6 +389,17 @@ def storageOK (a : Agreement) (f : Frame) : Bool :=
   f.packet.present && f.exclusive &&
     decide (n ≤ f.capacity ∧ n ≤ f.initialized ∧ f.base % a.expected.alignment = 0)
 
+/-- Direct loans check writer level and bilateral equality. The entire reserved copy area
+must be aligned, disjoint from the source allocation and large enough for this frame. -/
+def permitted (path : Path) (a : Agreement) (f : Frame) : Bool :=
+  match path with
+  | .direct t =>
+    t.writerLevel.any (fun w => t.readerLevel ≤ w &&
+      (!t.bilateral || (w == t.readerLevel && t.readerLevel == t.serviceLevel)))
+  | .copy address n reserved stable =>
+    reserved && stable && decide (address ≠ f.base ∧ address % a.expected.alignment = 0 ∧
+      f.packet.bytes.length ≤ n ∧ (address + n ≤ f.base ∨ f.base + f.capacity ≤ address))
+
 /-- Concatenate spans from the physical value, excluding internal and external padding. -/
 def meaningful (a : Agreement) (h : Nat) (bs : Bytes) : Bytes :=
   let spans := (a.release.map Release.spans).getD []
@@ -357,12 +407,12 @@ def meaningful (a : Agreement) (h : Nat) (bs : Bytes) : Bytes :=
 
 private def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Report := Id.run do
   let .bound n := bindSource t.plan pkt.sender | return reject .metadata
-  let p := t.policy n.expected
-  if !Replay.eligible p || !Replay.onRoute t.plan.key p.route then return reject .metadata
-  let k := p.route.kind
+  let k := Replay.incoming t.plan.key
   let bs := pkt.bytes
   if !integrity k bs (meaningful a (headerSize k) bs) true then return reject (.wire .corrupt)
   if let some why := classifyID n (field bs 0 4) then return reject (.wire why)
+  let p := t.policy n.expected
+  if !Replay.eligible p || !Replay.onRoute t.plan.key p.route then return reject .metadata
   let receipt := Replay.transact t n.expected (stamp bs)
   let value := if p.route = .topic then Shape.topicValue else .requestValue
   let outcome := match receipt.stage with
@@ -370,7 +420,7 @@ private def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Repo
       | none => .ok value
       | some why => .error (.replay why)
     | _ => .error (.replay .contended)
-  return ⟨outcome,some receipt,none⟩
+  return {outcome, update := some receipt}
 
 private def reply (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) (br : Branch) :
     Report := Id.run do
@@ -382,7 +432,9 @@ private def reply (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) (br : Bran
   if !integrity .response bs inner row then return reject (.wire .corrupt)
   if let some why := classifyID n (field bs 0 4) then return reject (.wire why)
   match Rpc.checkEcho ⟨c.clientID,c.sent,pkt.status⟩ bs with
-  | some .echo => return reject .echo
+  | some .misaddressed => return reject .misaddressed
+  | some .stale => return reject .stale
+  | some .wrongCall => return reject .wrongCall
   | some _ => return reject .outerStatus
   | none =>
     let shape := match result with
@@ -392,22 +444,11 @@ private def reply (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) (br : Bran
       | _ => .advisoryControl
     return {outcome := .ok shape}
 
-/-- No caller controls coverage. Writer evidence is unnecessary on the header-only branch. -/
-def assess (m : Mode) (a : Agreement) (f : Frame) (onTime : Bool) : Report := Id.run do
+private def inspect (m : Mode) (a : Agreement) (f : Frame) : Report := Id.run do
   if let some issue := setup a (header m) then return reject (.setup issue)
   let pkt := f.packet
-  let plan ← match m with
-    | .plain => pure none
-    | .ingress t => pure (some t.plan)
-    | .reply c tie => do
-      if (Rpc.correlate c tie).isNone then return reject .tie
-      pure (some c.plan)
-  if let some p := plan then
-    if !member p pkt.sender then
-      return ⟨.error .membership, none, some (Rpc.rejectSource p.key false)⟩
-  if !onTime then return reject .deadline
   if pkt.encoding != a.encoding then return reject .encoding
-  if !storageOK a f then return reject .storage
+  if !storageOK a f || !permitted a.path a f then return reject .storage
   let some br := select m a pkt.bytes | return reject .length
   if br = .value then
     if !f.writer.any (matchesWriter a) then return reject .writer
@@ -449,21 +490,61 @@ def callCause : Refusal → Rpc.Failure
   | .membership => .membership
   | .deadline => .ttl
   | .wire why => .wire why
-  | .echo => .echo
+  | .misaddressed => .misaddressed
+  | .stale => .stale
+  | .wrongCall => .wrongCall
   | .outerStatus => .outerStatus
-  | .encoding | .length => .encoding
-  | _ => .invalidMetadata
+  | .unprotected => .unprotected
+  | .encoding => .encoding
+  | .length => .nativeShape
+  | .storage => .storage
+  | .writer => .writer
+  | .replay why => .replay why
+  | .metadata | .tie => .invalidMetadata
 
-/-- Serialize a native response with the tenure tie. An unsuccessful tie writes no call. -/
-def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
-    (now : Nat) : Rpc.Client × Report :=
+/-- Move through the common gates before inspecting any native geometry or writer. -/
+def screened (m : Mode) (a : Agreement) (f : Frame) (p : Plan) (time : Unit → Bool) :
+    Report :=
+  let q := Rpc.screen p f.packet.sender time
+    (fun _ => f.packet.present && f.packet.encoding == a.encoding)
+    (fun _ => inspect m a f)
+  let r := match q with
+    | .missing => reject .membership
+    | .expired => reject .deadline
+    | .unprotected => reject .unprotected
+    | .checked r => r
+  let charge := match r.outcome with
+    | .error why => some (Rpc.debit p.key (callCause why))
+    | .ok _ => none
+  {r with gates := q.trace, charge}
+
+/-- One timed, tied transition returns the updated tenure and the verified response label.
+The actual wall reading is compared with the call's own deadline inside the time gate. -/
+def timedReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (operation : Unit → Bool) : Report :=
   match Rpc.correlate c tie with
-  | none => (c,reject .tie)
+  | none => {reject .tie with client := some {call := c}}
   | some token =>
-    let result := assess (.reply c tie) a f (isWithinDeadline now c.deadline)
-    let next := match result.outcome with
-      | .error why => Rpc.refuse token (callCause why)
-      | .ok _ => Rpc.accept token f.packet.bytes
-    (next,result)
+    let r := screened (.reply c tie) a f c.plan
+      (fun _ => now.any (fun t => isWithinDeadline t c.deadline) && operation ())
+    let decision : Except Rpc.Failure (Rpc.Outcome Shape) := match r.outcome with
+      | .error why => .error (callCause why)
+      | .ok shape => .ok (Rpc.outcome f.packet shape none)
+    {r with
+      client := some (Rpc.step c now (.arrival token decision)),
+      completion := decision.toOption}
+
+/-- Receive with only the wall bound, when no separate operation bound is applicable. -/
+def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Nat) : Report :=
+  timedReply c tie a f (some now) (fun _ => true)
+
+/-- Ordered native processing. A response requires a wall reading. -/
+def assess (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
+    (operation : Unit → Bool) : Report :=
+  match m with
+  | .plain => if operation () then inspect m a f else reject .deadline
+  | .ingress t => screened m a f t.plan operation
+  | .reply c tie => timedReply c tie a f now operation
 
 end UPProtocol.Wires.Native

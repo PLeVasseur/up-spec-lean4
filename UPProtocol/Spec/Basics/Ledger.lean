@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Basics.Permits
+import UPProtocol.Spec.Basics.Status
 
 /-!
 # Route-indexed accounting through deferred cleanup
@@ -10,10 +11,11 @@ import UPProtocol.Spec.Basics.Permits
 `conserved`, `grant_iff`, `pending_persists`, `no_fallback` and `peer_overlap`.
 
 ## up-spec References
-basics/resources/heap-classes-and-permits.adoc:48–49,682–781,
-basics/resources/heap-allocators-and-cleanup.adoc:385–507, `req~sdk-heap-pending-cleanup-charged~1`,
-basics/resources/memory-provider-refusals.adoc:58–238, `req~sdk-owned-frame-provider-failure~1`,
-basics/resources/memory-provider-usage.adoc:178–199,267–321, resource-guarantees.adoc:118–238.
+basics/resources/heap-allocators-and-cleanup.adoc, `req~sdk-heap-pending-cleanup-charged~1`,
+basics/resources/memory-providers.adoc:81–238, `req~sdk-owned-frame-provider-no-fallback~1`,
+basics/resources/memory-provider-refusals.adoc:30–238, `req~sdk-owned-frame-provider-failure~1`,
+basics/resources/memory-provider-usage.adoc:275–305,633–699,
+`req~sdk-owned-frame-provider-calls-supported~1`, `req~sdk-owned-frame-provider-resize-replaces~1`.
 -/
 
 namespace UPProtocol.Basics.Heap
@@ -24,6 +26,18 @@ inductive Lifecycle where
   | active (object : Nat)
   /-- A transient overlap during teardown or reconnect. -/
   | transition (object : Nat)
+  deriving DecidableEq
+
+/-- Inputs from selection and the pre-dispatch review of a particular provider call. -/
+structure CallEvidence where
+  /-- Allocator and domain selected for this operation, independently of the submitted path. -/
+  selected : Nat × Nat
+  /-- Actual calling context. -/
+  context : Nat
+  /-- Validity, ownership and concurrent-use conditions are positively supported. -/
+  conditionsSupported : Bool
+  /-- Checkable process-end and abnormal termination conditions have been excluded. -/
+  prechecked : Bool
   deriving DecidableEq
 
 /-- A reservation asks one named provider for one configured unit. -/
@@ -38,6 +52,8 @@ structure Request where
   object : Lifecycle
   /-- Caller-owned contents returned intact on provider failure. -/
   bytes : List UInt8
+  /-- Reviewed before dispatch, even when the permit lists this allocator. -/
+  call : CallEvidence
   deriving DecidableEq
 
 /-- The grant key includes both issuing scope and a monotonic generation. -/
@@ -69,6 +85,18 @@ abbrev within (c : Configuration) (xs : List Ticket) : Prop :=
   xs.length ≤ c.limit ∧ activeCount xs ≤ c.active ∧
   c.reconnects.all (fun limit => decide (overlap xs ≤ limit)) = true
 
+/-- Dispatch history is distinct from charges. Operation IDs are local to the route book. -/
+structure Operations where
+  /-- A provider denial terminates its operation, including any remaining requests. -/
+  refused : List (Request × RefusalCode) := []
+  /-- Completed requests cannot be reissued by changing their path or recycling a ticket. -/
+  granted : List Request := []
+
+/-- A closed operation or a spent request cannot dispatch again. -/
+def Operations.closed (ops : Operations) (r : Request) : Bool :=
+  ops.refused.any (fun row => row.1.operation == r.operation) ||
+    ops.granted.any (fun q => q.operation == r.operation && q.request == r.request)
+
 /-- Scope fixes route and policy. The permit fixes the envelope. Construction is checked. -/
 structure Book (s : Scope) (p : Permit) where
   private mk ::
@@ -80,10 +108,12 @@ structure Book (s : Scope) (p : Permit) where
   held : List Ticket
   /-- Cleanup not yet completed. -/
   pending : List Ticket
+  /-- Persist operation outcomes without altering the charge book on denial. -/
+  operations : Operations
 
 /-- Initialize only under a matching named permit. -/
 def initial? (s : Scope) (p : Permit) : Option (Book s p) :=
-  if h : matchesScope s p then some ⟨h, 0, [], []⟩ else none
+  if h : matchesScope s p then some ⟨h, 0, [], [], {}⟩ else none
 
 /-- Distinguish local failures from actual provider results. -/
 inductive Failure where
@@ -91,6 +121,10 @@ inductive Failure where
   | duplicate
   /-- Unlisted path or a value exceeding its allocation unit. -/
   | outside
+  /-- Terminal operation or already issued request. -/
+  | closed
+  /-- Unsupported context, conditions or an unsuccessful termination precheck. -/
+  | precheck
   /-- Concurrent unit cap. -/
   | peak
   /-- Active-object cap independent of spare peak units. -/
@@ -98,7 +132,7 @@ inductive Failure where
   /-- Configuration-specific transition cap. -/
   | overlapLimit
   /-- Failed operation, preserving provider identity, cause and unchanged returned value. -/
-  | provider (returned : Request) (cause : UCode)
+  | provider (returned : Request) (cause : RefusalCode)
   /-- Unknown, stale or repeated cleanup. -/
   | invalidTicket
   deriving DecidableEq
@@ -111,19 +145,19 @@ inductive Result where
   | deferred
   /-- Storage physically returned. -/
   | released
-  /-- Refusal without mutation. -/
+  /-- Refusal without a charge or a change to any earlier hold. -/
   | refused (reason : Failure)
   deriving DecidableEq
 
 /-- A reservation with the observed provider outcome, or a specific lifecycle operation. -/
 inductive Event where
   /-- None means the provider supplies the unit. -/
-  | reserve (request : Request) (denial : Option UCode)
+  | reserve (request : Request) (denial : Option RefusalCode)
   /-- Release work handed to a service. -/
   | defer (ticket : Ticket)
   /-- Matching completion of deferred work. -/
   | finish (ticket : Ticket)
-  /-- Immediate release of a nonpending unit. -/
+  /-- Observed successful immediate return of a nonpending unit. -/
   | release (ticket : Ticket)
   deriving DecidableEq
 
@@ -136,15 +170,23 @@ def issue (b : Book s p) (r : Request) : Ticket := ⟨s, p.name, b.next, r⟩
 def duplicate (b : Book s p) (r : Request) : Bool :=
   b.held.any fun t => decide (t.request.object = r.object)
 
+/-- Unstated contexts and conditions confer no permission to send the request. -/
+def callable (r : Request) : Bool :=
+  r.path.policy.contexts.any (·.contains r.call.context) &&
+    r.call.conditionsSupported && r.call.prechecked
+
 /-- The reached operation must match the configured trigger and domain in full. -/
 def authorized (s : Scope) (r : Request) : Bool :=
-  decide (r.path ∈ s.paths ∧ r.bytes.length ≤ s.config.unitBytes)
+  decide (r.path ∈ s.paths ∧ r.bytes.length ≤ s.config.unitBytes ∧
+    r.call.selected = (r.path.allocator, r.path.domain))
 
 /-- Local check order is a model choice. Provider refusal applies only after these checks. -/
 def check (b : Book s p) (r : Request) : Option Failure :=
   let xs := issue b r :: b.held
   if duplicate b r then some .duplicate
+  else if b.operations.closed r then some .closed
   else if !authorized s r then some .outside
+  else if !callable r then some .precheck
   else if s.config.limit < xs.length then some .peak
   else if s.config.active < activeCount xs then some .liveLimit
   else if s.config.reconnects.any (fun n => decide (n < overlap xs)) then some .overlapLimit
@@ -153,15 +195,21 @@ def check (b : Book s p) (r : Request) : Option Failure :=
 /-- Remove precisely one tenure from the charge or pending list. -/
 def without (t : Ticket) (xs : List Ticket) : List Ticket := xs.filter (· != t)
 
-/-- The only public update path. Failure leaves the entire ledger intact. -/
+/-- Failed dispatch adds a terminal record with the original request and denial. -/
+def deny (b : Book s p) (r : Request) (cause : RefusalCode) : Book s p :=
+  { b with operations := { b.operations with refused := (r, cause) :: b.operations.refused } }
+
+/-- Only actual provider outcomes consume identities. Local failures do not contact a provider. -/
 def step (b : Book s p) : Event → Book s p × Result
   | .reserve r denial =>
     match check b r, denial with
     | some reason, _ => (b, .refused reason)
-    | none, some cause => (b, .refused (.provider r cause))
+    | none, some cause => (deny b r cause, .refused (.provider r cause))
     | none, none =>
       let t := issue b r
-      ({ b with next := b.next + 1, held := t :: b.held }, .granted t)
+      ({ b with next := b.next + 1, held := t :: b.held
+                operations := { b.operations with granted := r :: b.operations.granted } },
+        .granted t)
   | .defer t =>
     if t ∈ b.held ∧ t ∉ b.pending then
       ({ b with pending := t :: b.pending }, .deferred)
@@ -184,5 +232,72 @@ def dispatch (scopes : Nat → Scope) (permits : Nat → Permit)
     (books : (i : Nat) → Book (scopes i) (permits i)) (route : Nat) (event : Event)
     (i : Nat) : Book (scopes i) (permits i) :=
   if i = route then (step (books i) event).1 else books i
+
+/-- One provider hold in the fixed-unit model. A move invalidates the old revision.
+The charge ticket identifies the hold through every resize (memory-provider-usage.adoc:699). -/
+structure Hold where
+  /-- Original owner, authenticated by the caller. -/
+  owner : Nat
+  /-- Stable issuing scope, original allocator and domain. -/
+  ticket : Ticket
+  /-- Current handle generation within this hold. -/
+  revision : Nat := 0
+  /-- Logical size within the charged unit. -/
+  size : Nat
+  /-- Provider attempts already resolved, including unsuccessful ones. -/
+  spent : List Nat := []
+  /-- A completed release ends all access. -/
+  released : Bool := false
+  deriving DecidableEq
+
+/-- Provider action on a previously granted hold. -/
+inductive Action where
+  /-- Resize in place or by moving to a fresh revision. -/
+  | resize (bytes : Nat) (moves : Bool)
+  /-- End a single hold. -/
+  | release
+
+/-- The supplied context is checked independently at each resize and release. -/
+structure Attempt where
+  /-- Fresh operation within this hold. -/
+  operation : Nat
+  /-- Authenticated caller. -/
+  caller : Nat
+  /-- Presented revision. -/
+  revision : Nat
+  /-- Actual target, context and contract review. -/
+  evidence : CallEvidence
+  /-- Operation requested. -/
+  action : Action
+
+/-- A moved or released handle gives the caller no further access. -/
+def current (h : Hold) (caller revision : Nat) : Bool :=
+  !h.released && h.owner == caller && h.revision == revision
+
+/-- Recheck the original provider pair. This slice uses one policy across all three actions. -/
+def mayCall (h : Hold) (a : Attempt) : Bool :=
+  let r := h.ticket.request
+  current h a.caller a.revision && !h.spent.contains a.operation &&
+    decide (a.evidence.selected = (r.path.allocator, r.path.domain)) &&
+    callable { r with call := a.evidence } &&
+    match a.action with
+    | .release => true
+    | .resize n _ => decide (0 < n ∧ n ≤ h.ticket.scope.config.unitBytes)
+
+/-- Refusal consumes the attempt only. A moved replacement continues the same hold. -/
+def operate (h : Hold) (a : Attempt) (denial : Option RefusalCode) :
+    Hold × Option Failure :=
+  if !mayCall h a then (h, some .precheck)
+  else
+    let next := { h with spent := a.operation :: h.spent }
+    match denial with
+    | some cause =>
+      let r := { h.ticket.request with operation := a.operation, call := a.evidence }
+      (next, some (.provider r cause))
+    | none =>
+      match a.action with
+      | .resize n moved =>
+        ({ next with revision := if moved then h.revision + 1 else h.revision, size := n }, none)
+      | .release => ({ next with released := true }, none)
 
 end UPProtocol.Basics.Heap

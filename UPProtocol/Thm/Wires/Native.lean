@@ -37,7 +37,7 @@ theorem span_correspondence (a : Agreement) (h : Nat) (protectedRoute : h ≠ 0)
     (ok : setup a h = none) :
     ∃ r fs, a.release = some r ∧ flatten [] 0 a.expected.size a.expected.layout = some fs ∧
       a.built = r.identity ∧ r.encoding = a.encoding ∧ r.spans.flatMap positions = readable fs ∧
-      extent a h ≤ 8192 := by
+      r.profile = "e2e-native-v1" ∧ extent a h ≤ 8192 := by
   unfold setup at ok
   split at ok
   · contradiction
@@ -109,11 +109,11 @@ private def geometry (n align : Nat) (spans : List Span) : Agreement :=
     else Layout.field "word" 8 8 8 (.scalar .u64 1 8)
   let layout := Layout.pair (.field "flag" 0 1 1 (.scalar .u8 1 1)) second
   let i := Identity.mk "Padded" n align layout "le64" true
-  ⟨"RPC",i,i,0xf0e2,some ⟨i,0xf0e2,spans⟩,1,none⟩
+  ⟨"RPC",i,i,0xf0e2,some ⟨i,0xf0e2,spans,"e2e-native-v1"⟩,1,⟨some 0xf0e2,[]⟩,
+    .direct ⟨some 2,2,true,2⟩,none⟩
 
--- SPEC-GAP [A03-S03]: the padded example cites WV25 and WV26 with different geometry.
 /-- Both layouts pass setup. Prose has 56 physical and 45 CRC bytes, vectors 128 and 49. -/
-theorem geometry_counterexample :
+theorem profile_geometries :
     let prose := geometry 8 4 [⟨0,1⟩,⟨4,4⟩]
     let pair := geometry 64 64 [⟨0,1⟩,⟨8,8⟩]
     setup prose 48 = none ∧ setup pair 48 = none ∧
@@ -124,9 +124,8 @@ theorem geometry_counterexample :
     simp (disch := decide) [setup,geometry,extent,offset,flatten,guard,complete,width,
       readable, List.mergeSort_of_pairwise, ite_eq_left] <;> decide
 
--- SPEC-GAP [A03-S06]: padding-only corruption is deliberately invisible to the CRC.
 /-- Both replies pass integrity when only a byte in the alignment gap changes. -/
-theorem padding_counterexample :
+theorem excluded_gap_control :
     let a := geometry 64 64 [⟨0,1⟩,⟨8,8⟩]
     let bs := writeBE 28 0xd3bf92a1000000800001020304050102030405060708090a7bf89893 ++
       writeBE 20 0x030000000000000000000000aa31bec9a2aedfe4 ++ List.replicate 16 0 ++
@@ -136,25 +135,48 @@ theorem padding_counterexample :
       bs.take 40 ++ meaningful a 48 bs = changed.take 40 ++ meaningful a 48 changed ∧
       integrity .response bs (meaningful a 48 bs) true = true ∧
       integrity .response changed (meaningful a 48 changed) true = true := by
-  exact ⟨geometry_counterexample.2.1, by decide +kernel⟩
+  exact ⟨profile_geometries.2.1, by decide +kernel⟩
 
-/-- Failed native correlation is terminal for this arrival and cannot charge the current call. -/
+/-- Failed native correlation cannot charge the current call or run membership. -/
 theorem bad_tie_unchanged (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
-    (now : Nat) (bad : t ≠ c.tenure) : receiveReply c t a f now = (c,reject .tie) := by
-  simp [receiveReply,Rpc.correlate,bad]
+    (now : Nat) (bad : t ≠ c.tenure) :
+    receiveReply c t a f now = {reject .tie with client := some {call := c}} := by
+  simp [receiveReply,timedReply,Rpc.correlate,bad]
 
-/-- A tied response leaves the claim free, even on a deferred source return. -/
-theorem tied_releases (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
-    (now : Nat) (token : Rpc.Claim c) (ok : Rpc.correlate c t = some token) :
-    (receiveReply c t a f now).1.claimed = false := by
-  rw [receiveReply,ok]
-  simp only
+/-- Neither a clock failure nor a storage fault may mask an absent raw member. -/
+theorem reply_membership_first (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (op : Unit → Bool) (token : Rpc.Claim c)
+    (ok : Rpc.correlate c t = some token) (missing : member c.plan f.packet.sender = false) :
+    let r := timedReply c t a f now op
+    r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
+      r.client = some {call := Rpc.refuse token .membership} := by
+  simp [timedReply,ok,screened,Rpc.screen,missing,Rpc.Screen.trace,reject,callCause,Rpc.step]
+
+/-- The call's own wall deadline is necessary regardless of any other supplied bound. -/
+theorem late_no_result (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Nat) (op : Unit → Bool) (late : c.deadline < now) :
+    (timedReply c t a f (some now) op).outcome.toOption = none := by
+  unfold timedReply
   split
   · rfl
-  · simp [Rpc.accept]
-    split <;> rfl
+  cases h : member c.plan f.packet.sender <;>
+    simp [screened,Rpc.screen,isWithinDeadline,Nat.not_le.mpr late,h,reject,Except.toOption]
 
-/-- With physical room for all spans, coverage counts the meaningful bytes exactly once. -/
+/-- On a tied arrival, release the claim even on a refusal with deferred return. -/
+theorem tied_releases (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Nat) (token : Rpc.Claim c) (ok : Rpc.correlate c t = some token) :
+    ((receiveReply c t a f now).client.map (·.call.claimed)) = some false := by
+  rw [receiveReply,timedReply,ok]
+  dsimp only
+  split
+  · rename_i why _
+    cases why <;> rfl
+  · simp only [Rpc.step]
+    split
+    · cases Rpc.outcome f.packet _ none <;> rfl
+    · rfl
+
+/-- The CRC input length is the sum of in-bounds released span lengths. -/
 theorem coverage_length (a : Agreement) (h : Nat) (bs : Bytes) (r : Release)
     (record : a.release = some r)
     (fits : ∀ s ∈ r.spans, offset a h + s.offset + s.size ≤ bs.length) :

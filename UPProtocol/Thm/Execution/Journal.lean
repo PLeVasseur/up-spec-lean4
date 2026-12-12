@@ -8,10 +8,10 @@ import UPProtocol.Spec.Execution.Streamer
 `rpc_partition` and `attempt_partition` work on every occurrence of the executed trace.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:107-196,313-345,402-441
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:75-105,193-253,395-439,460-608
-* up-l2/streamer/workers-and-route-gates.adoc:390-504
-* up-l2/streamer/egress-metadata-and-invariants.adoc:127-199,520-652
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
+* up-l2/streamer/workers-and-route-gates.adoc:431-455,628
+* up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
 -/
 
 namespace UPProtocol.Execution.Streamer
@@ -22,9 +22,6 @@ structure Extends (r : Route) (s t : State) : Prop where
   stable : ∀ i x, s.journal i = some x → t.journal i = some x
   /-- First cause latches. -/
   gate : s.gate.isSome → t.gate = s.gate
-  /-- No new commit after gate closure. -/
-  closed : s.gate.isSome → ∀ i c,
-    t.journal i = some (.forwarded c) → s.journal i = some (.forwarded c)
   /-- Bounded retention. -/
   capacity : s.parked.length ≤ r.slots → t.parked.length ≤ r.slots
   /-- An admitted ordinal remains in the journal domain. -/
@@ -36,14 +33,13 @@ theorem extends_trans {r : Route} {s t u : State} (h : Extends r s t) (k : Exten
   have latched (g : s.gate.isSome) : t.gate.isSome := (h.gate g).symm ▸ g
   exact ⟨fun i x e => k.stable i x (h.stable i x e),
     fun g => (k.gate (latched g)).trans (h.gate g),
-    fun g i c e => h.closed g i c (k.closed (latched g) i c e),
     fun b => k.capacity (h.capacity b), Nat.le_trans h.count k.count⟩
 
 /-- Preserving journal and gate suffices when the capacity and ordinal bounds hold. -/
 private theorem unchanged {r : Route} {s t : State} (j : t.journal = s.journal)
     (g : t.gate = s.gate) (b : s.parked.length ≤ r.slots → t.parked.length ≤ r.slots)
     (n : s.next ≤ t.next) : Extends r s t := by
-  exact ⟨fun _ _ h => j.symm ▸ h, fun _ => g, fun _ _ _ h => j ▸ h, b, n⟩
+  exact ⟨fun _ _ h => j.symm ▸ h, fun _ => g, b, n⟩
 
 /-- An idle step preserves the invariant. -/
 private theorem same (r : Route) (s : State) : Extends r s s :=
@@ -51,7 +47,7 @@ private theorem same (r : Route) (s : State) : Extends r s s :=
 
 /-- Settlement preserves prior decisions and erases at most one parked ticket. -/
 private theorem settle_safe (r : Route) (s : State) (i : Nat) (x : Final)
-    (ok : ∀ c, x = .forwarded c → s.gate.isSome = false) : Extends r s (settle s i x) := by
+    : Extends r s (settle s i x) := by
   unfold settle
   split
   · exact same r s
@@ -63,12 +59,6 @@ private theorem settle_safe (r : Route) (s : State) (i : Nat) (x : Final)
         simp [eq] at free
       · simp [h, eq]
     · exact fun _ => rfl
-    · intro g n c
-      by_cases h : n = i
-      · subst n
-        have no : x ≠ .forwarded c := fun e => by grind
-        simp [no]
-      · simp [h]
     · exact Nat.le_trans List.length_erase_le
     · exact Nat.le_refl _
 
@@ -79,7 +69,7 @@ private theorem account_safe (r : Route) (s : State) (i : Nat) (input : Option F
   unfold account
   split
   · exact same r s
-  · apply extends_trans _ (settle_safe r _ _ _ (by intro c h; contradiction))
+  · apply extends_trans _ (settle_safe r _ _ _)
     exact unchanged rfl rfl id (Nat.le_refl _)
 
 /-- A worker drop either lacks a ticket or safely accounts for it. -/
@@ -96,31 +86,31 @@ private theorem park_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (rev : 
   unfold park
   split
   · refine unchanged rfl rfl ?_ (Nat.le_refl _)
-    simp [hold]
+    simp
     omega
   · split
     · rename_i x xs _ h
-      have d := drop_safe r s x .full rev
-      exact ⟨d.stable, d.gate, d.closed, by simp [hold, h], d.count⟩
+      have d := drop_safe r (hold s i { t with stage := .parked }) x .full rev
+      exact ⟨d.stable, d.gate, by simp [h], d.count⟩
     · exact account_safe ..
 
 /-- A fresh admission takes one ordinal before checking refusal or retention. -/
 private theorem admitted (r : Route) (s : State) (x : Ingress) (cap : Capacity)
     (w : Option Nat) (who : CounterOwner) (v : Reverse) :
     Extends r s (receiveFrame r s x cap w who v) := by
-  let u := { s with next := s.next + 1 }
-  have fresh : Extends r s u := unchanged rfl rfl id (Nat.le_succ _)
   unfold receiveFrame
   split
   · exact same r s
-  · apply extends_trans fresh
-    split
-    · exact account_safe ..
+  · split
+    · apply extends_trans _ (account_safe ..)
+      exact unchanged rfl rfl id (Nat.le_succ _)
     · split
-      · exact account_safe ..
+      · apply extends_trans _ (account_safe ..)
+        exact unchanged rfl rfl id (Nat.le_succ _)
       · split
-        · exact park_safe ..
-        · exact unchanged rfl rfl id (Nat.le_refl _)
+        · apply extends_trans _ (park_safe ..)
+          exact unchanged rfl rfl id (Nat.le_succ _)
+        · exact unchanged rfl rfl id (Nat.le_succ _)
 
 /-- Failure processing preserves capacity and all prior dispositions. -/
 private theorem failure_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
@@ -130,29 +120,28 @@ private theorem failure_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (w :
   · exact drop_safe ..
   · split
     · exact drop_safe ..
-    · exact unchanged rfl rfl id (Nat.le_refl _)
     · exact park_safe ..
 
 /-- Both interlocked and weak transport returns preserve journal safety. -/
 private theorem return_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
     (a : Return) (lock : Bool) (v : Reverse) : Extends r s (returned r s i t w a lock v) := by
-  let u := { s with physical := s.physical ++ [i] }
+  let u := { s with
+    physical := s.physical ++ [i]
+    violations := if (expiry t.frame w).isSome then i :: s.violations else s.violations }
   have physical : Extends r s u := unchanged rfl rfl id (Nat.le_refl _)
   unfold returned
+  dsimp only
   split
   · exact same r s
   · split
-    · split
-      · exact extends_trans physical (drop_safe ..)
-      · exact drop_safe ..
-    · rename_i openGate
-      cases a with
-      | success =>
-        apply extends_trans physical (settle_safe ..)
-        intro _ _
-        exact Bool.eq_false_iff.mpr openGate
-      | failure => exact failure_safe ..
-      | ackLost => exact extends_trans physical (failure_safe ..)
+    · exact drop_safe ..
+    · cases a with
+      | success => exact extends_trans physical (settle_safe ..)
+      | failure => dsimp only; split <;> first | exact drop_safe .. | exact failure_safe ..
+      | ackLost =>
+        dsimp only
+        apply extends_trans physical
+        split <;> first | exact drop_safe .. | exact failure_safe ..
 
 /-- Each worker primitive, gate change and return preserves earlier commitments and losses. -/
 theorem step_invariant (r : Route) (s : State) (w : Option Nat) (v : Reverse) (e : Event) :
@@ -163,7 +152,6 @@ theorem step_invariant (r : Route) (s : State) (w : Option Nat) (v : Reverse) (e
     constructor
     · exact fun _ _ h => h
     · cases h : s.gate <;> simp [step, h]
-    · exact fun _ _ _ h => h
     · exact id
     · exact Nat.le_refl _
   | start i =>
@@ -209,8 +197,8 @@ theorem unique_occurrences (s : State) : ((rows s).map Prod.fst).Nodup := by
   simp [rows, Function.comp_def]
   exact List.nodup_range
 
-/-- Losses, transfers and open obligations partition every taken occurrence. -/
-theorem trace_balanced (s : State) :
+/-- Pure journal cardinality. See Conservation for reachable ownership. -/
+theorem row_count (s : State) :
     total s (fun x => if x.isSome then 1 else 0) +
     total s (fun x => if x.isNone then 1 else 0) = s.next := by
   have size : (rows s).length = s.next := by simp [rows]

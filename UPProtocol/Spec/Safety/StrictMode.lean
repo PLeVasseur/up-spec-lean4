@@ -10,6 +10,12 @@ import UPProtocol.Spec.Safety.Timing
 See `Thm.Safety.StrictMode` for refusal precedence and reachable subjects.
 
 ## up-spec References
+* safety/elements/up-rust/strict-mode/declared-graph-admitted.adoc
+  `req~ssr-strict-declared-graph-admit-asil-helper~1`
+* safety/elements/up-rust/strict-mode/declared-graph-findings.adoc
+* safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc
+  `req~ssr-qos-consistent-declarations~1`, `req~ssr-qos-consistent-overflow~1`,
+  `req~ssr-qos-consistent-history~1`, `req~ssr-qos-endpoint-settings-not-refused~1`
 * safety/elements/up-rust/strict-mode/states.adoc `req~ssr-strict-states~1`
 * safety/elements/up-rust/strict-mode/how-checks-run.adoc `req~ssr-strict-init-only~1`
 * safety/elements/up-rust/strict-mode/acknowledgements-and-deviations.adoc
@@ -62,7 +68,7 @@ def Selection.mode {locked : Bool} : Selection locked → Mode
 
 /-- Initialization failures from rules on individual routes versus the whole transition. -/
 inductive Subject where
-  /-- One endpoint key. -/
+  /-- One shared route identifier. -/
   | route (id : Nat)
   /-- Whole setup. -/
   | setup
@@ -129,14 +135,78 @@ structure QoS where
   priority : UPriority
   /-- Reliability request. -/
   reliable : Bool
-  /-- Evict oldest on overflow if true. -/
+  /-- History declaration after defaulting. -/
+  history : Nat := 0
+  /-- Evict oldest on overflow if true. This profile excludes wait policies. -/
   dropOldest : Bool
   /-- Monitor declaration or event-only. -/
   timing : Option Timing
   deriving DecidableEq
 
+/-- A reported record's state. Absence of the entire record is a separate option. -/
+inductive EvidenceState where
+  /-- Positive assessment. -/
+  | established
+  /-- Undetermined status. -/
+  | unknown
+  /-- Record explicitly says missing. -/
+  | missing
+  /-- Negative result. -/
+  | failed
+  deriving DecidableEq
+
+/-- One declaration attached to a specific claim. Missing fields remain visible on refusal. -/
+structure ClaimSupport where
+  /-- Declared execution phases. -/
+  phases : Option (List Nat) := none
+  /-- Termination or reset domain. -/
+  reset : Option Nat := none
+  /-- Promised fault sets. -/
+  faults : Option (List Nat) := none
+  /-- Backing configuration. -/
+  configuration : Option Source := none
+  /-- Evidence record and its verbatim state. -/
+  record : Option (Source × EvidenceState) := none
+  deriving DecidableEq
+
+/-- Classification of a setup-observable part or selection. -/
+inductive PartKind where
+  /-- Startup provisioning only. -/
+  | helper
+  /-- Serialized owned-value adapter. -/
+  | adapter
+  /-- Unadmitted optional layer or forbidden crate. -/
+  | forbiddenCrate
+  /-- Other built component. -/
+  | component
+  deriving DecidableEq
+
+/-- A setup-visible use. Role identifiers are local to the supplied qualification record. -/
+structure UseSite where
+  /-- Declared component. -/
+  part : Source
+  /-- Governing rules. -/
+  kind : PartKind
+  /-- Setup-observable role. -/
+  role : Nat
+  /-- Optional declaration, evaluated separately from use. -/
+  declaredRole : Option Nat := none
+  /-- Qualified startup-backing or wire/provider roles. -/
+  permitted : List Nat := []
+  /-- Graph accounts for functions, generated code, dependencies and retained state. -/
+  accounted : Bool := false
+  /-- Explicit functional selection. -/
+  selected : Bool := false
+  /-- Scheduled after transition. -/
+  runtime : Bool := false
+  /-- Known admissible replacement, if any. -/
+  replacement : Option Source := none
+  deriving DecidableEq
+
 /-- Named route and supported-configuration evidence for the requested settings. -/
 structure Route where
+  /-- Shared route identifier on this transport. -/
+  routeId : Nat
   /-- Unique endpoint key after normalization. -/
   key : Nat
   /-- Declared functional settings. -/
@@ -161,34 +231,76 @@ structure Route where
   recovery : Option Nat := none
   /-- Requested sustained releases per interval. -/
   throughput : Option Nat := none
+  /-- Route-specific uses run at build. -/
+  uses : List UseSite := []
+  /-- Evidence for the requested finite timing claim. -/
+  timingSupport : ClaimSupport := {}
+  /-- Evidence for the requested assurance claim. -/
+  assuranceSupport : ClaimSupport := {}
+  /-- Evidence for a separately named recovery claim. -/
+  recoverySupport : ClaimSupport := {}
+  /-- Evidence for any throughput claim. -/
+  throughputSupport : ClaimSupport := {}
   deriving DecidableEq
 
-/-- Declared graph role checked against a part's admitted roles and phase. -/
-structure UseSite where
-  /-- Declared component. -/
-  part : Source
-  /-- Actual role. -/
-  role : Nat
-  /-- Qualified roles. -/
-  permitted : List Nat
-  /-- Runtime use. -/
-  runtime : Bool
-  /-- Restricted to initialization. -/
-  startupOnly : Bool
+/-- The package authority is supplied explicitly. Extensions identify their composer. -/
+inductive Authority where
+  /-- Supported by the element supplier. -/
+  | supported
+  /-- A named composer takes responsibility for an extension. -/
+  | extension (composer : String)
+  /-- Unoffered combination. -/
+  | gap
   deriving DecidableEq
 
-/-- Local inputs. External checks stay with their producer. -/
+/-- Versioned package disclosure supplied to the reporting path. -/
+structure PackageRow where
+  /-- Identity. -/
+  id : Nat
+  /-- Version. -/
+  revision : Nat
+  /-- Supplier authority, if supplied. -/
+  authority : Option Authority
+  /-- Residual gaps. -/
+  gaps : List Nat := []
+  /-- Unresolved conditions. -/
+  conditions : List Nat := []
+  /-- Uncovered contexts. -/
+  uncovered : List Nat := []
+  /-- Missing evidence identifiers. -/
+  missing : List Nat := []
+  deriving DecidableEq
+
+/-- Supplied setup evidence. An absent graph differs from a declared empty one. -/
 structure Evidence where
+  /-- Supplied composition package disclosures. -/
+  packages : List PackageRow := []
   /-- Qualification records. -/
   issues : List Issue := []
   /-- All acknowledgement records. -/
   acks : List Ack := []
-  /-- Declared uses. -/
-  graph : List UseSite := []
-  /-- Allowed parts. -/
+  /-- Allowed qualification sources for this configuration. -/
   declared : List Source := []
-  /-- Advisory from transport. -/
-  transportCaution : Bool := false
+  /-- Claimed graph membership. -/
+  graph : Option (List Source) := none
+  /-- Build-supplied member inventory. -/
+  members : Option (List Source) := none
+  /-- Transition-scoped selections and uses. -/
+  uses : List UseSite := []
+  /-- This process contains ASIL traffic. -/
+  asil : Bool := false
+  /-- Unwinding in the image. -/
+  unwinding : Bool := false
+  /-- A C/D transport lacks above-capability measures. -/
+  aboveMissing : Bool := false
+  /-- A transport classification is missing. -/
+  unclassified : Bool := false
+  /-- No declared restart path. -/
+  restartMissing : Bool := false
+  /-- A QM transport shares this ASIL process. -/
+  sharedQM : Bool := false
+  /-- Clock earlier than the advisory threshold. -/
+  earlyClock : Bool := false
   deriving DecidableEq
 
 /-- Unknown scope facts do not establish exclusion. -/
@@ -198,10 +310,36 @@ def reached (r : Route) (i : Issue) : Bool :=
     | some q, some f => q == f
     | _, _ => true
 
-/-- Reject conflicting revisions at the canonical source and issue key. -/
-def normalized (routes : List Route) (e : Evidence) : Bool :=
-  decide ((routes.map Route.key).Nodup ∧
-    (e.issues.map fun i => (i.source, i.failure, i.id)).Nodup)
+/-- Core key normalization is independent of policy record quality. -/
+def normalized (routes : List Route) : Bool := decide (routes.map Route.key).Nodup
+
+/-- Report duplicate records separately. No issue key is a core endpoint identifier. -/
+def uniqueIssues (e : Evidence) : Bool :=
+  decide (e.issues.map fun i => (i.source, i.failure, i.id)).Nodup
+
+/-- A refusal names the shared setting at fault. -/
+inductive Shared where
+  /-- Delivery guarantee. -/
+  | reliability
+  /-- Discard policy. -/
+  | overflow
+  /-- Requested history. -/
+  | history
+  deriving DecidableEq
+
+/-- Compare shared settings before endpoint normalization. Depth and deadline stay local. -/
+def disagreements (a b : Route) : List Shared :=
+  if a.routeId ≠ b.routeId then [] else
+    (if a.requested.reliable ≠ b.requested.reliable then [.reliability] else []) ++
+    (if a.requested.dropOldest ≠ b.requested.dropOldest then [.overflow] else []) ++
+    (if a.requested.history ≠ b.requested.history then [.history] else [])
+
+/-- Compare each pair once, retaining all distinct route and setting conflicts. -/
+def conflicts : List Route → List (Nat × Shared)
+  | [] => []
+  | a :: rest =>
+    ((rest.flatMap fun b => (disagreements a b).map fun k => (a.routeId, k)) ++
+      conflicts rest).eraseDups
 
 /-- Classification controls strict refusal only. -/
 inductive Severity where
@@ -244,37 +382,98 @@ def overBudget (r : Route) : Bool :=
   | some t, some limit => !(t.detection.any fun bound => bound ≤ limit)
   | _, _ => false
 
--- SPEC-GAP [A05-S04]: Apply rule placement only when policy checks are active.
-/-- Run policy when building this route, retaining every reached issue. -/
+/-- A local policy trigger can only forbid or warn. Denials require reached deviations. -/
+structure Trigger where
+  /-- The governing requirement identifier also names the check. -/
+  rule : String
+  /-- Concrete remedy. -/
+  fix : String
+  /-- Relevant use, including the replacement where supplied. -/
+  site : Option UseSite := none
+  /-- Advisory only. -/
+  warning : Bool := false
+  deriving DecidableEq
+
+/-- Assign placement separately from the rule, retaining its precise subject. -/
+def Trigger.place (subject : Subject) (x : Trigger) : Finding :=
+  { subject, rule := x.rule, fix := x.fix, site := x.site,
+    severity := if x.warning then .warning else .forbidden }
+
+/-- Collect independent selection, membership and role errors at the same use. -/
+def siteTriggers (e : Evidence) (u : UseSite) : List Trigger :=
+  let flag := fun (bad : Bool) (rule fix : String) =>
+    if bad then [Trigger.mk rule fix (some u) false] else []
+  let absent := e.graph.any fun parts => u.part ∉ parts
+  let invalid := u.kind == .forbiddenCrate
+  let helper := u.kind == .helper
+  let adapter := u.kind == .adapter
+  let misuse := decide (u.role ∉ u.permitted)
+  let unapproved := e.asil && (helper || adapter) && (!u.selected || !u.accounted)
+  flag (absent || invalid || unapproved)
+    "req~ssr-strict-declared-graph-finding-unadmitted~1"
+    "Use an admitted component" ++
+  flag invalid "req~ssr-strict-declared-graph-finding-forbidden-crate~1"
+    "Remove the unadmitted layer" ++
+  flag (helper && !u.selected) "req~ssr-strict-declared-graph-finding-misused-helper~1"
+    "Select the startup helper explicitly" ++
+  flag (helper && (u.runtime || misuse))
+    "req~ssr-strict-declared-graph-finding-helper-out-of-phase~1"
+    "Restrict use to pre-transition startup backing" ++
+  flag (adapter && u.declaredRole.any (· ∉ u.permitted))
+    "req~ssr-strict-declared-graph-finding-adapter-declared-out-of-role~1"
+    "Declare an existing wire or provider role" ++
+  flag (adapter && misuse)
+    "req~ssr-strict-declared-graph-finding-adapter-used-out-of-role~1"
+    "Use only as a wire or allocation provider"
+
+/-- Check independent missing prerequisites even if graph membership cannot be evaluated. -/
+def setupTriggers (m : Mode) (e : Evidence) : List Trigger :=
+  let flag := fun (bad : Bool) (rule fix : String) =>
+    if bad then [Trigger.mk rule fix none false] else []
+  let built := (e.members.getD []).map fun part =>
+    { part, kind := .component, role := 0 : UseSite }
+  flag (m == .locked && e.graph.isNone)
+    "req~ssr-strict-declared-graph-finding-missing-decl~1" "Declare the graph" ++
+  flag (e.asil && e.graph.isNone)
+    "req~ssr-strict-declared-graph-finding-missing-graph-asil~1" "Declare the ASIL graph" ++
+  flag (m == .locked && e.members.isNone)
+    "req~ssr-strict-declared-graph-finding-missing-members-strict-build~1"
+    "Supply build members" ++
+  flag (e.asil && e.members.isNone)
+    "req~ssr-strict-declared-graph-finding-missing-members-asil~1" "Supply ASIL members" ++
+  flag (e.asil && e.unwinding) "req~ssr-strict-rule-unwinding~1" "Build for abort" ++
+  (built ++ e.uses).flatMap (siteTriggers e)
+
+/-- Observable warnings and the transport capability check in RF2 and RF3. -/
+def transportTriggers (e : Evidence) : List Trigger :=
+  let warn := fun (bad : Bool) (rule fix : String) =>
+    if bad then [Trigger.mk rule fix none true] else []
+  (if e.aboveMissing then
+     [Trigger.mk "req~ssr-strict-rule-capability-ceiling~1" "Supply measures" none false]
+   else []) ++
+  warn e.unclassified "req~ssr-strict-report-warning-unclassified-transport~1"
+    "Classify the transport" ++
+  warn e.restartMissing "req~ssr-strict-report-warning-no-restart-path~1"
+    "Declare restart supervision" ++
+  warn (e.sharedQM && e.asil) "req~ssr-strict-report-warnings~1" "Justify QM coexistence" ++
+  warn e.earlyClock "req~ssr-strict-report-warning-early-clock~1" "Check wall synchronization"
+
+/-- In active states perform the applicable local checks at route build. -/
 def inspectRoute (m : Mode) (r : Route) (e : Evidence) : List Finding :=
   if m = .off then [] else
-  let issues := (e.issues.filter (reached r)).map (finding r.key e.acks)
+  let issues := (e.issues.filter (reached r)).map (finding r.routeId e.acks)
+  let checks := (r.uses.flatMap (siteTriggers e)).map (Trigger.place (.route r.routeId))
   if overBudget r then
-    { subject := .route r.key, severity := .forbidden,
-      rule := "req~ssr-detection-bound-refused~1", fix := "Establish a fitting bound" } :: issues
-  else issues
+    { subject := .route r.routeId, severity := .forbidden,
+      rule := "req~ssr-detection-bound-refused~1", fix := "Establish a fitting bound" } ::
+      (issues ++ checks)
+  else issues ++ checks
 
-/-- Compute violations from declared graph membership, roles and actual use phase. -/
-def graphFindings (e : Evidence) : List Finding :=
-  e.graph.filterMap fun site =>
-    if site.part ∉ e.declared ∨ site.role ∉ site.permitted ∨
-        (site.runtime ∧ site.startupOnly) then
-      some { subject := .setup, severity := .forbidden,
-             rule := if site.part ∉ e.declared then
-                       "req~ssr-strict-declared-graph-finding-unadmitted~1"
-                     else if site.role ∉ site.permitted then
-                       "req~ssr-strict-declared-graph-finding-misused-helper~1"
-                     else "req~ssr-strict-declared-graph-finding-helper-out-of-phase~1",
-             fix := "Use an admitted part, role and phase", site := some site }
-    else none
-
-/-- Non-route rules run at transition. A caution is a supplied observation. -/
+/-- Remaining local checks run at transition in active modes. -/
 def transition (m : Mode) (e : Evidence) : List Finding :=
   if m = .off then [] else
-  if e.transportCaution then
-    { subject := .transport, severity := .warning, rule := "transport advisory",
-      fix := "Review transport conditions" } :: graphFindings e
-  else graphFindings e
+    (setupTriggers m e).map (Trigger.place .setup) ++
+    (transportTriggers e).map (Trigger.place .transport)
 
 /-- Ordinary failures identify the requested setting or claim and missing evidence. -/
 inductive Cause where
@@ -292,6 +491,8 @@ inductive Cause where
   | policy (reason : Finding)
   /-- Noncanonical input. -/
   | duplicateKey
+  /-- Shared QoS declarations disagree. -/
+  | conflict (setting : Shared)
   /-- Insufficient caller storage. -/
   | storage
   /-- Clock unavailable. -/
@@ -356,11 +557,17 @@ def ackRows (routes : List Route) (e : Evidence) : List (Ack × Bool × List Nat
     let matchesId := e.issues.filter fun i =>
       !i.failure && decide (i.source = a.source ∧ i.id = a.id)
     (a, matchesId.any (fun i => current i a),
-      (routes.filter fun r => matchesId.any (reached r)).map Route.key)
+      (routes.filter fun r => matchesId.any (reached r)).map Route.routeId |>.eraseDups)
+
+/-- Preserve reached deviations and acknowledgement state independently of failure rows. -/
+def deviationRows (routes : List Route) (e : Evidence) : List (Issue × Bool × List Nat) :=
+  e.issues.filterMap fun i =>
+    let affected := (routes.filter fun r => reached r i).map Route.routeId |>.eraseDups
+    if i.failure || affected.isEmpty then none else some (i, e.acks.any (current i), affected)
 
 /-- Expand every known failure even if no route is affected. -/
 def failureRows (routes : List Route) (e : Evidence) : List (Issue × List Nat) :=
   (e.issues.filter Issue.failure).map fun i =>
-    (i, (routes.filter fun r => reached r i).map Route.key)
+    (i, (routes.filter fun r => reached r i).map Route.routeId |>.eraseDups)
 
 end UPProtocol.Safety

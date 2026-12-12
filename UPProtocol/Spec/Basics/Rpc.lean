@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.UAttributes
 `reply_passes`, `production_fresh`, `expired_not_delivered` and `commit_survives`.
 
 ## up-spec References
-basics/error_model.adoc:112–178, `dsn~service-error-model-error-status-code~1`,
-basics/uattributes.adoc:206–243,638–729, `dsn~up-attributes-response-correlation-id~2`,
-basics/payload_encoding_registry.adoc:49–57,495–510, up-l2/api.adoc:283–325,372–439,
-up-l2/execution/operation-kinds-and-waits.adoc:407–473.
+basics/error_model.adoc:125–183, `dsn~service-error-model-error-status-code~1`,
+basics/uattributes.adoc:232–273,754–790, `dsn~up-attributes-response-correlation-id~2`,
+basics/payload_encoding_registry.adoc, up-l2/api.adoc:370–478,
+`dsn~communication-layer-rpc-client-deadline-clock~1`,
+up-l2/execution/operation-kinds-and-waits.adoc (wait outcomes).
 -/
 
 namespace UPProtocol.Basics.Rpc
@@ -49,7 +50,7 @@ def correlated (q r : UAttributes) : Bool :=
   q.kind == .request && r.kind == .response && q.id.isSome && r.id.isSome &&
   decide (r.requestId = q.id ∧ r.sink = q.source ∧ r.priority = q.priority ∧ r.ttl = q.ttl)
 
--- SPEC-GAP [A01-S10] The transport range test does not identify the invoked method.
+-- SPEC-GAP [A06-S08] Client correlation beyond the echoed request ID is underspecified.
 /-- Provider policy uses exact endpoint equality, with no implicit authority normalization. -/
 def sameInvocation (q r : UAttributes) : Bool := correlated q r && decide (r.source = q.sink)
 
@@ -76,7 +77,7 @@ def produce? (request : UMessage) (result : Outcome) (log : History) (rev now bi
   guard (decide (some x.pack ≠ q.id ∧ x.pack ∉ log.map V7.pack))
   return (reply q x.pack result, x :: log)
 
--- SPEC-GAP [A01-S07] A present unknown status is preserved, never treated as omitted.
+-- SPEC-GAP [A06-S09] A present unknown status is preserved, never treated as omitted.
 /-- Observable success payload or failure, retaining the raw number and optional decoded status. -/
 inductive Result where
   /-- Correlated reply with successful status. -/

@@ -1,107 +1,156 @@
 # 03 · From a physical frame to a delivered value
 
-Use [the executable model](../UPProtocol/Spec/Wires.lean) to evaluate frames,
-[the proofs](../UPProtocol/Thm/Wires.lean) to check invariants and
-[the scenarios](../UPProtocol/Examples/Wires.lean) to replay the examples.
-Run `./scripts/verify.sh` with Lean 4.36.0. The source baseline is the frozen
-up-spec tree `c3ac9583e4410d10fb414bd87de44a0c53325c8e`. Requirement identifiers
-below are exact `oft-sid` values. Paths in the table start at `up-l1/wires/`.
+This chapter uses the W637 up-spec tree `92fa3d1590e9fcaf66719a35d1197ec89a2db983`.
+The [model](../UPProtocol/Spec/Wires.lean), [proofs](../UPProtocol/Thm/Wires.lean) and
+[scenarios](../UPProtocol/Examples/Wires.lean) run under Lean 4.36.0 with `./scripts/verify.sh`.
+Source paths below start at `up-l1/wires/`. Rust overlays use
+`safety/requirements/up-rust/up-l1/wires/`. The requirement names are W637 `oft-sid` values.
 
 ## Follow a request
 
-1. Fix one receiver plan per method. Supply the actual structured source after
-   envelope, peer and metadata admission. If either participating authority is
-   empty, compare the five raw source fields before TTL, encoding, locality or
-   expected-ID work. A failure debits the route once and transfers the owner.
-   A deferred return keeps the credit charged until completion.
-2. For a protected serialized request use `Serialized.receiveValue`. For native
-   use `Native.assess`. The header is 32 bytes for topics and 48 for RPC.
-   The CRC covers the header before its last eight bytes and the composition's
-   data. Corruption precedes an undeclared number, then numerical mismatch.
-   CRC and a matching 32-bit SHA-256 prefix do not authenticate the sender.
-3. Keep the returned table on **every** outcome. The first lock winner establishes
-   floor F and high H. With counters 4 and 6 accepted, 5 is pending. A late request
-   at 5 closes that hole even if its inner decode fails. A second copy is a repeat.
-   A late topic marks the hole and refuses delivery. See `SerializedCases` for the
-   request trace and `Replay.byte_replay` for the verified single-epoch history.
-4. For responses use `Serialized.receiveReply` or `Native.receiveReply`. A claim
-   binds the check to a call generation and its method. Echo, outer status and
-   protected tuple have distinct checks. An accepted advisory keeps the call
-   open and wins over later ordinary refusals at TTL. There is no client replay slot.
+1. Fix a receiver plan for the method. [Identity](../UPProtocol/Spec/Wires/Identity.lean)
+   checks the route fields, local declarations and independently configured authorities.
+   If the source or applicable fixed sink has empty authority, both roles must agree on the
+   canonical locality. Explicit `none` means the empty name. A missing declaration is an error.
+   `enable` returns checked IDs tied to that plan or a named issue with the affected route,
+   role and sender when present. A changed plan requires validation again.
+2. Give the receiver the actual source after envelope, metadata and peer admission. A reply
+   also needs a current method, request and generation tie. On applicable routes the raw
+   five-field comparison precedes clocks, payload inspection, locality substitution and ID
+   derivation. An explicit source bypasses that comparison only without an empty fixed sink.
+   The shared [screen](../UPProtocol/Spec/Wires/Rpc.lean) delays later computations.
+   Its trace records the common gates entered. Failure at membership yields just `[membership]`.
+3. Use [Serialized.receiveValue](../UPProtocol/Spec/Wires/Serialized.lean) or
+   [Native.assess](../UPProtocol/Spec/Wires/Native.lean). Absence and wrong identifiers mean
+   `unprotected`. A present empty payload bearing the right identifier reaches either
+   serialized corruption or native shape refusal. Apply a returned `Charge` once with `Rpc.post`.
+   The charge names the route, cause and counter, and hands the whole frame to deferred
+   return. Credit stays charged until return completes.
+4. The route selects a 32-byte topic or notification header or a 48-byte RPC header.
+   Verify framing and CRC, then numerical declaration, then derived identity. Consult the
+   sender policy only after those checks. A matching 32-bit SHA-256 prefix and a valid CRC
+   provide no authentication. See [the ID proofs](../UPProtocol/Thm/Wires/Identity.lean)
+   and [the CRC proofs](../UPProtocol/Thm/Wires/Profile.lean).
+5. Retain the returned table on every outcome. In the `SerializedCases` sequence 4,6,5,5,
+   counter 4 establishes the floor. Counter 6 opens a hole at 5 even if inner decoding fails.
+   The first late request at 5 fills it despite an inner error. The second is a repeat.
+   A topic fills the hole and refuses late delivery. The
+   [replay proof](../UPProtocol/Thm/Wires/Slots.lean) excludes redelivery within one epoch.
+   A displaced non-strict incarnation can be adopted again.
 
-## Where to inspect a claim
+See `e2e-profile-v1/sender-membership.adoc` (`req~wire-e2e-data-id-membership-exact~1`),
+Rust `e2e/rpc-method-headers.adoc` (`req~ssr-e2e-client-refusal-named~1`) and
+`e2e/replay-window.adoc` (`req~wire-e2e-window-repeat-refused~1`).
 
-| Model and proof | Proved scope | Source |
+## Read an RPC result
+
+`Serialized.receiveReply` and `Native.receiveReply` return the new tenure state.
+The client has no replay slot. Check the accepted outcome separately from a refused frame.
+
+| Accepted outcome | Effect on the call | Application value |
 | --- | --- | --- |
-| [Profile](../UPProtocol/Spec/Wires/Profile.lean) · [proofs](../UPProtocol/Thm/Wires/Profile.lean) | One changed serialized data byte with stored CRC unchanged is refused. Reservations advance once. | `e2e-profile-v1/common-header-and-crc.adoc` · `req~wire-e2e-common-serialized-coverage~1` |
-| [Identity](../UPProtocol/Spec/Wires/Identity.lean) · [proofs](../UPProtocol/Thm/Wires/Identity.lean) | Raw membership precedes derivation. Enabled numbers are distinct. | `e2e-profile-v1/sender-membership.adoc` · `req~wire-e2e-data-id-membership-exact~1` |
-| [Window](../UPProtocol/Spec/Wires/Window.lean) · [proofs](../UPProtocol/Thm/Wires/Window.lean) | Each marked counter stays excluded during its reference epoch. | `e2e/replay-window.adoc` · `req~wire-e2e-window-repeat-refused~1` |
-| [Epoch](../UPProtocol/Spec/Wires/Epoch.lean) · [proofs](../UPProtocol/Thm/Wires/Epoch.lean) | Bounds, sentinels, candidate count and history survive transitions under a fixed eligible policy. | `e2e/incarnations-and-resync.adoc` · `req~wire-e2e-run-extended~1` |
-| [Slots](../UPProtocol/Spec/Wires/Slots.lean) · [proofs](../UPProtocol/Thm/Wires/Slots.lean) | Keyed linearization, contention and verified histories. Each posted loss is an eviction or a skipped counter already outside the mask. | `e2e/replay-window.adoc` · `req~wire-e2e-window-lost-counted~1` |
-| [RPC](../UPProtocol/Spec/Wires/Rpc.lean) · [proofs](../UPProtocol/Thm/Wires/Rpc.lean) | Call release and advisory precedence. The separate Rust finality proof uses the initial incarnation and retired high water. | `e2e-profile-v1/refusals-and-responses.adoc` · `req~wire-e2e-data-id-undeclared-source-timeout-names-advisory-refusal~1` |
-| [Native](../UPProtocol/Spec/Wires/Native.lean) · [proofs](../UPProtocol/Thm/Wires/Native.lean) | Released CRC offsets equal readable offsets. Geometry selects preflight before row verification. | `e2e-profile-v1/native-profile-v1.adoc` · `req~wire-e2e-native-span-exact~1` |
-| [Lease](../UPProtocol/Spec/Wires/Lease.lean) · [proofs](../UPProtocol/Thm/Wires/Lease.lean) | Typed reads use live storage of the selected generation. Sending consumes a grant. | `native/frame-return-and-examples.adoc` · `req~wire-native-view-lifetime~1` |
-| [Serialized](../UPProtocol/Spec/Wires/Serialized.lean) · [proofs](../UPProtocol/Thm/Wires/Serialized.lean) | Counted strings consume all bytes. Replay commit survives inner refusal. | `e2e/frame-checks-and-refusals.adoc` · `req~wire-e2e-decode-failure-advances~1` |
-| [XCDR2](../UPProtocol/Spec/Wires/Xcdr.lean) · [proofs](../UPProtocol/Thm/Wires/Xcdr.lean) | Field ceiling, bounded scans, shared extraction, defaults, bit recovery and row-major index offsets. | `xcdrv2/types-and-encoding-headers.adoc` · `req~wire-xcdr2-non-profile-refused~1` and `xcdrv2/type-evolution.adoc` · `req~wire-xcdr2-more-fields-no-value~1` |
+| Value | Complete successfully | Decoded value or checked native Value label |
+| Ordinary error | Complete with protected status and optional detail | None |
+| Final rejection | Complete with Aborted and the refusal kind | None |
+| Advisory | Keep open and retain the latest kind | None |
 
-## Read the boundary cases
+An ordinary Aborted error remains distinct from final rejection. A refused frame can record
+a cause without completing the call. Echo checks run in order of Source ID, incarnation,
+counter and outer status. The names are misaddressed, stale, wrong call and status mismatch.
+A forbidden internal tuple is already corrupt before those checks.
 
-* **Modeled.** The header prefix used for SHA-256 belongs only to the derivation
-  tuple. `Identity` validates ASCII hosts, IPv6 and IPvFuture, and distinguishes
-  missing locality from explicit none. The model recomputes the plan on binding.
-  Sender coherence is stricter than the mathematical receive derivation domain.
-  See `e2e-profile-v1/data-id-derivation.adoc`, `req~wire-e2e-data-id-profile-v1~1`.
-* **Modeled.** The example deployment fixes counted and raw version-1 encodings
-  at private IDs F001 and F002. F003 is an example protected composition.
-  Error and control detail grammars are independent. The 8192-byte native cap
-  applies only to protected native. Native admits agreed private identifiers
-  and plain contract-defined zero. The sample ABI uses fixed scalar arrays,
-  recursive aggregates and equal-coverage unions with a first-arm read projection.
-* **Proved.** In native replies, P=E alone selects Value and P=H alone selects
-  header only. When E=H, only result and status both zero select Value. After
-  preflight the closed table distinguishes six protected shapes. Plain native
-  supplies a seventh label. `Native.borrow` checks a designated acceptance
-  event and the direct or private-copy conditions. Use the current lease for
-  each read and thread the release result into any subsequent operation.
-* **Sampled.** The scenarios check all 8 PC CRC records, 5 CS arithmetic records,
-  27 WV shapes and coverage streams, 26 NV corrupt causes and 3 named SB setup
-  refusals from `e2e-profile-v1-frame-vectors.json`. CS01 exercises common
-  arithmetic. The 38 ID records check preimages, full SHA-256 and numerical
-  results. All 30 RJ inputs fail under `e2e-profile-v1-data-id-vectors.json`.
-  These checks exercise Lean with supplied layouts and call observations.
-* **External.** Physical ABI discovery, truthful peer and clock observations,
-  cryptographic validation beyond the supplied tests, synchronization, real
-  allocation, heap discipline, race freedom and target cost require independent
-  evidence. The pure state transitions model serialization and credit changes.
-  A caller must retain current state and discard stale snapshots. Logical counters
-  and saturating diagnostic updates do not establish hardware atomicity.
+Supply one event per instant to `Rpc.step`. A tied successful arrival at the deadline wins.
+Use the idle timer only in the absence of a competing arrival. The timer returns the closed
+state and reports the last advisory ahead of any ordinary refusal, then the most recent
+refusal if there was no advisory, then bare deadline expiry. Threading the closed state
+prevents a second completion. The [client and server proofs](../UPProtocol/Thm/Wires/Rpc.lean)
+include this boundary and the server's separate finality argument under a fixed-policy
+history. See Rust `e2e/server-refusal-answers.adoc` (`req~ssr-e2e-final-completes-kind-named~1`).
 
-The Rust specialization uses `safety/requirements/up-rust/up-l1/wires/e2e/`.
-See `sending-state-and-counters.adoc` (`req~ssr-e2e-counter-per-encode~1`),
-`receiving-slots-and-refusals.adoc` (`req~ssr-e2e-contended-refused~1`) and
-`server-refusal-answers.adoc` (`req~ssr-e2e-final-advisory-class~1`).
-The finality argument covers histories linked by the proved epoch transition rules.
+## Storage, protection and decoding
 
-## Source observations and conditional guarantees
+Use a common `Rpc.Deployment` with one entry per distinct serialized composition and the actual
+native assignment. Duplicate IDs disable the registry. F0E2 is illustrative fixture data.
+The normative native profile is `e2e-native-v1`. The
+[native proofs](../UPProtocol/Thm/Wires/Native.lean) relate released, ordered CRC spans to the
+readable fields of a supplied layout. The 8192-byte cap applies to protected native extents.
+For a response, physical size selects Value or header only. If both extents equal 48,
+only a zero result and zero status select Value. Writer checks apply on the Value branch.
 
-The following witnesses preserve the frozen wording and the operative algorithms.
-In the table, IR denotes `e2e/incarnations-and-resync.adoc`, FC denotes
-`e2e/frame-checks-and-refusals.adoc`, and NP denotes
-`e2e-profile-v1/native-profile-v1.adoc`.
+For a typed read use [Native.borrow](../UPProtocol/Spec/Wires/Lease.lean) once. It returns
+the actual timed transaction, including a call or replay update even when no view issues.
+A response needs a wall reading. Its wall limit always comes from the live call. The
+monotonic operation bound is independent. A direct route checks writer integrity and
+bilateral agreement. A copy route requires a stable, aligned, reserved private destination
+disjoint from source storage. Every read checks source base, backing address, generation,
+path and live owner. Release revokes reads even during deferred return. See the
+[lease proofs](../UPProtocol/Thm/Wires/Lease.lean) and `native/frame-return-and-examples.adoc`
+(`req~wire-native-view-lifetime~1`).
 
-| Audit and source line | Witness | Guarantee with its premise |
-| --- | --- | --- |
-| S01 · IR 766 | `restart_cost_counterexample` counts one stale after loss and three with duplication. | `wire_restart_cost` counts N stale for N+1 eligible increasing arrivals. |
-| S02 · IR 872–874 | `adjacent_swap_counterexample` rejects all of 1,0,2 at N=2. | `recovery` needs enough representable higher counters without interference. The finite test cannot decide infinite liveness. |
-| S03 · NP 81 | `geometry_counterexample` admits both layouts, with 56/45 physical/covered bytes in prose and 128/49 in WV25/26. | `coverage_length` counts the supplied in-bounds spans. Both vectors retain CRC AA31BEC9A2AEDFE4. |
-| S04 · IR 284–286 | `retired_counterexample` gives strict byte 6 and ordinary byte 1. | `retirement_blocks` excludes both from run growth. |
-| S05 · FC 159–161 | `initial_race` leaves the earlier attempt contended. | `first_winner` requires successful acquisition. |
-| S06 · FC 263–266 | `padding_counterexample` changes one byte in the alignment gap. Both frames pass integrity. | `covered_changed` requires a single changed field octet with other slices fixed. |
-| S07 · IR 16–26 | `repeated_pair_counterexample` remains below floor. | `wire_restart_cost` requires a distinct eligible candidate. |
-| S08 · Rust sending-state-and-counters.adoc 298 | `retry_loss_counterexample` leaves 5 pending at H=6 and evicts it at H=69. | `evicted_exact` and `flush_pending` count only unresolved eligible holes. |
-| S09 · `xcdrv2/decoding-and-validation.adoc` 283–295 | `allocation_counterexample` distinguishes byte acceptance and a failed declared resource. | `allocation_available` publishes when resources are available. |
-| S10 · IR 109–113 | `upward_join_counterexample` puts 99 below a new floor of 100. | `fill_hole` requires an unseen in-floor request. |
+A serialized composition fixes the route kind, header-inclusive format maximum, operational
+send bound and success, error and control grammars. Setup checks the minimum extent before
+reservation. The supplied adapters use raw or counted bytes and
+[XCDR2](../UPProtocol/Spec/Wires/Xcdr.lean). The latter uses declared writer alternatives,
+a unique body length per distinct field list, Boolean validation even for skipped fields,
+and defaults for an absent suffix. Padding can make different body lengths yield the same
+total size. See the [evolution proofs](../UPProtocol/Thm/Wires/Xcdr.lean).
 
-A non-strict reference can be displaced and later readopted. The proved
-`readoption_counterexample` documents this residual. No SDK, conformance,
-release or safety credit follows from the model.
+A forbidden body on a header-only row is corrupt. A malformed body under a selected grammar
+is invalid inner input. A declared returning allocation failure maps to ResourceExhausted.
+An error after reservation consumes the counter. An inner refusal after replay commit
+preserves that commit. The [serialized proofs](../UPProtocol/Thm/Wires/Serialized.lean)
+cover these boundaries. See `e2e/headers-and-records.adoc`
+(`req~wire-e2e-serialized-distinct-encoding-id~1`).
+
+## Reading the figures
+
+[Slots](../UPProtocol/Spec/Wires/Slots.lean) retains the first join stamp. This model counts
+each new floor, including the initial join and immediate restart, as an adoption. It adds
+the adopting counter to the not-delivered figure. The sum can overcount on re-adoption.
+For never-arrived, subtract distinct arrivals of that incarnation below the new counter,
+including refused ones. At 5, arrivals 1,1,3 therefore give 3. Evidence and uncertainty
+markers each have a fixed logical budget. Missing evidence can produce unknown, distinct
+from exact zero. Marker overflow conservatively makes nonempty prefixes unknown.
+Saturation has its own label. A later exact contribution cannot repair an incomplete sum.
+Replay runs independently of both budgets. See Rust `e2e/diagnostic-figures.adoc`
+(`req~ssr-e2e-never-arrived-reported-at-adoption~1`) and `e2e/arrival-history.adoc`
+(`req~ssr-e2e-lost-history-safe~1`).
+
+## W637 source checks
+
+The [epoch proofs](../UPProtocol/Thm/Wires/Epoch.lean) cover recovery and retirement in
+`e2e/incarnations-and-resync.adoc`. The following numbers refer to the A08 source findings.
+
+* **S01** — RR7 now requires enough strict record highs. For N = 2, 0,2,1 leaves count 1
+  and last 2. Counter 3 completes the run. `recovery` requires representable counters above
+  the current maximum. It makes no unconditional infinite-liveness claim.
+* **S02** — W637 replaces sends with qualifying arrivals. Exact cost still needs a fresh run.
+  After candidate 0, an old-reference duplicate need not reset it. Counters 1,2,3 after
+  that copy cost just one further stale at N = 2. A duplicate candidate can also add a
+  refusal. `wire_restart_cost` proves the fresh, uninterrupted, strictly increasing case.
+* **S03** — Rust `e2e/sending-state-and-counters.adoc` SS11 now distinguishes consumption
+  from loss. After 4 and 6, 5 remains pending until filled, evicted at 69 or flushed on
+  reference change. Joining at 6 instead places 5 below the floor.
+* **S04** — NI4 now gives RPC kind 6 for strict retirement and kind 1 otherwise.
+  Neither starts or extends a run.
+* **S05** — `e2e/frame-checks-and-refusals.adoc` still says first passing frame. Between
+  successful preflight and the lock an earlier arrival can lose. `initialRace` checks
+  counters 4 and 6. `race_join` and `first_winner` use successful acquisition order.
+* **S06** — DC3 now requires a known CRC mismatch for a torn-copy refusal. The stored CRC
+  also participates in detection. Excluded native padding and alignment gaps can change
+  without changing the verdict. This does not prove detection of arbitrary multi-byte faults.
+* **S07** — `e2e-profile-v1/native-profile-v1.adoc` separates the 56-byte example with 45
+  covered bytes from WV25/26 with 128 physical and 49 covered bytes. Both vectors give
+  CRC AA31BEC9A2AEDFE4.
+* **S08** — `xcdrv2/decoding-and-validation.adoc` distinguishes six-check byte validity
+  from successful publication at a declared allocation site. See `xcdr_publication`.
+
+## Evidence limits
+
+The examples exercise 38 ID records, 30 RJ rejections and the 8 PC, 5 CS, 27 WV, 26 NV
+and 3 SB records of the two frozen vector files. The model assumes truthful envelope,
+clock, ABI, reserved-storage, allocation and deployment inputs. It assumes current state,
+unique storage generations and serialized use of claims and returned deltas. Pure values
+can be retained by a caller. Logical bounds and updates do not prove physical nonallocation,
+atomic publication, timing, race freedom, forwarding, real cleanup or non-clonable leases.
+Coverage is limited to the stated models and premises. SDK credit is zero.

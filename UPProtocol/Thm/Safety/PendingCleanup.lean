@@ -93,7 +93,7 @@ theorem no_replay (id : PoolId) (j : Nat) (c : Cell) (t : Token)
     grind
   · rfl
 
--- SPEC-GAP [A05-S03]: A non-returning destructor need never issue physical confirmation.
+-- SPEC-GAP [A10-S03]: A non-returning destructor need never issue physical confirmation.
 /-- Every finite prefix of an indefinitely blocked execution keeps the submitted charge. -/
 theorem stalled_forever (id : PoolId) (j k : Nat) (c : Cell) (pending : c.stage = .pending) :
     let running := (stepCell id j c .dispatch).1
@@ -139,5 +139,17 @@ theorem autonomous_dispatch (id : PoolId) (n j : Nat) (p : Pool)
     (selected j).stage = .executing ∧ (selected j).bytes = (p j).bytes ∧
       (updatePool id n selected j .dispatch).2 = .rejected := by
   simp [service, updatePool, inside, stepCell, unrelated_trace id n j p xs others, submitted]
+
+/-- S03. The infinite all-blocked execution has no finite time at which credit returns. -/
+theorem no_eventual_return (id : PoolId) (j : Nat) (c : Cell) (submitted : c.stage = .pending) :
+    let running := (stepCell id j c .dispatch).1
+    let wait := fun x => (stepCell id j x (.confirm (token id j c) .blocked)).1
+    ¬∃ k, (Nat.repeat wait k running).stage = .free := by
+  dsimp only
+  rintro ⟨k, released⟩
+  have stuck := stalled_forever id j k c submitted
+  dsimp only at released stuck
+  rw [stuck] at released
+  contradiction
 
 end UPProtocol.Safety

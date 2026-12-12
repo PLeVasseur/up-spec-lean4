@@ -10,9 +10,9 @@ import UPProtocol.Spec.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:85–122,309–331,374–521,685–756, `dsn~uri-path-mapping~4`,
-`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`.
-basics/uattributes.adoc:372,440,530,642, basics/namespace.adoc:47,
+basics/uri.adoc:85–122,188–213,266–283,393–527,692–756, `dsn~uri-path-mapping~4`,
+`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
+basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
 basics/versioning.adoc:34–40,85–91, up-core-api/uprotocol/uoptions.proto:55–64,90–92,222–224.
 -/
 
@@ -163,7 +163,25 @@ def fields? : List (List Char) → Option UUri
 /-- Checked-use invariants apply after syntactic decoding. -/
 def parse? (s : String) : Option UUri := (fields? (s.toList.splitOn '/')).filter wellFormed
 
--- SPEC-GAP [A01-S04] Option comments include wildcard service/topic and method zero.
+/-- Service author categories for the W637 registry partition. -/
+inductive Assignment where
+  /-- Eclipse uProtocol core. -/
+  | core
+  /-- COVESA uServices. -/
+  | covesa
+  /-- Vendor-specific uEntities. -/
+  | vendor
+  deriving DecidableEq
+
+/-- Author-side range eligibility only (req~uri-entity-type-id-registry-assignment~1).
+Actual registry assignment is independent of parsing or submitting an address. -/
+def eligible (n : Id16) : Option Assignment :=
+  if n.val < 0x100 then some .core
+  else if n.val < 0x1000 then some .covesa
+  else if n.val < 0x8000 ∨ n.val = 0xFFFF then none
+  else some .vendor
+
+-- SPEC-GAP [A06-S03] Option comments include wildcard service/topic and method zero.
 /-- Literal numeric guidance from service, method and topic option comments. -/
 def described (service methodId topicId : Nat) : Prop :=
   service ≤ 65535 ∧ methodId ≤ 32767 ∧ 32768 ≤ topicId ∧ topicId ≤ 65535
@@ -173,7 +191,7 @@ def hasCategory (name : String) : Bool :=
   let segments := name.toList.splitOn '.'
   segments.length ≥ 2 && segments.all fun s => !s.isEmpty
 
--- SPEC-GAP [A01-S05] A uint32 option and a concrete endpoint have different domains.
+-- SPEC-GAP [A06-S04] A uint32 option and a concrete endpoint have different domains.
 /-- Concrete service version, excluding the pattern sentinel. -/
 def version? (v : Nat) : Option (Fin 256) :=
   if h : v < 255 then some ⟨v, Nat.lt_trans h (Nat.lt_succ_self 255)⟩ else none

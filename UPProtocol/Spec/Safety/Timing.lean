@@ -36,7 +36,7 @@ inductive Binding where
   | pull (canReport : Bool)
   deriving DecidableEq
 
-/-- J covers dispatch through visible publication. No J means no finite detection claim. -/
+/-- J runs from the band end to publication. No J means no finite detection claim. -/
 structure Timing where
   /-- Common unit and range. -/
   clock : ClockScale

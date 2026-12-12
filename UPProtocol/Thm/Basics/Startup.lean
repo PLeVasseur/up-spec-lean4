@@ -10,10 +10,13 @@ import UPProtocol.Spec.Basics.Startup
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
 
 ## up-spec References
-basics/resources/startup-memory.adoc:108–213,296–307,434–575, `req~sdk-memory-within-region~1`,
-basics/resources/startup-sealing.adoc:42–85,104–251,365–497,590–727,
+basics/resources/startup-memory.adoc:105–211,294–307,479–492,559–582,
+`req~sdk-memory-within-region~1`, `req~sdk-memory-region-resident~1`,
+basics/resources/startup-sealing.adoc:95–98,689–769,
 `req~sdk-memory-sealing-found-refused~1`, `req~sdk-memory-sealing-unlinked-retained~1`,
-basics/resources/startup-capacities.adoc:49–145,418–504.
+`req~sdk-memory-sealing-fixed-figures-reported~1`,
+basics/resources/startup-capacities.adoc:416–546,702–716,
+`req~sdk-memory-placement-within-computation~1`, `req~sdk-memory-figures-unestablished~1`.
 -/
 
 namespace UPProtocol.Basics.Startup
@@ -22,7 +25,7 @@ namespace UPProtocol.Basics.Startup
 theorem placement_fits (f g : Figures) (o : Object) (h : reserve? f o = some g) :
     (∃ r ∈ f.regions, fits o r) ∧ (∀ p ∈ f.objects, separate o p) ∧ o ∈ g.objects := by
   simp [reserve?] at h
-  obtain ⟨⟨fit, free⟩, rfl⟩ := h
+  obtain ⟨⟨⟨fit, free⟩, _⟩, rfl⟩ := h
   exact ⟨fit, free, List.mem_cons_self⟩
 
 /-- A refused or uninitialized object cannot be exposed. -/
@@ -70,16 +73,17 @@ theorem final_observation (s : Memory) (cap : Nat) :
 
 /-- Every event, including a callback already in progress, preserves sealed figures. -/
 theorem frozen_step (s : Memory) (e : Event) (h : s.phase = .frozen) :
-    (step s e).phase = .frozen ∧ (step s e).linked = s.linked := by
+    (advance s e).phase = .frozen ∧ (advance s e).linked = s.linked := by
   cases e <;>
-    simp [step, beginPlacement, admitRequest, arrive, handle, decidePlacement, h]
+    simp [advance, step, beginResult, outcome, beginPlacement, admitRequest, arrive,
+      handle, decidePlacement, h]
   all_goals
     repeat' first | split | (simp [resolve, mark, retire, h]; done)
     all_goals simp [resolve, mark, retire, h] <;> split <;> grind
 
 /-- Arbitrarily long finite suffixes can change retention but never reopen or relink. -/
 theorem permanent (s : Memory) (events : List Event) (h : s.phase = .frozen) :
-    (events.foldl step s).phase = .frozen ∧ (events.foldl step s).linked = s.linked := by
+    (events.foldl advance s).phase = .frozen ∧ (events.foldl advance s).linked = s.linked := by
   induction events generalizing s with
   | nil => exact ⟨h, rfl⟩
   | cons e es ih =>
@@ -99,11 +103,188 @@ theorem initialized_fit (s : Memory) (o : Object) (f : Figures)
     (active : s.stage o.id = some .active) (before : s.phase ≠ .frozen) (unseen : o.id ∉ s.seen)
     (fit : reserve? s.linked o = some f) :
     let u := decidePlacement s o
-    reachable u o.id = false ∧ reachable (step u (.initialize o.id)) o.id ∧
+    reachable u o.id = false ∧ reachable (advance u (.initialize o.id)) o.id ∧
     (∃ r ∈ s.linked.regions, fits o r) ∧ ∀ p ∈ s.linked.objects, separate o p := by
   obtain ⟨region, disjoint, recorded⟩ := placement_fits _ _ _ fit
   have found : f.objects.any (·.id == o.id) := List.any_eq_true.mpr ⟨o, recorded, by simp⟩
-  simp [decidePlacement, active, before, unseen, fit, mark, reachable, step, found]
+  simp [decidePlacement, active, before, unseen, fit, mark, reachable, advance, step,
+    outcome, found]
   exact ⟨region, disjoint⟩
+
+/-- Named results and the state projection describe the same execution. -/
+theorem run_state (s : Memory) (es : List Event) : (run s es).1 = es.foldl advance s := by
+  induction es generalizing s with
+  | nil => rfl
+  | cons e es ih => exact ih (advance s e)
+
+/-- Any ordered call beginning after the cut is refused with zero state changes. -/
+theorem ordered_begin (s : Memory) (p : Nat) (h : s.phase ≠ .openMemory) :
+    step s (.beginOp p) = (s, some .sealed) := by
+  cases hp : s.phase <;> simp_all [step, beginResult, beginPlacement]
+
+/-- Even a concurrent begin cannot pass a completed cut. -/
+theorem frozen_begin (s : Memory) (p : Nat) (h : s.phase = .frozen) :
+    step s (.raceBegin p) = (s, some .sealed) := by
+  simp [step, beginResult, beginPlacement, h]
+
+/-- An unordered, fresh begin can still proceed during sealing. -/
+theorem concurrent_begin (s : Memory) (p : Nat) (h : s.phase = .sealing)
+    (fresh : s.stage p = none) : step s (.raceBegin p) = (mark s p .active, some .active) := by
+  simp [step, beginResult, beginPlacement, h, fresh]
+
+/-- A pre-decision observation affects only call history, even on the refusal step. -/
+theorem observation_preserves (s : Memory) (o : Object) (h : s.phase ≠ .openMemory)
+    (active : s.stage o.id = some .active) :
+    let t := step (advance s (.observe o.id)) (.place o)
+    recorded t.1 = recorded s ∧ t.2 = some .sealed := by
+  simp [advance, step, outcome, decidePlacement, h, active, mark, recorded]
+
+/-- An in-progress cut withholds linked figures, even if the retained total is already final. -/
+theorem report_pending (s : Memory) (cap : Nat) (h : s.phase = .sealing) :
+    (report s cap).linked = none ∧ ((report s cap).final ↔ s.pending = []) := by
+  simp [report, h]
+
+/-- A linked report observing start is either pending or agrees with every later report. -/
+theorem report_stable (s : Memory) (cap : Nat) (es : List Event) (begun : s.phase ≠ .openMemory)
+    (f : Figures) (shown : (report s cap).linked = some f) :
+    (report (run s es).1 cap).linked = some f ∧ (run s es).1.linked = f := by
+  have frozen : s.phase = .frozen := by
+    cases h : s.phase <;> simp_all [report]
+  obtain ⟨phase, same⟩ := permanent s es frozen
+  simp [report, frozen] at shown
+  simp [report, run_state, phase, same, shown]
+
+/-- Every recorded reservation has backing which passed intake and object checks. -/
+def Backed (f : Figures) : Prop :=
+  ∀ o ∈ f.objects, ∃ r ∈ f.regions, fits o r
+
+private theorem decide_backed (s : Memory) (o : Object) (h : Backed s.linked) :
+    Backed (decidePlacement s o).linked := by
+  unfold decidePlacement
+  split
+  · exact h
+  split
+  · exact h
+  split
+  · exact h
+  · rename_i f ok
+    have fit := (placement_fits _ _ _ ok).1
+    unfold reserve? at ok
+    split at ok <;> cases ok
+    exact List.forall_mem_cons.mpr ⟨fit, h⟩
+
+private theorem resolve_backed (s : Memory) (i : Nat) (q : Request) (abort : Bool)
+    (h : Backed s.linked) : Backed (resolve s i q abort).linked := by
+  unfold resolve
+  dsimp only
+  split
+  · split <;> exact h
+  · exact h
+  · split
+    · exact h
+    · intro o mem
+      obtain ⟨r, hr, fit⟩ := h o mem
+      exact ⟨r, List.mem_cons_of_mem _ hr, fit⟩
+
+/-- Reordering returns, observations and initialization preserves the backing invariant. -/
+theorem backed_step (s : Memory) (e : Event) (h : Backed s.linked) :
+    Backed (advance s e).linked := by
+  cases e with
+  | place o => exact decide_backed s o h
+  | finish i abort =>
+    change Backed (handle s i abort).linked
+    unfold handle
+    split
+    · exact h
+    · split
+      · exact resolve_backed _ _ _ _ h
+      · exact h
+  | _ =>
+    simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
+    all_goals repeat' first | exact h | split
+
+/-- From checked initial backing, every reachable object fits a non-null admitted region. -/
+theorem reachable_intake (s : Memory) (es : List Event) (p : Nat) (h : Backed s.linked)
+    (ready : reachable (run s es).1 p) :
+    ∃ o ∈ (run s es).1.linked.objects, o.id = p ∧
+      ∃ r ∈ (run s es).1.linked.regions, admitted r ∧ fits o r := by
+  rw [run_state] at ready ⊢
+  have safe : Backed (es.foldl advance s).linked := by
+    clear ready
+    induction es generalizing s with
+    | nil => exact h
+    | cons e _ ih => exact ih _ (backed_step _ _ h)
+  simp [reachable] at ready
+  obtain ⟨o, mem, id⟩ := ready.2
+  obtain ⟨r, hr, fit⟩ := safe o mem
+  exact ⟨o, mem, id, r, hr, fit.1, fit⟩
+
+/-- Any unknown deployment factor precludes a numeric upper bound. -/
+theorem unbounded_forecast (xs : List (Option Nat)) (h : none ∈ xs) :
+    retainedForecast xs = none := by
+  have bad : xs.mapM id = none := by
+    induction xs with
+    | nil => contradiction
+    | cons x xs ih =>
+      cases x
+      · rfl
+      · simp at h
+        rw [List.mapM_cons, ih h]
+        rfl
+  simp [retainedForecast, bad]
+
+/-- A successful reservation preserves the original ceiling, including earlier bookkeeping. -/
+theorem reserve_bounded (f g : Figures) (o : Object) (ok : reserve? f o = some g) :
+    g.budget = f.budget ∧ reservedBytes g ≤ f.budget := by
+  simp [reserve?] at ok
+  obtain ⟨⟨_, bound⟩, rfl⟩ := ok
+  simp [reservedBytes] at bound ⊢
+  omega
+
+/-- Even region bookkeeping must fit the same placement ceiling. -/
+theorem link_bounded (f : Figures) (r : Region) (h : linkable f r) :
+    reservedBytes { f with regions := r :: f.regions } ≤ f.budget := by
+  simp [linkable] at h
+  have bound := h.1.2
+  simp [reservedBytes] at bound ⊢
+  omega
+
+private theorem placement_budget (s : Memory) (o : Object)
+    (h : reservedBytes s.linked ≤ s.linked.budget) :
+    let f := (decidePlacement s o).linked
+    f.budget = s.linked.budget ∧ reservedBytes f ≤ s.linked.budget := by
+  unfold decidePlacement
+  repeat' first | exact ⟨rfl, h⟩ | split
+  exact reserve_bounded _ _ _ (by assumption)
+
+private theorem handler_budget (s : Memory) (i : Nat) (q : Request) (abort : Bool)
+    (h : reservedBytes s.linked ≤ s.linked.budget) :
+    let f := (resolve s i q abort).linked
+    f.budget = s.linked.budget ∧ reservedBytes f ≤ s.linked.budget := by
+  unfold resolve
+  dsimp only
+  repeat' first | exact ⟨rfl, h⟩ | split
+  exact ⟨rfl, link_bounded _ _ (by grind)⟩
+
+/-- Every interleaving preserves the original deployment ceiling. -/
+theorem budget_trace (s : Memory) (es : List Event) (h : reservedBytes s.linked ≤ s.linked.budget) :
+    let f := (run s es).1.linked
+    f.budget = s.linked.budget ∧ reservedBytes f ≤ s.linked.budget := by
+  induction es generalizing s with
+  | nil => exact ⟨rfl, h⟩
+  | cons e es ih =>
+    have ok : (advance s e).linked.budget = s.linked.budget ∧
+        reservedBytes (advance s e).linked ≤ s.linked.budget := by
+      cases e with
+      | place o => exact placement_budget s o h
+      | finish i abort =>
+        simp only [advance, step, handle]
+        repeat' first | exact ⟨rfl, h⟩ | split
+        exact handler_budget _ _ _ _ h
+      | _ =>
+        simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
+        all_goals repeat' first | exact ⟨rfl, h⟩ | split
+    have tail := ih (advance s e) (ok.1.symm ▸ ok.2)
+    exact ⟨tail.1.trans ok.1, Nat.le_trans tail.2 (Nat.le_of_eq ok.1)⟩
 
 end UPProtocol.Basics.Startup

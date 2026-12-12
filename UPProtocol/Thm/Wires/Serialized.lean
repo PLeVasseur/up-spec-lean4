@@ -58,9 +58,8 @@ theorem sent_bytes (f : Format) (g : Grant) (v : Bytes) (alloc : Bool) (r : Writ
     simp [rendered]
     grind
 
--- SPEC-GAP [A03-S09]: a byte-complete input can still meet a failed allocation point.
 /-- The fieldless frame passes all six checks but a declared allocation can still fail. -/
-theorem allocation_counterexample :
+theorem fieldless_allocation_boundary :
     let e : XCDR2.Endpoint := ⟨[],[],8⟩
     let bs : Bytes := [0,9,0,0,0,0,0,0]
     XCDR2.decode e bs = some [] ∧ readXcdr e bs false = .error .allocationFailed :=
@@ -74,40 +73,93 @@ theorem allocation_available (e : XCDR2.Endpoint) (bs : Bytes)
   obtain ⟨v,eq⟩ := Option.isSome_iff_exists.mp ((XCDR2.decode_iff e bs ok).mpr ⟨w,h,scan⟩)
   exact ⟨v, by rw [readXcdr, eq]; rfl⟩
 
+variable {α : Type}
+
+/-- Six valid byte checks permit only publication or declared resource exhaustion,
+including through the protected XCDR2 adapter (req~wire-xcdr2-decode-complete~1). -/
+theorem xcdr_publication (e : XCDR2.Endpoint) (bs : Bytes) (id : Nat)
+    (writeAlloc readAlloc available : Bool) (ready : XCDR2.ready e = true)
+    (w : XCDR2.Schema) (h : XCDR2.structural e bs = some w)
+    (scan : XCDR2.scan 8 w (XCDR2.bodyBytes bs) = true) :
+    ∃ v, XCDR2.decode e bs = some v ∧
+      decodeBody (xcdrContract e id writeAlloc readAlloc) bs available =
+        if readAlloc && !available then .error .allocationFailed else .ok v := by
+  obtain ⟨v,hv⟩ := Option.isSome_iff_exists.mp ((XCDR2.decode_iff e bs ready).mpr ⟨w,h,scan⟩)
+  exact ⟨v,hv,by simp [decodeBody,xcdrContract,hv]⟩
+
+/-- Setup includes the whole header and the minimum success payload in both limits. -/
+theorem usable (d : Composition α) (valid : setup d = true) :
+    headerSize d.kind + d.inner.minimum ≤ d.maxExtent ∧ d.maxExtent < 2^32 ∧
+    headerSize d.kind + d.inner.minimum ≤ d.routeBound ∧
+    d.deployment.native ≠ some d.outer := by
+  simp [setup,Rpc.Deployment.valid] at valid
+  cases h : d.deployment.native <;> simp [h] at valid <;> grind
+
+/-- The protection wrapper consumes its reservation even if the declared allocation fails. -/
+theorem protected_consumes (d : Composition α) (s t : Sender) (v : α) (available : Bool)
+    (enabled : setup d = true) (route : d.kind ≠ .response) (lock : reserve s = .ok t) :
+    let next := (sendProtected d s v available).1
+    next.next = s.next + 1 ∧ next.busy = false := by
+  have advanced := (reserve_once s t lock).2.1
+  simp [sendProtected,enabled,route,lock]
+  split
+  · exact ⟨advanced,rfl⟩
+  split <;> exact ⟨advanced,rfl⟩
+
+/-- The response path uses the actual raw check, ahead of time, length and CRC. -/
+theorem reply_stops (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (p : Rpc.Packet) (now : Nat) (avail : Bool) (token : Rpc.Claim c)
+    (tied : Rpc.correlate c tie = some token) (missing : member c.plan p.sender = false) :
+    let r := receiveReply c tie d p now avail
+    r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
+      r.update.call = Rpc.refuse token .membership := by
+  simp [receiveReply,tied,Rpc.screen,missing,Rpc.Screen.trace,Rpc.step]
+
+/-- Missing raw membership precludes time, format, payload, slot and codec checks. -/
+theorem ingress_stops (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
+    (present available : Bool) (missing : member t.plan a.sender = false) :
+    receiveValue d t a outer present available =
+      ⟨⟨t,.membership⟩,none,some (Rpc.debit t.plan.key .membership),[.membership]⟩ := by
+  simp [receiveValue,ingress,Rpc.screen,missing,receiptOf,stopped,Rpc.Screen.trace]
+
+/-- No missing protection or time failure can update sender state. -/
+theorem unprotected (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
+    (present available : Bool) (known : member t.plan a.sender = true) (time : a.onTime = true)
+    (bad : present = false ∨ outer ≠ d.outer) :
+    receiveValue d t a outer present available =
+      ⟨⟨t,.unprotected⟩,none,some (Rpc.debit t.plan.key .unprotected),
+        [.membership,.time,.protection]⟩ := by
+  rcases bad with h | h <;>
+    simp [receiveValue,ingress,Rpc.screen,known,time,h,receiptOf,stopped,Rpc.Screen.trace]
+
 /-- Replay commit survives every inner outcome, including invalid data and allocation failure. -/
-theorem committed_on_failure (d : Composition) (t : Table) (a : Arrival) (outer : Nat)
-    (present available : Bool) (prior : Bytes) :
-    (receiveValue d t a outer present available prior).receipt =
-      receive t {a with
-        formatOK :=
-          a.formatOK && setup d && present &&
-          decide (outer = d.outer ∧ a.payload.length ≤ d.maxExtent)} := by
-  unfold receiveValue
-  dsimp only
-  split <;> try rfl
-  split <;> rfl
+theorem committed_on_failure (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
+    (present available : Bool) :
+    (receiveValue d t a outer present available).receipt =
+      receiptOf t (ingress d t a outer present) := rfl
 
 /-- A failed correlation cannot change a new call's record or run membership. -/
-theorem failed_tie (c : Rpc.Client) (t : Rpc.Tenure) (d : Composition)
-    (pkt : Rpc.Packet) (now : Nat) (bad : t ≠ c.tenure) :
-    receiveReply c t d pkt now = ⟨c,none,none⟩ := by
+theorem failed_tie (c : Rpc.Client) (t : Rpc.Tenure) (d : Composition α)
+    (pkt : Rpc.Packet) (now : Nat) (avail : Bool) (bad : t ≠ c.tenure) :
+    receiveReply c t d pkt now avail = ⟨{call := c},none,none,[]⟩ := by
   simp [receiveReply,Rpc.correlate,bad]
 
 /-- Inner failure cannot undo a forward high-water advance or an accepted late mark. -/
-theorem committed_window (d : Composition) (t : Table) (a : Arrival) (outer : Nat)
-    (present available : Bool) (prior : Bytes) (i : Nat) (r : Reference)
-    (pass : preflight t {a with
-      formatOK := a.formatOK && setup d && present &&
-        decide (outer = d.outer ∧ a.payload.length ≤ d.maxExtent)} = .ok i)
-    (free : (t.cells i).held = none) (here : reference (t.cells i).state = some r)
+theorem committed_window (d : Composition α) (t : Table) (a : Arrival) (available : Bool)
+    (i : Nat) (r : Reference) (memberOK : member t.plan a.sender = true) (time : a.onTime = true)
+    (valid : setup d = true) (kind : d.kind = incoming t.plan.key)
+    (pass : preflight t a = .ok i) (free : (t.cells i).held = none)
+    (here : reference (t.cells i).state = some r)
     (same : (stamp a.payload).incarnation = r.incarnation)
     (legal : (judge (t.policy i).route r.window (stamp a.payload).counter).refusal = none) :
-    let after := (receiveValue d t a outer present available prior).receipt.table
+    let after := (receiveValue d t a d.outer true available).receipt.table
     ∃ next, reference (after.cells i).state = some next ∧
       next.window.high = max r.window.high (stamp a.payload).counter ∧
       Remembered next.window (stamp a.payload).counter := by
+  have gate : ingress d t a d.outer true = .checked (receive t a) := by
+    simp [ingress,Rpc.screen,memberOK,time,valid,kind]
   dsimp only
-  rw [committed_on_failure]
+  rw [committed_on_failure,gate,receiptOf]
   obtain ⟨state,_,_⟩ := current_commit _ _ _ _ pass free here same
   exact ⟨_,state,high_after _ _ _,delivery_marks _ _ _ legal⟩
 

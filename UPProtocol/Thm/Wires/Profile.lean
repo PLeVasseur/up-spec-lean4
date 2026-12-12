@@ -135,6 +135,12 @@ theorem serialized_byte_change (k : Kind) (n : Numbers) (h pre post : Bytes)
         (single_byte_detected _ _ diff)
   · contradiction
 
+/-- DC3 includes torn copies only with an actual CRC mismatch. This covers a change to
+the stored check as well as a mismatch produced by one or more protected bytes. -/
+theorem mismatch_rejected (k : Kind) (bs payload : Bytes) (row : Bool)
+    (bad : (crc (bs.take (headerSize k - 8) ++ payload)).toNat ≠ stored k bs) :
+    integrity k bs payload row = false := by simp [integrity,bad]
+
 /-- A successful reservation advances exactly once and prevents overlapping reservations. -/
 theorem reserve_once (s t : Sender) (ok : reserve s = .ok t) :
     s.next < 2^48 ∧ t.next = s.next + 1 ∧ reserve t = .error .overlap ∧

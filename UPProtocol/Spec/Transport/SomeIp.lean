@@ -20,6 +20,8 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
   * `dsn~up-transport-someip-commstatus-mapping~1`
 * `up-l1/bindings/someip/inbound-admission.adoc`
   * `dsn~up-transport-someip-inbound-admission-stop-first~1`
+  * `dsn~up-transport-someip-control-units~1`
+  * `dsn~up-transport-someip-sd-path-check-order~1`
 -/
 
 namespace UPProtocol.Transport.SomeIp
@@ -102,6 +104,8 @@ structure Client where
 
 /-- Per-scope protection selected at setup. -/
 inductive Boundary where
+  /-- Raw declaration with no explicit selection. Rejected for sending requests. -/
+  | missing
   /-- Reuse at next cycle. -/
   | cycle
   /-- No reuse on the same connection. -/
@@ -156,7 +160,7 @@ structure Contract where
   /-- Reconstructed lifetime in milliseconds. -/
   ttl : Nat := 500
   /-- Reconstructed priority. -/
-  priority : UPriority := .cs4
+  priorityOverride : Option UPriority := none
   /-- Optional declared expiry code. -/
   expiry : Option UInt8 := none
   /-- Interface-specific or stronger E_NOT_OK statuses. -/
@@ -170,18 +174,40 @@ structure Contract where
   /-- Unsegmented byte limit. -/
   maxBody : Nat := 1392
   /-- Session reuse policy. -/
-  boundary : Boundary := .cycle
+  boundary : Boundary := .missing
   /-- Peer contract guarantees answer affinity. -/
   affinity : Bool := false
   /-- The deployed stack actually provides transport associations. -/
   connections : Bool := false
   deriving DecidableEq
 
-/-- Use direct translation only outside the fields with a configured relation. -/
+/-- Reconstruct event and request priority from distinct stock defaults. -/
+def Contract.priority (c : Contract) : UPriority :=
+  c.priorityOverride.getD (if c.kind == .request then .cs4 else .cs1)
+
+/-- An express affinity agreement itself selects association. TCP alone never does. -/
+def Contract.reuse (c : Contract) : Boundary :=
+  if c.affinity then .association else c.boundary
+
+/-- Direct use inventory for the one deployed address plus declared sibling uses. -/
+def deployed (c : Contract) (t : Table) : Table :=
+  let u := c.address
+  let v := match t.field with
+    | .service => some u.service
+    | .instanceId => some u.instanceId
+    | .major => some u.major
+    | .method => if c.kind == .request then some u.resource else none
+    | .event => if c.kind == .request then none else some u.resource
+  match v with
+  | none => t
+  | some x =>
+    if (t.exceptions.lookup x).isSome then t else { t with direct := x :: t.direct }
+
+/-- Merge mandatory direct uses before checking injectivity and selecting an image. -/
 def mapped (c : Contract) (f : Field) (x : Nat) : Option Nat :=
   match c.tables.find? (·.field == f) with
   | none => Option.guard (wireDomain f) x
-  | some t => translate t false x
+  | some t => translate (deployed c t) false x
 
 /-- One service instance's discovery identity and header fields. -/
 structure Image where
@@ -216,6 +242,10 @@ inductive SetupError where
   | client (entry : Client)
   /-- Service, method or event declaration invalid. -/
   | address (uri : Uri)
+  /-- RPC scope with no explicit reuse declaration. -/
+  | boundary (scope : Uri)
+  /-- Scope with no usable delivery method. -/
+  | delivery (scope : Uri)
   /-- Answer affinity missing. -/
   | affinity
   /-- The selected stack is connectionless. -/
@@ -242,7 +272,7 @@ def clientError : List Client → Option SetupError
 /-- Check the declared profile at setup, before any invocation-level OutOfRange. -/
 def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
     Option SetupError :=
-  let tables := c.tables
+  let tables := c.tables.map (deployed c)
   let broken := tables.find? fun t =>
     (conflict t.field t.rows).isSome || (tables.filter (·.field == t.field)).length > 1
   if let some t := broken then some (.table t)
@@ -253,8 +283,10 @@ def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
       (!c.subsetSending && c.recipients.length > 1) ||
       (c.fieldNotifier && (c.subsetSending || c.recipients.length != 1)) ||
       !c.recipients.all (fun u => u.concrete && u.resource == 0)) then some (.address c.address)
-  else if c.boundary == .association && !c.affinity then some .affinity
-  else if c.boundary == .association && !c.connections then some .connectionless
+  else if c.kind == .request && c.reuse == .missing then some (.boundary c.address)
+  else if c.reuse == .association && !c.affinity then some .affinity
+  else if c.reuse == .association && !c.connections then some .connectionless
+  else if c.priority == .unspecified then some .slot
   else if c.ttl ≥ 2^32 || (c.kind == .request && (c.ttl == 0 || !c.priority.isRpcEligible)) ||
       (c.input :: c.success :: c.failure.toList).any (fun s => s.encoding.getD 0 > 65535) ||
       c.failure.any (·.encoding.isNone) then some .slot
@@ -412,15 +444,30 @@ inductive Stage where
   | dispatch (message : Wire)
   deriving DecidableEq
 
+/-- Stack observations for one SD candidate, with the stock body checks behind the header. -/
+structure SdStack where
+  /-- Validate the stock SD header for a parsed unit. -/
+  header : Wire → Bool
+  /-- Length, arrays and all entries must pass the stock checks before reporting a NACK. -/
+  body : Wire → Option Bool
+
+/-- Only a complete candidate with an accepted header reaches the stack's SD body checks. -/
+def sdResult (stack : SdStack) (bs : Bytes) : Option Bool := do
+  guard (bs.take 4 == [255,255,129,0])
+  let w ← parse bs
+  guard (stack.header w)
+  stack.body w
+
 /-- IN1–4, including control demultiplexing before application dispatch. -/
 def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
     (reassembly := Reassembly.pending) : Stage :=
   let short := if more then Stage.withheld else Stage.discarded
+  if bs.take 4 == [255,255,129,0] then .control else
   match parse bs with
   | none => short
   | some w =>
     let joint := fun (x : Wire) => if x.kind == 1 then Stage.noReturn else .dispatch x
-    if (w.service == 65535 && w.resource == 0x8100) || cookie ctx w then .control
+    if cookie ctx w then .control
     else if w.length < 8 then .discarded
     else if w.length.toNat + 8 != bs.length then short
     else if w.protocol != 1 then .badProtocol

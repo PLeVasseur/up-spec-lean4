@@ -92,7 +92,7 @@ theorem beyond_band (t : Timing) (n : Nat) (s : Monitor) (stamp : Nat)
   have h : t.bandEnd < stamp - s.origin := by omega
   simp [checkGap, fresh, missed, h]
 
--- SPEC-GAP [A05-S02]: Measuring only execution and publication misses dispatch time.
+-- SPEC-GAP [A10-S02]: Measuring only execution and publication misses dispatch time.
 /-- A permitted zero at the boundary plus nine ticks after dispatch exceeds J = 9. -/
 theorem dispatch_counterexample (t : Timing) :
     missed t t.bandEnd false = false ∧

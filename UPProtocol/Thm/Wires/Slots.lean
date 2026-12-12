@@ -26,11 +26,11 @@ open E2E
 theorem put_other (t : Table) (i k : Nat) (x : Slot) (different : k ≠ i) :
     (put t i x).cells k = t.cells k := by simp [put, different]
 
-/-- A losing attempt leaves the winner, the reference and every other counter intact. -/
+/-- Contention preserves replay and marks any missing evidence. -/
 theorem contention_preserves (t : Table) (i : Nat) (s : Stamp)
     (busy : (t.cells i).held.isSome = true) :
     transact t i s =
-      ⟨put t i {t.cells i with figures := charge (t.cells i).figures (some .contended)},
+      ⟨put t i (contend (t.cells i) s),
         .contended⟩ := by simp [transact, acquire, busy]
 
 /-- A winning attempt consumes its own exact stamp and releases the lock on every result. -/
@@ -38,7 +38,7 @@ theorem linearized (t : Table) (i : Nat) (s : Stamp) (free : (t.cells i).held = 
     transact t i s =
       let j := dispatch (t.policy i) (t.cells i).state s
       ⟨put t i (account (t.cells i) s j), .committed j⟩ := by
-  simp [transact, acquire, free, commit, put, account]
+  simp [transact, acquire, free, commit, put, account, observe]
   congr
   funext k
   split <;> simp_all
@@ -78,13 +78,14 @@ theorem selected_slot (t : Table) (a : Arrival) (i : Nat)
   | bound n =>
     rw [hb] at h
     simp only at h
-    split at h
-    · contradiction
-    rename_i policy
-    cases check : verifySerialized (t.policy n.expected).route.kind n a.payload with
+    cases check : verifySerialized (incoming t.plan.key) n a.payload with
     | some why => rw [check] at h; contradiction
     | none =>
       rw [check] at h
+      simp only at h
+      split at h
+      · contradiction
+      rename_i policy
       cases h
       unfold verifySerialized at check
       split at check
@@ -94,6 +95,28 @@ theorem selected_slot (t : Table) (a : Arrival) (i : Nat)
         simp at policy
         exact ⟨_, config, distinct, mem, id, eq, policy.2, policy.1⟩
       · contradiction
+
+/-- Equal policies on declared IDs suffice. Arbitrary defaults elsewhere cannot change
+even the cause selected for corrupt, undeclared or mismatched incoming frames. -/
+theorem outside_policy_irrelevant (t : Table) (a : Arrival) (q : Nat → Policy)
+    (same : ∀ ids, configureRoute t.plan = some ids → ∀ i ∈ ids, q i = t.policy i) :
+    preflight {t with policy := q} a = preflight t a := by
+  unfold preflight
+  simp only [bind,Except.bind,pure,Except.pure,throw,throwThe,MonadExceptOf.throw]
+  cases hb : bindSource t.plan a.sender with
+  | setup | undeclaredSource | invalidMetadata => rfl
+  | bound n =>
+    cases check : verifySerialized (incoming t.plan.key) n a.payload with
+    | some why => simp [check]
+    | none =>
+      have numerical : classifyID n (field a.payload 0 4) = none := by
+        unfold verifySerialized at check
+        split at check
+        · exact check
+        · contradiction
+      obtain ⟨_,_,config,mem,_⟩ := bound_id _ _ _ _ hb numerical
+      rw [((numerical_sound _ _).mp numerical).2] at mem
+      simp [check,same _ config _ mem]
 
 /-- Independent window outcome including every refusal, lost delta and late-topic write. -/
 def windowRule (p : Policy) (r : Reference) (o : Option Run) (c : Nat) : Result :=
@@ -168,7 +191,7 @@ theorem receive_rule (t : Table) (a : Arrival) :
     | .ok i =>
       let x := t.cells i
       if x.held.isSome then
-        ⟨put t i {x with figures := charge x.figures (some .contended)}, .contended⟩
+        ⟨put t i (contend x (stamp a.payload)), .contended⟩
       else
         let s := stamp a.payload
         let j := slotRule (t.policy i) x.state s
@@ -186,7 +209,7 @@ theorem receive_rule (t : Table) (a : Arrival) :
         | _ => exact against_rule _ _ _ _
       simp [linearized _ _ _ free, free, rule]
 
--- SPEC-GAP [A03-S05]: a checked frame may lose an initial race.
+-- SPEC-GAP [A08-S05]: a checked frame may lose an initial race.
 /-- A later winner owns the empty slot. The earlier arrival is contended, never joined. -/
 theorem initial_race (t : Table) (i : Nat) (a b : Stamp)
     (free : (t.cells i).held = none) (empty : (t.cells i).state = .init) :
@@ -194,13 +217,22 @@ theorem initial_race (t : Table) (i : Nat) (a b : Stamp)
     (transact locked i a).stage = .contended ∧
       ((transact locked i a).table.cells i).state = .init ∧
       ((transact locked i a).table.cells i).held = some b := by
-  simp [transact, acquire, put, free, empty]
+  simp [transact, acquire, put, free, empty, contend]
 
 /-- Conditional first delivery is in slot order, after preflight and a successful lock. -/
 theorem first_winner (t : Table) (a : Arrival) (i : Nat) (ok : preflight t a = .ok i)
     (free : (t.cells i).held = none) (empty : (t.cells i).state = .init) :
     (receive t a).stage = .committed (slotRule (t.policy i) .init (stamp a.payload)) := by
   simp [receive_rule, ok, free, empty]
+
+/-- The losing arrival leaves the winner's own join intact, through actual commit. -/
+theorem race_join (t : Table) (i : Nat) (a b : Stamp) (free : (t.cells i).held = none)
+    (empty : (t.cells i).state = .init) :
+    let locked := (acquire t i b).table
+    let loser := transact locked i a
+    loser.stage = .contended ∧
+      (commit loser.table i).bind (fun r => (r.table.cells i).figures.join) = some b := by
+  simp [acquire,transact,put,free,empty,contend,commit,dispatch,account,observe]
 
 /-- Commit the checked byte stamps of an uninterrupted reference stream in acquisition order. -/
 def epochCounters (frames : List Arrival) : List Nat :=
@@ -287,5 +319,87 @@ theorem byte_replay (t u : Table) (id : Nat) (r : Reference) (a : Arrival) (xs :
   · simp
   rw [ite_eq_left (seen (by omega))]
   simp
+
+/-- Evidence cannot grow beyond the configured per-list budget. -/
+def Bounded (e : Evidence) : Prop :=
+  e.seen.Nodup ∧ e.seen.length ≤ e.budget ∧ e.uncertain.length ≤ e.budget
+
+/-- A contended arrival leaves the distinct set unchanged and respects the marker budget. -/
+theorem missed_bounded (e : Evidence) (s : Stamp) (ok : Bounded e) :
+    Bounded (missed e s) := by
+  unfold missed
+  split
+  · exact ok
+  split
+  · exact ⟨ok.1,ok.2.1,by simp; omega⟩
+  · exact ok
+
+/-- Committing never double-counts an arrival or exceeds either evidence bound. -/
+theorem remember_bounded (e : Evidence) (s : Stamp) (ok : Bounded e) :
+    Bounded (remember e s) := by
+  unfold remember
+  split
+  · exact ok
+  rename_i new
+  have fits : Bounded {e with
+      seen := (s :: e.seen).take e.budget
+      uncertain := e.uncertain.erase s} :=
+    ⟨List.Nodup.sublist (List.take_sublist _ _) (List.nodup_cons.mpr ⟨new,ok.1⟩),
+      by simp; omega, Nat.le_trans List.length_erase_le ok.2.2⟩
+  dsimp only
+  split
+  · exact missed_bounded _ _ fits
+  · exact fits
+
+/-- An already recorded stamp is idempotent even when the redundant copy loses the lock. -/
+theorem redundant_copy (e : Evidence) (s : Stamp) (seen : s ∈ e.seen) :
+    missed e s = e ∧ remember e s = e := by simp [missed,remember,seen]
+
+/-- Any history budget or completeness flag leaves the state and verdict identical. -/
+theorem evidence_independent (x : Slot) (s : Stamp) (p : Policy) (e : Evidence) :
+    let step := fun y : Slot =>
+      let j := dispatch p y.state s
+      (j,(account y s j).state)
+    step {x with evidence := e} = step x := rfl
+
+/-- A later complete contribution cannot repair the published cumulative figure. -/
+theorem sticky_unknown (x : Slot) (s : Stamp) (j : Result)
+    (h : x.figures.cumulative = .unknown) :
+    (account x s j).figures.cumulative = .unknown := by
+  simp [account,observe,charge,h,accumulate]
+  split <;> rfl
+
+/-- Every publication at a non-join transition preserves both join coordinates. -/
+theorem join_retained (x : Slot) (s : Stamp) (j : Result) (h : j.event ≠ .join) :
+    (account x s j).figures.join = x.figures.join := by
+  simp [account,observe,charge,h]
+  split <;> rfl
+
+/-- A lost sole observation in a nonempty prefix rules out an exact contribution. -/
+theorem lost_evidence (e : Evidence) (x s : Stamp) (prior : before s x = true)
+    (missing : x ∉ e.seen) : absent (missed e x) s = .unknown := by
+  have positive : s.counter ≠ 0 := by simp [before] at prior; omega
+  simp [absent, positive, missed, missing]
+  split
+  · rename_i mem
+    intro _ all
+    exact absurd (all x mem) (by simp [prior])
+  split <;> simp [prior]
+
+private def diagnosticCase (joinCounter initial : Nat) : Slot :=
+  let p : Policy := ⟨.request,false,false,⟨2,by decide,by decide⟩⟩
+  let arrivals : List Stamp := [⟨joinCounter,8⟩,⟨initial,9⟩,⟨0,9⟩,⟨2,9⟩,⟨3,9⟩]
+  arrivals.foldl (fun x s => account x s (dispatch p x.state s)) {}
+
+/-- Distinguish both pairs of formerly indistinguishable histories by public projections. -/
+theorem distinguish_histories :
+    diagnosticCase 4 0 ≠ diagnosticCase 5 0 ∧ diagnosticCase 4 0 ≠ diagnosticCase 4 1 := by
+  constructor
+  · intro h
+    have same := congrArg (fun x : Slot => x.figures.join) h
+    exact absurd same (by decide)
+  · intro h
+    have same := congrArg (fun x : Slot => x.figures.neverArrived) h
+    exact absurd same (by decide)
 
 end UPProtocol.Wires.Replay

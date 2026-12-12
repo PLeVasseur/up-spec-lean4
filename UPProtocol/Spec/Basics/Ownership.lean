@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.UAttributes
 `run_safe`, `lease_protects`, `release_revokes`, `other_slot` and `owned_failure`.
 
 ## up-spec References
-basics/ownership.adoc:35–46,70–125, `req~sdk-owned-frame-held-not-reused~1`,
-up-l1/bindings/zerocopy.adoc:411–477, up-l1/utransport-zerocopy/overview-slots-and-send.adoc:
-688–690,707–751,809–818, up-l1/utransport-owned/overview-and-send.adoc:458–480,617–628,
-`req~utransport-owned-send-no-access-after~1`.
+basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~1`,
+`req~sdk-owned-frame-held-not-ended~1`, up-l1/bindings/zerocopy.adoc,
+up-l1/utransport-zerocopy/overview-slots-and-send.adoc:815–826,
+`req~utransport-zerocopy-send-failure-slot-back~1`,
+up-l1/utransport-owned/overview-and-send.adoc, `req~utransport-owned-send-no-access-after~1`.
 -/
 
 namespace UPProtocol.Basics.Ownership
@@ -90,6 +91,7 @@ structure Slot where
   outcome : Option UCode := none
   deriving DecidableEq
 
+-- SPEC-GAP [A06-S07] W637 names leases and completed returns but leaves queues implicit.
 /-- The current slot can be reused exactly when all three reference sources are drained. -/
 def reusable (s : Slot) : Bool :=
   decide (s.phase = .idle ∧ s.queued = 0 ∧ s.live = [] ∧ s.pending = [])

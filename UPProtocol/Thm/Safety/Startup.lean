@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Safety.Startup
+import UPProtocol.Thm.Safety.StrictMode
 
 /-!
 # Startup evidence, fresh retry and runtime immutability
@@ -10,6 +11,11 @@ import UPProtocol.Spec.Safety.Startup
 `entry_admits_all`, `retry_from_scratch`, `runtime_frozen` and `partial_group`.
 
 ## up-spec References
+* safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc
+  `req~ssr-qos-consistent-declarations~1`, `req~ssr-qos-consistent-overflow~1`,
+  `req~ssr-qos-consistent-history~1`
+* safety/elements/up-rust/strict-mode/report-claims-and-packages.adoc
+  `req~ssr-strict-report-claims-evidence-state~1`
 * safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`
 * safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
   `req~ssr-mode-one-way~1`, `req~ssr-mode-fresh-checks-again~1`
@@ -43,26 +49,105 @@ theorem report_total (s : Setup) : (prepare s).report.isSome = decide (s.mode �
     rw [(emit_complete ..).1]
     simp [h]
 
+/-- Fitting caller storage gets exactly the complete report, even on refusal. -/
+theorem report_written (s : Setup) (active : s.mode ≠ .off)
+    (fits : rows (reportFor s) ≤ s.capacity) :
+    (prepare s).stored = some (reportFor s) ∧ (prepare s).report = some (reportFor s) ∧
+      (prepare s).errors = (reportFor s).refusals := by
+  simp [prepare, active, emitReport, fits]
+  rfl
+
+/-- Every logical report retains all active findings and requested claim details. -/
+theorem report_content (s : Setup) (r : Report) (out : (prepare s).report = some r) :
+    r.findings = (buildsFor s).flatMap RouteResult.findings ++ transition s.mode s.evidence ∧
+    r.claims = (buildsFor s).flatMap claimRows ∧ r.refusals = (prepare s).errors ∧
+    r.acknowledgements = ackRows s.routes s.evidence ∧
+    r.failures = failureRows s.routes s.evidence ∧
+    r.deviations = deviationRows s.routes s.evidence ∧
+    r.packages = s.evidence.packages ∧ r.records = s.evidence.issues := by
+  unfold prepare at *
+  split at out
+  · contradiction
+  next active =>
+    rw [ite_eq_right active]
+    unfold emitReport at *
+    split <;> rename_i h
+    · rw [ite_eq_left h] at out
+      cases out
+      simp [reportFor]
+    · rw [ite_eq_right h] at out
+      cases out
+      simp [reportFor]
+
+/-- An undersized report cannot silently succeed or erase the computed findings. -/
+theorem short_sink (s : Setup) (active : s.mode ≠ .off)
+    (short : s.capacity < rows (reportFor s)) :
+    (prepare s).stored = none ∧ (.setup, .storage) ∈ (prepare s).errors ∧
+      (prepare s).report.map Report.findings = some (reportFor s).findings := by
+  simp [prepare, active, emitReport, Nat.not_le.mpr short]
+
+/-- Successful entry entails all three families of checks passed. -/
+theorem entry_clear (s : Setup) (ok : (prepare s).errors = []) :
+    coreErrors s = [] ∧
+      (buildsFor s).filterMap (fun b => b.error.map fun c =>
+        (Subject.route b.route.routeId, c)) = [] ∧
+      (transition s.mode s.evidence).filterMap (fun f =>
+        (dispatch s.mode f).map fun sub => (sub, Cause.policy f)) = [] := by
+  have cleared : setupErrors s = [] := by
+    unfold prepare at ok
+    split at ok
+    · exact ok
+    · exact (emit_complete ..).2 ok
+  simp only [setupErrors, List.append_eq_nil_iff] at cleared
+  exact ⟨cleared.1.1, cleared.1.2, cleared.2⟩
+
+/-- No installed transport can reuse a provider check under a different identity. -/
+theorem entry_clock (s : Setup) (ok : (prepare s).errors = []) :
+    s.readable = true ∧ s.check = ⟨s.provider, s.contract, true⟩ := by
+  have clear := (entry_clear s ok).1
+  simp [coreErrors] at clear
+  grind
+
+/-- Every shared-setting disagreement is fatal, in all four modes. -/
+theorem entry_consistent (s : Setup) (ok : (prepare s).errors = []) :
+    conflicts s.routes = [] ∧ normalized s.routes = true := by
+  have clear := (entry_clear s ok).1
+  simp [coreErrors] at clear
+  grind
+
+/-- In a successful setup, every pair on the same route agrees on all shared settings. -/
+theorem entry_shared (s : Setup) (ok : (prepare s).errors = []) :
+    s.routes.Pairwise (fun a b => a.routeId = b.routeId →
+      a.requested.reliable = b.requested.reliable ∧
+      a.requested.dropOldest = b.requested.dropOldest ∧
+      a.requested.history = b.requested.history) := by
+  have empty (xs : List (Nat × Shared)) (h : xs.eraseDups = []) : xs = [] := by
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro x mem
+    have kept := List.mem_eraseDups.mpr mem
+    simp [h] at kept
+  have clear := (entry_consistent s ok).1
+  generalize s.routes = rs at clear ⊢
+  induction rs with
+  | nil => exact .nil
+  | cons a rs ih =>
+    rw [conflicts] at clear
+    obtain ⟨head, tail⟩ := List.append_eq_nil_iff.mp (empty _ clear)
+    refine List.pairwise_cons.mpr ⟨?_, ih tail⟩
+    intro b mem same
+    apply (route_agreement a b same).mp
+    exact List.map_eq_nil_iff.mp (List.flatMap_eq_nil_iff.mp head b mem)
+
 /-- A complete entry requires each route to pass independently, in every mode. -/
 theorem entry_admits_all (s : Setup) (ok : (prepare s).errors = []) (r : Route)
     (mem : r ∈ s.routes) : (buildRoute s.mode r s.evidence).error = none := by
-  have clear : (s.routes.map fun q => buildRoute s.mode q s.evidence).filterMap
-      (fun b => b.error.map fun c => (Subject.route b.route.key, c)) = [] := by
-    dsimp only [prepare] at ok
-    by_cases h : s.mode = .off
-    · simp only [h, ite_true, List.append_eq_nil_iff] at ok
-      rw [h]
-      exact ok.1.1.1.1
-    simp only [h, ite_false] at ok
-    have empty := (emit_complete ..).2 ok
-    simp only [List.append_eq_nil_iff] at empty
-    exact empty.1.1.1.1
+  have clear := (entry_clear s ok).2.1
   cases h : (buildRoute s.mode r s.evidence).error with
   | none => rfl
   | some c =>
-    have present : (Subject.route (buildRoute s.mode r s.evidence).route.key, c) ∈
-        (s.routes.map fun q => buildRoute s.mode q s.evidence).filterMap
-          (fun b => b.error.map fun cause => (Subject.route b.route.key, cause)) :=
+    have present : (Subject.route (buildRoute s.mode r s.evidence).route.routeId, c) ∈
+        (buildsFor s).filterMap
+          (fun b => b.error.map fun cause => (Subject.route b.route.routeId, cause)) :=
       List.mem_filterMap.mpr ⟨_, List.mem_map.mpr ⟨r, mem, rfl⟩, by simp [h]⟩
     simp [clear] at present
 

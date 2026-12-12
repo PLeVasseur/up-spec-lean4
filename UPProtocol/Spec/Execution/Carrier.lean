@@ -8,12 +8,12 @@ An ingress either contains a message or is malformed. Header and payload data
 determine representation checks and carrier transfer.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:107-196,313-345,402-441
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:75-105,193-253,395-439,460-608
-* up-l2/streamer/workers-and-route-gates.adoc:390-504
-* up-l2/streamer/egress-metadata-and-invariants.adoc:127-199,520-652
-* up-l2/streamer/per-frame-checks-and-filters.adoc:67-320,493-601,700-736
-* up-l2/streamer/forwarding-and-payloads.adoc:115-288,397-475,637-661,792-831
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
+* up-l2/streamer/workers-and-route-gates.adoc:431-455,628
+* up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
+* up-l2/streamer/per-frame-checks-and-filters.adoc:52-70,143-255,315-334,376,831
+* up-l2/streamer/forwarding-and-payloads.adoc:19-43,115-288,664-715
 -/
 
 namespace UPProtocol.Execution.Streamer
@@ -41,6 +41,39 @@ def Payload.size : Payload → Nat
   | .absent => 0
   | .serialized _ b => b.length
   | .native _ n _ _ => n
+
+/-- Results from the egress wire grammar and its specified converter.
+These are route-specific observations, independent of envelope placement. -/
+structure Metadata where
+  /-- Original metadata. -/
+  raw : Bytes := []
+  /-- Parses in the selected egress grammar. -/
+  parses : Bool := true
+  /-- Interpretation agrees in both grammars. -/
+  sameMeaning : Bool := true
+  /-- Fits the egress metadata limits. -/
+  fits : Bool := true
+  /-- A field still requires an update. -/
+  update : Bool := false
+  /-- Output of a specified meaning- and context-preserving conversion, if available. -/
+  conversion : Option Bytes := none
+  /-- Protection coverage includes an input changed by conversion. -/
+  changed : Bool := false
+  deriving DecidableEq, Repr
+
+/-- Exact conjunction for metadata byte reuse in the W637 decision matrix. -/
+def Metadata.reusable (m : Metadata) : Bool :=
+  m.parses && m.sameMeaning && m.fits && !m.update
+
+/-- Native route admission evidence furnished by the binding. -/
+inductive NativePath where
+  /-- Stable held view, compatible layout and trusted writer. -/
+  | held
+  /-- Upward or unknown writer with separate race-free access and validated copy. -/
+  | sourceAccess
+  /-- Invalid tenure, incompatible representation or missing access evidence. -/
+  | invalid
+  deriving DecidableEq, Repr
 
 /-- Header plus preserved protection and representation context. -/
 structure Frame where
@@ -70,21 +103,47 @@ structure Frame where
   payload : Payload := .absent
   /-- Metadata layout. -/
   layout : Nat := 0
+  /-- Metadata bytes and egress evidence. -/
+  metadata : Metadata := {}
+  /-- Protection claim independent of retained context. -/
+  claimed : Bool := false
   /-- Decoded metadata semantics. -/
   meaning : Bytes := []
   /-- Opaque protection context. -/
   protection : Nat := 0
   deriving DecidableEq, Repr
 
-/-- Structural checks on the modeled envelope after parsing. -/
-def envelope (f : Frame) : Bool :=
-  f.id.valid && match f.kind with
-    | .unspecified => false
-    | .publish => f.source.topic && f.sink.isNone
-    | .notification => f.source.topic && f.sink.any Uri.reply
-    | .request => f.source.reply && f.sink.any Uri.method && f.ttl > 0 &&
-      f.priority.isRpcEligible && f.reqid.isNone && f.status.isNone
-    | .response => f.source.method && f.sink.any Uri.reply && f.reqid.any Id.valid
+private def hexField (n : Nat) (xs : List Char) : Bool :=
+  xs.length == n && xs.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+
+/-- Same W3C known-prefix profile as Basics.traceValue. Empty means no trace. -/
+def traceValid (s : String) : Bool :=
+  s.isEmpty || match s.toList.splitOn '-' with
+    | v :: tid :: parent :: flags :: rest =>
+      hexField 2 v && v != ['f', 'f'] && (v != ['0', '0'] || rest.isEmpty) &&
+      hexField 32 tid && tid.any (· != '0') && hexField 16 parent &&
+      parent.any (· != '0') && hexField 2 flags
+    | _ => false
+
+/-- A targeted Publish names only an authority. All four numeric fields are wildcards. -/
+def authorityOnly (u : Uri) : Bool :=
+  u.host != "" && u.host != "*" && u.service == 65535 && u.instanceId == 65535 &&
+    u.major == 255 && u.resource == 65535
+
+/-- Decoded Classic shape. Payload constructors carry their required representation IDs. -/
+def shape (f : Frame) : Bool :=
+  let noAuth := f.permission.isNone && f.token.isNone
+  let noReply := f.reqid.isNone && f.status.isNone
+  match f.kind with
+  | .unspecified => false
+  | .publish => f.source.topic && f.sink.all authorityOnly && noReply && noAuth
+  | .notification => f.source.topic && f.sink.any Uri.reply && noReply && noAuth
+  | .request => f.source.reply && f.sink.any Uri.method && f.ttl > 0 &&
+    f.priority.isRpcEligible && noReply
+  | .response => f.source.method && f.sink.any Uri.reply && f.reqid.any Id.valid && noAuth
+
+/-- Common checked-use boundary before binding-specific capacity tests. -/
+def envelope (f : Frame) : Bool := f.id.valid && f.trace.all traceValid && shape f
 
 /-- Static non-waiting overflow strategies. -/
 inductive Overflow where
@@ -104,16 +163,6 @@ inductive Closure where
   | tripped (condition : Nat)
   deriving DecidableEq, Repr
 
-/-- Configured branch of the unresolved precedence rules. -/
-inductive Order where
-  /-- Known expiry first. -/
-  | dispatcher
-  /-- Closed gate first. -/
-  | gate
-  /-- Ordinary limit choice first. -/
-  | check
-  deriving DecidableEq, Repr
-
 /-- Locked deployment projection. -/
 structure Route where
   /-- Route identity. -/
@@ -124,8 +173,8 @@ structure Route where
   ingress : Binding := .bytes
   /-- Output binding. -/
   egress : Binding := .slot
-  /-- Layouts with a specified conversion. -/
-  layouts : List Nat := [0]
+  /-- Setup-time native access classification. -/
+  nativePath : NativePath := .held
   /-- Egress placement format. -/
   outputLayout : Nat := 0
   /-- Declared native representations. -/
@@ -148,10 +197,8 @@ structure Route where
   eligible : List UCode := [.unavailable]
   /-- Declared non-waiting profile. -/
   overflow : Overflow := .newest
-  /-- Authorize exhaustion and ineligibility as discard causes. -/
-  amended : Bool := false
-  /-- Competing refusal policy. -/
-  order : Order := .dispatcher
+  /-- Total forward slots including active, parked and awaiting release. -/
+  capacity : Nat := 8
   deriving Repr
 
 /-- Distinct counters including the full filter identity. -/
@@ -180,12 +227,8 @@ inductive Cause where
   | envelope
   /-- Capacity or eviction. -/
   | full
-  /-- Non-transient send or no retention space. -/
-  | failed
-  /-- Retry limit reached. -/
-  | exhausted
-  /-- Policy denies retry. -/
-  | ineligible
+  /-- Unparked failure with reason preserved for the reverse response. -/
+  | failed (reason : UCode)
   deriving DecidableEq, Repr
 
 /-- Only serialized carriers enter a deployment filter. -/
@@ -193,7 +236,8 @@ def checkPayload (r : Route) (p : Payload) : Option Cause :=
   match p with
   | .absent => none
   | .native n size initialized _ =>
-    if r.names.contains n && initialized ≥ size && r.ingress == .slot && r.egress == .slot then
+    if r.names.contains n && initialized ≥ size && r.ingress == .slot &&
+        r.egress == .slot && r.nativePath != .invalid then
       none else some .native
   | .serialized id _ =>
     match r.encoding with
@@ -209,7 +253,7 @@ def width (f : Frame) : Nat :=
 def limits (r : Route) (f : Frame) : Option Cause :=
   if f.source != r.source then some .unreserved
   else if !envelope f || width f > r.envelopeSlots then some .envelope
-  else if f.layout != r.outputLayout && !r.layouts.contains f.layout then some .metadata
+  else if !f.metadata.reusable && f.metadata.conversion.isNone then some .metadata
   else checkPayload r f.payload <|>
     if f.payload.size > r.maxPayload then some .payload
     else if (f.token.getD []).length > r.maxToken then some .token else none
@@ -221,14 +265,11 @@ def expiry (f : Frame) (wall : Option Nat) : Option Cause :=
     | none => some .clock
     | some now => if now > f.id.created + f.ttl.toNat then some .expired else none
 
--- SPEC-GAP [A04-S01]: Select one counter. Do not derive reverse eligibility from it.
-/-- Applicable gate, TTL and per-frame checks at the same sample. -/
+/-- W637 PF2. Refuse at the optional +1 boundary too. Then gate, limits, clock. -/
 def refusal (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) : Option Cause :=
   let time := expiry f wall
-  if r.order == .dispatcher && time == some .expired then some .expired
-  else if r.order == .check && (limits r f).isSome then limits r f
+  if time == some .expired then some .expired
   else if closed then some .gated
-  else if time == some .expired then some .expired
   else limits r f <|> time
 
 /-- Carried data plus observable conversion, placement and copy effects. -/
@@ -239,6 +280,14 @@ structure Transfer where
   layout : Nat
   /-- Conversion was required. -/
   converted : Bool
+  /-- Rebuilding placement is independent of byte conversion. -/
+  rebuilt : Bool
+  /-- Egress metadata bytes. -/
+  metadata : Bytes
+  /-- Surviving protection claim. -/
+  claimed : Bool
+  /-- Native read mechanism when applicable. -/
+  readPath : Option NativePath
   /-- Address of direct handoff or destination slot. -/
   destination : Binding
   /-- Direct payload copies. -/
@@ -250,21 +299,39 @@ structure Transfer where
 /-- A byte leg receives the original bytes. A slot receives at most one direct copy. -/
 def transfer (r : Route) (f : Frame) : Transfer :=
   let copy := if r.egress == .slot && f.payload != .absent then 1 else 0
-  ⟨f, r.outputLayout, f.layout != r.outputLayout, r.egress, copy, false⟩
+  let m := f.metadata
+  let data := if m.reusable then m.raw else m.conversion.getD []
+  let path := match f.payload with | .native .. => some r.nativePath | _ => none
+  ⟨f, r.outputLayout, !m.reusable, f.layout != r.outputLayout, data,
+    f.claimed && (m.reusable || !m.changed), path, r.egress, copy, false⟩
 
 /-- Check a separately observed egress against the binding and opaque identity contract. -/
 def faithful (r : Route) (f : Frame) (out : Transfer) : Bool :=
   out.frame == f && out.layout == r.outputLayout && out.destination == r.egress &&
-    out.converted == (f.layout != r.outputLayout) && !out.decoded &&
+    out.rebuilt == (f.layout != r.outputLayout) && !out.decoded &&
+    out.converted == !f.metadata.reusable &&
+    out.metadata == (if f.metadata.reusable then f.metadata.raw else
+      f.metadata.conversion.getD []) &&
+    out.claimed == (f.claimed && (f.metadata.reusable || !f.metadata.changed)) &&
+    out.readPath == (match f.payload with | .native .. => some r.nativePath | _ => none) &&
     out.copies == (if r.egress == .slot && f.payload != .absent then 1 else 0)
 
 /-- Selected disposition's code for a recognizable request. -/
 def code : Cause → UCode
   | .expired => .deadlineExceeded
   | .clock => .internal
-  | .gated | .failed | .exhausted | .ineligible => .unavailable
+  | .gated => .unavailable
+  | .failed reason => match reason with
+    | .unavailable | .invalidArgument | .permissionDenied | .unauthenticated
+    | .resourceExhausted | .internal | .deadlineExceeded => reason
+    | _ => .unknown
   | .encoding _ => .permissionDenied
   | .full => .resourceExhausted
   | _ => .invalidArgument
+
+/-- Send failures share a counter even when their return codes differ. -/
+def bucket : Cause → Cause
+  | .failed _ => .failed .unknown
+  | c => c
 
 end UPProtocol.Execution.Streamer

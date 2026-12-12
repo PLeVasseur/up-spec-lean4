@@ -1,0 +1,324 @@
+import UPProtocol.Thm.Safety.EndToEndFFI
+
+/-!
+# From actual queue arrivals to ownership, service and reaction
+
+## Main theorems
+`delivery_provenance`, `installed_reaction`, `reinstall_fresh` and `foreign_token`.
+
+## up-spec References
+* safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
+  `req~ssr-qos-deadline~1`
+* safety/requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc
+  `req~ssr-qos-detection-bound-stated~1`
+* safety/requirements/up-rust/up-l1/runtime/ownership-passing-and-no-replay.adoc
+  `req~ssr-charge-restored-on-completion~1`
+* safety/requirements/up-rust/up-l1/runtime/setup-refusal-and-restart.adoc
+-/
+
+namespace UPProtocol.Safety
+
+/-- A snapshot can enter only via an authorized offer that passed arrival admission. -/
+theorem queue_source (p : Package) (s : Receiver p) (x : Input) (e : Envelope)
+    (stored : (step p s x).next.binding.sample = some e) :
+    s.binding.sample = some e ∨
+      ∃ wall a, x = .offer p.writer e wall a ∧ arrivalCheck p e wall = none ∧
+        reportOK p s a = true := by
+  change (move s.binding (planStep p s x).movement).sample = some e at stored
+  cases x with
+  | offer writer sample wall a =>
+    dsimp only [planStep, offerPlan] at stored
+    split at stored
+    · exact .inl stored
+    split at stored
+    · exact .inl stored
+    split at stored
+    · exact .inl stored
+    split at stored
+    · exact .inl stored
+    · simp [move] at stored
+      right
+      exact ⟨wall, a, by grind, by grind, by grind⟩
+  | take i time busy =>
+    left
+    dsimp only [planStep, takePlan] at stored
+    split at stored
+    · exact stored
+    split at stored
+    · exact stored
+    split at stored <;> contradiction
+  | _ => exact .inl stored
+
+/-- Trace provenance uses the actual prefix of the offer, including its clock evidence. -/
+theorem queued_origin (p : Package) (s : Receiver p) (xs : List Input) (e : Envelope)
+    (stored : (run p s xs).binding.sample = some e) :
+    s.binding.sample = some e ∨
+    ∃ pre post wall a, xs = pre ++ .offer p.writer e wall a :: post ∧
+      arrivalCheck p e wall = none ∧ reportOK p (run p s pre) a = true := by
+  induction xs generalizing s with
+  | nil => exact .inl stored
+  | cons x xs ih =>
+    rcases ih (step p s x).next stored with prior | later
+    · rcases queue_source p s x e prior with before | ⟨wall, a, rfl, pass, ok⟩
+      · exact .inl before
+      · exact .inr ⟨[], xs, wall, a, rfl, pass, ok⟩
+    · obtain ⟨pre, post, wall, a, rfl, pass, ok⟩ := later
+      exact .inr ⟨x :: pre, post, wall, a, rfl, pass, ok⟩
+
+/-- Any delivered octet used an actual acquired frame and one free owner cell. -/
+theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
+    (busy : Bool) (v : UInt8) (delivered : (step p s (.take i wall busy)).delivered = some v) :
+    i < p.slots ∧ (s.cells i).stage = .free ∧ ∃ e, s.binding.sample = some e ∧
+      e.outer.size ≤ 32 + p.channel.maxInner ∧
+      (receive p.channel s.history e wall busy).value = some v := by
+  change (takePlan p s i wall busy).value = some v at delivered
+  dsimp only [takePlan] at delivered
+  split at delivered
+  · contradiction
+  split at delivered
+  · contradiction
+  next e held =>
+    split at delivered
+    · contradiction
+    exact ⟨by omega, by grind, e, held, by omega, delivered⟩
+
+/-- Installation through take, including actual origin, per-frame binding and owner transfer. -/
+theorem delivery_provenance (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
+    (r : Receiver p) (installed : install b p actual s serial = some r)
+    (xs : List Input) (i : Nat) (wall : Option Nat) (busy : Bool) (v : UInt8)
+    (delivered : (step p (run p r xs) (.take i wall busy)).delivered = some v) :
+    let state := run p r xs
+    let out := step p state (.take i wall busy)
+    ∃ pre post e time a block,
+      xs = pre ++ .offer p.writer e time a :: post ∧ arrivalCheck p e time = none ∧
+      reportOK p (run p r pre) a = true ∧ state.binding.sample = some e ∧
+      preflight p.channel e = none ∧ expiry e wall = none ∧ protection p.channel e = none ∧
+      expectedId p.channel e = some p.channel.dataId ∧ parseBlock e.outer = some block ∧
+      checkBlock p.channel.dataId p.channel.dataId e.outer.size block = none ∧
+      decode block.payload = some v ∧ (out.next.cells i).bytes = [v] ∧
+      (out.next.cells i).stage = .held ∧ out.next.binding.sample = none ∧
+      out.next.binding.released = state.binding.released + 1 ∧
+      (out.next.cells i).issued = (state.cells i).issued + 1 := by
+  obtain ⟨_, _, _, _, _, rfl⟩ := installed_evidence _ _ _ _ _ installed
+  obtain ⟨slot, free, e, queued, bound, value⟩ := take_source _ _ _ _ _ _ delivered
+  rcases queued_origin _ _ _ _ queued with empty | origin
+  · contradiction
+  obtain ⟨pre, post, time, a, input, adm, recorded⟩ := origin
+  obtain ⟨valid, fresh, protectedFrame, _, id, block, expected, parsed, ok, decoded⟩ :=
+    accepted_checks _ _ _ _ _ _ value
+  obtain ⟨_, rfl⟩ := verified_identity _ _ _ _ ok
+  exact ⟨pre, post, e, time, a, block, input, adm, recorded, queued, valid, fresh,
+    protectedFrame, expected, parsed, ok, decoded,
+    (enabled_delivery _ _ _ _ _ _ _ slot free queued bound value).2⟩
+
+/-- Inspection charges reflect the actual extent acquired on the successful take path. -/
+theorem delivery_charge (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
+    (busy : Bool) (v : UInt8) (delivered : (step p s (.take i wall busy)).delivered = some v) :
+    ∃ e, s.binding.sample = some e ∧
+      (step p s (.take i wall busy)).cost = charge p.costs ⟨2, e.outer.size⟩ := by
+  obtain ⟨slot, free, e, held, bound, _⟩ := take_source _ _ _ _ _ _ delivered
+  refine ⟨e, held, ?_⟩
+  simp [step, planStep, commit, takePlan, Nat.not_le.mpr slot, free, held,
+    Nat.not_lt.mpr bound, Plan.work]
+
+/-- A fresh acquisition with valid bytes remains possible after any excluded prefix. -/
+theorem enabled_after_prefix (p : Package) (serial : Nat) (xs : List (Nat × Envelope))
+    (outside : ∀ x ∈ xs, x.1 ≠ p.writer) (e : Envelope) (wall : Option Nat) (v : UInt8)
+    (slot : 0 < p.slots) (pass : arrivalCheck p e wall = none)
+    (valid : (receive p.channel {} e wall false).value = some v) :
+    let before := run p { instanceId := serial }
+      (xs.map fun x => .offer x.1 x.2 none ⟨0, 0⟩)
+    let queued := (step p before (.offer p.writer e wall ⟨0, 0⟩)).next
+    (step p queued (.take 0 wall false)).delivered = some v := by
+  let before := run p { instanceId := serial }
+    (xs.map fun x => .offer x.1 x.2 none ⟨0, 0⟩)
+  have keep (ys : List (Nat × Envelope)) (s : Receiver p)
+      (off : ∀ x ∈ ys, x.1 ≠ p.writer) :
+      let state := run p s (ys.map fun x => .offer x.1 x.2 none ⟨0, 0⟩)
+      state.binding = s.binding ∧ state.monitor = s.monitor ∧ state.lastActual = s.lastActual ∧
+        state.history = s.history ∧ state.cells = s.cells := by
+    induction ys generalizing s with
+    | nil => exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    | cons a ys ih =>
+      have other := off a (by simp)
+      have rest := ih (step p s (.offer a.1 a.2 none ⟨0, 0⟩)).next
+        (fun x hx => off x (by simp [hx]))
+      simpa [run, step, planStep, offerPlan, other, commit, track, move, applyUpdate] using rest
+  have unchanged := keep xs { instanceId := serial } outside
+  have empty : before.binding = {} := unchanged.1
+  have start : before.monitor = enterMonitor 0 := unchanged.2.1
+  have origin : before.lastActual = 0 := unchanged.2.2.1
+  have hist : before.history = {} := unchanged.2.2.2.1
+  have free : (before.cells 0).stage = .free :=
+    congrArg (fun pool : Pool => (pool 0).stage) unchanged.2.2.2.2
+  have good : reportOK p before ⟨0, 0⟩ = true := by simp [reportOK, start, origin, enterMonitor]
+  let q := (step p before (.offer p.writer e wall ⟨0, 0⟩)).next
+  apply (enabled_delivery p q 0 e wall false v slot _ _ (arrival_fits _ _ _ pass) _).1
+  · simp [q, step, planStep, offerPlan, pass, good, empty, commit, applyUpdate, free]
+  · simp [q, step, planStep, offerPlan, pass, good, empty, commit, move]
+  · simp [q, step, planStep, offerPlan, pass, good, empty, commit, hist, valid]
+
+/-- An accepted queue arrival resets the gap, including a drop on a full route. -/
+theorem arrival_recorded (p : Package) (s : Receiver p) (e : Envelope) (wall : Option Nat)
+    (a : Arrival) (pass : arrivalCheck p e wall = none) (valid : reportOK p s a = true) :
+    let after := (step p s (.offer p.writer e wall a)).next
+    after.monitor.origin = a.recorded ∧ after.lastActual = a.actual ∧
+      after.monitor.serial = s.monitor.serial + 1 ∧ after.monitor.credited = false := by
+  have ordered := valid
+  simp [reportOK] at ordered
+  have time := Nat.not_lt.mpr ordered.1
+  have real := Nat.not_lt.mpr ordered.2.2.1
+  dsimp only [step, planStep, offerPlan, commit]
+  simp only [pass, valid, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ite_false]
+  split <;> simp [track, monitorStep, time, real]
+
+/-- The receiver's actual sequence of competing service opportunities realizes the gap fold. -/
+theorem probes_agree (p : Package) (s : Receiver p) (xs : List Probe) :
+    (run p s (xs.map fun x => .observe (.probe x))).monitor =
+      silent p.timing ceiling s.monitor xs := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih => exact ih (step p s (.observe (.probe x))).next
+
+/-- Service is an explicit sequence of actions on the same receiver. -/
+theorem service_agrees (p : Package) (s : Receiver p) (xs : List Probe) (path : Service) :
+    (run p s (scheduledInputs xs s.monitor.serial path)).monitor =
+      serve p.timing ceiling (silent p.timing ceiling s.monitor xs) path := by
+  let prior := run p s (xs.map fun x => .observe (.probe x))
+  have serial := (silent_invariant p.timing ceiling s.monitor xs).2.1
+  rw [← probes_agree] at serial ⊢
+  unfold run scheduledInputs
+  rw [List.foldl_append]
+  have same : prior.monitor.serial = s.monitor.serial := serial
+  rw [← same]
+  rfl
+
+/-- A genuine admitted arrival followed by bounded fair service yields the installed reaction. -/
+theorem installed_reaction (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
+    (r : Receiver p) (ok : install b p actual s serial = some r) (xs : List Input)
+    (e : Envelope) (wall : Option Nat) (a : Arrival) (pass : arrivalCheck p e wall = none)
+    (valid : reportOK p (run p r xs) a = true) (j : Nat) (finite : p.timing.publication = some j)
+    (checks : List Probe) (paths : Service → Prop) (path : Service)
+    (contract : ∀ q, paths q → scheduled p.timing p.budget a.recorded j q)
+    (selected : paths path)
+    (ordered : (silent p.timing ceiling
+      (step p (run p r xs) (.offer p.writer e wall a)).next.monitor checks).now ≤ path.check) :
+    let after := (step p (run p r xs) (.offer p.writer e wall a)).next
+    ∃ done, (run p after (scheduledInputs checks after.monitor.serial path)).monitor.reacted =
+      some done ∧ done ≤ a.actual + p.budget.ftti := by
+  let state := run p r xs
+  let after := (step p state (.offer p.writer e wall a)).next
+  have fit := (freedom_from_interference b p actual s r xs (.service 0) ok).reaction
+  obtain ⟨origin, _, _, fresh⟩ := arrival_recorded p state e wall a pass valid
+  have start : after.monitor.origin = a.recorded := origin
+  have timely : after.monitor.origin ≤ a.actual + p.timing.latency := by
+    rw [start]
+    simp [reportOK] at valid
+    exact valid.2.2.2
+  rw [← start] at contract
+  dsimp only
+  rw [service_agrees]
+  exact silence_progress p.timing p.budget ceiling j a.actual after.monitor checks paths
+    path finite fit timely fresh contract selected ordered
+
+/-- Checked provider and versioned contract belong to this installed package. -/
+theorem installed_clock (b : Boundaries) (p actual : Package) (s : Setup)
+    {serial : Nat} (r : Receiver p) (ok : install b p actual s serial = some r) :
+    s.check = ⟨p.provider, .package p.id p.revision, true⟩ := by
+  obtain ⟨_, _, _, qualifiedSetup, clear, _⟩ := installed_evidence _ _ _ _ _ ok
+  rw [(entry_clock s clear).2]
+  simp [qualified] at qualifiedSetup
+  grind
+
+/-- Reinstallation checks quiescence and changes the serial independently of the sender. -/
+theorem reinstall_fresh (b : Boundaries) (p actual : Package) (s : Setup)
+    (prior next : Receiver p) (ok : reinstall b p actual s prior = some next) :
+    prior.binding.sample = none ∧ (∀ i < p.slots, (prior.cells i).stage = .free) ∧
+    next.instanceId = prior.instanceId + 1 := by
+  unfold reinstall at ok
+  split at ok
+  next quiescent =>
+    obtain ⟨_, _, _, _, _, rfl⟩ := installed_evidence _ _ _ _ _ ok
+    simp at quiescent
+    exact ⟨quiescent.1, quiescent.2, rfl⟩
+  · contradiction
+
+/-- Even equal generation, slot and partition cannot authorize a different installation. -/
+theorem foreign_token (p : Package) (s : Receiver p) (t : Token)
+    (foreign : t.pool.instanceId ≠ s.instanceId) (outcome : Outcome) :
+    (step p s (.submit t)).status = some .rejected ∧
+    (step p s (.forget t)).status = some .rejected ∧
+    (step p s (.complete t outcome)).status = some .rejected ∧
+    (step p s (.submit t)).next.cells = s.cells := by
+  have mismatch : token (poolId p s.instanceId) t.index (s.cells t.index) ≠ t := by
+    intro eq
+    exact foreign (congrArg (fun u : Token => u.pool.instanceId) eq).symm
+  by_cases slot : t.index < p.slots
+  · simp [step, planStep, commit, applyUpdate, updatePool, slot, stepCell, mismatch]
+    funext j
+    split <;> simp_all
+  · simp [step, planStep, commit, applyUpdate, updatePool, slot]
+
+/-- Only an explicit service action can initiate destruction in the matching cell. -/
+theorem dispatch_source (p : Package) (s : Receiver p) (x : Input) (j : Nat)
+    (requested : (planStep p s x).update = some (j, .dispatch)) : x = .service j := by
+  cases x with
+  | offer writer e wall a =>
+    dsimp only [planStep, offerPlan] at requested
+    repeat split at requested <;> try contradiction
+  | take i wall busy =>
+    dsimp only [planStep, takePlan] at requested
+    repeat split at requested <;> try contradiction
+    simp at requested
+  | _ => simp_all [planStep]
+
+/-- A pending submission persists through all competing operations before its first service. -/
+theorem pending_preserved (p : Package) (s : Receiver p) (j : Nat) (xs : List Input)
+    (pending : (s.cells j).stage = .pending) (waiting : Input.service j ∉ xs) :
+    (run p s xs).cells j = s.cells j := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    simp at waiting
+    have keep : (step p s x).next.cells j = s.cells j := by
+      change (applyUpdate p s (planStep p s x).update).1 j = _
+      cases op : (planStep p s x).update with
+      | none => rfl
+      | some pair =>
+        obtain ⟨i, cmd⟩ := pair
+        by_cases same : j = i
+        · subst i
+          have different : cmd ≠ .dispatch := by
+            intro eq
+            subst cmd
+            exact waiting.1 (dispatch_source _ _ _ _ op).symm
+          by_cases slot : j < p.slots
+          · cases cmd <;> simp_all [applyUpdate, updatePool, stepCell]
+          · simp [applyUpdate, updatePool, slot]
+        · exact unrelated_slot _ _ _ _ _ _ same
+    exact (ih _ (by rw [keep]; exact pending) waiting.2).trans keep
+
+/-- Weak fairness supplies a finite delay before dispatch. Return still needs physical success. -/
+theorem fair_release (p : Package) (s : Receiver p) (j : Nat) (xs : List Input)
+    (slot : j < p.slots) (pending : (s.cells j).stage = .pending)
+    (beforeFirst : Input.service j ∉ xs) :
+    let ticket := token (poolId p s.instanceId) j (s.cells j)
+    let after := run p s (xs ++ [.service j, .complete ticket .returned])
+    (after.cells j).stage = .free ∧ (after.cells j).physical = (s.cells j).physical + 1 ∧
+    (after.cells j).bindingCredits = (s.cells j).bindingCredits + 1 ∧
+    (after.cells j).elementCredits = (s.cells j).elementCredits + 1 := by
+  have kept := pending_preserved _ _ _ _ pending beforeFirst
+  have serial : (run p s xs).instanceId = s.instanceId := by
+    clear pending beforeFirst kept
+    induction xs generalizing s with
+    | nil => rfl
+    | cons x xs ih => exact ih (step p s x).next
+  have result := normal_completion (poolId p (run p s xs).instanceId) p.slots j
+    (run p s xs).cells slot (by rw [kept]; exact pending)
+  dsimp only [run]
+  rw [List.foldl_append]
+  unfold run at serial kept
+  rw [← serial, ← kept]
+  exact result.2
+
+end UPProtocol.Safety

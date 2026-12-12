@@ -27,7 +27,7 @@ structure PoolId where
   /-- Endpoint and pool key. -/
   route : Nat
   /-- Instance generation. -/
-  epoch : Nat
+  instanceId : Nat
   deriving DecidableEq
 
 /-- Bind a physical return to one slot, owner and nonwrapping tenure. -/

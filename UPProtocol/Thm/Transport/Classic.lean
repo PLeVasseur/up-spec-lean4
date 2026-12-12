@@ -102,70 +102,90 @@ def queued : Service :=
   let s : Service := { config := { mapping := .zenoh } }
   arrive (register s registration).2 (some publication) 1000
 
-/-- U06. The illustrated wildcard source is invalid as an API method subscription. -/
-theorem wildcard_method_counterexample :
-    (Pattern.mk (authorityOnly "*") (some ⟨"host",1,1,1,11⟩)).valid = false := by decide
-
-/-- U06. For a specific method a valid source pattern works exactly at resource zero. -/
+/-- For a specific method a valid source pattern works exactly at resource zero. -/
 theorem method_filter (f u : Uri) (a : f.valid) (b : u.valid)
     (lo : 0 < u.resource) (hi : u.resource ≤ 32767) :
     (Pattern.mk f (some u)).valid = true ↔ f.resource = 0 := by
   simp [Pattern.valid, a, b]
   split <;> simp_all <;> omega
 
-/-- U07. The two readings produce distinct refusal causes on the same valid Publish. -/
-theorem destination_counterexample :
-    publication.valid = true ∧
-    gate { mapping := .mqttRemote } publication true = some .destination ∧
-    gate { mapping := .mqttRemote } publication false = some .domain := by decide
-
-/-- U07. An explicit earlier destination rule gives the MQTT result after validation. -/
+/-- Remote MQTT rejects a missing destination before the mapping limit. -/
 theorem destination_precedes_domain (c : Config) (m : Message) (ok : m.valid)
     (remote : c.mapping = .mqttRemote) (missing : m.sink = none) :
-    gate c m true = some .destination := by
+    gate c m = some .destination := by
   simp [gate, ok, remote, missing]
 
-/-- U09. Waiting only for running calls cuts off an owed, nonexpiring delivery. -/
-theorem cutoff_counterexample :
-    queued.owed.length = 1 ∧ queued.running = [] ∧
-    (unregister queued registration none false).1 = some .ok ∧
-    (dispatch (unregister queued registration none false).2 1000).1 = none := by decide
+/-- Invalid filter pairs take precedence even if no such tuple could be registered. -/
+theorem invalid_unregister (s : Service) (k : Registration) (caller : Option Nat)
+    (push : s.config.push) (bad : k.pattern.valid = false) :
+    unregister s k caller = (some .invalidArgument,s) := by simp [unregister,push,bad]
 
-/-- U09. The draining interpretation cannot complete while a matching call is owed. -/
+/-- Literal overlap of the two MUST antecedents. The same-item exception resolves priority. -/
+theorem invalid_unknown_overlap :
+    let k : Registration := ⟨⟨resourceAt publication.source,none⟩,1⟩
+    let s : Service := { config := { mapping := .zenoh } }
+    k.pattern.valid = false ∧ k ∉ s.listeners ∧
+      (unregister s k none).1 = some .invalidArgument ∧
+      (unregister s k none).1 ≠ some .notFound := by decide
+
+/-- The valid-filter reading makes an unknown tuple unambiguously NotFound. -/
+theorem valid_unknown (s : Service) (k : Registration) (caller : Option Nat)
+    (push : s.config.push) (ok : k.pattern.valid) (unknown : k ∉ s.listeners) :
+    unregister s k caller = (some .notFound,s) := by simp [unregister,push,ok,unknown]
+
+/-- A draining implementation waits for all owed deliveries. -/
 theorem unregister_drains (s : Service) (k : Registration) (caller : Option Nat)
     (owed : s.owed.any (·.key == k)) :
-    (unregister s k caller true).1 ≠ some .ok := by
+    (unregister s k caller).1 ≠ some .ok := by
   simp [unregister, owed]
   grind
 
-/-- U10. Generated protobuf accessors collapse two distinct CloudEvents attributes. -/
-theorem ttl_presence_counterexample :
-    ttlAccessor none = ttlAccessor (some 0) ∧
-    ((cloud publication).toOption.map CloudEvent.integers) ≠
-    ((cloud { publication with ttl := some 0 }).toOption.map CloudEvent.integers) := by
-  decide
+/-- The implicit bridge omits a zero TTL regardless of its original presence. -/
+theorem proto_zero_omitted (m : Message) (zero : ttlAccessor m.ttl = 0) :
+    cloudProto m = cloud { m with ttl := none } := by simp [cloudProto,zero,implicitTtl]
 
-/-- U10. Canonicalizing zero to omission permits a lossless TTL accessor round trip. -/
+/-- Content type follows payload presence independently of its size and encoding. -/
+theorem cloud_content (m : Message) (e : CloudEvent) (ok : cloud m = .ok e) :
+    e.strings.lookup "datacontenttype" = m.payload.map (fun _ => "application/octet-stream") := by
+  unfold cloud at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  cases ok
+  cases h : m.payload with
+  | some bs => simp [property]
+  | none =>
+    simp [property]
+    rintro a b (⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩) <;> decide
+
+/-- Canonicalizing zero to omission permits a lossless TTL accessor round trip. -/
 theorem canonical_ttl (x : Option Nat) (canonical : x ≠ some 0) :
     (if ttlAccessor x == 0 then none else some (ttlAccessor x)) = x := by
   cases x <;> simp_all [ttlAccessor]
 
-/-- U11. Present empty trace metadata is lost on a valid Publish. -/
+/-- A07-U05. Present empty trace metadata is lost on a valid Publish. -/
 theorem empty_string_counterexample :
     publication.valid = true ∧ { publication with trace := some "" }.valid = true ∧
-    properties publication = properties { publication with trace := some "" } := by
-  exact ⟨by decide,by decide,rfl⟩
+    publication ≠ { publication with trace := some "" } ∧
+    (mqtt "local" false publication).toOption.isSome ∧
+    (mqtt "local" false publication).toOption =
+      (mqtt "local" false { publication with trace := some "" }).toOption := by decide +kernel
 
-/-- U11. Excluding present empty strings restores the optional field unchanged. -/
+/-- A07-U05. Excluding present empty strings restores the optional field unchanged. -/
 theorem nonempty_round_trip (v : Option String) (h : v ≠ some "") : nonempty v = v := by
   cases v <;> simp_all [nonempty]
 
-/-- U12. A valid in-vehicle Publish cannot meet an unconditional sink-property demand. -/
-theorem required_sink_counterexample :
-    publication.valid = true ∧ publication.sink = none ∧
-    (properties publication).lookup "4" = none := by decide
+private theorem lookup_property (a b : String) (v : Option String) :
+    (property a v).lookup b = if b = a then v else none := by
+  by_cases h : b = a <;> cases v <;> simp [property,List.lookup_cons,h]
+  rw [beq_eq_false_iff_ne.mpr h]
 
-/-- U12. Under the presence guard, property 4 encodes exactly the supplied sink. -/
+/-- Outside the two empty-string cases, the packet properties preserve both optional fields. -/
+theorem mqtt_strings (m : Message) (token : m.token ≠ some "") (trace : m.trace ≠ some "") :
+    (properties m).lookup "10" = m.token ∧ (properties m).lookup "11" = m.trace := by
+  simp [properties,List.lookup_cons,List.lookup_append,lookup_property,
+    nonempty_round_trip _ token,nonempty_round_trip _ trace]
+
+/-- MQTT property 4 encodes exactly the supplied sink. -/
 theorem sink_property (m : Message) :
     (properties m).lookup "4" = m.sink.map Uri.render := by
   cases h : m.sink with

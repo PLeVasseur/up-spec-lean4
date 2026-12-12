@@ -37,18 +37,41 @@ theorem clock_failure (a : Nat) (ttl : Option (Bound .wall)) :
 /-- Cancellation wins for a cancellation event even when no clock read succeeds. -/
 theorem cancellation (w : Wait) : advance w .cancel = .cancelled := rfl
 
-variable {m : Mode} {a : Agreement} {f : Frame} {path : Path}
+variable {m : Mode} {a : Agreement} {f : Frame}
 
 /-- Direct views require both sufficient writer integrity and bilateral level equality. -/
-theorem direct_trust (t : Trust) (v : View m a f (.direct t)) :
+theorem direct_trust (t : Trust) (v : View m a f) (path : a.path = .direct t) :
     (∃ w, t.writerLevel = some w ∧ t.readerLevel ≤ w) ∧
     (t.bilateral = true → t.readerLevel = t.serviceLevel) := by
   have ok := v.allowed
-  simp [permitted] at ok
+  simp [permitted,path] at ok
   cases h : t.writerLevel <;> simp [h] at ok <;> grind
 
+/-- A private destination cannot overlap any byte of the admitted source allocation. -/
+theorem private_disjoint (v : View m a f) (d n : Nat) (priv b : Bool)
+    (path : a.path = .copy d n priv b) :
+    priv = true ∧ b = true ∧
+    d ≠ f.base ∧ (d + n ≤ f.base ∨ f.base + f.capacity ≤ d) := by
+  have ok := v.allowed
+  simp [path,permitted] at ok
+  exact ⟨ok.1.1,ok.1.2,ok.2.1,ok.2.2.2.2⟩
+
+/-- A caller-supplied later limit cannot make a late native reply readable. -/
+theorem late_no_view (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (w : Wait) (n : Nat) (observed : wallReading w = some n) (late : c.deadline < n) :
+    (borrow (.reply c t) a f w).loan = none := by
+  have h := late_no_result c t a f n (fun _ => eventOK (.reply c t) w) late
+  unfold borrow
+  rw [← observed] at h
+  dsimp only [assess]
+  split
+  · rfl
+  · rename_i _ accepted
+    rw [accepted] at h
+    contradiction
+
 /-- No successful read can outlive release, even during deferred cleanup. -/
-theorem released_unreadable (v : View m a f path) (l : Lease) (now : Bool)
+theorem released_unreadable (v : View m a f) (l : Lease) (now : Bool)
     (name : List String) (i : Nat) : readField v (release l now) name i = none := by
   cases h : l.owner <;> cases now <;> simp [readField,release,Rpc.returnOwner,h,guard] <;> rfl
 
@@ -78,9 +101,9 @@ theorem send_consumes (tx next : Tx) (ok : transmit tx = some next) :
     simp [transmit,abandon]
 
 /-- A returned typed word uses exactly the selected leaf and the current live generation. -/
-theorem field_interpretation (v : View m a f path) (l : Lease) (name : List String) (i : Nat)
+theorem field_interpretation (v : View m a f) (l : Lease) (name : List String) (i : Nat)
     (out : Word) (ok : readField v l name i = some out) :
-    l.owner = .held ∧ l.generation = f.generation ∧
+    l.owner = .held ∧ l.identity = key f a.path ∧
     ∃ fields leaf, flatten [] 0 a.expected.size a.expected.layout = some fields ∧
       leaf ∈ fields ∧ leaf.path = name ∧ out.kind = leaf.kind ∧
       (i+1) * width leaf.kind ≤ leaf.range.size ∧
@@ -102,5 +125,15 @@ theorem field_interpretation (v : View m a f path) (l : Lease) (name : List Stri
       · contradiction
     · contradiction
   · contradiction
+
+/-- Neither matching bytes nor generation authorize a second allocation. -/
+theorem different_owner (v : View m a f) (l : Lease) (name : List String) (i : Nat)
+    (other : l.identity.base ≠ f.base ∨ l.identity.generation ≠ f.generation) :
+    readField v l name i = none := by
+  cases ok : readField v l name i with
+  | none => rfl
+  | some out =>
+    have same := (field_interpretation v l name i out ok).2.1
+    simp [same,key] at other
 
 end UPProtocol.Wires.Native

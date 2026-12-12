@@ -159,19 +159,14 @@ theorem generated_echo (w : Wire) (k : UInt8) :
     g.code = k ∧ g.length = 8 ∧ g.body = [] := by
   simp [generated]
 
-/-- U05. The two readings disagree on an eligible reconnected tie. -/
-theorem reconnect_counterexample :
-    eligibleAt .before 1500 (1000 + 500) = false ∧
-    eligibleAt .through 1500 (1000 + 500) = true := by decide
-
-/-- U05. With inclusive matching, eligibility and strict expiry partition every tick. -/
+/-- W637 eligibility and strict expiry partition every tick, including reconnects. -/
 theorem inclusive_partition (now deadline : Nat) :
-    eligibleAt .through now deadline = true ↔ ¬deadline < now := by
+    eligibleAt now deadline = true ↔ ¬deadline < now := by
   simp [eligibleAt]
 
 /-- Method declaration used to exercise the wire and session lifecycle. -/
 def method : Contract :=
-  { server := ⟨"server",30500⟩, address := ⟨"service",3,1,1,7⟩
+  { server := ⟨"server",30500⟩, address := ⟨"service",3,1,1,7⟩, boundary := .cycle
     clients := [⟨⟨"client",1,1,1,0⟩,⟨"client",30501⟩,17⟩] }
 
 /-- Valid service request at Unix millisecond 1000. -/
@@ -187,16 +182,20 @@ def runtime (now : Nat) : Runtime :=
 def answerBytes (session : UInt8) : Bytes :=
   [0,3,0,7,0,0,0,8,0,17,0,session,1,1,0x80,0]
 
+/-- A checked RPC scope with bounded pull storage. -/
+def rpc (capacity : Nat) (cache : Cache := {}) : Deployment :=
+  ⟨method,{ cache, classic := { config := { mapping := .zenoh } }, mechanism := .pull,
+             bound := capacity },rfl⟩
+
 /-- Actual assignment, activation and transfer settlement for the tutorial profile. -/
 def issue (s : Cache) (q : Message) (time : Nat) (result : Transfer) : Cache :=
-  match prepare method s (runtime time) q with
+  match prepare (rpc 4 s) (runtime time) q with
   | .error _ => s
   | .ok (d,t) => (settle method t d.tenure time result).2
 
 /-- Decode one complete inbound response and return the cache after IN1–4 and FW5. -/
 def answer (s : Cache) (time : Nat) (bs : Bytes) : Cache :=
-  let service : Service := { cache := s, classic := { config := { mapping := .zenoh } }
-                             mechanism := .pull, bound := 4 }
+  let service := (rpc 4 s).service
   (ingest method service (runtime time) bs).cache
 
 /-- The reconstructed answer held by an actual forward claim. -/
@@ -261,13 +260,13 @@ theorem reverse_count (c : Contract) (s : Cache) (r : Runtime) (m : Message) (e 
 
 /-- The bound-D and cycle scopes continue even when the connection changes. -/
 theorem continuing_scope (c : Contract) (a b : Context) (id : UInt16)
-    (bound : c.boundary ≠ .association) (same : a.server = b.server) :
+    (bound : c.reuse ≠ .association) (same : a.server = b.server) :
     scope c a id = scope c b id := by
   simp [scope, bound, same]
 
 /-- An association change under answer affinity separates even identical numeric sessions. -/
 theorem association_isolated (c : Contract) (a b : Context) (id x : UInt16)
-    (policy : c.boundary = .association) (different : a.association ≠ b.association) :
+    (policy : c.reuse = .association) (different : a.association ≠ b.association) :
     Key.outgoing (scope c a id) x ≠ Key.outgoing (scope c b id) x := by
   simp [scope, policy, different]
 
@@ -281,17 +280,48 @@ theorem claimed_unmatchable (e : Entry) (m : Message) (now : Nat) :
     matchable { e with phase := .forwardOffer m } now = false := by
   simp [matchable]
 
-/-- Strict and inclusive reconnect readings give different claims at the deadline. -/
+/-- Consumption removes all pending authority for this timeout, for every transfer result. -/
+theorem timeout_not_retried (s : Service) (n now later : Nat) :
+    let a := offerTimeout s n now
+    offerTimeout a n later = a := by
+  have gone : (s.cache.due.filter (·.1 != n)).lookup n = none := by
+    simp [List.lookup_eq_none_iff]
+    grind
+  cases issued : s.cache.due.lookup n with
+  | none => simp [offerTimeout,issued]
+  | some m =>
+    cases result : (deliver s m now).1 <;> simp [offerTimeout,issued,result,count,gone]
+
+/-- Settlement past the deadline makes one real offer, also when the FIFO is full. -/
+theorem late_settlement :
+    let a := (sendRequest (rpc 1) (runtime 1000) request .accepted 1501).2
+    let b := (sendRequest (rpc 0) (runtime 1000) request .accepted 1501).2
+    a.classic.fifo.length = 1 ∧ a.cache.outcomes = [(0,.accepted)] ∧
+    b.cache.counts = [.timeoutFailed] ∧ b.cache.outcomes = [(0,.refused)] ∧
+    tick method a 0 1502 = a ∧ tick method b 0 1502 = b := by decide +kernel
+
+/-- The SD identifier alone suffices, for any following bytes and terminal status. -/
+theorem sd_first (c : Contract) (ctx : Context) (tail : Bytes) (more : Bool) :
+    inbound c ctx (255 :: 255 :: 129 :: 0 :: tail) more = .control := by rfl
+
+/-- A rejected SD header suppresses every body result, even a reported NACK. -/
+theorem sd_header_first (stack : SdStack) (bs : Bytes) (w : Wire)
+    (parsed : parse bs = some w) (bad : stack.header w = false) :
+    sdResult stack bs = none := by
+  simp [sdResult,parsed,bad,guard]
+
+/-- The original deadline remains eligible across a connection change. -/
 theorem reconnect_claim_tie :
     let tcp := { method with connections := true }
     let r5 := { runtime 1000 with ctx := { (runtime 1000).ctx with association := some 5 } }
-    let a := (sendRequest tcp {} r5 request .accepted 1000).2
+    let d : Deployment := ⟨tcp,(rpc 1).service,by decide⟩
+    let a := (sendRequest d r5 request .accepted 1000).2.cache
     let s := lose a 5
     let w : Wire := { service := 3, resource := 7, client := 17, session := 1
                       major := 1, kind := 128 }
     let r := { runtime 1500 with ctx := { (runtime 1500).ctx with association := some 6 } }
-    correlation (forward tcp s r w .before) 0 = none ∧
-      correlation (forward tcp s r w .through) 0 = some request.id := by decide +kernel
+    correlation (forward tcp s r w) 0 = some request.id ∧
+      correlation (forward tcp s { r with now := 1501 } w) 0 = none := by decide +kernel
 
 /-- Both complete URIs agree, including authority, before a reverse claim can succeed. -/
 theorem reverse_addresses (c : Contract) (s : Cache) (r : Runtime) (m : Message)

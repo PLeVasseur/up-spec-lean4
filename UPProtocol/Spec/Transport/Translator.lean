@@ -26,28 +26,6 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
 
 namespace UPProtocol.Transport.SomeIp
 
-/-- Acceptance chooses exactly one mechanism, including in dual-mode deployments. -/
-inductive Mechanism where
-  /-- Commit every matching invocation. -/
-  | push
-  /-- Retain in a bounded pull store. -/
-  | pull
-  /-- Send on a documented UTransport leg. -/
-  | leg (outcome : Transfer)
-  deriving DecidableEq
-
-/-- The translator's committed callback set and retained pull FIFO share Classic matching. -/
-structure Service where
-  /-- Attempt and count history. -/
-  cache : Cache := {}
-  /-- Listener commitments and pull store. -/
-  classic : Classic.Service
-  /-- Documented acceptance mechanism. -/
-  mechanism : Mechanism
-  /-- Local pull or callback capacity. -/
-  bound : Nat
-  deriving DecidableEq
-
 /-- Atomic all-listener commit, bounded pull retention or an externally settled leg. -/
 def deliver (s : Service) (m : Message) (now : Nat) : Transfer × Service :=
   let a := s.classic
@@ -175,7 +153,8 @@ def sendEvent (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subscriber
       (!c.segment && m.bytes.length > c.maxBody) || m.bytes.length + 8 ≥ 2^32 then
     throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
-  if m.kind == .notification && !m.sink.any subscribers.contains then throw .unavailable
+  if m.kind == .notification && (!r.offered || !m.sink.any subscribers.contains) then
+    throw .unavailable
   let active := c.eventSessions || m.bytes.length > c.maxBody
   let session := if active then successor s.eventSession else 0
   let w : Wire := { service := ids.service, resource := ids.resource, client := 0, session
@@ -183,18 +162,18 @@ def sendEvent (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subscriber
                     length := UInt32.ofNat (8 + m.bytes.length) }
   return (w, if active then { s with eventSession := session } else s)
 
-/-- Bind a Notification to one destination. A Publish may have no sink. -/
+/-- Recipient context selects only a Notification. Inbound Publish is always sinkless. -/
 def eventMessage (c : Contract) (r : Runtime) (n : Nat) (w : Wire)
     (recipient : Option Uri) : Option Message := do
   let ids ← image c
   guard (c.kind == .publish || c.kind == .notification)
   guard (w.code == 0 && w.service == ids.service && w.resource == ids.resource)
   guard (w.major == ids.major && c.server == r.ctx.server)
-  guard (if c.kind == .notification then recipient.any c.recipients.contains
-    else recipient.all c.recipients.contains)
+  guard (c.kind != .notification || recipient.any c.recipients.contains)
+  let sink := if c.kind == .notification then recipient else none
   let payload ← c.input.decode w.body
   let id ← makeId r.now (2 * n)
-  let m : Message := { id, source := c.address, sink := recipient, kind := c.kind
+  let m : Message := { id, source := c.address, sink, kind := c.kind
                        priority := c.priority, ttl := some c.ttl, encoding := c.input.encoding
                        payload }
   Option.guard Message.valid m
@@ -215,11 +194,13 @@ def receiveEvent (c : Contract) (s : Service) (r : Runtime) (w : Wire)
 /-- Application pipeline for a checked contract. The stack owns SD and reassembly evidence. -/
 def ingest (c : Contract) (s : Service) (r : Runtime) (bs : Bytes)
     (more := false) (assembly := Reassembly.pending) (recipient : Option Uri := none)
-    (generatedResult := Transfer.accepted) : Service :=
+    (generatedResult := Transfer.accepted) (sd : Option SdStack := none) : Service :=
   let refused := fun cause => { s with cache := count s.cache cause }
-  if (checkContract c).isSome then s else
+  if (setupError c s).isSome then s else
     match inbound c r.ctx bs more assembly with
-    | .control | .withheld => s
+    | .control =>
+      if sd.bind (sdResult · bs) == some true then refused .declined else s
+    | .withheld => s
     | .discarded => refused .framing
     | .badProtocol => refused .badProtocol
     | .unknownType => refused .unknownType
@@ -230,27 +211,33 @@ def ingest (c : Contract) (s : Service) (r : Runtime) (bs : Bytes)
       else if w.kind == 2 then receiveEvent c s r w recipient
       else { s with cache := forward c s.cache r w }
 
-/-- The stack reports a subscription NACK only after SD admission. -/
-def subscriptionNack (s : Cache) (admitted : Bool) : Cache :=
-  if admitted then count s .declined else s
+/-- Claim a pending timeout once and record the actual offer result on that tenure. -/
+def offerTimeout (s : Service) (n now : Nat) : Service :=
+  let b := s.cache
+  match b.due.lookup n with
+  | none => s
+  | some m =>
+    let (result,a) := deliver s m now
+    let done := { b with due := b.due.filter (·.1 != n), timeouts := m :: b.timeouts,
+                          outcomes := (n,result) :: b.outcomes }
+    { a with cache := if result == .accepted then done else count done .timeoutFailed }
 
-/-- Original request transfer with the selected stack result kept for the caller. -/
-def sendRequest (c : Contract) (s : Cache) (r : Runtime) (m : Message)
-    (outcome : Transfer) (settledAt : Nat) : UCode × Cache :=
-  match prepare c s r m with
-  | .error e => (e,s)
-  | .ok (d,a) => settle c a d.tenure settledAt outcome
-
-/-- Expire a request, delivering a generated timeout through the chosen local mechanism once. -/
+/-- Settlement and clock observations use the same terminal offer transition. -/
 def tick (c : Contract) (s : Service) (n now : Nat) (wireResult := Transfer.accepted) : Service :=
-  let b := expire c s.cache n now wireResult
-  if b.timeouts.length == s.cache.timeouts.length then { s with cache := b }
-  else match b.timeouts with
-    | [] => { s with cache := b }
-    | m :: _ =>
-      let (result,a) := deliver { s with cache := b } m now
-      let base := { b with counts := s.cache.counts }
-      if result == .accepted then { a with cache := base }
-      else { a with cache := count base .timeoutFailed }
+  offerTimeout { s with cache := expire c s.cache n now wireResult } n now
+
+/-- Even late reentrant settlement must complete the service-level offer. -/
+def settleRequest (c : Contract) (s : Service) (n now : Nat) (result : Transfer) :
+    UCode × Service :=
+  let (code,a) := settle c s.cache n now result
+  (code,offerTimeout { s with cache := a } n now)
+
+/-- Request dispatch consumes a scope with checked reuse and delivery declarations. -/
+def sendRequest (d : Deployment) (r : Runtime) (m : Message)
+    (outcome : Transfer) (settledAt : Nat) : UCode × Service :=
+  match prepare d r m with
+  | .error e => (e,d.service)
+  | .ok (draft,a) =>
+    settleRequest d.contract { d.service with cache := a } draft.tenure settledAt outcome
 
 end UPProtocol.Transport.SomeIp

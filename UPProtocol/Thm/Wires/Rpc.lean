@@ -5,7 +5,7 @@ import UPProtocol.Thm.Wires.Slots
 # Response admission, call tenure and server refusal classes
 
 ## Main definitions
-answer implements the Rust finality specialization. correlate and expire model live calls.
+answer implements the Rust finality specialization. correlate and step model live calls.
 
 ## Main theorems
 final_excludes_delivery and advisory_precedes separate server and client decisions.
@@ -37,13 +37,65 @@ theorem claim_exclusive {c : Client} (token : Claim c) (t : Tenure) :
 /-- A later refusal never masks the last advisory at logical TTL. -/
 theorem advisory_precedes {c : Client} (token : Claim c) (k : Nat)
     (got : c.advisory = some k) (why : Failure) :
-    expire (refuse token why) c.deadline = some (.advisory k) := by
-  simp [expire, refuse, claimed, token.pending, got]
+    (expire (refuse token why) c.deadline).timeout = some (.advisory k) := by
+  simp [expire, step, timeoutName, refuse, claimed, token.pending, got]
 
 /-- A deferred owner remains charged until its actual return, with one route debit. -/
 theorem return_credit (k : RouteKey) :
-    rejectSource k false = ⟨k,1,.deferred⟩ ∧ returnOwner .deferred true = .returned ∧
+    debit k .membership = ⟨k,.membership,.membership,1,.deferred⟩ ∧
+    returnOwner .deferred true = .returned ∧
     returnOwner .returned false = .returned := by exact ⟨rfl,rfl,rfl⟩
+
+/-- A failed raw membership check excludes even the time gate, for arbitrary continuations. -/
+theorem stops_at_membership {α : Type} (p : Plan) (s : RawSource) (t id : Unit → Bool)
+    (k : Unit → α) (h : member p s = false) :
+    (screen p s t id k).trace = [.membership] := by simp [screen,h,Screen.trace]
+
+/-- A debit changes the designated route total by one up to saturation, and no other. -/
+theorem one_route (k q : RouteKey) (why : Failure) (counts : Counters) (bin : Counter) :
+    post counts (debit k why) k (counterFor why) = sat (counts k (counterFor why) + 1) ∧
+      (q ≠ k ∨ bin ≠ counterFor why → post counts (debit k why) q bin = counts q bin) := by
+  simp [post,debit]
+  grind
+
+/-- Echo and status checks follow the order in req~ssr-e2e-client-refusal-named~1. -/
+theorem echo_success (call : Call) (bs : Bytes) :
+    checkEcho call bs = none ↔ echoes call bs = true := by
+  simp [checkEcho,echoes]
+  cases call
+  cases stamp bs
+  simp
+  grind [Stamp]
+
+/-- Exactly one transfer with a dedicated unprotected bin, never an E2E debit. -/
+theorem charge_once (k : RouteKey) (why : Failure) :
+    (debit k why).count = 1 ∧ (debit k why).owner = .deferred ∧
+    ((debit k why).counter = .unprotected ↔ why = .unprotected) := by
+  cases why <;> simp [debit,counterFor,returnOwner]
+
+/-- A tied response at equality completes unless it is advice. No timeout can also win. -/
+theorem at_deadline {α : Type} {c : Client} (token : Claim c) (r : Outcome α) :
+    let u := step c (some c.deadline) (.arrival token (.ok r))
+    u.timeout = none ∧ (u.call.openCall = true ↔ ∃ k, r = .advisory k) := by
+  cases r <;> simp [step,accept,claimed,token.pending]
+
+/-- At every on-time instant the call closes exactly when an outcome has a completion status. -/
+theorem completes_iff {α : Type} {c : Client} (token : Claim c) (r : Outcome α)
+    (now : Nat) (time : now ≤ c.deadline) :
+    (step c (some now) (.arrival token (.ok r))).call.openCall = false ↔
+      r.completionStatus.isSome = true := by
+  cases r <;> simp [step,accept,claimed,token.pending,Outcome.completionStatus,time]
+
+/-- Advice has no application payload and retains the most recent kind. -/
+theorem advice_no_value {α : Type} {c : Client} (token : Claim c) (k : Nat) :
+    let r := Outcome.advisory (α := α) k
+    r.application = none ∧ (accept token r).advisory = some k ∧
+      (accept token r).openCall = true := ⟨rfl,rfl,token.pending⟩
+
+/-- Terminal calls reject subsequent timers and ties. -/
+theorem closed_terminal (c : Client) (t : Tenure) (n : Nat) (closed : c.openCall = false) :
+    (expire c n).timeout = none ∧ correlate c t = none := by
+  simp [expire,step,correlate,closed]
 
 /-- Summary of a delivered tag relative to a later strict reference and its predecessor. -/
 def StrictPast (r : Reference) (high : Option Nat) (d : Stamp) : Prop :=

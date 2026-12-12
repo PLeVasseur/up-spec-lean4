@@ -8,7 +8,7 @@ The cache represents arrival order. `keepNewest` is a separate consumer policy.
 `encode` projects to protobuf records. `bytes` serializes the modeled Publish profile.
 
 ## up-spec References
-* up-l3/utwin/v2/README.adoc:96-114,121-145,170-188,203-218
+* up-l3/utwin/v2/README.adoc:114-148,163-217,228-243
 * up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-70
 * up-core-api/uprotocol/v1/{uri,umessage,uattributes,uuid,ustatus}.proto
 -/
@@ -25,11 +25,18 @@ structure Publication where
   priority : UPriority := .cs1
   /-- Wire milliseconds. -/
   ttl : UInt32 := 0
-  /-- Payload encoding if present. -/
-  encoding : Option UInt16 := none
-  /-- Absent differs from present empty. -/
-  payload : Option Bytes := none
+  /-- A present body always carries its encoding, even for zero bytes. -/
+  data : Option (UInt16 × Bytes) := none
   deriving DecidableEq, Repr
+
+/-- Combine independent descriptor fields at decode time. Reject both presence mismatches. -/
+def fromFields (base : Publication) : Option UInt16 → Option Bytes → Option Publication
+  | none, none => some { base with data := none }
+  | some e, some b => some { base with data := some (e, b) }
+  | _, _ => none
+
+/-- Remaining Publish checks for this untargeted profile. -/
+def Publication.valid (p : Publication) : Bool := p.topic.topic && p.id.valid
 
 /-- Map from full topic URI to most recent publication. -/
 abbrev Cache := Uri → Option Publication
@@ -60,7 +67,7 @@ inductive Event where
 
 /-- Deliver only configured managed topics. -/
 def ingest (managed : List Uri) (c : Cache) (p : Publication) : Cache :=
-  if managed.contains p.topic then receive c p else c
+  if p.valid && managed.contains p.topic then receive c p else c
 
 /-- Restore by source, never by an untrusted external map key. -/
 def step (managed : List Uri) (c : Cache) : Event → Cache
@@ -110,11 +117,11 @@ structure Response where
 def fallback (a : Access) (k : Uri) : Option Publication := do
   let p ← a.peer
   guard (k.host != "" && k.host != a.device && p.device == k.host && p.permitted.contains k)
-  (p.lookup k).filter (fun m => m.topic == k && m.id.created ≥ a.staleBefore)
+  (p.lookup k).filter (fun m => m.topic == k && m.valid)
 
 /-- Local integrity and freshness checks precede remote lookup and stale policy. -/
 def choose (a : Access) (c : Cache) (k : Uri) : Option Publication :=
-  let here := (c k).filter (·.topic == k)
+  let here := (c k).filter (fun m => m.topic == k && m.valid)
   if here.any (fun p => p.id.created ≥ a.staleBefore) then here
   else fallback a k <|> if a.useStale then here else none
 
@@ -125,18 +132,33 @@ def get (a : Access) (c : Cache) (k : Uri) : Response :=
     | some p => ⟨k, { code := .ok }, some p⟩
     | none => ⟨k, { code := .notFound }, none⟩
 
--- SPEC-GAP [A04-S21]: The schema admits empty and duplicate entries despite set wording.
-/-- Strict sets reject empty and repeated keys. The positional profile echoes multiplicity. -/
-def batch (strict : Bool) (a : Access) (c : Cache) (ks : List Uri) :
-    Except UCode (List Response) :=
-  if strict && (ks.isEmpty || !decide ks.Nodup) then .error .invalidArgument
-  else .ok (ks.map (get a c))
+/-- W637 permits deduplication or one result per occurrence, independently of empty input. -/
+def batch (dedup : Bool) (a : Access) (c : Cache) (ks : List Uri)
+    (rejectEmpty : Bool := true) : Except UCode (List Response) :=
+  if rejectEmpty && ks.isEmpty then .error .invalidArgument
+  else .ok ((if dedup then ks.eraseDups else ks).map (get a c))
 
-/-- Model the client handling a missing or denied value without assuming availability. -/
-def consume (r : Response) : Except Status Publication :=
+/-- A response contract fault is distinct from a per-topic service failure. -/
+inductive ClientError where
+  /-- Missing, inconsistent or invalid entry. -/
+  | malformed
+  /-- Preserve the service's failure status. -/
+  | remote (status : Status)
+  deriving DecidableEq, Repr
+
+/-- Consume only well-keyed publications, retaining well-formed per-topic failures. -/
+def consume (r : Response) : Except ClientError Publication :=
   match r.message with
-  | some p => if r.status.code = .ok && p.topic == r.topic then .ok p else .error r.status
-  | none => .error r.status
+  | some p =>
+    if r.status.code = .ok ∧ p.topic = r.topic ∧ p.valid then .ok p else .error .malformed
+  | none =>
+    if r.status.code = .ok then .error .malformed else .error (.remote r.status)
+
+/-- Match by topic, independent of response order. -/
+def findResult (k : Uri) (rs : List Response) : Except ClientError Publication :=
+  match rs.find? (·.topic == k) with
+  | none => .error .malformed
+  | some r => consume r
 
 /-- Decoded repeated field, preserving field number and nested message presence. -/
 structure Field where
@@ -163,8 +185,8 @@ def publicationBytes (p : Publication) : Bytes :=
   let id := Proto.fixed 1 p.id.high ++ Proto.fixed 2 p.id.low
   let header := Proto.blob 1 id ++ Proto.scalar 2 1 ++ Proto.blob 3 (Proto.uri p.topic) ++
     Proto.scalar 5 p.priority.rank ++ Proto.scalar 6 p.ttl.toNat ++
-    p.encoding.toList.flatMap (fun e => Proto.scalar 12 e.toNat)
-  Proto.blob 1 header ++ p.payload.toList.flatMap (Proto.blob 2)
+    p.data.toList.flatMap (fun b => Proto.scalar 12 b.1.toNat)
+  Proto.blob 1 header ++ p.data.toList.flatMap (fun b => Proto.blob 2 b.2)
 
 /-- Serialize the projected response, with one outer length-delimited field per entry. -/
 def bytes (rs : List Response) : Bytes :=

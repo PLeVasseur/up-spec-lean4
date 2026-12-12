@@ -8,10 +8,10 @@ import UPProtocol.Spec.Execution.Rpc
 identity. `cumulative_cleanup` spans arbitrarily many disjoint opportunities.
 
 ## up-spec References
-* up-l2/api.adoc:269-318,323-435 and basics/error_model.adoc:112-178
-* basics/uattributes.adoc:509-580,642-728
+* up-l2/api.adoc:303-483 and basics/error_model.adoc:112-183
+* basics/uattributes.adoc:509-580,642-790
 * up-l2/execution/notifications-abandonment-and-timers.adoc:49-128,269-390,521-587,660-682
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:466-472
+* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:469-484
 -/
 
 namespace UPProtocol.Execution.Rpc
@@ -58,12 +58,39 @@ theorem timely (s : Slot) (r : Request) (a : Response)
   simp [progress, sent, matchId, Nat.not_lt.mpr tie, finish]
   grind
 
-/-- The next genuine progress step past the deadline ends an active call. -/
-theorem next_progress_timeout (s : Slot) (r : Request) (t : Nat)
+/-- Decoded non-OK diagnostics survive any legal protobuf field order. -/
+theorem decoded_error (a : Response) (d : Status) (b : Bytes) (parsed : a.parsed = some d)
+    (body : a.body = some b) (code : a.code = some d.code) (bad : d.code ≠ .ok) :
+    consume a = ⟨d.code, some b, some d⟩ := by
+  simp [consume, parsed, body, code, bad]
+
+private theorem recheck_time (s : Slot) : (recheck s).now = s.now := by
+  unfold recheck
+  split <;> first | rfl | split <;> rfl
+
+/-- All deciding progress paths share timeout priority. A stale timer is not progress. -/
+theorem next_progress_timeout (s : Slot) (r : Request) (t : Nat) (a : Action)
     (pending : s.outcome = none) (req : s.request = some r) (clock : s.now ≤ t)
-    (late : r.start + r.ttl < t) :
-    (drive s s.tenure t .poll).outcome = some (.delivered { code := .deadlineExceeded }) := by
-  simp [drive, pending, req, Nat.not_lt.mpr clock, active, progress, late, finish]
+    (late : r.start + r.ttl < t)
+    (decides : match a with
+      | .poll | .register _ | .notify | .peerDeath | .submit _ | .response _ => True
+      | .fire n => s.reg.any (fun g => g.serial == n && g.armed) = true
+      | _ => False) :
+    (drive s s.tenure t a).outcome = some (.delivered { code := .deadlineExceeded }) := by
+  cases a <;> simp_all [drive, Nat.not_lt.mpr clock, active, waitStep, progress,
+    recheck_time, finish] <;> split <;> rfl
+
+/-- Both public wait paths, including any replacement, have a live callback and timer
+whenever they return pending. The same step consumes any pre-existing ready event. -/
+theorem pending_covered (s : Slot) (r : Request) (t target : Nat)
+    (live : s.outcome = none) (req : s.request = some r) (clock : s.now ≤ t)
+    (a : Action) (wait : a = .poll ∨ a = .register target)
+    (pending : (drive s s.tenure t a).outcome = none) :
+    ∃ g, (drive s s.tenure t a).reg = some g ∧ g.armed = true ∧ g.serial = s.serial + 1 ∧
+      (s.ready = true → (drive s s.tenure t a).wakes = s.wakes ++ [g.target]) := by
+  rcases wait with rfl | rfl <;> cases ready : s.ready <;>
+    simp [drive, live, req, Nat.not_lt.mpr clock, active, waitStep, recheck, ready,
+      progress, finish] at pending ⊢ <;> grind
 
 /-- Stale tenures cannot wake or complete a reused slot. -/
 theorem stale_inert (s : Slot) (n t : Nat) (a : Action) (stale : n ≠ s.tenure) :
@@ -79,8 +106,7 @@ theorem terminal (s : Slot) (n t : Nat) (a : Action) (e : End) (h : s.outcome = 
   unfold drive
   split
   · exact h
-  · cases e <;> cases a <;> simp [h, retired, release]
-    split <;> rfl
+  · cases e <;> cases a <;> simp [h, retired, release] <;> split <;> rfl
 
 /-- Finite extensions cannot report a different result after a terminal decision. -/
 theorem terminal_trace (s : Slot) (e : End) (h : s.outcome = some e)
@@ -105,7 +131,7 @@ theorem failed_send (s : Slot) (r : Request) (code : UCode) (bad : code ≠ .ok)
 /-- Registration rechecks an event latched before the callback was installed. -/
 theorem no_lost_wake (s : Slot) (r : Request) (id : Nat) (event : s.ready = true) :
     (active s r (.register id)).wakes = s.wakes ++ [id] := by
-  simp [active, recheck, event, progress]
+  simp [active, waitStep, recheck, event, progress]
   split <;> rfl
 
 /-- A replaced timer cannot advance the current operation. -/
@@ -224,7 +250,75 @@ theorem pre_submit (s : Slot) (r : Request) (p : Pass) (unsent : s.sent = false)
 theorem timer_progress (s : Slot) (r : Request) (g : Registration)
     (current : s.reg = some g) (armed : g.armed = true) :
     (active s r (.fire g.serial)).outcome = (active s r .poll).outcome := by
-  simp [active, current, armed, progress]
-  split <;> rfl
+  cases ready : s.ready <;>
+    simp [active, current, armed, waitStep, progress, recheck, ready] <;> split <;> rfl
+
+/-- Successive cleanup events in the current tenure use the real retirement guard. -/
+theorem drive_drain (s : Slot) (d : Delivery) (ps : List Pass)
+    (accepted : s.outcome = some (.delivered d)) (disposed : s.dropped = true)
+    (ready : ∀ o ∈ s.owned, ∃ p ∈ ps, p.canFree o) :
+    (ps.foldl (fun x p => drive x x.tenure x.now (.cleanup p)) s).owned = [] := by
+  have eq : ps.foldl (fun x p => drive x x.tenure x.now (.cleanup p)) s =
+      ps.foldl release s := by
+    clear ready
+    induction ps generalizing s with
+    | nil => rfl
+    | cons p _ ih =>
+      have step : drive s s.tenure s.now (.cleanup p) = release s p := by
+        simp [drive, accepted, retired, disposed, release]
+      rw [List.foldl_cons, step, List.foldl_cons]
+      exact ih _ accepted disposed
+  rw [eq]
+  exact drain s ps ready
+
+/-- Dropping a committed but unread value makes observation impossible and enables cleanup. -/
+theorem drop_committed (s : Slot) (d : Delivery) (p : Pass)
+    (accepted : s.outcome = some (.delivered d)) (unread : s.observed = none) :
+    let t := drive s s.tenure s.now (.abandon p)
+    t.dropped = true ∧ t.outcome = s.outcome ∧ t.owned = clean s.owned p ∧
+      (drive t t.tenure t.now .observe).observed = none := by
+  simp [drive, accepted, retired, release, unread]
+
+/-- A submitted, correlated arrival wakes the installed target on this step. -/
+theorem response_wakes (s : Slot) (r : Request) (a : Response) (g : Registration)
+    (sent : s.sent = true) (matchId : correlated r a) (installed : s.reg = some g) :
+    (active s r (.response a)).wakes = s.wakes ++ [g.target] := by
+  simp [active, progress, recheck, sent, matchId, installed, finish]
+  repeat' first | rfl | split
+
+/-- A drop on a committed result is irreversible even through arbitrary later events. -/
+theorem disposed_trace (s : Slot) (d : Delivery) (accepted : s.outcome = some (.delivered d))
+    (gone : s.dropped) (unread : s.observed = none) (es : List (Nat × Nat × Action)) :
+    let t := es.foldl (fun x a => drive x a.1 a.2.1 a.2.2) s
+    t.observed = none ∧ t.dropped := by
+  induction es generalizing s with
+  | nil => exact ⟨unread, gone⟩
+  | cons a _ ih =>
+    apply ih _ (terminal _ _ _ _ _ accepted)
+    all_goals
+      unfold drive
+      split
+      · assumption
+      · cases a.2.2 <;> simp [accepted, retired, gone, unread, release]
+
+/-- Every post-acceptance release path conserves the original per-owner charge. -/
+theorem delivered_balance (s : Slot) (d : Delivery) (o : Owner)
+    (ended : s.outcome = some (.delivered d)) (events : List (Nat × Nat × Action)) :
+    let t := events.foldl (fun x a => drive x a.1 a.2.1 a.2.2) s
+    t.owned.count o + t.released.count o = s.owned.count o + s.released.count o := by
+  induction events generalizing s with
+  | nil => rfl
+  | cons a _ ih =>
+    dsimp only [List.foldl_cons]
+    rw [ih _ (terminal _ _ _ _ _ ended)]
+    unfold drive
+    split
+    · rfl
+    · rw [ended]
+      cases a.2.2 <;> simp only [retired] <;>
+        first
+        | rfl
+        | exact release_balance _ _ o
+        | split <;> first | rfl | exact release_balance _ _ o
 
 end UPProtocol.Execution.Rpc

@@ -27,37 +27,108 @@ theorem extent_fits (c : Channel) (ok : channelReady c = true) :
   simp [channelReady] at ok
   grind
 
-/-- Sending the maximum counter cannot wrap even if the encoder subsequently fails. -/
-theorem final_counter (c : Channel) (epoch : Nat) (bs : List UInt8) (fail : Bool) :
-    (encode c epoch (.ready (2^48 - 1)) bs false fail).sender = .exhausted := by
-  simp [encode]
-  split <;> rfl
+/-- An installed protected format is originatable and unambiguous in the agreement. -/
+theorem distinct_format (c : Channel) (ok : channelReady c = true) :
+    c.formats.agreed ∧ c.formats.outer.val ≠ 0 ∧ c.formats.outer ≠ c.formats.inner ∧
+    c.formats.outer ≠ c.formats.native ∧ c.formats.outer ∉ c.formats.others := by
+  simp [channelReady, originatable] at ok
+  grind
+
+/-- Setup rederives the declared ID from both locality declarations and the bound tuple. -/
+theorem setup_identity (c : Channel) (ok : channelReady c = true) :
+    Wires.E2E.configureRoute (channelPlan c) = some [c.dataId.toNat] := by
+  simp [channelReady] at ok
+  grind
+
+/-- Starting a publisher samples one incarnation and initializes its sole sequence at zero. -/
+theorem starts_at_zero (c : Channel) (n : Nat) (s : Sender) (ok : openPublisher c n = some s) :
+    s.channel = c ∧ s.epoch.val = n ∧ s.next = 0 := by
+  unfold openPublisher at ok
+  split at ok
+  · split at ok <;> cases ok
+    exact ⟨rfl, rfl, rfl⟩
+  · contradiction
+
+/-- The sole linearization point consumes even when encoding fails after reservation. -/
+theorem send_transition (s : Sender) (x : SendAttempt) :
+    let after := (encode s x.bytes x.busy x.fail).sender
+    after.channel = s.channel ∧ after.epoch = s.epoch ∧
+    after.next = if x.busy ∨ 2^48 ≤ s.next then s.next else s.next + 1 := by
+  dsimp only [encode]
+  split
+  · simp_all
+  split
+  · simp_all
+  split <;> simp_all
+
+/-- Arbitrary serialized attempts preserve role, ID and incarnation and cannot wrap. -/
+theorem sender_continuity (s : Sender) (xs : List SendAttempt) (bound : s.next ≤ 2^48) :
+    let after := sendTrace s xs
+    after.channel = s.channel ∧ after.epoch = s.epoch ∧
+      s.next ≤ after.next ∧ after.next ≤ 2^48 := by
+  induction xs generalizing s with
+  | nil => exact ⟨rfl, rfl, Nat.le_refl _, bound⟩
+  | cons x xs ih =>
+    let next := (encode s x.bytes x.busy x.fail).sender
+    obtain ⟨chan, epoch, step⟩ := send_transition s x
+    have bounds : s.next ≤ next.next ∧ next.next ≤ 2^48 := by
+      unfold next
+      rw [step]
+      split <;> omega
+    obtain ⟨fixed, same, mono, limit⟩ := ih next bounds.2
+    exact ⟨fixed.trans chan, same.trans epoch, Nat.le_trans bounds.1 mono, limit⟩
+
+/-- Exhaustion is absorbing, including after retries or overlapping calls. -/
+theorem exhausted_trace (s : Sender) (xs : List SendAttempt) (limit : s.next = 2^48) :
+    sendTrace s xs = s := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    change sendTrace (encode s x.bytes x.busy x.fail).sender xs = s
+    simpa [encode, limit, apply_ite Emission.sender] using ih
+
+/-- SS11 at the last counter, including a post-consumption failure. -/
+theorem final_counter (s : Sender) (last : s.next = 2^48 - 1) (bs : List UInt8) (fail : Bool) :
+    let after := (encode s bs false fail).sender
+    after.next = 2^48 ∧ (encode after bs false false).error = some .exhausted ∧
+      (encode after bs false false).block = none := by
+  have h := (send_transition s ⟨bs, false, fail⟩).2.2
+  have eq : (encode s bs false fail).sender.next = 2^48 := by simpa [last] using h
+  refine ⟨eq, ?_⟩
+  generalize hx : (encode s bs false fail).sender = q at *
+  simp [encode, eq]
 
 /-- Every emitted block is sealed over the earlier application encoding. -/
-theorem emitted_sealed (c : Channel) (epoch : Nat) (sender : Sender) (bs : List UInt8)
-    (b : Block) (sent : (encode c epoch sender bs false false).block = some b) :
+theorem emitted_sealed (s : Sender) (bs : List UInt8) (b : Block)
+    (sent : (encode s bs false false).block = some b) :
     b.payload = bs ∧ b.tag = crc (covered b) := by
-  cases sender with
-  | exhausted => contradiction
-  | ready n =>
-    simp only [encode, Bool.false_eq_true, ite_false] at sent
-    split at sent
-    · contradiction
-    split at sent
-    · contradiction
-    cases sent
-    exact ⟨rfl, rfl⟩
+  simp only [encode, Bool.false_eq_true, ite_false] at sent
+  split at sent
+  · contradiction
+  split at sent
+  · contradiction
+  cases sent
+  exact ⟨rfl, rfl⟩
 
 /-- Even a perfect frame cannot bypass the pre-substitution empty-authority gate. -/
-theorem undeclared_precedes_ttl (c : Channel) (e : Envelope) (h : History)
-    (empty : e.source.authority.isEmpty = true) (other : e.source ≠ c.source)
-    (metadata : e.kind = .publish ∧ e.sink = none ∧ e.source.resource = c.resource ∧
-      e.metadataBytes = e.outer.size ∧ validSource e.source = true)
+theorem undeclared_precedes_ttl (c : Channel) (e : Envelope) (h : History) (u : Basics.UUri)
+    (source : e.attributes.source = some u) (empty : u.authorityName.isEmpty = true)
+    (other : rawSource u ≠ rawSource c.source) (metadata : metadataOK e = true)
     (bound : e.outer.size ≤ 32 + c.maxInner) :
     (receive c h e none false).error = some .undeclaredSource ∧
     (receive c h e none false).history.ref = h.ref := by
-  rcases metadata with ⟨kind, sink, resource, extent, src⟩
-  simp [receive, preflight, Nat.not_lt.mpr bound, kind, sink, resource, extent, src, empty, other]
+  have name : (rawSource u).authority.isEmpty = true := empty
+  simp [receive, preflight, Nat.not_lt.mpr bound, metadata, source, Wires.E2E.member,
+    Wires.E2E.required, name, channelPlan, publisherRelation, other]
+
+/-- Missing protection is refused before any framing, contention or replay effect. -/
+theorem unprotected_before_wire (c : Channel) (e : Envelope) (h : History) (wall : Option Nat)
+    (busy : Bool) (admitted : preflight c e = none) (fresh : expiry e wall = none)
+    (missing : e.payload = none ∨ e.attributes.encoding ≠ some c.formats.outer) :
+    receive c h e wall busy = ⟨h, some .unprotected, none, none⟩ := by
+  rcases missing with absent | wrong
+  · simp [receive, admitted, takeSample, fresh, protection, absent]
+  · simp [receive, admitted, takeSample, fresh, protection, wrong]
 
 /-- Wire acceptance is irreversible even if no application value can be produced. -/
 theorem decode_failure_commits (c : Channel) (h : History) (b : Block)
@@ -72,16 +143,16 @@ theorem corrupt_before_lock (c : Channel) (h : History) (e : Envelope) (b : Bloc
     (wall : Option Nat) (busy : Bool) (parsed : parseBlock e.outer = some b)
     (bad : crc (covered b) ≠ b.tag) :
     (receive c h e wall busy).value = none ∧ (receive c h e wall busy).history.ref = h.ref := by
-  cases pre : preflight c e <;> cases ttl : expiry e wall <;>
-    by_cases format : e.encoding = c.encoding <;>
-      simp [receive, pre, takeSample, ttl, format, parsed, checkBlock, bad]
+  unfold receive takeSample
+  cases preflight c e <;> cases expiry e wall <;> cases protection c e <;>
+    cases expectedId c e <;> simp [parsed, checkBlock, bad]
 
 /-- One substituted covered octet is detected for any prior emission and any receiver. -/
 theorem fault_refused (c : Channel) (h : History) (x : Transit) (wall : Option Nat)
     (busy : Bool) (fault : OctetTransit c x) :
     (receive c h x.received wall busy).value = none := by
-  obtain ⟨_, sent, observed, emitted, parsed, kept, change⟩ := fault
-  have tag := (emitted_sealed _ _ _ _ _ emitted).2
+  obtain ⟨_, _, sent, observed, emitted, parsed, kept, change⟩ := fault
+  have tag := (emitted_sealed _ _ _ emitted).2
   have bad : crc (covered observed) ≠ observed.tag := by
     rw [kept, tag]
     exact Ne.symm (single_octet_detected _ _ change)
@@ -90,9 +161,9 @@ theorem fault_refused (c : Channel) (h : History) (x : Transit) (wall : Option N
 /-- Any successful immediate receive went through outer admission and checksum judgment. -/
 theorem accepted_checks (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
     (busy : Bool) (v : UInt8) (ok : (receive c h e wall busy).value = some v) :
-    preflight c e = none ∧ expiry e wall = none ∧ busy = false ∧
-      ∃ b, parseBlock e.outer = some b ∧ checkBlock c e b = none ∧
-        decode b.payload = some v := by
+    preflight c e = none ∧ expiry e wall = none ∧ protection c e = none ∧ busy = false ∧
+      ∃ id b, expectedId c e = some id ∧ parseBlock e.outer = some b ∧
+        checkBlock c.dataId id e.outer.size b = none ∧ decode b.payload = some v := by
   unfold receive takeSample at ok
   repeat split at ok <;> try contradiction
   unfold deliver at ok
@@ -102,5 +173,37 @@ theorem accepted_checks (c : Channel) (h : History) (e : Envelope) (wall : Optio
   split at ok
   · contradiction
   · grind
+
+/-- Successful verification forces equality to the per-frame numerical expectation. -/
+theorem verified_identity (declared expected : UInt32) (size : Nat) (b : Block)
+    (ok : checkBlock declared expected size b = none) :
+    number (b.header.take 4) = declared.toNat ∧ declared = expected := by
+  unfold checkBlock at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok <;> grind
+
+/-- Widths hold even before semantic admission. Invalid UUID versions still fail metadata. -/
+theorem envelope_widths (e : Envelope) :
+    e.attributes.ttl.val < 2^32 ∧ e.idTimeMs < 2^48 := by
+  refine ⟨e.attributes.ttl.isLt, ?_⟩
+  unfold Envelope.idTimeMs
+  cases e.attributes.id with
+  | none => decide
+  | some id =>
+    change id.msb.val / 65536 < 2^48
+    have bound := id.msb.isLt
+    omega
+
+/-- SS11. Failed encoding at five consumes exactly one value. A retry carries six. -/
+theorem failed_five (s : Sender) (five : s.next = 5) :
+    let failed := encode s [] false true
+    let retried := encode failed.sender [] false false
+    failed.block = none ∧ failed.error = some .encode ∧
+      retried.block = some (sealBlock (header s.channel ⟨s.epoch.val, 6⟩ 0) []) ∧
+      retried.sender.next = 7 := by
+  simp [encode, five]
 
 end UPProtocol.Safety

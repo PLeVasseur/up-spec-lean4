@@ -87,83 +87,91 @@ def advance (w : Wait) (s : Signal) : Progress :=
     | .peerLoss => .reportedLoss
     | _ => .pending
 
-/-- Direct sharing requires a known sufficient writer and bilateral service agreement. -/
-structure Trust where
-  /-- Known level or unknown writer. -/
-  writerLevel : Option Nat
-  /-- Receiving port integrity. -/
-  readerLevel : Nat
-  /-- Shared state written both ways. -/
-  bilateral : Bool
-  /-- Service's recorded integrity. -/
-  serviceLevel : Nat
-  deriving DecidableEq, Repr
-
-/-- A receiver uses a setup-fixed direct path or private, aligned reserved storage. -/
-inductive Path where
-  /-- Shared loan with integrity evidence. -/
-  | direct (trust : Trust)
-  /-- Private destination and stable-copy observation. -/
-  | copy (destination capacity : Nat) (raceFree : Bool)
-  deriving DecidableEq, Repr
-
-/-- Check integrity and copy preconditions separately from the checked writer identity. -/
-def permitted (path : Path) (a : Agreement) (f : Frame) : Bool :=
-  match path with
-  | .direct t =>
-    t.writerLevel.any (fun w => t.readerLevel ≤ w) &&
-      (!t.bilateral || t.readerLevel == t.serviceLevel)
-  | .copy address n stable =>
-    stable && decide (address % a.expected.alignment = 0 ∧ f.packet.bytes.length ≤ n)
-
-/-- Storage origin and publication state for this specific lease generation. -/
-structure Lease where
-  /-- Acquisition mode. -/
-  path : Path
-  /-- Storage tenure. -/
+/-- The owner cell is keyed by the source allocation, generation and reserved destination.
+The address space here is one shared address space. -/
+structure Key where
+  /-- Identity of the whole source allocation. -/
+  base : Nat
+  /-- Storage tenure, independent of call generation. -/
   generation : Nat
+  /-- Actual backing store of the view. -/
+  backing : Nat
+  deriving Repr, DecidableEq
+
+/-- Identify both allocations on the copy path. -/
+def key (f : Frame) (path : Path) : Key :=
+  ⟨f.base,f.generation,match path with
+    | .direct _ => f.base
+    | .copy dest _ _ _ => dest⟩
+
+/-- Current state of one keyed owner. Thread the returned cell through subsequent operations. -/
+structure Lease where
+  private mk ::
+  /-- Storage identity and generation. -/
+  identity : Key
+  /-- Acquisition mode fixed in the agreement. -/
+  path : Path
   /-- Original or private snapshot. -/
   bytes : Bytes
   /-- Live, transferred or returned. -/
   owner : Rpc.Owner
   deriving DecidableEq, Repr
 
-/-- A capability is indexed by a fixed checked acquisition, not by arbitrary mutable inputs. -/
-structure View (m : Mode) (a : Agreement) (f : Frame) (path : Path) where
-  /-- Clocks at the actual acceptance event. -/
-  wait : Wait
-  /-- Event meets the applicable operation and TTL bounds. -/
-  timelyEvent : advance wait .accepted = .success
-  /-- Accepted label. -/
-  shape : Shape
-  /-- Successful assessment of the same bytes. -/
-  checked : (assess m a f true).outcome = .ok shape
-  /-- Value-bearing shape. -/
-  value : shape.value = true
-  /-- Access path is permitted. -/
-  allowed : permitted path a f = true
+/-- An idle wait has no wall reading. For a reply ignore the supplied wall limit,
+using this reading and the live call deadline. -/
+def wallReading : Wait → Option Nat
+  | .idle => none
+  | .bounded _ ttl => ttl.bind Bound.observed
 
-/-- Reject Failed and Control before issuing a direct or private view. -/
-def borrow (m : Mode) (a : Agreement) (f : Frame) (path : Path) (w : Wait) :
-    Option (View m a f path) :=
-  if time : advance w .accepted = .success then
-    match h : (assess m a f true).outcome with
+/-- Bound the operation separately. For replies the wall limit comes only from the call. -/
+def eventOK (m : Mode) (w : Wait) : Bool :=
+  match m,w with
+  | .reply _ _, .bounded op (some _) => timely op
+  | .reply _ _, _ => false
+  | _, _ => decide (advance w .accepted = .success)
+
+/-- Only the actual timed transaction can certify this value and owner. -/
+structure View (m : Mode) (a : Agreement) (f : Frame) where
+  /-- Observed acceptance event. -/
+  wait : Wait
+  /-- Verified shape. -/
+  shape : Shape
+  /-- Result of the timed transaction, including the table or call update. -/
+  report : Report
+  /-- Same transaction as the one granting this view. -/
+  issued : assess m a f (wallReading wait) (fun _ => eventOK m wait) = report
+  /-- Wire acceptance. -/
+  checked : report.outcome = .ok shape
+  /-- No field reads on control or failed responses. -/
+  value : shape.value = true
+  /-- Access is through the path selected by the agreement. -/
+  allowed : permitted a.path a f = true
+
+/-- Return the transaction even on failure. Only a Value gets a live lease. -/
+structure Acquisition (m : Mode) (a : Agreement) (f : Frame) where
+  /-- Updated call or table and any charge. -/
+  report : Report
+  /-- Optional view with its initial live owner. -/
+  loan : Option (View m a f × Lease)
+
+/-- Issue the view from exactly one call to the timed receiver, with no per-frame path choice. -/
+def borrow (m : Mode) (a : Agreement) (f : Frame) (w : Wait) : Acquisition m a f :=
+  let r := assess m a f (wallReading w) (fun _ => eventOK m w)
+  let loan := match h : r.outcome with
     | .error _ => none
     | .ok shape =>
-      if valid : shape.value = true ∧ permitted path a f = true then
-        some ⟨w,time,shape,h,valid.1,valid.2⟩
+      if ok : shape.value = true ∧ permitted a.path a f = true then
+        let bytes := match a.path with
+          | .direct _ => f.packet.bytes
+          | .copy _ _ _ _ => f.packet.bytes.map id
+        some (View.mk w shape r rfl h ok.1 ok.2,
+          Lease.mk (key f a.path) a.path bytes .held)
       else none
-  else none
+  ⟨r,loan⟩
 
-variable {m : Mode} {a : Agreement} {f : Frame} {path : Path}
+variable {m : Mode} {a : Agreement} {f : Frame}
 
-/-- A single post-admission copy is distinguished from a direct loan. -/
-def acquireLease (_v : View m a f path) : Lease :=
-  match path with
-  | .direct _ => ⟨path,f.generation,f.packet.bytes,.held⟩
-  | .copy _ _ _ => ⟨path,f.generation,f.packet.bytes.map id,.held⟩
-
-/-- Releasing revokes reads immediately, even while return is deferred. -/
+/-- Release revokes all reads of the current cell even when return is deferred. -/
 def release (l : Lease) (immediate : Bool) : Lease :=
   {l with owner := Rpc.returnOwner l.owner immediate}
 
@@ -176,9 +184,9 @@ structure Word where
   deriving DecidableEq, Repr
 
 /-- Read one element by complete path. No lookup exists for padding or a released generation. -/
-def readField (_v : View m a f path) (l : Lease) (name : List String) (i : Nat) :
+def readField (_v : View m a f) (l : Lease) (name : List String) (i : Nat) :
     Option Word := do
-  guard (l.owner = .held ∧ l.generation = f.generation ∧ l.path = path ∧
+  guard (l.owner = .held ∧ l.identity = key f a.path ∧ l.path = a.path ∧
     l.bytes = f.packet.bytes)
   let fields ← flatten [] 0 a.expected.size a.expected.layout
   let leaf ← fields.find? (fun x => decide (x.path = name))

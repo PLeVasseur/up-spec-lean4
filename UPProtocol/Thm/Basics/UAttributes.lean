@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.UAttributes
 `validation_iff` compares the decision to a separate relation. `invalid_first` orders refusal.
 
 ## up-spec References
-basics/uattributes.adoc:99–117,206–258,346,413,483,616,742–943,
-`def~umessage-send-validation-set~1`, `dsn~up-attributes-traceparent~2`.
-basics/upriority.adoc:69–109, up-core-api/uprotocol/v1/uattributes.proto:29–129,
-umessage.proto:27–34, up-l1/utransport.adoc:163–167,262, `dsn~utransport-send-refusal-order~1`.
+basics/uattributes.adoc:99–137,221–234,611–630,754–790,857–883,
+`def~umessage-send-validation-set~1`, `dsn~up-attributes-traceparent~2`,
+`dsn~up-attributes-request-priority~2`, basics/upriority.adoc:26–58,
+up-core-api/uprotocol/v1/uattributes.proto:29–129, umessage.proto:27–34,
+up-l1/utransport.adoc:252–310, `dsn~utransport-send-refusal-order~1`.
 -/
 
 namespace UPProtocol.Basics
@@ -38,6 +39,13 @@ theorem width_refused (a : Raw) (n : Scalar32) (h : n.val ≥ 65536) :
     decode? { a with encoding := some n } = none := by
   simp [decode?, Nat.not_lt.mpr h]
 
+/-- Even when the final encoding fits, an earlier oversized occurrence blocks extraction. -/
+theorem encoding_occurrence (a : Raw) (xs : List Scalar32) (n : Scalar32) (mem : n ∈ xs)
+    (big : 65536 ≤ n.val) : readEncoding? a xs = none := by
+  have bad : ¬ xs.all (fun k => decide (k.val < 65536)) :=
+    fun h => Nat.not_lt.mpr big (of_decide_eq_true (List.all_eq_true.mp h _ mem))
+  simp [readEncoding?, bad]
+
 /-- An unrecognized signed type tag fails regardless of other fields. -/
 theorem unknown_type (a : Raw) (h : a.kind < 0 ∨ 4 < a.kind) : decode? a = none := by
   have k : kind? a.kind = none := by
@@ -46,7 +54,7 @@ theorem unknown_type (a : Raw) (h : a.kind < 0 ∨ 4 < a.kind) : decode? a = non
     all_goals rename_i he; rw [he] at h; revert h; decide
   simp [decode?, k]
 
-/-- A01-S06. A binary API cannot recover the presence of explicit zero. -/
+/-- A06-S05. A binary API cannot recover the presence of explicit zero. -/
 theorem ttl_presence_loss : (none : Option Scalar32) ≠ some 0 ∧
     wireTtl none = wireTtl (some 0) ∧ Proto.scalar 48 0 = [] := by decide
 
@@ -58,7 +66,7 @@ theorem ttl_semantics (t : Option Scalar32) (id : UUID) (now : Nat) :
   | some n =>
     by_cases h : n = 0 <;> simp [wireTtl, Option.filter, h, UUID.expired]
 
-/-- A01-S02. Rank alone accepts an unknown priority and explicit zero differs from omission. -/
+/-- W637 distinguishes API omission, explicit zero and an out-of-domain priority. -/
 theorem priority_edges : (5 : Int32) ≤ 8 ∧ rpcPriority 8 = false ∧
     originatePriority none = 5 ∧ originatePriority (some .unspecified) = 0 := by decide
 
@@ -70,7 +78,7 @@ theorem no_repair (p : UPriority) :
 def addressRule (o : Option UUri) (r : UUri → Prop) : Prop :=
   ∃ u, o = some u ∧ u.wellFormed ∧ u.concrete ∧ r u
 
-/-- The four tables from lines 766–911, with their field-exclusivity clauses. -/
+/-- The four type tables with their field-exclusivity clauses. -/
 def kindRules (a : UAttributes) : Prop :=
   match a.kind with
   | .unspecified => False
@@ -93,7 +101,8 @@ def kindRules (a : UAttributes) : Prop :=
 
 /-- The common rows, ID requirement and kind tables. The field type enforces UInt16. -/
 def sendRules (m : UMessage) : Prop :=
-  ∃ a, m.attributes = some a ∧ kindRules a ∧ (∃ i, a.id = some i ∧ i.isV7) ∧
+  ∃ a, m.attributes = some a ∧ (0 ≤ a.priority ∧ a.priority ≤ 7) ∧
+    kindRules a ∧ (∃ i, a.id = some i ∧ i.isV7) ∧
     (∀ s, a.traceparent = some s → s.isEmpty ∨ traceValue s) ∧
     a.encoding.isSome = m.payload.isSome
 
@@ -105,7 +114,8 @@ theorem shape_iff (a : UAttributes) : shape a ↔ kindRules a := by
 
 /-- Both directions of Classic validation against the relational tables. -/
 theorem validation_iff (m : UMessage) : canSend m ↔ sendRules m := by
-  simp [canSend, valid, shape_iff, sendRules, Option.any_eq_true, Option.all_eq_true, and_assoc]
+  simp [canSend, valid, priorityInDomain, shape_iff, sendRules, Option.any_eq_true,
+    Option.all_eq_true, and_assoc]
 
 /-- Encoding choice within the narrow type cannot change validation. -/
 theorem opaque_encoding (a : UAttributes) (p : Bool) (i j : Id16) :
@@ -118,9 +128,49 @@ theorem valid_trace (a : UAttributes) (p : Bool) (s : String) (h : valid a p)
   grind
 
 /-- A malformed message wins over simultaneous contract and mapping failures. -/
-theorem invalid_first (m : UMessage) (early late : Option (UCode × Nat)) (inside : Bool)
+theorem invalid_first (m : UMessage) (early late : Option (RefusalCode × Nat)) (inside : Bool)
     (h : ¬ sendRules m) : (send m early inside late).code = .invalidArgument := by
   have bad : canSend m = false := Bool.eq_false_iff.mpr (mt (validation_iff m).mp h)
   simp [send, bad, Decision.code]
+
+/-- The W637 priority-domain check applies to every message kind, including responses. -/
+theorem unknown_priority (a : UAttributes) (p : Bool) (bad : a.priority < 0 ∨ 7 < a.priority) :
+    valid a p = false := by
+  have out : ¬ (0 ≤ a.priority ∧ a.priority ≤ 7) := by
+    intro h
+    exact bad.elim (Int32.not_lt.mpr h.1) (Int32.not_lt.mpr h.2)
+  simp [valid, priorityInDomain, out]
+
+/-- A passing request supplies a recognized class, so its copy passes the response domain. -/
+theorem request_priority_domain (a : UAttributes) (p : Bool) (h : valid a p) :
+    priorityInDomain a.priority := by
+  simp [valid] at h
+  grind
+
+/-- Unknown kinds reach the same first-stage refusal even under competing failures. -/
+theorem raw_unknown (a : Raw) (p : Option Proto.Bytes) (early late : Option (RefusalCode × Nat))
+    (inside : Bool) (bad : a.kind < 0 ∨ 4 < a.kind) :
+    sendRaw a p early inside late = .invalid := by
+  simp [sendRaw, unknown_type a bad, send, canSend]
+
+/-- Unset type cannot pass checked submission, even when its encoding fits. -/
+theorem raw_unset (a : Raw) (p : Option Proto.Bytes) (early late : Option (RefusalCode × Nat))
+    (inside : Bool) (zero : a.kind = 0) : sendRaw a p early inside late = .invalid := by
+  have no : canSend ⟨decode? a, p⟩ = false := by
+    cases h : a.encoding <;>
+      simp [canSend, decode?, zero, h, kind?, valid, rebind, shape] <;> split <;> simp
+  simp [sendRaw, send, no]
+
+/-- The projection is successful exactly on handover of the complete submitted message. -/
+theorem success_iff_handed (m : UMessage) (early late : Option (RefusalCode × Nat))
+    (inside : Bool) :
+    (send m early inside late).code = .ok ↔ send m early inside late = .handed m := by
+  unfold send
+  repeat' split
+  all_goals simp [Decision.code]
+  · rename_i c _
+    exact c.property
+  · rename_i c _
+    exact c.property
 
 end UPProtocol.Basics

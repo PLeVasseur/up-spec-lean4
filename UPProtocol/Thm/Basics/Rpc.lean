@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Basics.Rpc
+import UPProtocol.Thm.Basics.UAttributes
 
 /-!
 # Request context, provider bytes and deadline provenance
@@ -10,10 +11,11 @@ import UPProtocol.Spec.Basics.Rpc
 `reply_passes`, `production_fresh`, `expired_not_delivered` and `commit_survives`.
 
 ## up-spec References
-basics/error_model.adoc:112–178, `dsn~service-error-model-error-status-code~1`,
-basics/uattributes.adoc:206–243,638–729, `dsn~up-attributes-response-correlation-id~2`,
-basics/payload_encoding_registry.adoc:49–57,495–510, up-l2/api.adoc:283–325,372–439,
-up-l2/execution/operation-kinds-and-waits.adoc:407–473.
+basics/error_model.adoc:125–183, `dsn~service-error-model-error-status-code~1`,
+basics/uattributes.adoc:232–273,754–790, `dsn~up-attributes-response-correlation-id~2`,
+basics/payload_encoding_registry.adoc, up-l2/api.adoc:370–478,
+`dsn~communication-layer-rpc-client-deadline-clock~1`,
+up-l2/execution/operation-kinds-and-waits.adoc (wait outcomes).
 -/
 
 namespace UPProtocol.Basics.Rpc
@@ -24,13 +26,13 @@ theorem reply_inputs (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok
   simp [valid, shape, kind] at ok
   grind
 
-/-- Every valid request and v7 response ID produce a conforming response for these contracts. -/
+/-- Reply fields pass the selected contract. Production checks ID freshness separately. -/
 theorem reply_passes (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok : valid q p)
     (id : UUID) (v7 : id.isV7) (result : Outcome) : conforms q result (reply q id result) := by
   obtain ⟨src, dst, req⟩ := reply_inputs q p kind ok
   have present : q.id.isSome := by cases h : q.id <;> simp_all
   simp [conforms, reply, canSend, valid, shape, correlated, sameInvocation, src, dst, req,
-    present, kind, v7]
+    present, kind, v7, request_priority_domain q p ok]
   decide
 
 /-- A returned production record extends the history with a previously absent response ID. -/
@@ -42,9 +44,10 @@ theorem production_fresh (m out : UMessage) (r : Outcome) (l l' : History) (rev 
   obtain ⟨a, ha, _, x, _, ⟨hne, fresh⟩, rfl, rfl⟩ := h
   exact ⟨x, rfl, by simpa using fresh, rfl, by simpa [ha] using hne⟩
 
-/-- A01-S07. Dropping an unknown present tag would change failure into success. -/
+/-- A06-S09. Dropping an unknown present tag would change failure into success. -/
 theorem unknown_status_loss :
     interpret (some 99) none none false = .failed 99 none ∧
+    interpret (some (-99)) none none false = .failed (-99) none ∧
     interpret none none none false = .success none := by decide
 
 /-- All nonzero raw statuses fail regardless of encoding, detail parsing or extraction policy. -/
@@ -52,7 +55,7 @@ theorem failure_preserved (n : Int32) (ne : n ≠ 0) (e : Option Id16) (p : Opti
     (extract : Bool) : ∃ detail, interpret (some n) e p extract = .failed n detail := by
   simp [interpret, ne]
 
-/-- A01-S10. Two valid methods can satisfy single-message rules but disagree in context. -/
+/-- A06-S08. Two valid methods can satisfy single-message rules but disagree in context. -/
 theorem wrong_method :
     let id := UUID.mk 28672 (2^63)
     let q : UAttributes :=
@@ -90,5 +93,14 @@ theorem wait_tie {α : Type} (n : Nat) (passed offered : α) :
 theorem monotonic_timeout (q : UAttributes) (wall mono t d : Nat) (e : Event) (late : d < mono) :
     advance wall mono e (.active q (.monotonic t) d) = .done .timeout := by
   simp [advance, isWithinDeadline, Nat.not_le.mpr late]
+
+/-- The selected client policy never completes on mismatched copied fields or endpoints. -/
+theorem consume_exact (q r : UAttributes) (p : Option Proto.Bytes) (extract : Bool) (x : Result)
+    (ok : consume q ⟨some r, p⟩ extract = some x) :
+    r.requestId = q.id ∧ r.source = q.sink ∧ r.sink = q.source ∧
+    r.priority = q.priority ∧ r.ttl = q.ttl := by
+  simp [consume, guard, sameInvocation, correlated, Option.bind_eq_some_iff,
+    failure, Alternative.failure] at ok
+  grind
 
 end UPProtocol.Basics.Rpc

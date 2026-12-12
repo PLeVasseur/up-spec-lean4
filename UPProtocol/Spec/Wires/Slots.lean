@@ -21,8 +21,74 @@ namespace UPProtocol.Wires.Replay
 
 open E2E
 
-/-- Separate saturating figures. The pending figure is a gauge, not a running sum. -/
+/-- A single publication includes the precision of its count. -/
+inductive Count where
+  /-- Complete evidence below the ceiling. -/
+  | exact (n : Nat)
+  /-- At or beyond the u32 ceiling. -/
+  | saturated
+  /-- An arrival may be missing from the evidence. -/
+  | unknown
+  deriving Repr, DecidableEq
+
+/-- Never label a saturated count as exact. -/
+def reading (n : Nat) : Count := if n < 2^32 - 1 then .exact n else .saturated
+
+/-- An unknown contribution makes the cumulative result incomplete permanently. -/
+def accumulate : Count → Count → Count
+  | .unknown, _ | _, .unknown => .unknown
+  | .exact n, .exact m => reading (n + m)
+  | _, _ => .saturated
+
+/-- Fixed budgets for distinct stamps and loss markers (req~ssr-e2e-lost-history-safe~1).
+If even the marker budget is exhausted, conservatively distrust every nonempty prefix. -/
+structure Evidence where
+  /-- Per-list bound chosen at initialization. -/
+  budget : Nat := 64
+  /-- Distinct arrivals, newest first. -/
+  seen : List Stamp := []
+  /-- Stamps for which the sole evidence may have been lost. -/
+  uncertain : List Stamp := []
+  /-- Some lost evidence cannot be localized. -/
+  overflow : Bool := false
+  deriving Repr, DecidableEq
+
+/-- Losing a redundant copy cannot invalidate the retained observation. -/
+def missed (e : Evidence) (s : Stamp) : Evidence :=
+  if s ∈ e.seen ∨ s ∈ e.uncertain then e
+  else if e.uncertain.length < e.budget then {e with uncertain := s :: e.uncertain}
+  else {e with overflow := true}
+
+/-- Record even refused stamps. A fresh copy can restore evidence for that one stamp. -/
+def remember (e : Evidence) (s : Stamp) : Evidence :=
+  if s ∈ e.seen then e
+  else
+    let updated := s :: e.seen
+    let kept := {e with seen := updated.take e.budget, uncertain := e.uncertain.erase s}
+    match updated[e.budget]? with
+    | some evicted => missed kept evicted
+    | none => kept
+
+/-- Prefix membership excludes the adopting counter, other incarnations and higher arrivals. -/
+def before (s x : Stamp) : Bool :=
+  decide (x.incarnation = s.incarnation ∧ x.counter < s.counter)
+
+/-- Subtract each evidenced prefix arrival once (req~ssr-e2e-never-arrived-unknown~1). -/
+def absent (e : Evidence) (s : Stamp) : Count :=
+  if s.counter = 0 then .exact 0
+  else if e.overflow || e.uncertain.any (before s) then .unknown
+  else reading (s.counter - (e.seen.filter (before s)).length)
+
+/-- Separate saturating figures. The pending figure is a gauge. -/
 structure Figures where
+  /-- Original join stamp, including the counter (req~ssr-e2e-join-counter-recorded~1). -/
+  join : Option Stamp := none
+  /-- Sum of adoption counters. Re-adoption can overcount actual nondelivery. -/
+  notDelivered : Count := .exact 0
+  /-- Latest adoption, distinct from having had no adoption. -/
+  neverArrived : Option Count := none
+  /-- Sticky cumulative indication (req~ssr-e2e-cumulative-incomplete~1). -/
+  cumulative : Count := .exact 0
   /-- Posted losses. -/
   lost : Nat := 0
   /-- Late arrivals including delivered requests. -/
@@ -51,6 +117,8 @@ structure Slot where
   first : Option Nat := none
   /-- Maximum delivered by the retired incarnation. -/
   retiredHigh : Option Nat := none
+  /-- Evidence never controls replay. -/
+  evidence : Evidence := {}
   /-- Current per-sender diagnostic cells. -/
   figures : Figures := {}
 
@@ -63,10 +131,23 @@ def lateArrival (st : State) (s : Stamp) : Bool :=
   (reference st).any fun r =>
     decide (s.incarnation = r.incarnation) && missing r.window s.counter
 
+/-- Initial join and every later adoption establish a new floor, including re-adoption. -/
+def observe (x : Slot) (s : Stamp) (j : Result) : Figures :=
+  let f := charge x.figures j.refusal
+  if j.event = .ordinary then f
+  else
+    let n := absent x.evidence s
+    {f with
+      join := if j.event = .join then some s else f.join
+      notDelivered := accumulate f.notDelivered (reading s.counter)
+      neverArrived := some n
+      cumulative := accumulate f.cumulative n}
+
 /-- Apply all increments once in the same logical transaction as the replay decision. -/
 def account (x : Slot) (s : Stamp) (j : Result) : Slot :=
-  let f := charge x.figures j.refusal
+  let f := observe x s j
   { state := j.next
+    evidence := remember x.evidence s
     first := if j.event = .join then some s.incarnation else x.first
     retiredHigh := if j.event = .restart then (reference x.state).map (·.window.high)
       else x.retiredHigh
@@ -101,6 +182,8 @@ inductive Stage where
   | metadata
   /-- Expired arrival. -/
   | ttl
+  /-- No protected payload bearing this encoding. -/
+  | unprotected
   /-- Outer format rejected. -/
   | encoding
   /-- Common wire fault. -/
@@ -126,11 +209,15 @@ def onRoute (k : RouteKey) (r : Route) : Bool :=
   | .publish, .topic | .notification, .topic | .request, .request => true
   | _, _ => false
 
-/-- A linearization point after admission. A loser increments only contention. -/
+/-- A loser cannot judge the stamp. Preserve any resulting diagnostic uncertainty. -/
+def contend (x : Slot) (s : Stamp) : Slot :=
+  {x with figures := charge x.figures (some .contended), evidence := missed x.evidence s}
+
+/-- A linearization point after admission. A loser leaves the winner in place. -/
 def acquire (t : Table) (id : Nat) (s : Stamp) : Receipt :=
   let x := t.cells id
   if x.held.isSome then
-    ⟨put t id {x with figures := charge x.figures (some .contended)}, .contended⟩
+    ⟨put t id (contend x s), .contended⟩
   else ⟨put t id {x with held := some s}, .acquired⟩
 
 /-- Consume the held stamp exactly once and publish the new judgment state before decoding. -/
@@ -158,6 +245,10 @@ structure Arrival where
   /-- Declared outer format and storage accepted. -/
   formatOK : Bool := true
 
+/-- Route metadata alone fixes the incoming header, even for undeclared numbers. -/
+def incoming (k : RouteKey) : Kind :=
+  if k.kind = .request then .request else .topic
+
 /-- Checked identity, frame and slot selection in wire order. -/
 def preflight (t : Table) (a : Arrival) : Except Stage Nat := do
   if !member t.plan a.sender then throw .membership
@@ -168,9 +259,10 @@ def preflight (t : Table) (a : Arrival) : Except Stage Nat := do
   | .undeclaredSource => throw .membership
   | .invalidMetadata => throw .metadata
   | .bound n =>
+    if let some why := verifySerialized (incoming t.plan.key) n a.payload then
+      throw (.integrity why)
     let p := t.policy n.expected
     if !eligible p || !onRoute t.plan.key p.route then throw .setup
-    if let some why := verifySerialized p.route.kind n a.payload then throw (.integrity why)
     return n.expected
 
 /-- All preflight failures bypass acquisition and all replay effects. -/
