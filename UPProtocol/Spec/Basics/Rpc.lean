@@ -5,22 +5,32 @@ import UPProtocol.Spec.Basics.UAttributes
 
 ## Main definitions
 `reply` constructs a service result. `providerCopies` and `providerReply` state the provider copy
-duties. `clientKey` is the separate client correlation key. `Admission`, `neutralAdmission`,
-`classifyArrival`, `consumeWith`, `consume`, `advanceWith` and `advance` separate receive-side
-admission from send-side `canSend` validation and model the client's terminal-outcome duties,
-including non-terminal arrivals and failed clock reads.
+duties. `clientKey` is the separate client correlation key. `ErrorDetail` separates matched
+extracted `UStatus` details from strictly diagnostic mismatches. `Admission`, `neutralAdmission`,
+`Arrival`, `classifyArrival`, `consumeWith`, `consume`, `advanceWith` and `advance` separate
+receive-side admission, TTL delivery, arrival kind and caller acceptance from send-side `canSend`
+validation.
 
 ## Main theorems
-`reply_passes`, `production_fresh`, `expired_not_delivered`, `commit_survives`, `clientKey_iff`,
-`nonterminal_pending`, `admitted_response_commits`, `uncorrelated_keeps_pending` and
+`reply_passes`, `produced_error_decodes_matching`, `production_fresh`, `deliver_iff`,
+`expired_not_delivered`, `commit_survives`, `clientKey_iff`, `failure_preserved`,
+`classifyArrival_received_iff`, `nonterminal_pending`, `admitted_response_commits`,
+`admitted_error_status_exact`, `admitted_ok_payload_preserved`, `uncorrelated_keeps_pending` and
 `v4_zero_ttl_response_commits`.
 
 ## up-spec References
-basics/error_model.adoc:220–314, `dsn~service-error-model-failed-rpc~3`,
-basics/uattributes.adoc:895–967, `dsn~up-attributes-response-correlation-id~2`,
+basics/error_model.adoc:220–314, `dsn~service-error-model-error-status-payload~1`,
+`dsn~service-error-model-error-status-code~1`, `dsn~service-error-model-failed-rpc~3`,
+`dsn~service-error-model-failed-rpc-status~2`,
+`dsn~service-error-model-failed-rpc-status-available~2`,
+`dsn~service-error-model-failed-rpc-mismatch-diagnostic~1`,
+basics/uattributes.adoc:342–360,895–967, `dsn~up-attributes-ttl-timeout~3`,
+`dsn~up-attributes-ttl~2`, `dsn~up-attributes-response-correlation-id~2`,
 `dsn~up-attributes-client-response-match~2`, basics/payload_encoding_registry.adoc:100–217,
-up-l2/api.adoc:666–850, `dsn~communication-layer-rpc-client-terminal-event~2`,
+up-l2/api.adoc:666–852, `dsn~communication-layer-rpc-client-terminal-event~2`,
 `dsn~communication-layer-rpc-client-advisory-keeps-pending~1`,
+`dsn~communication-layer-rpc-client-invoke-result~2`,
+`dsn~communication-layer-rpc-client-invoke-error~2`,
 `dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`,
 `dsn~communication-layer-rpc-client-deadline-clock~1`,
 up-l2/execution/operation-kinds-and-waits.adoc (wait outcomes).
@@ -54,10 +64,10 @@ def Outcome.bytes : Outcome → Option Bytes
   | .offline (some (msg, details)) => some (Proto.status ⟨ofUCode .unavailable, msg, details⟩)
   | .offline none | .invalidInput => none
 
-/-- Checked serialized-Any input: every supplied detail is a decodable Any envelope. Application
-contents stay opaque. -/
+/-- Checked handler outcome: an optional offline `UStatus` detail satisfies shared
+`Proto.statusRepresentable` (UTF-8 message and every valid `Any` detail `< 2^31` bytes). -/
 def Outcome.wellFormed : Outcome → Bool
-  | .offline (some (_, details)) => details.all anyValid
+  | .offline (some (msg, details)) => statusRepresentable ⟨ofUCode .unavailable, msg, details⟩
   | _ => true
 
 /-- Provider copy duties (`dsn~up-attributes-response-correlation-id~2`, `-priority~2`, `-ttl~2`):
@@ -102,26 +112,47 @@ def produce? (request : UMessage) (result : Outcome) (log : History) (rev now bi
   guard (decide (some x.pack ≠ q.id ∧ x.pack ∉ log.map V7.pack))
   return (reply q x.pack result, x :: log)
 
+/-- Classification of an extracted payload `UStatus` on a failed RPC response
+(`dsn~service-error-model-failed-rpc-status~2`,
+`dsn~service-error-model-failed-rpc-status-available~2`,
+`dsn~service-error-model-failed-rpc-mismatch-diagnostic~1`). -/
+inductive ErrorDetail where
+  /-- No `UStatus` extracted (disabled, unsupported encoding, absent payload or malformed). -/
+  | absent
+  /-- Extracted `UStatus` whose `code` equals the exact outer `commstatus` `Int32`. -/
+  | matched (status : UStatus)
+  /-- Extracted `UStatus` whose `code` differs from the outer `commstatus` (including omitted
+  implicit-zero `code = 0`): exposed strictly as diagnostic information. -/
+  | diagnosticOnly (status : UStatus)
+  deriving DecidableEq, BEq
+
+/-- Classify a decoded payload `UStatus` against the exact outer `commstatus` `Int32`. -/
+def classifyDetail (outer : Int32) : Option UStatus → ErrorDetail
+  | none => .absent
+  | some st => if st.code == outer then .matched st else .diagnosticOnly st
+
 -- Settled by `dsn~up-attributes-response-commstatus-unrecognized~1` and
 -- `dsn~service-error-model-failed-rpc~3`: a present unknown status is never treated as omitted.
-/-- Observable success payload or failure, retaining the raw number and optional decoded status. -/
+/-- Observable success payload or failure, retaining the raw number and classified status. -/
 inductive Result where
   /-- Correlated reply with successful status. -/
   | success (payload : Option Bytes)
-  /-- Nonzero status. Decoding details is best effort. -/
-  | failed (raw : Int32) (detail : Option UStatus)
+  /-- Nonzero status. Any extracted `UStatus` is classified against `raw`. -/
+  | failed (raw : Int32) (detail : ErrorDetail)
   /-- Invocation deadline passed before completion. -/
   | timeout
   /-- Abandoned or failed before a response. -/
   | stopped (reason : UCode)
   deriving DecidableEq, BEq
 
-/-- Nonzero always fails. A consumer following the recommendation attempts detail extraction. -/
+/-- Nonzero always fails. A consumer following the recommendation attempts detail extraction and
+classifies any extracted `UStatus` against the exact outer `Int32` failure code. -/
 def interpret (raw : Option Int32) (encoding : Option Id16) (payload : Option Bytes)
     (extract : Bool) : Result :=
-  if raw.getD 0 = 0 then .success payload
-  else .failed (raw.getD 0)
-    (if extract && encoding == some 2 then payload.bind status? else none)
+  let code := raw.getD 0
+  if code = 0 then .success payload
+  else .failed code
+    (classifyDetail code (if extract && encoding == some 2 then payload.bind status? else none))
 
 /-- Receive-side admission predicate, parameterized separately from send-side `canSend`
 validation (`dsn~communication-layer-rpc-client-terminal-event~2`). A transport or profile may
@@ -149,11 +180,15 @@ Callers modeling strict Classic send-validation admission pass `canSend` to `con
 def consume (q : UAttributes) (m : UMessage) (extract : Bool) : Option Result :=
   consumeWith neutralAdmission q m extract
 
-/-- A receiver or retry path rechecks the message's own wall-clock expiry. -/
+/-- A receiver or retry path rechecks the message's own wall-clock expiry
+(`dsn~up-attributes-ttl~2`, `dsn~up-attributes-ttl-timeout~3`). Zero TTL never expires and
+performs no timestamp or ID lookup; positive TTL requires a present unexpired UUIDv7 ID. -/
 def deliver? (m : UMessage) (wall : Nat) : Option UMessage := do
   let a ← m.attributes
-  let i ← a.id
-  if i.expired (some a.ttl) wall then none else some m
+  if a.ttl.val = 0 then some m
+  else
+    let i ← a.id
+    if i.expired (some a.ttl) wall then none else some m
 
 /-- Invocation clock selected by the deployment. -/
 inductive Clock where
@@ -221,11 +256,27 @@ inductive Event where
   | stop (reason : Stop)
   deriving DecidableEq
 
-/-- Classify an incoming arrival under a receive-admission policy `policy` and wall-clock time
-`wall`: an arrival rejected by `policy` or message-TTL delivery checks becomes `.held m .refused`;
-an admitted unexpired arrival becomes `.received m`. -/
-def classifyArrival (policy : Admission) (wall : Nat) (m : UMessage) : Event :=
-  if policy m && (deliver? m wall).isSome then .received m else .held m .refused
+/-- Explicit arrival kind and caller-acceptance evidence for an incoming candidate
+(`dsn~communication-layer-rpc-client-terminal-event~2`,
+`dsn~communication-layer-rpc-client-advisory-keeps-pending~1`). -/
+inductive Arrival where
+  /-- Mere arrival or provisional arrival claim prior to caller acceptance. -/
+  | provisional
+  /-- Non-terminal wire advisory refusal (for example `Result = 3`, `Status = 10`). -/
+  | advisory
+  /-- Terminal response with explicit caller-acceptance evidence (`true` only when accepted). -/
+  | terminal (callerAccepted : Bool)
+  deriving DecidableEq, BEq
+
+/-- Classify an incoming arrival under admission `policy`, explicit arrival/acceptance `kind`
+and wall-clock time `wall`: emits `.received m` only for an admitted, deliverable,
+caller-accepted terminal response (`.terminal true`). -/
+def classifyArrival (policy : Admission) (kind : Arrival) (wall : Nat) (m : UMessage) : Event :=
+  if !(policy m && (deliver? m wall).isSome) then .held m .refused
+  else match kind with
+    | .advisory => .held m .advisory
+    | .provisional | .terminal false => .held m .provisional
+    | .terminal true => .received m
 
 /-- Parameterized call transition under receive-admission policy `policy`
 (`dsn~communication-layer-rpc-client-terminal-event~2`). Expiry wins strictly past the invocation

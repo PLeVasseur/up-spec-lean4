@@ -10,12 +10,13 @@ import UPProtocol.Spec.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:86–123,189–214,267–284,394–528,693–757, `dsn~uri-path-mapping~4`,
-`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
-basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
-basics/versioning.adoc:45–66,170–210, `dsn~versioning-major-incompatible~2`,
-`dsn~versioning-successor-identity~1`,
-up-core-api/uprotocol/uoptions.proto:55–78,104–110,240–244.
+basics/uri.adoc:429–431,614–622,711–715,995–1040, `dsn~uri-path-mapping~4`,
+`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`,
+`req~uri-entity-type-id-registry-assignment~1`.
+basics/name_number_registry.adoc:42–75, basics/namespace.adoc:64–66,
+`dsn~namespace-name-hierarchical~1`, basics/versioning.adoc:49–66,182–200,
+`dsn~versioning-major-incompatible~2`, `dsn~versioning-successor-identity~1`,
+up-core-api/uprotocol/uoptions.proto:55–63,104–110,240–245.
 -/
 
 namespace UPProtocol.Basics
@@ -183,8 +184,8 @@ def eligible (n : Id16) : Option Assignment :=
   else if n.val < 0x8000 ∨ n.val = 0xFFFF then none
   else some .vendor
 
-/-- Assignable option values (up-core-api/uprotocol/uoptions.proto:55–62,104–110,
-240–244): the service ID is registry-eligible (`req~uri-entity-type-id-registry-assignment~1`,
+/-- Assignable option values (up-core-api/uprotocol/uoptions.proto:55–63,104–110,
+240–245): the service ID is registry-eligible (`req~uri-entity-type-id-registry-assignment~1`,
 so neither reserved `0x1000..= 0x7FFF` nor wildcard `0xFFFF`), the method ID lies in
 `0x0001..= 0x7FFF` and the topic ID in `0x8000..= 0xFFFE`. -/
 def described (service methodId topicId : Nat) : Bool :=

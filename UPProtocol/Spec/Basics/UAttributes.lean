@@ -5,7 +5,9 @@ import UPProtocol.Spec.Basics.Status
 # Classic validation at the descriptor boundary
 
 ## Main definitions
-`decode?` handles presence and open enums. `canSend` checks one complete message.
+`decode?` handles presence and open enums. `rawOfDecoded`, `toDecoded`, `sendWireWith` and
+`sendBytesWith` connect `Proto.DecodedAttributes` and `Proto.WireMessage` losslessly to checked
+submission (`canSend`, `sendRawWith`).
 
 ## Main theorems
 See `UPProtocol.Thm.Basics.UAttributes` for `validation_iff`, `invalid_first`,
@@ -16,7 +18,7 @@ basics/uattributes.adoc:377–381,741–745,980–1045,
 `def~uattributes-value-rules-schema~1`, `def~umessage-send-validation-set~2`,
 `dsn~up-attributes-traceparent~3`, `dsn~up-attributes-request-priority~2`,
 basics/upriority.adoc:26–58,
-up-core-api/uprotocol/v1/uattributes.proto:29–129, umessage.proto:27–34,
+up-core-api/uprotocol/v1/uattributes.proto:29–130, umessage.proto:27–35,
 up-l1/utransport.adoc:334–338, `dsn~utransport-send-refusal-order~1`.
 -/
 
@@ -276,5 +278,39 @@ def sendRawWith (policy : TraceExtensionPolicy) (a : Raw) (payload : Option Prot
 def sendRaw (a : Raw) (payload : Option Proto.Bytes) (early : Option (RefusalCode × Nat))
     (inside : Bool) (failure : Option (RefusalCode × Nat)) : Decision :=
   sendRawWith knownPrefixPolicy a payload early inside failure
+
+/-- Lossless adapter from byte-decoded `Proto.DecodedAttributes` to `Raw`, preserving open enums,
+optional defaults and narrow payload encoding IDs (`req~uattributes-data-model-proto-read~2`). -/
+def rawOfDecoded (a : Proto.DecodedAttributes) : Raw :=
+  ⟨a.kind, a.id, a.source, a.sink, a.priority, a.ttl, a.permissionLevel, a.token, a.requestId,
+    a.commstatus, a.traceparent, a.encoding.map fun e => [Fin.ofNat _ e.val]⟩
+
+/-- Convert typed `UAttributes` to `Proto.DecodedAttributes` for protobuf writing. -/
+def toDecoded (a : UAttributes) : Proto.DecodedAttributes :=
+  ⟨a.id, (descriptor a.kind).1, a.source, a.sink, a.priority, a.ttl, a.permissionLevel,
+    a.commstatus, a.requestId, a.token, a.traceparent, a.encoding⟩
+
+/-- Checked submission of a decoded `Proto.WireMessage` under an explicit traceparent policy. -/
+def sendWireWith (policy : TraceExtensionPolicy) (m : Proto.WireMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Decision :=
+  sendRawWith policy (rawOfDecoded m.attributes) m.payload early inside failure
+
+/-- Checked submission of a decoded `Proto.WireMessage` under `knownPrefixPolicy`. -/
+def sendWire (m : Proto.WireMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Decision :=
+  sendWireWith knownPrefixPolicy m early inside failure
+
+/-- Decode `UMessage` bytes under `d` and run checked submission only on success; malformed bytes
+return `none` before send validation runs (`req~umessage-data-model-proto-read~1`). -/
+def sendBytesWith (d : Proto.Descriptor) (policy : TraceExtensionPolicy) (bs : Proto.Bytes)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Option Decision :=
+  (Proto.umessage? d bs).map fun m => sendWireWith policy m early inside failure
+
+/-- Decode `UMessage` bytes under `d` and run checked submission under `knownPrefixPolicy`. -/
+def sendBytes (d : Proto.Descriptor) (bs : Proto.Bytes) (early : Option (RefusalCode × Nat))
+    (inside : Bool) (failure : Option (RefusalCode × Nat)) : Option Decision :=
+  sendBytesWith d knownPrefixPolicy bs early inside failure
 
 end UPProtocol.Basics

@@ -20,22 +20,25 @@ Every decoder in this module parses a closed protobuf wire language:
 
 ## Main definitions
 `uuid?`, `uri?`, `mergeUUri?`, `batch?`, `status?`, `uattributes?` and `umessage?` decode the
-modeled protobuf messages.
+modeled protobuf messages; `writeStatus?`, `uattributes`, `writeAttributes?`, `umessage` and
+`writeMessage?` provide current-descriptor encoding with shared representability predicates.
 
 ## Main theorems
-See `UPProtocol.Thm.Basics.Proto` for proofs of `little_inverse`, `uuid_round_trip`,
-`uri_round_trip`, `status_round_trip`, `width_at_cursor`, `mergeUUri_rejects_bad_fragment`,
-`unknown_fields_and_groups_skipped` and `umessage_fragment_width_rejected`, verifying wire order,
-round-trips, unknown-field/group skipping and enclosing submessage width checks.
+See `UPProtocol.Thm.Basics.Proto` for universal proofs of `little_inverse`, `uuid_round_trip`,
+`uri_round_trip`, `status_round_trip`, `writeStatus_round_trip`, `uattributes_round_trip`,
+`umessage_round_trip`, `width_at_cursor`, `mergeUUri_rejects_bad_fragment`,
+`umessage_rejects_overwidth_encoding` and `umessage_rejects_overwidth_endpoint`, plus the finite
+regression vectors `unknown_fields_and_groups_skipped` and `umessage_fragment_width_rejected`.
 
 ## up-spec References
 basics/uuid.adoc:133–148, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
-basics/uri.adoc:104–162,273–330, `req~uri-data-model-proto-read-width-type-id~2`,
-`dsn~uri-schema-generation-adapter-explicit~1`, `dsn~uri-schema-generation-no-default~3`.
+basics/uri.adoc:104–162,220–222,273–330, `req~uri-data-model-proto-read-width-type-id~2`,
+`dsn~uri-schema-generation-no-trial~1`, `dsn~uri-schema-generation-adapter-explicit~1`,
+`dsn~uri-schema-generation-no-default~3`.
 basics/error_model.adoc:37–93, `req~ustatus-data-model-impl~4`,
 `req~ustatus-data-model-proto-read~2`, `req~ustatus-data-model-proto-write~2`.
-basics/uattributes.adoc:59–85, `req~uattributes-data-model-proto-read~2`,
-`req~uattributes-data-model-proto-read-width~2`.
+basics/uattributes.adoc:63–85, `req~uattributes-data-model-proto-write~2`,
+`req~uattributes-data-model-proto-read~2`, `req~uattributes-data-model-proto-read-width~2`.
 basics/umessage.adoc:57–98, `req~umessage-data-model-proto-read~1`,
 `req~umessage-data-model-proto-write~1`.
 up-core-api/uprotocol/v1/uri.proto:25–58, uuid.proto:24–27, ustatus.proto:27–41,
@@ -348,6 +351,16 @@ def status (s : UStatus) : Bytes :=
   (if s.code = 0 then [] else 8 :: int32Bytes s.code) ++
     (s.message.map (fun m => block 18 m.toUTF8.toList)).getD [] ++ s.details.flatMap (block 26)
 
+/-- Shared wire representability for `UStatus`: UTF-8 message and every valid `Any` detail fit
+below `2^31` (`req~ustatus-data-model-proto-write~2`, `req~ustatus-data-model-proto-read~2`). -/
+def statusRepresentable (s : UStatus) : Bool :=
+  s.message.all (fun m => decide (m.toUTF8.size < 2^31)) &&
+  s.details.all (fun d => anyValid d && decide (d.length < 2^31))
+
+/-- Checked `UStatus` protobuf writer enforcing `statusRepresentable`. -/
+def writeStatus? (s : UStatus) : Option Bytes :=
+  if statusRepresentable s then some (status s) else none
+
 /-- Extract `UStatus` fields, skipping well-formed unknown fields and balanced groups by wire type.
 An unrecognized signed code is retained. A detail that is not a decodable `Any` envelope fails
 decoding, and it never implies success. -/
@@ -564,5 +577,47 @@ def umessage? (d : Descriptor) (bs : Bytes) : Option WireMessage := do
   let (attrs, pay) ← readMessage d bs.length (({} : WireAttributes), none) bs
   let decoded ← finalizeAttributes d attrs
   return { attributes := decoded, payload := pay }
+
+/-- Current-descriptor protobuf writer for `DecodedAttributes`, preserving optional defaults,
+signed open enums and nested fields (`req~uattributes-data-model-proto-write~2`). -/
+def uattributes (a : DecodedAttributes) : Bytes :=
+  (a.id.map (fun i => block 10 (uuid i))).getD [] ++
+  (if a.kind = 0 then [] else 16 :: int32Bytes a.kind) ++
+  (a.source.map (fun u => block 26 (uri u))).getD [] ++
+  (a.sink.map (fun u => block 34 (uri u))).getD [] ++
+  (if a.priority = 0 then [] else 40 :: int32Bytes a.priority) ++
+  scalar 48 a.ttl.val ++
+  (a.permissionLevel.map (fun n => 56 :: varint 5 n.val)).getD [] ++
+  (a.commstatus.map (fun c => 64 :: int32Bytes c)).getD [] ++
+  (a.requestId.map (fun i => block 74 (uuid i))).getD [] ++
+  (a.token.map (fun s => block 82 s.toUTF8.toList)).getD [] ++
+  (a.traceparent.map (fun s => block 90 s.toUTF8.toList)).getD [] ++
+  (a.encoding.map (fun e => 96 :: varint 5 e.val)).getD []
+
+/-- Representability predicate for current-descriptor `DecodedAttributes` protobuf writing. -/
+def attributesRepresentable (a : DecodedAttributes) : Bool :=
+  a.source.all (fun u => decide (u.authorityName.toUTF8.size < 2^31 ∧ (uri u).length < 2^31)) &&
+  a.sink.all (fun u => decide (u.authorityName.toUTF8.size < 2^31 ∧ (uri u).length < 2^31)) &&
+  a.token.all (fun s => decide (s.toUTF8.size < 2^31)) &&
+  a.traceparent.all (fun s => decide (s.toUTF8.size < 2^31))
+
+/-- Checked current-descriptor `UAttributes` protobuf writer. -/
+def writeAttributes? (a : DecodedAttributes) : Option Bytes :=
+  if attributesRepresentable a then some (uattributes a) else none
+
+/-- Current-descriptor protobuf writer for `WireMessage`, preserving absence versus present empty
+payload (`req~umessage-data-model-proto-write~1`). -/
+def umessage (m : WireMessage) : Bytes :=
+  let ab := uattributes m.attributes
+  (if ab.isEmpty then [] else block 10 ab) ++ (m.payload.map (block 18)).getD []
+
+/-- Representability predicate for current-descriptor `WireMessage` protobuf writing. -/
+def messageRepresentable (m : WireMessage) : Bool :=
+  attributesRepresentable m.attributes && decide ((uattributes m.attributes).length < 2^31) &&
+  m.payload.all (fun p => decide (p.length < 2^31))
+
+/-- Checked current-descriptor `UMessage` protobuf writer. -/
+def writeMessage? (m : WireMessage) : Option Bytes :=
+  if messageRepresentable m then some (umessage m) else none
 
 end UPProtocol.Basics.Proto

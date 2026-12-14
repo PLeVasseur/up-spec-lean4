@@ -1,24 +1,32 @@
 import UPProtocol.Spec.Basics.UAttributes
+import UPProtocol.Thm.Basics.Proto
 
 /-!
 # Classic validation at the descriptor boundary
 
 ## Main definitions
-`decode?` handles presence and open enums. `canSend` checks one complete message.
+`decode?` handles presence and open enums. `rawOfDecoded`, `sendWireWith` and `sendBytesWith`
+adapt protobuf wire decoding to checked submission. `executeSendWith` and `SendTrace.ReachableWith`
+connect handover traces directly to `sendWith` inputs and stage order.
 
 ## Main theorems
 `validation_iff` compares the decision to a separate relation. `invalid_first` orders refusal.
+`sendWire_unknown_kind`, `sendBytes_malformed_stops_before_send` and
+`sendBytes_writeMessage_eq_send` verify the lossless byte-to-submission boundary.
 `traceValue_eq_knownPrefix`, `validWith_knownPrefix` and `sendWith_knownPrefix` bind default
-validation and send to the canonical `traceValueWithPolicy` / `knownPrefixPolicy` path.
-`success_iff_handed` classifies successful `Decision` outcomes, while `success_requires_handover`,
-`handed_error_possible` and `runtime_ambiguous_exposure` separate wire handover from completion
-status (allowing a handed-over error trace such as a lost acknowledgement).
+validation and send to `knownPrefixPolicy`.
+`success_iff_handed` classifies successful `Decision` outcomes, while `executeSendWith_decision`,
+`invalid_never_handed`, `success_requires_handover`, `handed_error_possible` and
+`runtime_ambiguous_exposure` prove handover necessity and loss ambiguity on reachable send traces.
 
 ## up-spec References
-basics/uattributes.adoc:28–130,302–385,946–1132,
+basics/uattributes.adoc:28–130,302–385,741–745,946–1132,
 `def~umessage-send-validation-set~2`, `dsn~up-attributes-traceparent~3`,
-`dsn~up-attributes-request-priority~2`, basics/upriority.adoc:28–60,
-up-core-api/uprotocol/v1/uattributes.proto:29–131, umessage.proto:27–35,
+`dsn~up-attributes-request-priority~2`, `req~uattributes-data-model-proto-read~2`,
+`req~uattributes-data-model-proto-write~2`, basics/umessage.adoc:60–97,
+`req~umessage-data-model-proto-read~1`, `req~umessage-data-model-proto-write~1`,
+basics/upriority.adoc:28–60,
+up-core-api/uprotocol/v1/uattributes.proto:29–130, umessage.proto:27–35,
 up-l1/utransport.adoc:242–395,516–533, `dsn~utransport-send-refusal-order~1`,
 `dsn~utransport-send-handed-over~1`.
 -/
@@ -245,67 +253,229 @@ theorem success_iff_handed (m : UMessage) (early late : Option (RefusalCode × N
   · rename_i c _
     exact c.property
 
-/-- Send execution trace separating protocol handover from caller-observed completion status
-(`dsn~utransport-send-handed-over~1`, `up-l1/utransport.adoc:516–533`), matching the
-transport-layer `.lostAck` distinction without introducing a Layer 2 import. -/
-inductive SendTrace where
-  /-- Refused before handover (validation, earlier contract, mapping domain, or pre-handover
-  runtime failure such as a disconnected link). -/
-  | beforeHandover (decision : Decision) (notHanded : decision.code ≠ .ok)
-  /-- Handed over to the underlying protocol delivery mechanism, then completed with a non-`Ok`
-  runtime error (for example a lost acknowledgement). -/
-  | handedThenError (message : UMessage) (code : RefusalCode) (cause : Nat)
-  /-- Handed over to the underlying protocol delivery mechanism and acknowledged as `Ok`. -/
-  | handedThenOk (message : UMessage)
+/-- Whether a stage-4 runtime failure occurred before or after wire handover. -/
+inductive RuntimeStage where
+  /-- Failed before handover (for example a disconnected link). -/
+  | preHandover
+  /-- Handed over to the underlying protocol delivery mechanism before failing (for example a lost
+  acknowledgement). -/
+  | postHandover
+  deriving DecidableEq, BEq
 
-/-- Whether the message was handed over to the underlying protocol delivery mechanism. -/
-def SendTrace.handedOver : SendTrace → Bool
-  | .beforeHandover _ _ => false
-  | .handedThenError _ _ _ | .handedThenOk _ => true
+/-- Execution record of one `sendWith` invocation, pairing the caller-observed `Decision` with
+whether the message was handed over to the underlying protocol delivery mechanism
+(`dsn~utransport-send-handed-over~1`, `up-l1/utransport.adoc:519–533`). Unreachable combinations
+such as `⟨.handed m, false⟩` are excluded by `SendTrace.ReachableWith`, not by the type alone. -/
+structure SendTrace where
+  /-- Caller-observed completion decision. -/
+  decision : Decision
+  /-- Whether the message was handed over to the underlying protocol delivery mechanism. -/
+  handedOver : Bool
+  deriving DecidableEq, BEq
 
-/-- Caller-observed `Decision` for a send trace. Both a pre-handover runtime failure and a
-post-handover lost-acknowledgement failure project to `.runtime c cause`. -/
-def SendTrace.decision : SendTrace → Decision
-  | .beforeHandover d _ => d
-  | .handedThenError _ c cause => .runtime c cause
-  | .handedThenOk m => .handed m
+/-- Shared stage-ordered transition for `sendWith`: stages 1–3 (`invalid`, `earlier`, `outOfRange`)
+always stop before handover (`handedOver = false`); a stage-4 runtime failure may occur either
+before or after handover (`stage`); stage-5 completion (`.handed m`) follows handover. -/
+def executeSendWith (policy : TraceExtensionPolicy) (m : UMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (stage : RuntimeStage) : SendTrace :=
+  if !canSendWith policy m then ⟨.invalid, false⟩
+  else if let some (c, cause) := early then ⟨.earlier c cause, false⟩
+  else if !inside then ⟨.outOfRange, false⟩
+  else if let some (c, cause) := failure then
+    ⟨.runtime c cause, stage == .postHandover⟩
+  else ⟨.handed m, true⟩
 
-/-- `dsn~utransport-send-handed-over~1`: completing with `UCode.ok` requires handover. -/
-theorem success_requires_handover (t : SendTrace) (hok : t.decision.code = .ok) :
-    t.handedOver = true ∧ ∃ m, t.decision = .handed m := by
-  cases t with
-  | beforeHandover d hne => exact absurd hok hne
-  | handedThenError _ c _ => exact absurd hok c.property
-  | handedThenOk m => exact ⟨rfl, m, rfl⟩
+/-- Default-policy stage-ordered send execution. -/
+def executeSend (m : UMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (stage : RuntimeStage) : SendTrace :=
+  executeSendWith knownPrefixPolicy m early inside failure stage
 
-/-- Handover is necessary for `Ok` but not sufficient: a handed-over message can still complete
-with a non-`Ok` `.runtime` error (for example a lost acknowledgement). -/
-theorem handed_error_possible (m : UMessage) (c : RefusalCode) (cause : Nat) :
-    ∃ t : SendTrace, t.handedOver = true ∧ t.decision = .runtime c cause ∧
-      t.decision.code ≠ .ok :=
-  ⟨.handedThenError m c cause, rfl, rfl, c.property⟩
+/-- A `SendTrace` is reachable from `sendWith` inputs `(policy, m, early, inside, failure)` iff
+some runtime-stage choice produces it via `executeSendWith`. -/
+def SendTrace.ReachableWith (policy : TraceExtensionPolicy) (m : UMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (t : SendTrace) : Prop :=
+  ∃ stage : RuntimeStage, executeSendWith policy m early inside failure stage = t
 
-/-- A `.runtime` decision is compatible with both a pre-handover failure and a post-handover
-lost-acknowledgement failure, so a non-`Ok` completion does not prove absence of handover. -/
-theorem runtime_ambiguous_exposure (m : UMessage) (c : RefusalCode) (cause : Nat) :
+/-- Reachability from default-policy `send` inputs. -/
+abbrev SendTrace.Reachable (m : UMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (t : SendTrace) : Prop :=
+  t.ReachableWith knownPrefixPolicy m early inside failure
+
+/-- Every step of `executeSendWith` projects to the exact `sendWith` decision. -/
+theorem executeSendWith_decision (policy : TraceExtensionPolicy) (m : UMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (stage : RuntimeStage) :
+    (executeSendWith policy m early inside failure stage).decision =
+      sendWith policy m early inside failure := by
+  cases hc : canSendWith policy m <;> cases early <;> cases inside <;> cases failure <;>
+    simp [executeSendWith, sendWith, hc]
+
+/-- Every reachable send trace reports the exact `sendWith` decision for its inputs. -/
+theorem reachable_decision (policy : TraceExtensionPolicy) (m : UMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (t : SendTrace)
+    (h : t.ReachableWith policy m early inside failure) :
+    t.decision = sendWith policy m early inside failure := by
+  obtain ⟨stage, rfl⟩ := h
+  exact executeSendWith_decision policy m early inside failure stage
+
+/-- An invalid message never reaches handover on any reachable trace. -/
+theorem invalid_never_handed (policy : TraceExtensionPolicy) (m : UMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (t : SendTrace)
+    (hbad : canSendWith policy m = false)
+    (hreach : t.ReachableWith policy m early inside failure) :
+    t.handedOver = false ∧ t.decision = .invalid := by
+  obtain ⟨stage, rfl⟩ := hreach
+  simp [executeSendWith, hbad]
+
+/-- `dsn~utransport-send-handed-over~1`: on any reachable trace of `sendWith`, completing with
+`UCode.ok` requires passing validation, contract and domain stages and handing over the message. -/
+theorem success_requires_handover (policy : TraceExtensionPolicy) (m : UMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) (t : SendTrace)
+    (hreach : t.ReachableWith policy m early inside failure)
+    (hok : t.decision.code = .ok) :
+    t.handedOver = true ∧ canSendWith policy m = true ∧ early = none ∧ inside = true ∧
+      failure = none ∧ t.decision = .handed m := by
+  obtain ⟨stage, rfl⟩ := hreach
+  cases hc : canSendWith policy m with
+  | false => simp [executeSendWith, hc, Decision.code] at hok
+  | true =>
+    cases early with
+    | some e =>
+      simp only [executeSendWith, hc, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+        Decision.code] at hok
+      exact absurd hok e.1.property
+    | none =>
+      cases inside with
+      | false => simp [executeSendWith, hc, Decision.code] at hok
+      | true =>
+        cases failure with
+        | some f =>
+          simp only [executeSendWith, hc, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+            Decision.code] at hok
+          exact absurd hok f.1.property
+        | none =>
+          simp [executeSendWith, hc]
+
+/-- Handover is necessary for `Ok` but not sufficient: for any valid message `m`, a reachable
+post-handover runtime error trace agrees with `send` and completes with non-`Ok`. -/
+theorem handed_error_possible (m : UMessage) (hvalid : canSend m = true)
+    (c : RefusalCode) (cause : Nat) :
+    ∃ t : SendTrace,
+      t.Reachable m none true (some (c, cause)) ∧
+      t.handedOver = true ∧
+      t.decision = .runtime c cause ∧
+      send m none true (some (c, cause)) = .runtime c cause ∧
+      t.decision.code ≠ .ok := by
+  have hcan : canSendWith knownPrefixPolicy m = true := by
+    simpa [canSendWith, canSend, validWith_knownPrefix] using hvalid
+  refine ⟨executeSend m none true (some (c, cause)) .postHandover, ⟨.postHandover, rfl⟩, ?_, ?_,
+    ?_, ?_⟩
+  · simp [executeSend, executeSendWith, hcan]; decide
+  · simp [executeSend, executeSendWith, hcan]
+  · simp [send, sendWith, hcan]
+  · simp [executeSend, executeSendWith, hcan, Decision.code]
+    exact c.property
+
+/-- For any valid message `m`, the exact same `.runtime c cause` decision from `send` is reachable
+both before handover (e.g. disconnected link) and after handover (e.g. lost acknowledgement), so a
+non-`Ok` completion does not prove absence of handover. -/
+theorem runtime_ambiguous_exposure (m : UMessage) (hvalid : canSend m = true)
+    (c : RefusalCode) (cause : Nat) :
     ∃ t1 t2 : SendTrace,
-      t1.decision = .runtime c cause ∧ t2.decision = .runtime c cause ∧
-      t1.handedOver = false ∧ t2.handedOver = true :=
-  ⟨.beforeHandover (.runtime c cause) c.property, .handedThenError m c cause,
-    rfl, rfl, rfl, rfl⟩
+      t1.Reachable m none true (some (c, cause)) ∧
+      t2.Reachable m none true (some (c, cause)) ∧
+      t1.decision = send m none true (some (c, cause)) ∧
+      t2.decision = send m none true (some (c, cause)) ∧
+      t1.decision = .runtime c cause ∧
+      t1.handedOver = false ∧
+      t2.handedOver = true := by
+  have hcan : canSendWith knownPrefixPolicy m = true := by
+    simpa [canSendWith, canSend, validWith_knownPrefix] using hvalid
+  refine ⟨executeSend m none true (some (c, cause)) .preHandover,
+    executeSend m none true (some (c, cause)) .postHandover,
+    ⟨.preHandover, rfl⟩, ⟨.postHandover, rfl⟩,
+    executeSendWith_decision _ _ _ _ _ _, executeSendWith_decision _ _ _ _ _ _, ?_, ?_, ?_⟩
+  · simp [executeSend, executeSendWith, hcan]
+  · simp [executeSend, executeSendWith, hcan]; decide
+  · simp [executeSend, executeSendWith, hcan]; decide
 
--- Concrete #guard check for 01:L09: a lost-ack trace has handedOver = true yet non-Ok decision.
-private def lostAckTrace : SendTrace :=
-  .handedThenError ⟨none, none⟩ ⟨.unavailable, by decide⟩ 1
-#guard lostAckTrace.handedOver = true && lostAckTrace.decision.code == .unavailable
+/-! ## Lossless wire-decoding to checked-submission boundary (`CA-01:B02`) -/
 
--- Concrete #guard checks for T07 (single canonical traceparent parser across policy & legacy APIs).
+/-- `rawOfDecoded` is a lossless left inverse to `toDecoded` through `decode?`. -/
+theorem decode_rawOfDecoded_toDecoded (a : UAttributes) :
+    decode? (rawOfDecoded (toDecoded a)) = some a := by
+  simpa [rawOfDecoded, toDecoded, encode, rebind] using header_round_trip a
+
+/-- An unknown signed `kind` decoded from protobuf bytes fails checked submission (`sendWireWith`)
+with `.invalid`, even under competing contract, domain or runtime failures. -/
+theorem sendWire_unknown_kind (policy : TraceExtensionPolicy) (m : Proto.WireMessage)
+    (early late : Option (RefusalCode × Nat)) (inside : Bool)
+    (bad : m.attributes.kind < 0 ∨ 4 < m.attributes.kind) :
+    sendWireWith policy m early inside late = .invalid := by
+  have hdec : decode? (rawOfDecoded m.attributes) = none := unknown_type _ bad
+  simp [sendWireWith, sendRawWith, hdec, sendWith, canSendWith]
+
+/-- Malformed protobuf bytes fail decoding in `sendBytesWith` and stop with `none` before send
+validation ever runs (`req~umessage-data-model-proto-read~1`). -/
+theorem sendBytes_malformed_stops_before_send (d : Proto.Descriptor)
+    (policy : TraceExtensionPolicy) (bs : Proto.Bytes)
+    (early late : Option (RefusalCode × Nat)) (inside : Bool)
+    (hbad : Proto.umessage? d bs = none) :
+    sendBytesWith d policy bs early inside late = none := by
+  simp [sendBytesWith, hbad]
+
+/-- End-to-end write -> read -> submission coherence: bytes emitted by `Proto.writeMessage?` for a
+typed message decode losslessly and yield the exact same `sendWith` decision. -/
+theorem sendBytes_writeMessage_eq_send (policy : TraceExtensionPolicy) (a : UAttributes)
+    (payload : Option Proto.Bytes) (bs : Proto.Bytes)
+    (early late : Option (RefusalCode × Nat)) (inside : Bool)
+    (hw : Proto.writeMessage? ⟨toDecoded a, payload⟩ = some bs) :
+    sendBytesWith .current policy bs early inside late =
+      some (sendWith policy ⟨some a, payload⟩ early inside late) := by
+  have hrt := Proto.writeMessage_round_trip ⟨toDecoded a, payload⟩ bs hw
+  simp [sendBytesWith, hrt, sendWireWith, sendRawWith, decode_rawOfDecoded_toDecoded]
+
+-- Concrete #guard checks for T07 (single canonical traceparent parser), B06 (reachable valid-input
+-- lost-ack vs pre-handover failure traces) and B02 (byte write/read -> checked submission).
 private def samplePub (tr : Option String) : UMessage :=
   { attributes := some {
       kind := .publish
       id := some ⟨0x03E87000, 0x8000000000000001⟩
       source := some ⟨"device1", 1, 1, 1, 0x8001⟩
       traceparent := tr } }
+
+private def sampleDown : RefusalCode := ⟨.unavailable, by decide⟩
+
+private def preHandoverTrace : SendTrace :=
+  executeSend (samplePub none) none true (some (sampleDown, 1)) .preHandover
+
+private def lostAckTrace : SendTrace :=
+  executeSend (samplePub none) none true (some (sampleDown, 1)) .postHandover
+
+#guard canSend (samplePub none) = true
+#guard preHandoverTrace.handedOver = false && lostAckTrace.handedOver = true
+#guard preHandoverTrace.decision == send (samplePub none) none true (some (sampleDown, 1))
+#guard lostAckTrace.decision == send (samplePub none) none true (some (sampleDown, 1))
+#guard lostAckTrace.decision == .runtime sampleDown 1
+#guard executeSend ⟨none, none⟩ none true (some (sampleDown, 1)) .postHandover == ⟨.invalid, false⟩
+
+-- B02 end-to-end wire regressions: valid write->send, unknown kind refused at send, malformed
+-- bytes stopping before send (`none`), and omitted/empty attributes failing validation at send.
+#guard (do
+  let a ← (samplePub none).attributes
+  let bs ← Proto.writeMessage? ⟨toDecoded a, none⟩
+  sendBytes .current bs none true none) = some (.handed (samplePub none))
+#guard (Proto.umessage? .current [10, 2, 16, 99]).any (fun m => m.attributes.kind == 99)
+#guard sendBytes .current [10, 2, 16, 99] none true none = some .invalid
+#guard sendBytes .current [] none true none = some .invalid
+#guard sendBytes .current [10, 0] none true none = some .invalid
+#guard sendBytes .current (Proto.block 10 [96, 128, 128, 4]) none true none = none
+#guard sendBytes .current [255] none true none = none
 #guard traceValueWithPolicy (fun _ ext => ext.isNone)
   "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
 #guard traceValueWithPolicy (fun _ ext => ext.isNone)

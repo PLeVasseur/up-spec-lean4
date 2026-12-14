@@ -11,7 +11,8 @@ import UPProtocol.Spec.Wires.Profile
 
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/data-id-derivation.adoc (req~wire-e2e-data-id-profile-v1~2)
-* up-l1/wires/e2e-profile-v1/sender-membership.adoc (req~wire-e2e-data-id-membership-exact~1)
+* up-l1/wires/e2e-profile-v1/sender-membership.adoc (req~wire-e2e-data-id-membership-exact~1,
+  req~wire-e2e-data-id-setup-authority-context-checked~2)
 -/
 
 namespace UPProtocol.Wires.E2E
@@ -238,9 +239,11 @@ private def normalize (ctx : String) (s : RawSource) : Option Canonical := do
     s.major.toNat, s.resource.toNat⟩
 
 /-- Route fields are constant for this method, including the applicable fixed sink only. A
-response key has no fixed sink or service identity, so two services sharing a resource number
-share one key. The key is a projection, never a receiving-route identity: refusal
-totals are stored per tied plan (`Rpc.Ledger`), not per key. -/
+response key omits fixed sink (`none`) and service identity, so two services share one response
+key when their method (`resource`) and all remaining `RouteKey` fields (`kind`, `sink`, and
+`locality`) agree; differing localities yield distinct keys. The key is a projection, never a
+receiving-route identity: refusal totals are stored per tied plan (`Rpc.Ledger`), not per
+key. -/
 structure RouteKey where
   /-- Profile message kind. -/
   kind : UMessageType
@@ -313,16 +316,20 @@ inductive Problem where
   | collision
   deriving DecidableEq, Repr
 
-/-- The failing route and role, with the affected sender when checking a relation. -/
+/-- The failing route and role, with the offending sender and every declared raw sender affected
+by the refusal. A shared receiver fault retains every affected declared sender in declaration
+order (empty when `p.senders = []`); a single-relation fault retains `[r.sender]`. -/
 structure Issue where
   /-- Receiving route. -/
   route : RouteKey
   /-- Receiver or named sending role. -/
   role : String
-  /-- Raw sender. -/
+  /-- First or offending raw sender (`none` for a receiver fault with zero affected senders). -/
   sender : Option RawSource
   /-- Refusal by name. -/
   problem : Problem
+  /-- Every declared raw sender affected by this refusal. -/
+  affectedSenders : List RawSource := []
   deriving DecidableEq, Repr
 
 /-- Validate route kind, resource range and fixed-sink applicability independently of whether
@@ -360,18 +367,29 @@ def authorityAgreement (c : Configured) (d : Locality) : Except Problem Bool :=
       | none => .error .invalidConfiguration
       | some configured => .ok (configured == declared)
 
+/-- Declared raw senders on `p` whose derivation requires empty-authority completion. -/
+def emptyAuthoritySenders (p : Plan) : List RawSource :=
+  (p.senders.filter (fun rel => required p.key rel.sender)).map Relation.sender
+
 /-- Compare complete canonical authority values on exactly the empty-input relations. -/
 def checkRelation (p : Plan) (r : Relation) : Except Issue Nat := do
-  let bad := fun why => Issue.mk p.key r.role (some r.sender) why
-  let receiver := fun why => Issue.mk p.key "receiver" (some r.sender) why
+  let bad := fun why => Issue.mk p.key r.role (some r.sender) why [r.sender]
+  let recInvalid :=
+    let xs := p.senders.map Relation.sender
+    let affected := if r.sender ∈ xs then xs else r.sender :: xs
+    Issue.mk p.key "receiver" (some r.sender) .invalidLocality affected
+  let receiverAuth := fun why =>
+    let xs := emptyAuthoritySenders p
+    let affected := if r.sender ∈ xs then xs else r.sender :: xs
+    Issue.mk p.key "receiver" (some r.sender) why affected
   if {r.key with locality := p.key.locality} ≠ p.key then throw (bad .routeMismatch)
   if r.key.locality = .missing then throw (bad .missingLocality)
   let some peer := context r.key.locality | throw (bad .invalidLocality)
-  let some here := context p.key.locality | throw (receiver .invalidLocality)
+  let some here := context p.key.locality | throw recInvalid
   if required p.key r.sender then
     match authorityAgreement p.configured p.key.locality with
-    | .error why => throw (receiver why)
-    | .ok false => throw (receiver .authorityMismatch)
+    | .error why => throw (receiverAuth why)
+    | .ok false => throw (receiverAuth .authorityMismatch)
     | .ok true => pure ()
     match authorityAgreement r.configured r.key.locality with
     | .error why => throw (bad why)
@@ -389,20 +407,28 @@ def collectIDs (p : Plan) (seen : List RawSource) (ids : List Nat) :
     List Relation → Except Issue (List Nat)
   | [] => .ok ids.reverse
   | r :: rs => do
-    let bad := fun why => Issue.mk p.key r.role (some r.sender) why
+    let bad := fun why => Issue.mk p.key r.role (some r.sender) why [r.sender]
     let n ← checkRelation p r
     if r.sender ∈ seen then throw (bad .duplicateSender)
     if n ∈ ids then throw (bad .collision)
     collectIDs p (r.sender :: seen) (n :: ids) rs
 
-/-- Validate receiver locality and route key (kind, range, fixed-sink applicability) BEFORE
-iterating sender relations, so empty sender lists cannot skip route validation. -/
+/-- Validate receiver locality, route key (kind, range, fixed-sink applicability), and
+receiver authority agreement whenever the applicable fixed sink has an empty authority, BEFORE
+iterating sender relations, so empty sender lists cannot skip receiver checks and shared
+receiver faults retain every affected declared sender. -/
 def validate (p : Plan) : Except Issue (List Nat) :=
+  let allSenders := p.senders.map Relation.sender
   let receiver := fun why =>
-    Issue.mk p.key "receiver" (p.senders.head?.map Relation.sender) why
+    Issue.mk p.key "receiver" (p.senders.head?.map Relation.sender) why allSenders
   if p.key.locality = .missing then .error (receiver .missingLocality)
   else if (context p.key.locality).isNone then .error (receiver .invalidLocality)
   else if !validRouteKey p.key then .error (receiver .invalidTuple)
+  else if p.key.sink.any (fun dest => dest.authority.isEmpty) then
+    match authorityAgreement p.configured p.key.locality with
+    | .error why => .error (receiver why)
+    | .ok false => .error (receiver .authorityMismatch)
+    | .ok true => collectIDs p [] [] p.senders
   else collectIDs p [] [] p.senders
 
 /-- An enabled route binds the validated plan to its exact list of IDs. -/

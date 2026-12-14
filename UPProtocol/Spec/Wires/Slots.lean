@@ -12,6 +12,7 @@ contention_preserves and epoch_replay distinguish acquisition from counter judgm
 
 ## up-spec References
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2)
+* up-l1/wires/e2e/incarnations-and-resync.adoc (req~wire-e2e-run-adopted~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-replay-window~1)
 * The cumulative never-arrived figure keeps a numeric floor with separate sticky saturation and
   completeness indications, under the deploying profile's optional ceiling.
@@ -156,7 +157,13 @@ structure Slot where
   held : Option Stamp := none
   /-- Initial incarnation. -/
   first : Option Nat := none
-  /-- Maximum delivered by the retired incarnation. -/
+  /-- Displaced reference window's high (`window.high`) captured by `account` on the last
+  immediate restart (`Event.restart`). Under a strict increasing policy (`p.strict = true`),
+  where run re-adoption cannot occur (`req~wire-e2e-run-adopted~2`,
+  `req~wire-e2e-replay-window~1`), that displaced window is the retired incarnation's sole
+  delivered epoch, so `retiredHigh` also bounds its lifetime delivered counters; on a non-strict
+  route where an incarnation can be re-adopted with a fresh epoch window, `retiredHigh` reflects
+  only the last displaced window high rather than an earlier epoch's maximum. -/
   retiredHigh : Option Nat := none
   /-- Evidence never controls replay. -/
   evidence : Evidence := {}
@@ -188,7 +195,9 @@ def observe (x : Slot) (s : Stamp) (j : Result) : Figures :=
       cumulative := f.cumulative.add f.ceiling n}
   | _ => f
 
-/-- Apply all increments once in the same logical transaction as the replay decision. -/
+/-- Apply all increments once in the same logical transaction as the replay decision. On
+`Event.restart`, `retiredHigh` records the displaced reference window's `window.high`; all other
+events (including `Event.resync`) leave `retiredHigh` unchanged. -/
 def account (x : Slot) (s : Stamp) (j : Result) : Slot :=
   let f := observe x s j
   { state := j.next

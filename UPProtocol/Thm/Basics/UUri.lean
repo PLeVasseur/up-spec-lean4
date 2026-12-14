@@ -11,12 +11,13 @@ import UPProtocol.Thm.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:86–123,189–214,267–284,394–528,693–757, `dsn~uri-path-mapping~4`,
-`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
-basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
-basics/versioning.adoc:45–66,170–210, `dsn~versioning-major-incompatible~2`,
-`dsn~versioning-successor-identity~1`,
-up-core-api/uprotocol/uoptions.proto:55–64,90–92,222–224.
+basics/uri.adoc:429–431,614–622,711–715,995–1040, `dsn~uri-path-mapping~4`,
+`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`,
+`req~uri-entity-type-id-registry-assignment~1`.
+basics/name_number_registry.adoc:42–75, basics/namespace.adoc:64–66,
+`dsn~namespace-name-hierarchical~1`, basics/versioning.adoc:49–66,182–200,
+`dsn~versioning-major-incompatible~2`, `dsn~versioning-successor-identity~1`,
+up-core-api/uprotocol/uoptions.proto:55–63,104–110,240–245.
 -/
 
 namespace UPProtocol.Basics

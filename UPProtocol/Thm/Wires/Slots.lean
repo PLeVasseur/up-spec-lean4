@@ -13,6 +13,7 @@ contention_preserves and epoch_replay distinguish acquisition from counter judgm
 
 ## up-spec References
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2)
+* up-l1/wires/e2e/incarnations-and-resync.adoc (req~wire-e2e-run-adopted~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-replay-window~1)
 * The neutral `Cumulative` never-arrived figure keeps its floor and both sticky indications
   under any optional ceiling (`cumulative_fold_monotone`); a deploying profile supplies the
@@ -210,8 +211,10 @@ theorem receive_rule (t : Table) (a : Arrival) :
         | _ => exact against_rule _ _ _ _
       simp [linearized _ _ _ free, free, rule]
 
--- SPEC-GAP []: a checked frame may lose an initial race.
-/-- A later winner owns the empty slot. The earlier arrival is contended, never joined. -/
+/-- Control for `req~wire-e2e-first-frame-delivered~2` (`frame-checks-and-refusals.adoc`): first
+delivery is ordered by successful acquisition of the unset sender slot's try-lock, not physical
+arrival or Stage 1–3 completion order. A later winner holding the lock causes a checked contender
+to be refused as `.contended` without joining or disturbing the winner. -/
 theorem initial_race (t : Table) (i : Nat) (a b : Stamp)
     (free : (t.cells i).held = none) (empty : (t.cells i).state = .init) :
     let locked := (acquire t i b).table
@@ -508,5 +511,60 @@ private def evt (e : Event) : Result := {next := .init, event := e}
 #guard (account seeded ⟨5, 1⟩ (evt .restart)).figures.cumulative == seed
 #guard (account seeded ⟨0, 1⟩ (evt .resync)).figures.cumulative == seed.add (some (2^32 - 1))
   (.exact 0)
+
+/-- `account` captures the displaced reference window's `window.high` into `retiredHigh` on
+`Event.restart` and leaves `retiredHigh` unchanged on all other events (including `.resync`). -/
+theorem retired_high_captures_displaced_window (x : Slot) (s : Stamp) (j : Result) :
+    (account x s j).retiredHigh =
+      if j.event = .restart then (reference x.state).map (·.window.high) else x.retiredHigh :=
+  rfl
+
+private def nonStrictInc : Policy := ⟨.request, true, false, ⟨2, by decide, by decide⟩⟩
+private def runHistory (ss : List Stamp) : Slot :=
+  ss.foldl (fun x s => account x s (dispatch nonStrictInc x.state s)) {}
+private def readoptHistory : List Stamp :=
+  [⟨100, 10⟩, ⟨0, 8⟩, ⟨1, 8⟩, ⟨2, 8⟩, ⟨0, 10⟩, ⟨1, 10⟩, ⟨2, 10⟩, ⟨0, 11⟩]
+
+/-- Control for `Slot.retiredHigh` epoch boundary (`req~wire-e2e-run-adopted~2`,
+`req~wire-e2e-replay-window~1`): on a declared-increasing non-strict request route, joining
+incarnation `10` at counter `100`, adopting `8` via `0,1,2`, re-adopting `10` via `0,1,2`, and
+restarting at `11` retires `10` with `retiredHigh = some 2` (the displaced re-adopted window's
+high, not the earlier epoch's `100`). A lifetime-high interpretation requires strict history
+(`strict_no_candidate`). -/
+theorem retired_high_readoption_epoch_boundary :
+    let x := runHistory readoptHistory
+    x.figures.join = some ⟨100, 10⟩ ∧ x.figures.resyncs = 2 ∧ x.figures.restarts = 1 ∧
+      (reference x.state).bind Reference.retired = some 10 ∧ x.retiredHigh = some 2 := by
+  decide
+
+/-- Single-retirement control on a non-strict increasing route: run adoption preserves `newest`
+and `retired`, and a retired incarnation frame after immediate restart is refused as `.stale`. -/
+theorem retired_single_slot_non_strict_control :
+    let q := runHistory (readoptHistory.take 4)
+    let x := runHistory (readoptHistory ++ [⟨1, 10⟩])
+    (reference q.state).map Reference.newest = some 10 ∧
+      (reference q.state).bind Reference.retired = none ∧
+      x.figures.refused .stale = 5 ∧ x.figures.resyncs = 2 := by
+  decide
+
+/-- Bounded `Evidence` controls: losing a redundant duplicate leaves exact prefix evidence intact
+while losing an unrecorded prefix arrival yields `.unknown`, and evicting an unrelated
+incarnation's stamps preserves exact prefix evidence for the adopting incarnation. -/
+theorem evidence_prefix_controls :
+    let kHist := remember (remember {} ⟨1, 9⟩) ⟨3, 9⟩
+    let dupLost := missed kHist ⟨1, 9⟩
+    let soleLost := missed kHist ⟨2, 9⟩
+    let aFull := (List.range 4).foldl (fun e c => remember e ⟨c, 1⟩) {budget := 4}
+    let bHist := remember (remember aFull ⟨0, 2⟩) ⟨1, 2⟩
+    absent none dupLost ⟨5, 9⟩ = .exact 3 ∧
+      absent none soleLost ⟨5, 9⟩ = .unknown ∧
+      absent none bHist ⟨2, 2⟩ = .exact 0 := by
+  decide
+
+-- Default 64-entry budget unrelated-eviction control (A:0..63 then B:0, B:1 -> B:2 exact 0).
+#guard
+  let aFull := (List.range 64).foldl (fun e c => remember e ⟨c, 1⟩) {}
+  let bHist := remember (remember aFull ⟨0, 2⟩) ⟨1, 2⟩
+  absent none bHist ⟨2, 2⟩ == .exact 0 && bHist.uncertain.length == 2 && !bHist.overflow
 
 end UPProtocol.Wires.Replay
