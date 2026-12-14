@@ -66,15 +66,19 @@ private def zcCap : Capability :=
     backingBytes := 1024 }
 
 -- serialized receive requires minimum 0 even when local encoder sets zeroLength=false;
--- PA4 send-only route with zeroLength=false still passes on noZeroCap.
+-- PA4 send-only route with unstated senderMin defaults to 0 (refused on noZeroCap) and passes
+-- with an explicit positive senderMin (e.g. some 8).
 #guard wireMinimum .serialized .receive false = 0
-#guard wireMinimum .serialized .sendOnly false = 1
+#guard wireMinimum .serialized .sendOnly false = 0
+#guard wireMinimum .serialized .sendOnly false (some 8) = 8
 #guard prepareProfile .receive serRoute noZeroCap =
   some ⟨10, .invalidArgument, .receiveMinimum 0⟩
 #guard setupProfile .receive serRoute noZeroCap =
   some ⟨10, .invalidArgument, .receiveMinimum 0⟩
 #guard setupProfile .receive serRoute ownedCap = none
-#guard setupProfile .sendOnly serRoute noZeroCap = none
+#guard setupProfile .sendOnly serRoute noZeroCap =
+  some ⟨10, .invalidArgument, .receiveMinimum 0⟩
+#guard setupProfile .sendOnly serRoute noZeroCap (some 8) = none
 #guard (admitProfileRoute .receive serRoute ownedCap).isSome
 #guard (admitProfileRoute .receive serRoute noZeroCap).isNone
 
@@ -180,26 +184,61 @@ private def decMeta : Decoded :=
   { format := 0, attributes := { goodMsg with payload := none },
     present := some true }
 
-#guard (admitRoute zcRoute zcCap).any fun h =>
-  match UPProtocol.Transport.ZeroCopy.initial h with
+private def tokA : Bytes := [0xAA, 0xBB, 0xCC, 0xDD]
+private def tokB : Bytes := [0x11, 0x22, 0x33, 0x44]
+/-- A concrete selected metadata codec that round-trips exactly the two walkthrough tokens. -/
+private def tokCodec : MetadataDecoder :=
+  fun bs => if bs == tokA || bs == tokB then some decMeta else none
+
+#guard (admitProfileRoute .sendOnly zcRoute zcCap).any fun ph =>
+  match UPProtocol.Transport.ZeroCopy.initial ph.core with
   | none => false
   | some p0 =>
-    match grantTransmit h p0 ioxLimits 64 128 4 2 goodMsg with
+    match grantTransmit ph tokCodec p0 ioxLimits 64 128 4 2 goodMsg with
     | .error _ => false
     | .ok st0 =>
-      let uninitBlocked := (publishTransmit h st0).isNone
-      let tokA : Bytes := [0xAA, 0xBB, 0xCC, 0xDD]
-      let tokB : Bytes := [0x11, 0x22, 0x33, 0x44]
-      match writeTransmit h st0 decMeta tokA [9, 8] (some (0, 4)),
-            writeTransmit h st0 decMeta tokB [9, 8] (some (0, 4)) with
+      let uninitBlocked :=
+        match publishTransmit st0 with | .error .notInitialized => true | _ => false
+      match writeTransmit st0 decMeta tokA [9, 8] (some (0, 4)),
+            writeTransmit st0 decMeta tokB [9, 8] (some (0, 4)) with
       | some stA, some stB =>
-        let canPub := (publishTransmit h stA).isSome
-        match returnUnsent h stA, returnUnsent h stB with
+        let canPub := match publishTransmit stA with | .ok out => out.code == .ok | _ => false
+        match returnUnsent stA, returnUnsent stB with
         | some retA, some retB =>
           uninitBlocked && canPub && retA.phase == .returnedWiped &&
             retA.region.all (· == 0) && retA.region == retB.region
         | _, _ => false
       | _, _ => false
+
+-- R02 / PA5 protected native response (`H = 48`, `E = 64`): exactly the 48-byte header-only
+-- answer and the 64-byte Value are admitted on the checked handle; 16 and 56 bytes are refused,
+-- and the branch is selected by extent (or, when `H = E`, only by an explicit header selector).
+private def pa5Resp (n : Nat) : Message :=
+  { id := ⟨0x03E87000, 0x8000000000000001⟩, kind := .response,
+    source := ⟨"ecu2", 0x200, 1, 1, 1⟩, sink := some ⟨"ecu1", 0x100, 1, 1, 0⟩,
+    requestId := some ⟨0x03E87000, 0x8000000000000001⟩, encoding := some 0,
+    payload := some (List.replicate n 0) }
+#guard pa5AdmittedHandle.any fun ph =>
+  ph.core.route.extents == some (.dual 48 64) &&
+  ph.acceptsSend (pa5Resp 48) && ph.acceptsSend (pa5Resp 64) &&
+  !ph.acceptsSend (pa5Resp 16) && !ph.acceptsSend (pa5Resp 56)
+#guard classifyProtectedResponse 48 64 48 == .headerOnlyAnswer &&
+  classifyProtectedResponse 48 64 64 == .value &&
+  classifyProtectedResponse 48 64 56 == .invalidExtent &&
+  classifyProtectedResponse 48 48 48 == .needsHeaderSelector &&
+  classifyProtectedResponse 48 48 48 (some true) == .value
+
+-- R03 underfloor sender: on the checked E03 route a declared sender minimum of 8 bytes makes a
+-- two-byte payload unwritable, while the same write succeeds without that floor.
+private def e03Write (ph : ProfileHandle) : Bool :=
+  match UPProtocol.Transport.ZeroCopy.initial ph.core with
+  | none => false
+  | some p0 =>
+    match grantTransmit ph e03PrefixedDecoder p0 e03Limits 64 128 4 2 e03RequestMsg with
+    | .error _ => false
+    | .ok st0 => (writeTransmit st0 e03Decoded [0, 0x61, 0x62, 0x63] [9, 8] (some (1, 3))).isSome
+#guard (e03CheckedHandle .sendOnly (some 8)).any fun ph => ph.sendFloor == 8 && !e03Write ph
+#guard e03Write e03SendHandle
 
 -- (ReturnBank): E >= 2H provisioning, derived room, fault coherence.
 private def okProv : EndpointProvision :=
@@ -300,12 +339,14 @@ private def xcdrEp : UPProtocol.Wires.XCDR2.Endpoint :=
   { reader := [xcdrF1], alternatives := [[xcdrF1, xcdrF2]], maxSize := 64 }
 private def evolvedContract : UPProtocol.Wires.Serialized.Contract UPProtocol.Wires.XCDR2.Value :=
   UPProtocol.Wires.Serialized.xcdrContract xcdrEp 0xf001 false false
+private def evolvedDep : UPProtocol.Wires.Rpc.Deployment :=
+  ⟨none, [(0xf002, ⟨0xf001, 3, 2, none, none⟩)]⟩
 private def comp44 : UPProtocol.Wires.Serialized.Composition UPProtocol.Wires.XCDR2.Value :=
-  { inner := evolvedContract, deployment := ⟨none, [(0xf002, ⟨0xf001, 3, 2, none, none⟩)]⟩,
+  { inner := evolvedContract, deployment := evolvedDep,
     outer := 0xf002,
-    kind := .topic, maxExtent := 44, routeBound := 64 }
+    kind := .topic, maxExtent := 44, routeBound := 64, policy := ⟨evolvedDep, [(0xf002, 44)], []⟩ }
 private def comp48 : UPProtocol.Wires.Serialized.Composition UPProtocol.Wires.XCDR2.Value :=
-  { comp44 with maxExtent := 48 }
+  { comp44 with maxExtent := 48, policy := ⟨evolvedDep, [(0xf002, 48)], []⟩ }
 
 #guard !UPProtocol.Wires.Serialized.setup comp44
 #guard UPProtocol.Wires.Serialized.setup comp48
@@ -565,6 +606,20 @@ namespace ProfileChecks
 private def zcVarRoute : Route := { zcRoute with fixed := false }
 private def zcVarHandle : Handle := ⟨zcVarRoute, zcCap, by decide⟩
 private def zcFixHandle : Handle := ⟨zcRoute, zcCap, by decide⟩
+/-- Admitted send-only R02 profile handles over the fixed and variable routes. -/
+private def zcFixProfile : ProfileHandle :=
+  { direction := .sendOnly, declared := zcRoute, core := zcFixHandle, routeEq := rfl,
+    admitted := by decide }
+private def zcVarProfile : ProfileHandle :=
+  { direction := .sendOnly, declared := zcVarRoute, core := zcVarHandle, routeEq := rfl,
+    admitted := by decide }
+/-- Selected codecs: `[1, 2, 3, 4]` round-trips to present or to absent metadata. -/
+private def presentCodec : MetadataDecoder :=
+  fun bs => if bs == [1, 2, 3, 4] then some decMeta else none
+private def absentMeta : Decoded :=
+  { format := 0, attributes := { goodMsg with payload := none }, present := some false }
+private def absentCodec : MetadataDecoder :=
+  fun bs => if bs == [1, 2, 3, 4] then some absentMeta else none
 
 /--  + (positive): Full `grantTransmit -> writeTransmit -> publishTransmit`
 produces an exact `L`-byte frame, atomically consumes the `ZeroCopy.Pool` writer slot,
@@ -573,19 +628,23 @@ theorem pos_full_grant_write_publish_consumes_writer :
     (match UPProtocol.Transport.ZeroCopy.initial zcFixHandle with
      | none => false
      | some p0 =>
-       match grantTransmit zcFixHandle p0 ioxLimits 64 128 4 2 goodMsg with
+       match grantTransmit zcFixProfile presentCodec p0 ioxLimits 64 128 4 2 goodMsg with
        | .error _ => false
        | .ok st0 =>
-         match writeTransmit zcFixHandle st0 decMeta [1, 2, 3, 4] [9, 8] none with
+         match writeTransmit st0 decMeta [1, 2, 3, 4] [9, 8] none with
          | none => false
          | some st1 =>
-           match publishTransmit zcFixHandle st1 with
-           | none => false
-           | some (frm, st2) =>
-             st0.metaLen == 4 && st0.payloadOffset == 8 && st0.regionLen == 55 &&
+           match publishTransmit st1 with
+           | .error _ => false
+           | .ok out =>
+             let frm := out.frame
+             let st2 := out.state
+             out.code == .ok &&
+               st0.metaLen == 4 && st0.payloadOffset == 8 && st0.regionLen == 55 &&
                frm.region.length == st0.regionLen &&
                st2.phase == .published &&
-               (publishTransmit zcFixHandle st2).isNone &&
+               (match publishTransmit st2 with
+                | .error .notInitialized => true | _ => false) &&
                st2.pool.port.queued.length == 2) = true := by decide +kernel
 
 /--  + (negative): Rejects zero `metaLen`, uninitialized publish,
@@ -595,26 +654,28 @@ theorem neg_invalid_writes_and_uninit_publish_rejected :
     (match UPProtocol.Transport.ZeroCopy.initial zcVarHandle with
      | none => false
      | some p0 =>
-       let zeroMetaBad := (grantTransmit zcVarHandle p0 ioxLimits 64 128 0 2 goodMsg).isOk == false
-       match grantTransmit zcVarHandle p0 ioxLimits 64 128 4 2 goodMsg with
-       | .error _ => false
-       | .ok st0 =>
-         let uninitBad := (publishTransmit zcVarHandle st0).isNone
-         let absentMeta : Decoded :=
-           { format := 0, attributes := { goodMsg with payload := none }, present := some false }
+       let zeroMetaBad :=
+         (grantTransmit zcVarProfile presentCodec p0 ioxLimits 64 128 0 2 goodMsg).isOk == false
+       match grantTransmit zcVarProfile presentCodec p0 ioxLimits 64 128 4 2 goodMsg,
+             grantTransmit zcVarProfile absentCodec p0 ioxLimits 64 128 4 2 goodMsg with
+       | .ok st0, .ok sa0 =>
+         let uninitBad :=
+           match publishTransmit st0 with | .error .notInitialized => true | _ => false
+         -- The absent codec round-trips, so only the non-empty payload is refused.
          let absentNonEmptyBad :=
-           (writeTransmit zcVarHandle st0 absentMeta [1, 2, 3, 4] [7] none).isNone
+           (writeTransmit sa0 absentMeta [1, 2, 3, 4] [7] none).isNone
          let growthBad :=
-           (writeTransmit zcVarHandle st0 decMeta [1, 2, 3, 4] [1, 2, 3] none).isNone
+           (writeTransmit st0 decMeta [1, 2, 3, 4] [1, 2, 3] none).isNone
          let metaLenBad :=
-           (writeTransmit zcVarHandle st0 decMeta [1, 2, 3] [9, 8] none).isNone
+           (writeTransmit st0 decMeta [1, 2, 3] [9, 8] none).isNone
          let forgedMeta : Decoded :=
            { format := 0, attributes := { goodMsg with payload := none, ttl := some 99 },
              present := some true }
          let forgedBad :=
-           (writeTransmit zcVarHandle st0 forgedMeta [1, 2, 3, 4] [9, 8] none).isNone
+           (writeTransmit st0 forgedMeta [1, 2, 3, 4] [9, 8] none).isNone
          zeroMetaBad && uninitBad && absentNonEmptyBad && growthBad &&
-           metaLenBad && forgedBad) = true := by decide +kernel
+           metaLenBad && forgedBad
+       | _, _ => false) = true := by decide +kernel
 
 /--  + (negative & positive): LoLa profile setup refuses
 `returnLimit < ownerLimit` and admits `returnLimit ≥ ownerLimit`. -/
@@ -907,8 +968,11 @@ private def initDrop := {ag cp with path := .copy 4096 1 true true}
   some (.setup ⟨"r","byte",.path⟩)
 #guard (setupNativeProfile {c3 with record := ⟨"e2e-native-v1",0xf020,some 0xf020⟩}
   (ag direct) 48).map (·.cause) == some (.profileName "e2e-native-v1")
-#guard (setupNativeProfile {c3 with record := ⟨profileName,0xf020,none⟩} (ag direct) 48).map
-  (·.cause) == some (.identifierUnagreed 0xf020)
+#guard (setupNativeProfile {c3 with record := ⟨profileName,0xf020,none⟩} (ag direct) 48) == none
+#guard (setupNativeProfile {c3 with record := ⟨profileName,0xf021,none⟩} (ag direct) 48).map
+  (·.cause) == some (.identifierUnagreed 0xf021)
+#guard (setupNativeProfile {c3 with record := ⟨profileName,0xf020,some 0xf021⟩} (ag direct)
+  48).map (·.cause) == some (.agreedConflict 0xf020 (some 0xf021))
 #guard (setupNativeProfile {c3 with domain := .outside} az 0).map (·.cause) ==
   some (.domainExcluded true false)
 #guard (setupNativeProfile {c3 with ports := ⟨1, none, 1, some .oneWay, true⟩}
@@ -923,8 +987,8 @@ private def joined := go {} ⟨0,1⟩
 #guard profileAnswer q joined ⟨0,2⟩ .stale == .control true 1
 #guard UPProtocol.Wires.Rpc.answer UPProtocol.Wires.Rpc.advisoryOnly q joined ⟨0,2⟩ .stale ==
   .control false 1
-#guard (rustPolicy .topic true true q.limit).strict == false
-#guard (rustPolicy .request true true q.limit).strict == true
+#guard (rustPolicy .topic true ⟨.asil, .e2e, .enforce⟩ q.limit).strict == false
+#guard (rustPolicy .request true ⟨.asil, .e2e, .enforce⟩ q.limit).strict == true
 
 -- incoherent roles are refused; emissions follow the role family.
 private def pub (res : Nat) : SendingRole :=
@@ -951,7 +1015,8 @@ private def reg : UPProtocol.Wires.Rpc.Deployment :=
   ⟨none, [(0xf010, ⟨0xf002,2,1,none,none⟩), (0xf011, ⟨0xf002,2,1,none,some rawG⟩)]⟩
 private def comp (k : Kind) : Serialized.Composition UPProtocol.Wires.Bytes :=
   {inner := Serialized.bytesContract raw, deployment := reg, kind := k,
-   outer := 0xf010, maxExtent := 100, routeBound := 100}
+   outer := 0xf010, maxExtent := 100, routeBound := 100,
+   policy := ⟨reg, [(0xf010, 100), (0xf011, 100)], []⟩}
 #guard (bound 32768).any fun b =>
   errOf (sendSerializedBound (comp .request) b [] true).2 == some .encoding
 #guard (bound 32768).any fun b => (sendSerializedBound (comp .topic) b [] true).2.isOk
@@ -985,6 +1050,63 @@ private def aged : UPProtocol.Wires.Rpc.Clocks := ⟨some 90, some 1, some 80, t
 #guard (UPProtocol.Profile.Wires.Serialized.receiveReplyArbitrated client client.tenure d1 adPkt
   ⟨some 90, none, none, true⟩ true).update.call.advisory == some 2
 
+-- Tier-1B regression (W04/E05-03): effective writer integrity is the minimum across the
+-- service's level and every capable writer, and becomes unknown if any writer is unknown.
+#guard effectiveWriter { c3 with
+    ports := { c3.ports with serviceLevel := 3, writerLevel := some 2 },
+    otherWriters := [some 1] } == some 1 &&
+  effectiveWriter { c3 with
+    ports := { c3.ports with serviceLevel := 3, writerLevel := some 2 },
+    otherWriters := [none] } == none
+
+-- Tier-1B regression (W14): `deployment.native` is the sole authoritative native agreement;
+-- built-in `0xF0E2` is never exempt when unagreed, and conflicting record agreements fail setup.
+#guard (setupNativeProfile { c3 with record := ⟨profileName, 0xf0e2, none⟩ }
+    (ag direct) 48).map (·.cause) == some (.identifierUnagreed 0xf0e2)
+
 end WireChecks
+
+section Tier1BTransportRegressions
+-- Tier-1B regression (T01): teardown checks the outside callback barrier before the closed-route
+-- no-op; an outside repeat close on an already-closed route still waits while a callback runs,
+-- whereas a self-close completes immediately without waiting for itself.
+private def t1bCb : Callback := ⟨1, ⟨⟨0, 0, 0⟩, 1⟩⟩
+private def t1bClosedRunning : Port := { closed := true, running := some t1bCb }
+#guard (admitRoute { serRoute with zeroLength := true } ownedCap).any fun h =>
+  (control h t1bClosedRunning .library .close none).1 == none &&
+  (control h t1bClosedRunning .library .close (some t1bCb)).1 == some .ok
+
+-- Tier-1B regression (T11): `pullCall` keeps a refused head's charge while advancing to deliver
+-- the next admitted sample, and distinguishes genuine `H` exhaustion from `.empty`/`.workLimit`.
+private def t1bPullRoute : Route :=
+  { number := 7, source := srcUri, storage := .zeroCopy,
+    maxBytes := 2, depth := 1, slots := 1, alignment := 1 }
+private def t1bPullHandle : Handle := ⟨t1bPullRoute, { storage := .zeroCopy }, by decide⟩
+private def t1bPullLimits : UPProtocol.Transport.Iceoryx2.Limits :=
+  { metadata := 1, payload := 2, alignment := 1 }
+private def t1bRefusedFrm : UPProtocol.Transport.Iceoryx2.Frame :=
+  ⟨8, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨0, 0, 0, 1⟩, 64, [0]⟩
+private def t1bAdmittedFrm : UPProtocol.Transport.Iceoryx2.Frame :=
+  ⟨8, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨1, 1, 1, 1⟩, 64, [1, 8]⟩
+private def t1bPullDecode : UPProtocol.Transport.Bytes → Option Decoded := fun _ =>
+  some { attributes := { id := baseId, source := srcUri, kind := .publish, encoding := some 0 },
+         present := some true }
+private def t1bPullBank (h : Nat) (budgets : List (Nat × Nat)) (arrivals : Nat) : Option Bank := do
+  let ep : EndpointProvision :=
+    { activeEndpoints := 1, extraEndpoints := 2 * h, routeBudgets := budgets, aggregateH := h,
+      bounds := ⟨2, 3, 3⟩, subStorage := 100, retStorage := 100 }
+  let b ← (provisionEndpoints ep).toOption
+  return (List.replicate arrivals
+    ({ actor := .transport, action := .arrive } : UPProtocol.Profile.Transport.ReturnBank.Event)
+  ).foldl step b
+#guard (t1bPullBank 2 [(7, 2)] 2).any (fun b =>
+    match (pullCall b ⟨0, 0⟩ t1bPullHandle t1bPullLimits
+      (fun id => if id < 1 then t1bRefusedFrm else t1bAdmittedFrm) t1bPullDecode 2).1 with
+    | .delivered _ => true | _ => false) &&
+  (t1bPullBank 1 [(7, 1)] 2).any (fun b =>
+    (pullCall b ⟨0, 0⟩ t1bPullHandle t1bPullLimits
+      (fun id => if id < 1 then t1bRefusedFrm else t1bAdmittedFrm) t1bPullDecode 3).1 ==
+    .hExhausted)
+end Tier1BTransportRegressions
 
 end UPProtocol.Profile.Examples

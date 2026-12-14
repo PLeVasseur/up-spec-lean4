@@ -25,5 +25,5 @@ import UPProtocol.Examples.Safety
 Root umbrella module importing all executable specifications (`UPProtocol.Spec.*`),
 machine-checked theorem suites (`UPProtocol.Thm.*`), and executable scenario walkthroughs
 (`UPProtocol.Examples.*`) for the Eclipse uProtocol specification baseline
-(`tree_oid: 1563402e7290b88b8e19908e86b6adb57441df1e`).
+(`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 -/

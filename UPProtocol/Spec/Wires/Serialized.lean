@@ -16,6 +16,8 @@ read_counted and committed_on_failure separate complete input from storage and r
   req~wire-serialized-largest-encoding-stated~1)
 * up-l1/wires/e2e/headers-and-records.adoc (req~wire-e2e-header-format~1,
   req~wire-e2e-serialized-distinct-encoding-id~1)
+* up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc
+  (req~wire-xcdr2-identifier-not-other-format~2)
 * up-l1/wires/serialized/decoding-refusals-and-examples.adoc
   (req~wire-serialized-decode-input-only~1)
 -/
@@ -209,9 +211,11 @@ def Contract.sizeClass {α : Type} (k : Contract α) : SizeClass :=
 /-- Finite inner bound if the format has one. -/
 def Contract.bound {α : Type} (k : Contract α) : Option Nat := k.maximum <|> k.grammarMax
 
-/-- Effective maximum admitted inner input extent. -/
+/-- Effective maximum admitted inner input extent, falling back from explicit evolved-writer
+maximum (`maxInput`) to declared writer output maximum (`maximum`) to finite grammar maximum
+(`grammarMax`). -/
 def Contract.effectiveMaxInput {α : Type} (k : Contract α) : Option Nat :=
-  k.maxInput <|> k.maximum
+  k.maxInput <|> k.maximum <|> k.grammarMax
 
 /-- Grammar identity of the two example string codecs. -/
 def Codec.grammar : Codec → Nat
@@ -243,6 +247,33 @@ def xcdrContract (e : XCDR2.Endpoint) (id : Nat) (writeAlloc readAlloc : Bool) :
     decode := XCDR2.decode e, allocateWrite := writeAlloc, allocateRead := readAlloc
     maxInput := some inMax, grammar := 3, version := 2 }
 
+/-- Four-octet E2E header `Length` field capacity (`2^32 - 1` octets). -/
+def maxHeaderLength : Nat := 2^32 - 1
+
+/- The private-use predicate, grammar enumeration and exclusivity check live in the shared
+registry layer (`UPProtocol.Wires.Rpc`) below both the native and the serialized consumers. -/
+export Rpc (isPrivateId describedGrammars deploymentGrammars privateGrammarsConsistent)
+
+/-- Deployment-level policy pairing the identifier registry with each outer serialized
+composition's physical `P_max` ceiling (part of the serialized composition record) and any
+standalone private-use format assignments. Local `routeBound` (`B`) stays per-route. -/
+structure DeploymentPolicy where
+  /-- Shared native and serialized composition identifier registry. -/
+  deployment : Rpc.Deployment
+  /-- Physical `P_max` per outer serialized composition identifier (`(outerId, P_max)`). -/
+  ceilings : List (Nat × Nat)
+  /-- Optional standalone private-use format assignments outside E2E compositions. -/
+  standalone : List Rpc.Grammar := []
+  deriving DecidableEq, Repr
+
+/-- A deployment policy is valid when its registry and private assignments are consistent,
+ceiling keys are unique and registered, and every recorded `P_max` fits `u32`. -/
+def DeploymentPolicy.valid (pol : DeploymentPolicy) : Bool :=
+  let outerIds := pol.deployment.serialized.map (·.1)
+  pol.deployment.valid && privateGrammarsConsistent pol.deployment pol.standalone &&
+    decide (pol.ceilings.map (·.1)).Nodup &&
+    pol.ceilings.all (fun p => decide (p.1 ∈ outerIds ∧ p.2 ≤ maxHeaderLength))
+
 /-- The same deployment binds native and serialized assignments. Error and control grammar
 absence means header only, distinct from a present empty raw string. -/
 structure Composition (α : Type) where
@@ -262,8 +293,19 @@ structure Composition (α : Type) where
   errorDetail : Option Format := none
   /-- Advisory and final refusal body policy. -/
   controlDetail : Option Format := none
+  /-- The deployment extent policy this route is checked against. Setup requires it to be
+  valid, to govern exactly this deployment, and to register exactly `(outer, maxExtent)`, so
+  every route sharing one policy and outer identifier uses one agreed `P_max`; there is no
+  unchecked fallback. The local route bound `B` stays per route. -/
+  policy : DeploymentPolicy
 
 variable {α : Type}
+
+/-- Validate an XCDR2 private-use identifier against one governing deployment agreement and any
+additional standalone private bindings (`XV10`). -/
+def xcdrIdentifierValid (dep : Rpc.Deployment) (extra : List Rpc.Grammar)
+    (id version : Nat) : Bool :=
+  dep.valid && isPrivateId id && privateGrammarsConsistent dep (⟨id, 3, version⟩ :: extra)
 
 /-- The whole on-wire format the deployment must assign to the outer identifier: the inner
 success grammar plus the presence and grammar of error and refusal detail. -/
@@ -271,26 +313,141 @@ def Composition.described (d : Composition α) : Rpc.Described :=
   ⟨d.inner.encoding, d.inner.grammar, d.inner.version,
     d.errorDetail.map Format.grammarId, d.controlDetail.map Format.grammarId⟩
 
-/-- Reject unusable extents before reservation. When an inner contract declares a maximum
-admitted input (e.g., XCDR2 evolution), `maxExtent` must accommodate `h + effectiveMaxInput`
-so every admitted writer fits. -/
-def setup (d : Composition α) : Bool :=
-  let h := headerSize d.kind
-  let fits := fun n => decide (h + n ≤ d.maxExtent ∧ h + n ≤ d.routeBound)
-  let valid := fun f : Format => approved f && fits (bytesContract f).minimum
-  d.inner.valid && d.deployment.valid && d.deployment.assigns d.outer d.described &&
-    decide (d.outer ≠ d.inner.encoding ∧ d.maxExtent < 2^32) && fits d.inner.minimum &&
-    d.inner.effectiveMaxInput.all (fun n => decide (h + n = d.maxExtent)) &&
-    d.inner.maximum.all (fun n => decide (h + n ≤ d.maxExtent ∧ h + n ≤ d.routeBound)) &&
-    (d.kind != .response || (d.errorDetail.all valid && d.controlDetail.all valid))
+/-- E2E declared maximum encoded length (`M + H`) when the inner wire states a finite largest
+encoding `M`, or `none` when the inner wire states no finite maximum. -/
+def Composition.declaredMaxLength (d : Composition α) : Option Nat :=
+  d.inner.maximum.map (fun m => headerSize d.kind + m)
 
-/-- Admitted outer extent for reservation: the composition ceiling and route bound intersected
-with the header plus any finite inner bound. -/
-def reservation (d : Composition α) : Nat :=
-  let ceiling := min d.maxExtent d.routeBound
-  match d.inner.bound with
-  | some n => min ceiling (headerSize d.kind + n)
-  | none => ceiling
+/-- Combined outer-extent admission ceiling: header `Length` capacity (`2^32 - 1`), the
+composition's physical `P_max` (`d.maxExtent`), and the route's payload bound `B`
+(`d.routeBound`). -/
+def Composition.outerCeiling (d : Composition α) : Nat :=
+  min (min maxHeaderLength d.maxExtent) d.routeBound
+
+/-- Physical maximum of one body branch: `H` plus a finite body bound, or the outer ceiling for
+an unbounded body, clamped to the outer ceiling `min(2^32 - 1, P_max, B)`. -/
+def Composition.branchMax (d : Composition α) : Option Nat → Nat
+  | some n => min d.outerCeiling (headerSize d.kind + n)
+  | none => d.outerCeiling
+
+/-- Physical input maximum of one detail branch: `H` alone when header only, otherwise `H` plus
+the detail grammar's effective input bound (the outer ceiling when unbounded), clamped. -/
+def Composition.detailInputMax (d : Composition α) : Option Format → Nat
+  | none => min d.outerCeiling (headerSize d.kind)
+  | some f => d.branchMax (bytesContract f).effectiveMaxInput
+
+/-- Physical output maximum of one detail branch, as `detailInputMax` with the writer bound. -/
+def Composition.detailOutputMax (d : Composition α) : Option Format → Nat
+  | none => min d.outerCeiling (headerSize d.kind)
+  | some f => d.branchMax (bytesContract f).bound
+
+/-- Exact attainable admitted outer input extent on this route: the success branch
+(`H + effectiveMaxInput`) and, on a response route, the maximum with the ordinary error and the
+refusal (advisory and final) detail branches, each clamped to the outer ceiling
+so every physically admissible reply length is covered. The mathematical success maximum
+`M + H` is unchanged. -/
+def Composition.admittedInputMax (d : Composition α) : Nat :=
+  let success := d.branchMax d.inner.effectiveMaxInput
+  if d.kind = .response then
+    max success (max (d.detailInputMax d.errorDetail) (d.detailInputMax d.controlDetail))
+  else success
+
+/-- Exact attainable writer output extent on this route: the success branch (`H + bound`) and,
+on a response route, the maximum with every detail branch, each clamped to the outer ceiling. -/
+def Composition.attainableOutputMax (d : Composition α) : Nat :=
+  let success := d.branchMax d.inner.bound
+  if d.kind = .response then
+    max success (max (d.detailOutputMax d.errorDetail) (d.detailOutputMax d.controlDetail))
+  else success
+
+/-- Named setup refusal causes separating identifier conflicts, arithmetic overflow, four-octet
+`Length` capacity, composition `P_max`, route minimum fit, and deployment ceiling policy. -/
+inductive SetupError where
+  /-- Inner contract failed its own setup validation. -/
+  | innerInvalid
+  /-- Deployment registry failed uniqueness, range, or private-identifier exclusivity. -/
+  | deploymentInvalid
+  /-- Outer identifier is not assigned to this composition's description in the deployment. -/
+  | unassignedOuter
+  /-- Outer identifier equals the inner format identifier. -/
+  | outerEqualsInner
+  /-- Checked `M + H` overflows the target's declared extent arithmetic. -/
+  | extentArithmeticOverflow
+  /-- Composition `P_max` or bounded `M + H` exceeds the four-octet `Length` capacity `2^32 - 1`. -/
+  | lengthFieldOverflow
+  /-- Bounded `M + H` or explicit evolved-writer input maximum exceeds composition `P_max`. -/
+  | exceedsCompositionMax
+  /-- Header plus minimum inner encoding exceeds `P_max` or the route payload bound `B`. -/
+  | belowMinimum
+  /-- Response detail format is unapproved or its minimum does not fit. -/
+  | invalidDetail
+  /-- Composition `P_max` conflicts with the deployment's recorded extent policy. -/
+  | ceilingPolicyMismatch
+  deriving DecidableEq, Repr
+
+/-- Structural serialized composition setup, independent of the extent policy. Keeps four length
+quantities separate: grammar maximum (`grammarMax`), declared writer output maximum
+(`maximum`, mapped to `M + H` and checked independently against arithmetic overflow,
+`2^32 - 1`, and `P_max`), evolved-writer admitted input (`maxInput`), and local route payload
+bound `B` (`routeBound`). The shared registry check enforces deployment-wide private-identifier
+exclusivity across native, outer, inner, error and control formats. -/
+def structuralCheck (d : Composition α) (extentLimit : Option Nat := none) :
+    Except SetupError Unit :=
+  let h := headerSize d.kind
+  let detailOK := fun f : Format =>
+    approved f && decide (h + (bytesContract f).minimum ≤ d.maxExtent ∧
+      h + (bytesContract f).minimum ≤ d.routeBound)
+  if !d.inner.valid then .error .innerInvalid
+  else if !d.deployment.valid then .error .deploymentInvalid
+  else if !d.deployment.assigns d.outer d.described then .error .unassignedOuter
+  else if d.outer = d.inner.encoding then .error .outerEqualsInner
+  else if d.maxExtent > maxHeaderLength then .error .lengthFieldOverflow
+  else if d.inner.maximum.any (fun m => extentLimit.any (fun lim => decide (h + m > lim))) then
+    .error .extentArithmeticOverflow
+  else if d.inner.maximum.any (fun m => decide (h + m > maxHeaderLength)) then
+    .error .lengthFieldOverflow
+  else if d.inner.maximum.any (fun m => decide (h + m > d.maxExtent)) then
+    .error .exceedsCompositionMax
+  else if d.inner.maxInput.any (fun inMax => decide (h + inMax > maxHeaderLength)) then
+    .error .lengthFieldOverflow
+  else if d.inner.maxInput.any (fun inMax => decide (h + inMax > d.maxExtent)) then
+    .error .exceedsCompositionMax
+  else if h + d.inner.minimum > d.maxExtent ∨ h + d.inner.minimum > d.routeBound then
+    .error .belowMinimum
+  else if d.kind == .response && !(d.errorDetail.all detailOK && d.controlDetail.all detailOK) then
+    .error .invalidDetail
+  else .ok ()
+
+/-- The public extent-policy check of one route against a deployment policy: the policy is
+valid (registry, standalone private grammars, unique registered `u32` ceilings) and governs this
+route's deployment, and it registers exactly `(outer, maxExtent)`. -/
+def policyCheck (pol : DeploymentPolicy) (d : Composition α) : Except SetupError Unit :=
+  if !(pol.valid && d.deployment == pol.deployment) then .error .deploymentInvalid
+  else if !pol.ceilings.contains (d.outer, d.maxExtent) then .error .ceilingPolicyMismatch
+  else .ok ()
+
+/-- Checked operational setup: the structural checks, then the route's own extent policy
+(`policyCheck d.policy`). Every operational send and receive requires it, so no route operates
+with a `P_max` other than the one its policy registers for its outer identifier. -/
+def setupCheck (d : Composition α) (extentLimit : Option Nat := none) :
+    Except SetupError Unit := do
+  structuralCheck d extentLimit
+  policyCheck d.policy d
+
+/-- Boolean summary of the checked operational setup. -/
+def setup (d : Composition α) : Bool := (setupCheck d).isOk
+
+/-- Validate composition setup against a given deployment extent policy fixing `P_max` per
+outer ID: the policy check first, then the structural checks. -/
+def setupUnderPolicy (pol : DeploymentPolicy) (d : Composition α)
+    (extentLimit : Option Nat := none) : Except SetupError Unit := do
+  policyCheck pol d
+  structuralCheck d extentLimit
+
+/-- Physical outer extent for reservation: the attainable writer output maximum over every body
+branch the route can send, each clamped to the composition ceiling, header `Length` capacity and
+route bound. -/
+def reservation (d : Composition α) : Nat := d.attainableOutputMax
 
 /-- Checked body construction. A declared write failure produces no bytes. -/
 def encodeBody (k : Contract α) (value : α) (available : Bool) : Except SendError Bytes := do
@@ -321,6 +478,7 @@ def details (d : Composition α) (result : Nat) : Option Format :=
 def emitReply (d : Composition α) (r : Reply) (input : Body α) (available : Bool) :
     Except SendError Bytes := do
   if !setup d || d.kind != .response then throw .encoding
+  r.checkFields
   let bs ← match r.result, input with
     | 0, .value v => encodeBody d.inner v available
     | 0, .detail _ | _, .value _ => throw .response
@@ -329,20 +487,21 @@ def emitReply (d : Composition α) (r : Reply) (input : Body α) (available : Bo
       | none, none => pure []
       | some f, some bytes => encodeBody (bytesContract f) bytes available
       | _, _ => throw .response
-  if 48 + bs.length > d.maxExtent ∨ 48 + bs.length > d.routeBound then throw .extent
+  if 48 + bs.length > reservation d then throw .extent
   let front ← replyHeader r (48 + bs.length)
   return front ++ writeBE 8 (crc (front ++ bs)).toNat ++ bs
 
 /-- Select composition shape before identity, then parse the complete inner encoding only
 after ID, echo and status checks (req~wire-e2e-common-corrupt-excluded-combinations~1).
-The full incoming extent is checked against the composition's own ceiling `P_max` before any
-integrity or inner work (`req~wire-e2e-header-format~1`).
+The full incoming extent is checked against the exact admitted input maximum over every
+response branch, within the composition's own ceiling `P_max`, before any integrity or inner
+work (`req~wire-e2e-header-format~1`).
 A forbidden body is corrupt. Malformed contents under an admitted grammar are inner failure. -/
 def checkReply (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet) (available : Bool) :
     Except Rpc.Failure (Rpc.Outcome α) := do
   if !setup d || d.kind != .response then throw .setup
   let .bound n := bindSource c.plan p.sender | throw .invalidMetadata
-  if p.bytes.length > d.maxExtent then throw .encoding
+  if p.bytes.length > d.admittedInputMax then throw .encoding
   let body := p.bytes.drop 48
   let row := field p.bytes 29 1
   let detail := details d row
@@ -374,7 +533,7 @@ def ingress (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer 
   Rpc.screen t.plan a.sender (fun _ => a.onTime) (fun _ => present && outer == d.outer)
     (fun _ =>
       if !setup d || d.kind != Replay.incoming t.plan.key then ⟨t,.setup⟩
-      else if a.payload.length > d.maxExtent then ⟨t,.encoding⟩
+      else if a.payload.length > d.outerCeiling then ⟨t,.encoding⟩
       else Replay.receive t a)
 
 /-- Preserve the original table on every early failure. -/
@@ -447,13 +606,13 @@ def receiveReplyClocked (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
   match Rpc.correlate c tie with
   | none => ⟨{call := c},none,none,[]⟩
   | some token =>
-    let v := Rpc.timeVerdict c.deadline k
-    let q := Rpc.screen c.plan pkt.sender (fun _ => v == .onTime)
+    let v := fun (_ : Unit) => Rpc.timeVerdict c.deadline k
+    let q := Rpc.screen c.plan pkt.sender (fun _ => v () == .onTime)
       (fun _ => pkt.present && pkt.encoding == d.outer)
       (fun _ => checkReply c d pkt available)
     let result := match q with
       | .missing => .error .membership
-      | .expired => .error v.failure
+      | .expired => .error (v ()).failure
       | .unprotected => .error .unprotected
       | .checked result => result
     let charge := match result with

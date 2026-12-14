@@ -17,7 +17,12 @@ import UPProtocol.Thm.Safety.Timing
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~2`
+  `req~ssr-element-configurations~3`
+* safety/requirements/up-rust/up-l1/route-observation/ttl-checking-and-refusal-causes.adoc
+  `req~ssr-qos-ttl-checked-at-arrival~1`, `req~ssr-qos-ttl-checked-at-take~1`,
+  `req~ssr-qos-ttl-one-cause~1`, `req~ssr-qos-ttl-refused-no-e2e-header-check~1`
+* safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
+  `req~ssr-qos-deadline~4`
 * safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc `req~ssr-peer-fault-model~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
@@ -27,8 +32,17 @@ import UPProtocol.Thm.Safety.Timing
 
 namespace UPProtocol.Safety
 
-/-- Admitted input always fits both configured outer payload and raw metadata bounds
--/
+/-- `takeSampleTrace` produces the exact same `Receipt` as `takeSample` from one execution. -/
+@[simp] theorem takeSampleTrace_fst (c : Channel) (h : History) (e : Envelope)
+    (wall : Option Nat) (busy : Bool) :
+    (takeSampleTrace c h e wall busy).1 = takeSample c h e wall busy := rfl
+
+/-- `receiveTrace` produces the exact same `Receipt` as `receive` from one execution. -/
+@[simp] theorem receiveTrace_fst (c : Channel) (h : History) (e : Envelope)
+    (wall : Option Nat) (busy : Bool) :
+    (receiveTrace c h e wall busy).1 = receive c h e wall busy := rfl
+
+/-- Admitted input always fits both configured outer payload and raw metadata bounds. -/
 theorem preflight_fits (c : Channel) (e : Envelope) (h : preflight c e = none) :
     e.outer.size ≤ 32 + c.maxInner ∧ e.metadataWorkBytes ≤ c.maxMetadataBytes := by
   unfold preflight at h
@@ -38,15 +52,14 @@ theorem preflight_fits (c : Channel) (e : Envelope) (h : preflight c e = none) :
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hNotOver
     exact hNotOver
 
-/-- An admitted offer on either binding fits both outer payload and raw metadata bounds
--/
+/-- An admitted offer on either binding fits both outer payload and raw metadata bounds. -/
 theorem arrival_fits (p : Package) (e : Envelope) (wall : Option Nat)
     (h : arrivalCheck p e wall = none) :
     e.outer.size ≤ 32 + p.channel.maxInner ∧
     e.metadataWorkBytes ≤ p.channel.maxMetadataBytes := by
-  unfold arrivalCheck at h
+  unfold arrivalCheck arrivalCheckTrace at h
   split at h
-  · unfold pushCheck at h
+  · unfold pushCheckTrace at h
     cases pre : preflight p.channel e with
     | none => exact preflight_fits _ _ pre
     | some why => simp [pre] at h
@@ -226,15 +239,16 @@ theorem ingress_refused (p : Package) (s : Receiver p) (e : Envelope) (wall : Op
     let out := step p s (.offer p.writer e wall a)
     out.refusal = some why ∧ out.next.binding = s.binding ∧ out.next.monitor = s.monitor ∧
       out.next.history = s.history ∧ out.loss = refusalLoss why := by
-  simp [step, planStep, offerPlan, bad, commit, track, move, lossEvent]
+  have hBad : (arrivalCheckTrace p e wall).1 = some why := bad
+  simp [step, planStep, offerPlan, hBad, commit, track, move, lossEvent]
 
 /-- On push a time refusal precedes protection checks and overflow, even on a full queue. -/
 theorem push_time_first (p : Package) (e : Envelope) (wall : Option Nat) (why : Fault)
     (push : p.timing.binding = .push) (admitted : preflight p.channel e = none)
     (expired : expiry e wall = some why) : arrivalCheck p e wall = some why := by
-  simp [arrivalCheck, push, pushCheck, admitted, expired]
+  simp [arrivalCheck, arrivalCheckTrace, push, pushCheckTrace, admitted, expired]
 
-/-- A validated push snapshot calls `takeSample` directly without repeating
+/-- A validated push snapshot calls `takeSampleTrace` directly without repeating
 `preflight` (zero metadata re-traversal and `.preflight ∉ admissionStages`). -/
 theorem push_take_skips_preflight (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
     (wall : Option Nat) (busy : Bool) (slot : i < p.slots) (free : (s.cells i).stage = .free)
@@ -245,9 +259,13 @@ theorem push_take_skips_preflight (p : Package) (s : Receiver p) (i : Nat) (e : 
     d.value = (takeSample p.channel s.history e wall busy).value ∧
     d.metaExamined = 0 ∧
     AdmissionStage.preflight ∉ d.admissionStages := by
-  simp [takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size]
+  have hNoPre : AdmissionStage.preflight ∉ (takeSampleTrace p.channel s.history e wall busy).2 := by
+    unfold takeSampleTrace takeSampleCore stagesOfCounts
+    cases expiry e wall <;> simp
+    cases protection p.channel e <;> simp
+  simp [takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size, hNoPre]
 
-/-- A raw pull sample executes full `receive` (including `preflight` once) with
+/-- A raw pull sample executes full `receiveTrace` (including `preflight` once) with
 bounded metadata validation work. -/
 theorem pull_take_runs_full_receive (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
     (wall : Option Nat) (busy : Bool) (slot : i < p.slots) (free : (s.cells i).stage = .free)
@@ -259,7 +277,13 @@ theorem pull_take_runs_full_receive (p : Package) (s : Receiver p) (i : Nat) (e 
     d.value = (receive p.channel s.history e wall busy).value ∧
     d.metaExamined = e.metadataWorkBytes ∧
     AdmissionStage.preflight ∈ d.admissionStages := by
-  simp [takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size, Nat.not_lt.mpr metaB]
+  have hPre : AdmissionStage.preflight ∈ (receiveTrace p.channel s.history e wall busy).2 := by
+    unfold receiveTrace receiveCore takeSampleCore stagesOfCounts
+    cases preflight p.channel e <;> simp
+    cases expiry e wall <;> simp
+    cases protection p.channel e <;> simp
+  simp [takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size, Nat.not_lt.mpr metaB,
+    hPre]
 
 /-- A successful scheduled take transfers exactly the decoded value into a charged cell. -/
 theorem enabled_delivery (p : Package) (s : Receiver p) (i : Nat) (q : QueuedSample)
@@ -432,7 +456,7 @@ theorem work_refinement (p : Package) (s : Receiver p) (x : Input) :
     by_cases hw : writer = p.writer
     · subst hw
       simp only [ne_eq, not_true_eq_false, ↓reduceIte]
-      cases hArr : arrivalCheck p e wall with
+      cases hArr : (arrivalCheckTrace p e wall).1 with
       | some why => simp [Plan.work, commit]
       | none =>
         by_cases hRep : reportOK p s a = true
@@ -531,5 +555,197 @@ theorem install_checked_preserves_channel_error (b : Boundaries) (p : Package) (
     (hce : checkChannel p.channel = .error ce) :
     installChecked b p p s serial = .error (.channelRefused ce) := by
   simp [installChecked, hf, hb, hce]
+
+/-- (`req~ssr-element-configurations~3`): a package mismatch between declared and actual
+composition package is refused by both `installChecked` and `install`. -/
+theorem install_refuses_package_mismatch (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (hNe : p ≠ actual) :
+    installChecked b p actual s serial = .error .packageMismatch ∧
+    install b p actual s serial = none := by
+  simp [installChecked, install, hNe]
+
+/-- (`req~ssr-guarantee-unestablished-refused~1`, `req~sdk-guarantee-setup-refusal-status~4`):
+in every strict-mode state, any required unestablished (including unconfigured orphan) guarantee
+refuses both `install` and `installChecked`. -/
+theorem install_refuses_unestablished_guarantee (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (sc : GuaranteeScope) (g : ResourceGuarantee)
+    (req : requiredFor s sc g = true) (unest : establishedFor s sc g = false) :
+    install b p actual s serial = none ∧ (installChecked b p actual s serial).isOk = false := by
+  have hErr : (prepare s).errors ≠ [] := required_unestablished_refused s sc g req unest
+  have hNone : install b p actual s serial = none := by
+    simp [install, hErr]
+  refine ⟨hNone, ?_⟩
+  have hOpt := install_checked_to_option b p actual s serial
+  rw [hNone] at hOpt
+  cases hc : installChecked b p actual s serial with
+  | error _ => rfl
+  | ok _ => simp [hc, Except.toOption] at hOpt
+
+/-- (`req~ssr-qos-ttl-checked-at-arrival~1`, `req~ssr-qos-ttl-one-cause~1`,
+`req~ssr-qos-ttl-refused-no-e2e-header-check~1`, LRC-83): a push offer refused by expiry
+or clock check stops its execution trace at `.ttl` and never lists `.protection`. -/
+theorem push_offer_expired_stops_at_ttl (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : Arrival) (why : Fault)
+    (hPush : p.timing.binding = .push)
+    (hPre : preflight p.channel e = none)
+    (hExp : expiry e wall = some why) :
+    let out := step p s (.offer p.writer e wall a)
+    out.refusal = some why ∧
+    out.admissionStages = [.preflight, .ttl] ∧
+    AdmissionStage.protection ∉ out.admissionStages := by
+  simp [step, planStep, offerPlan, arrivalCheckTrace, hPush, pushCheckTrace, hPre, hExp, commit]
+
+/-- (`req~ssr-qos-ttl-checked-at-arrival~1`, LRC-83): a push offer refused at preflight stops
+its execution trace at `.preflight` and lists neither `.ttl` nor `.protection`. -/
+theorem push_offer_preflight_stops_at_preflight (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : Arrival) (why : Fault)
+    (hPush : p.timing.binding = .push)
+    (hPre : preflight p.channel e = some why) :
+    let out := step p s (.offer p.writer e wall a)
+    out.refusal = some why ∧
+    out.admissionStages = [.preflight] := by
+  simp [step, planStep, offerPlan, arrivalCheckTrace, hPush, pushCheckTrace, hPre, commit]
+
+/-- (LRC-83): a zero metadata text-byte charge (`metadataWorkBytes = 0`, e.g., an empty-authority
+push with no traceparent/token/sink) is independent of whether admission checks ran: a passing
+push offer still records `[.preflight, .ttl, .protection]`. -/
+theorem push_offer_zero_meta_still_records_stages (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : Arrival)
+    (hPush : p.timing.binding = .push)
+    (hPre : preflight p.channel e = none)
+    (hExp : expiry e wall = none)
+    (hProt : protection p.channel e = none)
+    (hZero : e.metadataWorkBytes = 0) :
+    let plan := offerPlan p s p.writer e wall a
+    plan.metaExamined = 0 ∧
+    plan.admissionStages = [.preflight, .ttl, .protection] := by
+  have hMeta : offerMetaBytes p e = 0 := by
+    simp [offerMetaBytes, hPush, hZero]
+  have hAdm : arrivalCheckTrace p e wall = (none, [.preflight, .ttl, .protection]) := by
+    simp [arrivalCheckTrace, hPush, pushCheckTrace, hPre, hExp, hProt]
+  dsimp only [offerPlan]
+  simp only [ne_eq, not_true_eq_false, ↓reduceIte, hMeta, hAdm]
+  split
+  · simp
+  · split <;> simp
+
+/-- (`req~ssr-qos-ttl-checked-at-take~1`, `req~ssr-qos-ttl-one-cause~1`,
+`req~ssr-qos-ttl-refused-no-e2e-header-check~1`, LRC-83): an expired push take stops its trace
+at `.ttl`, debits a single refusal loss, and lists neither `.protection` nor `.e2eDecode`. -/
+theorem push_take_expired_stops_at_ttl (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
+    (wall : Option Nat) (busy : Bool) (why : Fault)
+    (slot : i < p.slots) (free : (s.cells i).stage = .free)
+    (queued : s.binding.queued = some (.validatedPush e))
+    (size : e.outer.size ≤ 32 + p.channel.maxInner)
+    (hExp : expiry e wall = some why) :
+    let out := step p s (.take i wall busy)
+    out.refusal = some why ∧
+    out.loss = refusalLoss why ∧
+    out.admissionStages = [.ttl] ∧
+    AdmissionStage.protection ∉ out.admissionStages ∧
+    AdmissionStage.e2eDecode ∉ out.admissionStages := by
+  simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
+    takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, commit, lossEvent]
+
+/-- (LRC-83): an unprotected push take stops its trace at `.protection` without `.e2eDecode`
+and debits a single refusal loss. -/
+theorem push_take_unprotected_stops_at_protection (p : Package) (s : Receiver p) (i : Nat)
+    (e : Envelope) (wall : Option Nat) (busy : Bool) (why : Fault)
+    (slot : i < p.slots) (free : (s.cells i).stage = .free)
+    (queued : s.binding.queued = some (.validatedPush e))
+    (size : e.outer.size ≤ 32 + p.channel.maxInner)
+    (hExp : expiry e wall = none)
+    (hProt : protection p.channel e = some why) :
+    let out := step p s (.take i wall busy)
+    out.refusal = some why ∧
+    out.loss = refusalLoss why ∧
+    out.admissionStages = [.ttl, .protection] ∧
+    AdmissionStage.e2eDecode ∉ out.admissionStages := by
+  simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
+    takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, hProt, commit, lossEvent]
+
+/-- (`req~ssr-qos-ttl-checked-at-take~1`, `req~ssr-qos-ttl-one-cause~1`, LRC-83): an expired
+pull take stops its trace at `[.preflight, .ttl]` and lists neither `.protection` nor
+`.e2eDecode`. -/
+theorem pull_take_expired_stops_at_ttl (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
+    (wall : Option Nat) (busy : Bool) (why : Fault)
+    (slot : i < p.slots) (free : (s.cells i).stage = .free)
+    (queued : s.binding.queued = some (.rawPull e))
+    (size : e.outer.size ≤ 32 + p.channel.maxInner)
+    (metaB : e.metadataWorkBytes ≤ p.channel.maxMetadataBytes)
+    (hPre : preflight p.channel e = none)
+    (hExp : expiry e wall = some why) :
+    let out := step p s (.take i wall busy)
+    out.refusal = some why ∧
+    out.admissionStages = [.preflight, .ttl] ∧
+    AdmissionStage.protection ∉ out.admissionStages ∧
+    AdmissionStage.e2eDecode ∉ out.admissionStages := by
+  simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
+    Nat.not_lt.mpr metaB, receiveTrace, receiveCore, hPre, takeSampleCore, stagesOfCounts,
+    hExp, commit]
+
+/-- Exact stage multiplicity on a passing push take: one TTL, one protection and one decode,
+with zero preflight. -/
+theorem push_take_passing_stages_once (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
+    (wall : Option Nat) (busy : Bool)
+    (slot : i < p.slots) (free : (s.cells i).stage = .free)
+    (queued : s.binding.queued = some (.validatedPush e))
+    (size : e.outer.size ≤ 32 + p.channel.maxInner)
+    (hExp : expiry e wall = none)
+    (hProt : protection p.channel e = none) :
+    let out := step p s (.take i wall busy)
+    out.admissionStages = [.ttl, .protection, .e2eDecode] ∧
+    (takeSampleCore p.channel s.history e wall busy).2 = ⟨0, 1, 1, 1⟩ := by
+  simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
+    takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, hProt, commit]
+
+-- Concrete LRC-83 (`E05-13`) and Stage 5 SID guards on short-circuit admission traces:
+private def lrc83Channel : Channel :=
+  { source := { authorityName := "", typeId := 0x1234, instanceId := 1, major := 1,
+                resourceId := 0x8001 },
+    resource := 0x8001,
+    locality := .named "publisher.example",
+    peer := .named "publisher.example",
+    dataId := 0x75B13AE9,
+    maxInner := 8,
+    formats := ⟨0xf001, 0xf002, 0xf003, [0xf004], true⟩,
+    increasing := true,
+    limit := 2,
+    receiverConfigured := .name "publisher.example",
+    peerConfigured := .name "publisher.example" }
+
+private def lrc83ZeroTextEnv : Envelope :=
+  { attributes :=
+      { id := some ⟨⟨(10 <<< 16) ||| 0x7000, by decide⟩, ⟨0x8000000000000000, by decide⟩⟩,
+        kind := .publish,
+        source := some lrc83Channel.source,
+        ttl := ⟨5, by omega⟩,
+        encoding := some lrc83Channel.formats.outer },
+    metadataBytes := 32,
+    payload := some (Array.replicate 32 0) }
+
+-- Zero text bytes (`metadataWorkBytes == 0`) still records all 3 stages on push arrival:
+#guard lrc83ZeroTextEnv.metadataWorkBytes == 0
+#guard pushCheckTrace lrc83Channel lrc83ZeroTextEnv (some 15) ==
+  (none, [.preflight, .ttl, .protection])
+-- Expired push offer stops at `[.preflight, .ttl]` (never lists `.protection`):
+#guard pushCheckTrace lrc83Channel lrc83ZeroTextEnv (some 16) ==
+  (some .expired, [.preflight, .ttl])
+-- Expired push take stops at `[.ttl]` with exact stage counts `⟨0, 1, 0, 0⟩`:
+#guard (takeSampleCore lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == ⟨0, 1, 0, 0⟩
+#guard (takeSampleTrace lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == [.ttl]
+-- Unprotected push take at wall 15 stops at `[.ttl, .protection]` with `⟨0, 1, 1, 0⟩` (no decode):
+#guard
+  let unprot := { lrc83ZeroTextEnv with
+    attributes := { lrc83ZeroTextEnv.attributes with encoding := some lrc83Channel.formats.inner } }
+  (takeSampleCore lrc83Channel {} unprot (some 15) false).2 == ⟨0, 1, 1, 0⟩ &&
+  (takeSampleTrace lrc83Channel {} unprot (some 15) false).2 == [.ttl, .protection]
+-- Passing push take at wall 15 runs TTL once, protection once and decode once (`⟨0, 1, 1, 1⟩`):
+#guard (takeSampleCore lrc83Channel {} lrc83ZeroTextEnv (some 15) false).2 == ⟨0, 1, 1, 1⟩
+#guard (takeSampleTrace lrc83Channel {} lrc83ZeroTextEnv (some 15) false).2 ==
+  [.ttl, .protection, .e2eDecode]
+-- Expired pull take stops at `[.preflight, .ttl]` with `⟨1, 1, 0, 0⟩`:
+#guard (receiveCore lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == ⟨1, 1, 0, 0⟩
+#guard (receiveTrace lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == [.preflight, .ttl]
 
 end UPProtocol.Safety

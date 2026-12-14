@@ -4,14 +4,25 @@ import UPProtocol.Spec.Wires.Rpc
 # Checked native layout and closed wire shapes
 
 ## Main definitions
-setup validates the released layout. assess gates storage, selection, identity and protection.
+setup validates the released layout. `precopy` is the ordered pre-copy native admission on
+acquired control data and metadata (encoding exits, legal access, one admitted-extent
+comparison, then the definite-Value identity rule `valueIdentity`); `postcopy` consumes the
+carried extent, selects the equal-extent (`E = H`) branch from the private header and applies the
+identity rule to that Value only. `preflight` composes both. assess gates storage, selection,
+identity and protection, and records the staged extent so a copy route copies only after
+`precopy` passed.
 
 ## Main theorems
 span_correspondence and selected_value connect meaningful bytes to protected shapes.
+`preflight_header_only_unaligned_admitted` and `preflight_value_unaligned_refused` check the
+header-only versus Value alignment boundary of `req~wire-native-agreement~3`.
 
 ## up-spec References
-* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~2)
+* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~3)
 * up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-span-exact~1)
+* up-l1/wires/native/in-place-and-bounds.adoc
+  (req~wire-native-copy-route-identity-validation-before-exposure~3)
+* up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc (req~wire-e2e-common-refusal-by-name~1)
 -/
 
 namespace UPProtocol.Wires.Native
@@ -304,6 +315,34 @@ def select (m : Mode) (a : Agreement) (bs : Bytes) : Option Branch :=
   | .reply _ _ => selectResponse e bs
   | _ => if bs.length = e then some .value else none
 
+/-- The admitted outer extent `P`, classified by its single comparison against the admitted
+set, before any payload byte is read. -/
+inductive AdmittedExtent where
+  /-- `P = E` on a topic, request or unprotected route, or on a response route with `E ≠ H`:
+  a definite Value. -/
+  | value
+  /-- `P = H` on a response route with `E ≠ H`: a provisional header-only response. -/
+  | header
+  /-- `P = E = H = 48` on a response route: the (private) header pair decides the branch. -/
+  | tie
+  deriving DecidableEq, Repr
+
+/-- Compare the outer extent `P` once against the admitted set of the route. -/
+def admittedExtent (m : Mode) (a : Agreement) (n : Nat) : Option AdmittedExtent :=
+  let e := extent a (header m)
+  match m with
+  | .reply _ _ =>
+    if n = e then (if e = 48 then some .tie else some .value)
+    else if n = 48 then some .header else none
+  | _ => if n = e then some .value else none
+
+/-- Consume the carried extent classification: only the equal-extent response reads the
+(privately staged) header pair. -/
+def AdmittedExtent.branch : AdmittedExtent → Bytes → Branch
+  | .value, _ => .value
+  | .header, _ => .headerOnly
+  | .tie, bs => if field bs 29 1 = 0 ∧ field bs 30 2 = 0 then .value else .headerOnly
+
 /-- Four value labels include plain native. The other three labels have no view. -/
 inductive Shape where
   /-- Unprotected native payload. -/
@@ -351,6 +390,8 @@ inductive Refusal where
   | encoding
   /-- Storage check failed. -/
   | storage
+  /-- Absent payload on an unprotected route: it leaves before any identifier comparison. -/
+  | missingPayload
   /-- Extent outside admitted set. -/
   | length
   /-- Writer check failed. -/
@@ -383,6 +424,9 @@ structure Report where
   client : Option Rpc.Update := none
   /-- Accepted RPC outcome. The native success label alone grants no access. -/
   completion : Option (Rpc.Outcome Shape) := none
+  /-- The admitted extent carried past `precopy`, recorded only when the frame passed every
+  common gate and the pre-copy admission; a copy route may copy only then. -/
+  staged : Option AdmittedExtent := none
 
 /-- A refusal has no replay update unless it follows an actual attempt. -/
 def reject (why : Refusal) : Report := {outcome := .error why}
@@ -392,13 +436,22 @@ def matchesWriter (a : Agreement) (w : Writer) : Bool :=
   decide (w.identity = a.expected ∧ w.generation = a.peerGeneration) &&
     a.requiredHash.all (fun n => decide (w.hash = some n))
 
-/-- The original or copied storage has a non-null, aligned address, even for a present
-zero-byte value: arithmetic alignment alone cannot exclude address zero (
-`req~wire-native-zero-size-present-payload~1`, `req~binding-lending-empty-frame-non-null~1`). -/
-def storageOK (a : Agreement) (f : Frame) : Bool :=
+/-- Legal outer-extent access to the acquired source: a present payload at a non-null address,
+inside the available and initialized bytes, even for a present zero-byte value (
+`req~wire-native-zero-size-present-payload~1`, `req~binding-lending-empty-frame-non-null~1`).
+It checks no alignment: the outer payload address is checked against `A` on the Value branch
+only, and a copy route checks its own storage (`req~wire-native-agreement~3`). The agreement
+argument is kept for call-site stability. -/
+def storageOK (_a : Agreement) (f : Frame) : Bool :=
   let n := f.packet.bytes.length
-  f.packet.present && f.exclusive &&
-    decide (f.base ≠ 0 ∧ n ≤ f.capacity ∧ n ≤ f.initialized ∧ f.base % a.expected.alignment = 0)
+  f.packet.present && f.exclusive && decide (f.base ≠ 0 ∧ n ≤ f.capacity ∧ n ≤ f.initialized)
+
+/-- Address of the storage judged by the Value branch: the arrival base on a direct route and the
+setup-reserved private destination on a copy route. -/
+def judgedAddress (a : Agreement) (f : Frame) : Nat :=
+  match a.path with
+  | .direct _ => f.base
+  | .copy dest _ _ _ => dest
 
 /-- Direct loans check writer level and bilateral equality. The entire reserved copy area
 must be non-null, aligned, disjoint from the source allocation and large enough for this frame:
@@ -460,23 +513,74 @@ def verifyReplyWire (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) : Report
       | _ => .advisoryControl
     return {outcome := .ok shape}
 
-private def inspect (m : Mode) (a : Agreement) (f : Frame) : Report := Id.run do
-  if let some issue := setup a (header m) then return reject (.setup issue)
-  let pkt := f.packet
-  if pkt.encoding != a.encoding then return reject .encoding
-  if !storageOK a f || !permitted a.path a f then return reject .storage
-  let some br := select m a pkt.bytes | return reject .length
-  if br = .value then
-    if !f.writer.any (matchesWriter a) then return reject .writer
-    if (f.base + offset a (header m)) % a.expected.alignment != 0 then return reject .storage
-  match m with
-  | .plain => return {outcome := .ok .plainValue}
-  | .ingress t => return ingress t a pkt
-  | .reply c _ => return verifyReplyWire c a pkt
+/-- The identity rule of a Value, decided on acquired metadata alone and never on payload
+bytes: the writer evidence matches the agreed layout, ABI and generation, and the judged storage
+(arrival base on a direct route, reserved destination on a copy route) is outer-`A`-aligned.
+On a definite Value it runs before any post-admission payload copy
+(`req~wire-native-copy-route-identity-validation-before-exposure~3`); a header-only frame never
+runs it (`req~wire-native-agreement~3`). -/
+def valueIdentity (m : Mode) (a : Agreement) (f : Frame) : Except Refusal Unit := do
+  if !f.writer.any (matchesWriter a) then throw .writer
+  if (judgedAddress a f + offset a (header m)) % a.expected.alignment != 0 then throw .storage
 
-/-- Produce exactly the checked native reply shape. Empty Value and header only are distinct. -/
+/-- Ordered pre-copy native admission on acquired control data and metadata. On the
+unprotected route an absent payload leaves before any identifier comparison and a present
+payload is compared once; on a protected route the common protection gate has already compared
+the identifier and its verdict is carried, not repeated. Legal access and ONE admitted-extent
+comparison follow; a definite Value then passes `valueIdentity` before any copy. The carried
+classification is returned. No payload byte is read. -/
+def precopy (m : Mode) (a : Agreement) (f : Frame) : Except Refusal AdmittedExtent := do
+  if let some issue := setup a (header m) then throw (.setup issue)
+  let pkt := f.packet
+  if header m = 0 then
+    if !pkt.present then throw .missingPayload
+    if pkt.encoding != a.encoding then throw .encoding
+  if !storageOK a f || !permitted a.path a f then throw .storage
+  let some x := admittedExtent m a pkt.bytes.length | throw .length
+  if x = .value then valueIdentity m a f
+  return x
+
+/-- Post-copy native admission on the judged (private on a copy route) bytes: the carried
+classification selects the branch, reading the header pair only when `P = E = H`; an
+equal-extent Value then passes `valueIdentity` once. A definite Value is never re-compared. -/
+def postcopy (m : Mode) (a : Agreement) (f : Frame) (x : AdmittedExtent) (image : Bytes) :
+    Except Refusal Branch := do
+  let br := x.branch image
+  if x = .tie ∧ br = .value then valueIdentity m a f
+  return br
+
+/-- Ordered pre-E2E native admission returning the selected branch: `precopy`, then
+`postcopy` on the frame's bytes. Writer agreement and outer `A`-alignment run on the Value
+branch only, so a header-only frame is never refused for its outer address
+(`req~wire-native-agreement~3`). -/
+def preflight (m : Mode) (a : Agreement) (f : Frame) : Except Refusal Branch := do
+  let x ← precopy m a f
+  postcopy m a f x f.packet.bytes
+
+/-- The independent wire stage on admitted bytes. -/
+def wireCheck (m : Mode) (a : Agreement) (pkt : Rpc.Packet) : Report :=
+  match m with
+  | .plain => {outcome := .ok .plainValue}
+  | .ingress t => ingress t a pkt
+  | .reply c _ => verifyReplyWire c a pkt
+
+/-- Native admission after the common gates: `precopy` on the arrival's metadata, then
+`postcopy` and the wire stage. The staged extent is recorded exactly when `precopy` passed. -/
+def inspectArrival (m : Mode) (a : Agreement) (f : Frame) : Report :=
+  match precopy m a f with
+  | .error why => reject why
+  | .ok x =>
+    let r := match postcopy m a f x f.packet.bytes with
+      | .error why => reject why
+      | .ok _ => wireCheck m a f.packet
+    {r with staged := some x}
+
+/-- Produce exactly the checked native reply shape. Empty Value and header only are distinct.
+The named tuple check runs after setup and before the body is dispatched
+(`req~wire-e2e-common-refusal-by-name~1`). -/
 def emitReply (a : Agreement) (r : Reply) (body : Option Bytes) : Except SendError Bytes := do
   if (setup a 48).isSome then throw .encoding
+  r.checkFields
   let inner ← match body with
     | none => do
       if r.result = 0 then throw .response
@@ -517,6 +621,7 @@ def callCause : Refusal → Rpc.Failure
   | .encoding => .encoding
   | .length => .nativeShape
   | .storage => .storage
+  | .missingPayload => .encoding
   | .writer => .writer
   | .replay why => .replay why
   | .metadata | .tie => .invalidMetadata
@@ -525,13 +630,13 @@ def callCause : Refusal → Rpc.Failure
 call-clock read ends the call but is not a refusal of this frame, so it posts no debit
 -/
 def screened (m : Mode) (a : Agreement) (f : Frame) (p : Plan) (time : Unit → Bool)
-    (late : Refusal := .deadline) : Report :=
+    (late : Unit → Refusal := fun _ => .deadline) : Report :=
   let q := Rpc.screen p f.packet.sender time
     (fun _ => f.packet.present && f.packet.encoding == a.encoding)
-    (fun _ => inspect m a f)
+    (fun _ => inspectArrival m a f)
   let r := match q with
     | .missing => reject .membership
-    | .expired => reject late
+    | .expired => reject (late ())
     | .unprotected => reject .unprotected
     | .checked r => r
   let charge := match r.outcome with
@@ -548,16 +653,18 @@ def lateRefusal : Rpc.Verdict → Refusal
   | .operationExpired => .operation
 
 /-- One timed, tied transition returns the updated tenure and the verified response label.
-The wall reading, call deadline, response age and operation bound are judged separately
+The wall reading, call deadline, response age and operation bound are judged separately:
 a missed operation bound or an aged response is a frame-only refusal that leaves the
-call pending, while call expiry and a failed clock read end it. -/
+call pending, while call expiry and a failed clock read end it. The time verdict is a delayed
+computation consulted only after membership passes, so a nonmember never evaluates it. -/
 def timedReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none) : Report :=
   match Rpc.correlate c tie with
   | none => {reject .tie with client := some {call := c}}
   | some token =>
-    let v := Rpc.timeVerdict c.deadline ⟨now, created, ttl, operation ()⟩
-    let r := screened (.reply c tie) a f c.plan (fun _ => v == .onTime) (lateRefusal v)
+    let v := fun (_ : Unit) => Rpc.timeVerdict c.deadline ⟨now, created, ttl, operation ()⟩
+    let r := screened (.reply c tie) a f c.plan (fun _ => v () == .onTime)
+      (fun _ => lateRefusal (v ()))
     let decision : Except Rpc.Failure (Rpc.Outcome Shape) := match r.outcome with
       | .error why => .error (callCause why)
       | .ok shape => .ok (Rpc.outcome f.packet shape none)
@@ -574,7 +681,7 @@ def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
 def assess (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
     (operation : Unit → Bool) : Report :=
   match m with
-  | .plain => if operation () then inspect m a f else reject .deadline
+  | .plain => if operation () then inspectArrival m a f else reject .deadline
   | .ingress t => screened m a f t.plan operation
   | .reply c tie => timedReply c tie a f now operation
 

@@ -1,21 +1,73 @@
 import UPProtocol.Spec.Execution.Streamer
+import UPProtocol.Thm.Basics.UAttributes
 
 /-!
 # Reverse routing, transfer and gate races
 
 ## Main theorems
- `unreserved_loss` binds the report to the real journal. The small traces below
-exercise expiry precedence, absent messages and in-progress submissions.
+`UPProtocol.Execution.Uri.valid_iff_parts` characterizes checked execution URI validity.
+`unreserved_loss`, `ingest_unreserved_request_generated`, and `ingest_unreserved_request_gen_failed`
+bind RPC error generation evidence to the journal and unreserved event log.
+`traceValid_iff_basics` proves universal traceparent equivalence with `UPProtocol.Basics`.
+`transfer_faithfulUnder`, `corrupt_conversion_rejected`, and
+`streamer_metadata_forwarding_regression`
+establish semantic metadata conversion preservation under route-bound `MetadataSemantics` across
+the full forwarding path (see also `reachable_forwarded_faithfulUnder` in `Conservation`). The small
+traces below exercise `req~up-streamer-refusal-cause-precedence~2`, absent messages, and in-progress
+submissions.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
-  (`dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
-  `dsn~dispatcher-rpc-error-commstatus-internal~3`)
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
-* up-l2/streamer/workers-and-route-gates.adoc:431-455,628
-* up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
-* up-l2/streamer/per-frame-checks-and-filters.adoc:52-70,315-334,376,831
+* `basics/uattributes.adoc`: `dsn~up-attributes-traceparent~3`
+* `up-l2/dispatchers/README.adoc`: `dsn~dispatcher-loss-cause-reported~2`,
+  `dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
+  `dsn~dispatcher-rpc-error-commstatus-internal~3`
+* `up-l2/streamer/loss-accounting-and-rpc-errors.adoc`:
+  `req~up-streamer-dispatch-obligations~2`, `req~up-streamer-discard-only-listed~2`,
+  `req~up-streamer-rpc-error-response~3`, `req~up-streamer-rpc-error-permission-denied~2`,
+  `req~up-streamer-rpc-error-other-cause-code~3`,
+  `req~up-streamer-rpc-response-not-sent-counted~1`
+* `up-l2/streamer/workers-and-route-gates.adoc`: `req~up-streamer-gate-reported~1`,
+  `req~up-streamer-gate-causes-reported~1`, `req~up-streamer-gate-trip-condition-reported~1`,
+  `def~up-streamer-gate-cause-record~1`, `req~up-streamer-gate-cause-presence-shown~1`,
+  `req~up-streamer-gate-cause-overflow-shown~1`
+* `up-l2/streamer/egress-metadata-and-invariants.adoc`:
+  `def~up-streamer-metadata-context-and-protection-claim~1`,
+  `req~up-streamer-carrier-metadata-egress-row~1`,
+  `req~up-streamer-carrier-metadata-convert-or-refuse~1`,
+  `req~up-streamer-carrier-metadata-conversion-meaning-preserved~1`,
+  `req~up-streamer-carrier-metadata-conversion-context-preserved~1`,
+  `req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`
+* `up-l2/streamer/per-frame-checks-and-filters.adoc`:
+  `req~up-streamer-refusal-cause-precedence~2`,
+  `req~up-streamer-selection-order-documented~1`,
+  `req~up-streamer-frame-checked~1`, `req~up-streamer-frame-checked-positive-ttl~2`,
+  `req~up-streamer-frame-checked-positive-ttl-clock-refused~3`
 -/
+
+namespace UPProtocol.Execution
+
+/-- Execution `Uri.valid` enforces both `validHost u.host` (authority length `≤ 128`,
+host-only grammar) and nonzero `instanceId`, matching `UPProtocol.Basics.UUri.wellFormed` on
+every authority (empty, wildcard, lowercase host/IPv4, and bracketed IP literal). -/
+theorem Uri.valid_iff_parts (u : Uri) :
+    u.valid = true ↔ validHost u.host = true ∧ u.instanceId ≠ 0 := by
+  simp [Uri.valid, bne_iff_ne]
+
+/-- Boundary regressions (`E11` / `B20`): wildcard `"*"`, and zero `instanceId` rejection
+(128/129-character length and bracketed IPv6 host boundaries checked by `#guard` below). -/
+theorem uri_boundary_cases :
+    Uri.valid ⟨"*", 7, 1, 1, 32768⟩ = true ∧
+    Uri.topic ⟨"*", 7, 1, 1, 32768⟩ = false ∧
+    (Uri.checked "vcu.example" 7 0 1 32768).isNone = true ∧
+    (Uri.checked "vcu.example" 7 1 1 32768).isSome = true := by decide
+
+#guard validHost "[2001:db8::1]" = true
+#guard validHost (String.ofList (List.replicate 128 'a')) = true
+#guard validHost (String.ofList (List.replicate 129 'a')) = false
+#guard Uri.topic ⟨String.ofList (List.replicate 128 'a'), 7, 1, 1, 32768⟩ = true
+#guard Uri.topic ⟨String.ofList (List.replicate 129 'a'), 7, 1, 1, 32768⟩ = false
+
+end UPProtocol.Execution
 
 namespace UPProtocol.Execution.Streamer
 
@@ -23,7 +75,7 @@ namespace UPProtocol.Execution.Streamer
 theorem copy_bound (r : Route) (f : Frame) :
     (transfer r f).frame = f ∧ (transfer r f).copies ≤ 1 ∧
     (transfer r f).layout = r.outputLayout ∧ (transfer r f).decoded = false := by
-  simp [transfer]
+  simp [transfer, transferUnder]
   split <;> decide
 
 /-- The strict choice respects both ends of the Streamer window and refuses at +1. -/
@@ -35,11 +87,11 @@ theorem expiry_window (f : Frame) (now : Nat) (pos : f.ttl ≠ 0) :
   simp [expiry, pos]
   omega
 
-/-- Exhaustive refusal precedence table (`req~up-streamer-refusal-cause-precedence~1`):
+/-- Exhaustive route-scoped refusal precedence table (`req~up-streamer-refusal-cause-precedence~2`):
 1. Expiry (`expired`, `DeadlineExceeded`) beats unreadable clock, gate and all static limits.
 2. Unreadable clock (`clock`, `Internal`) beats closed gate and all static limits.
 3. Closed gate (`gated`, `Unavailable`) beats static limits when time is admissible.
-4. Otherwise static `limits r f` governs. -/
+4. Otherwise static `limits r f` governs in documented order. -/
 theorem refusal_precedence (r : Route) (g : Bool) (w : Option Nat) (f : Frame) :
     (expiry f w = some .expired → refusal r g w f = some .expired) ∧
     (expiry f w = some .clock → refusal r g w f = some .clock) ∧
@@ -56,7 +108,7 @@ theorem expiry_first (r : Route) (g : Bool) (w : Option Nat) (f : Frame)
 /-- No frame admitted for forwarding can bypass the common decoded shape checks. -/
 theorem admitted_shape (r : Route) (f : Frame) (ok : limits r f = none) :
     f.id.valid ∧ f.trace.all traceValid ∧ shape f := by
-  unfold limits at ok
+  unfold limits limitsUnder at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   simp_all [envelope, and_assoc]
@@ -132,8 +184,10 @@ theorem sent_valid (r : Route) (i : Nat) (f : Frame) (why : Cause) (b : Option N
     ∃ a, (report r i f why b v).generated = some a ∧ a.reqid.valid ∧ a.source.method ∧
       a.sink.reply ∧ a.priority.isRpcEligible ∧ 0 < a.ttl := by
   by_cases can : attempts r f b v
-  · have valid : answerable f := by simp [attempts] at can; exact can.1.1.1.2
-    cases h : f.sink <;> simp [report, can, valid, h] <;>
+  · have ⟨hid, valid⟩ : v.idSourceAvailable = true ∧ answerable f = true := by
+      simp [attempts] at can
+      exact ⟨can.1.1.1.1.2, can.1.1.1.2⟩
+    cases h : f.sink <;> simp [report, can, hid, valid, h] <;>
       simp [answerable, h] at valid <;> grind
   · simp [report, can] at sent
 
@@ -148,39 +202,43 @@ theorem closed_start (r : Route) (s : State) (i : Nat) (w : Option Nat) (v : Rev
   · cases j : s.journal i <;> cases e : expiry t.frame w <;>
       simp [drop, held, account, settle, j, idle]
 
-/-- An admitted frame (its static limits passed) always has a metadata witness: reuse
-of eligible bytes or an actual specified conversion. -/
+/-- An admitted frame (its static limits passed) always has a semantic metadata witness: sound
+reuse of eligible bytes or an actual specified meaning- and context-preserving conversion. -/
 theorem admitted_witnessed (r : Route) (f : Frame) (ok : limits r f = none) :
-    witnessed (transfer r f) = true := by
-  have hm : f.metadata.reusable = true ∨ f.metadata.conversion.isSome = true := by
-    unfold limits at ok
-    split at ok
+    witnessed (transfer r f) = true ∧ witnessedUnder r.semantics r (transfer r f) = true := by
+  unfold limits limitsUnder at ok
+  split at ok
+  · cases ok
+  · split at ok
     · cases ok
     · split at ok
-      · cases ok
-      · split at ok
+      · rename_i _ _ hreu
+        split at ok
         · cases ok
-        · rename_i _ _ h
-          cases hr : f.metadata.reusable
-          · right
-            cases hc : f.metadata.conversion <;> simp_all
-          · left; rfl
-  cases hr : f.metadata.reusable with
-  | true => simp [witnessed, transfer, hr]
-  | false =>
-    have hc : f.metadata.conversion.isSome = true := by simpa [hr] using hm
-    obtain ⟨c, hc'⟩ := Option.isSome_iff_exists.mp hc
-    simp [witnessed, transfer, hr, hc']
+        · rename_i hsound
+          simp [witnessed, witnessedUnder, transfer, transferUnder, hreu,
+            show reuseSound r.semantics r f = true by simpa using hsound]
+      · rename_i _ _ hreu
+        cases hc : f.metadata.conversion with
+        | none => simp [hc] at ok
+        | some out =>
+          simp only [hc] at ok
+          split at ok
+          · cases ok
+          · rename_i hsound
+            simp [witnessed, witnessedUnder, transfer, transferUnder, hreu, hc,
+              show conversionSound r.semantics r f out = true by simpa using hsound]
 
-/-- A completed `.success` of an admitted frame is ALWAYS final, even if the gate closed or the
-TTL passed while submit was in progress (`per-frame-checks-and-filters.adoc:364-366`). -/
+/-- A completed `.success` of an invoked ticket carrying a faithful transfer is ALWAYS final,
+even if the gate closed or the TTL passed while submit was in progress
+(`req~up-streamer-dispatch-obligations~2`, `req~up-streamer-refusal-cause-precedence~2`). -/
 theorem commit (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat) (v : Reverse)
     (invoked : t.stage = .invoked) (fresh : s.journal i = none)
-    (admitted : limits r t.frame = none) :
+    (hfaithful : faithfulUnder r.semantics r t.frame t.carrier = true) :
     let u := returned r s i t w .success v
-    u.journal i = some (.forwarded (transfer r t.frame)) ∧ u.physical = s.physical ++ [i] ∧
+    u.journal i = some (.forwarded t.carrier) ∧ u.physical = s.physical ++ [i] ∧
       u.violations = s.violations ∧ u.pending i = none := by
-  simp [returned, invoked, settle, fresh, admitted_witnessed r t.frame admitted]
+  simp [returned, invoked, settle, fresh, hfaithful]
 
 private def src : Uri := ⟨"a", 10, 1, 1, 0⟩
 private def r : Route := { id := 4, source := src }
@@ -239,13 +297,21 @@ theorem sweep_occupancy :
     rpc (s.journal 0) = some .sent ∧ rpc (s.journal 1) = some .skipped ∧
     counter s .gated = 2 ∧ s.parked = [] := by decide
 
-/-- The conversion implementation refines the separate observed-carrier predicate. -/
+/-- The conversion implementation refines the separate observed-carrier predicate under the
+route's bound metadata semantics. -/
 theorem transfer_faithful (route : Route) (input : Frame) (admitted : limits route input = none) :
     faithful route input (transfer route input) = true := by
-  have w := admitted_witnessed route input admitted
-  unfold faithful
+  have w := (admitted_witnessed route input admitted).2
+  unfold faithful faithfulUnder
   rw [w]
-  simp [transfer]
+  simp only [transfer, transferUnder, beq_self_eq_true, Bool.true_and, Bool.and_true,
+    Bool.not_false]
+  by_cases hc : route.semantics.coveredInputChanged input.layout input.metadata.raw
+      route.outputLayout
+      (if input.metadata.reusable then input.metadata.raw
+       else input.metadata.conversion.getD []) = true
+  · simp [hc]
+  · simp [Bool.eq_false_iff.mpr hc]
 
 /-- Faithfulness needs a witness: an ineligible header with no specified conversion
 admits no faithful transfer at all, so the absent-conversion default cannot pass. -/
@@ -253,7 +319,7 @@ theorem no_default_conversion (route : Route) (input : Frame) (out : Transfer)
     (ineligible : input.metadata.reusable = false) (absent : input.metadata.conversion = none)
     (same : out.frame = input) : faithful route input out = false := by
   subst same
-  simp [faithful, witnessed, ineligible, absent]
+  simp [faithful, faithfulUnder, witnessedUnder, ineligible, absent]
 
 /-- An ineligible header with a specified conversion is converted even on an equal layout.
 The transfer retains its payload and context and drops a stale claim. -/
@@ -263,21 +329,21 @@ theorem convert_required (route : Route) (input : Frame) (bytes : Bytes)
     let out := transfer route input
     out.converted ∧ out.metadata = bytes ∧ out.claimed = false ∧
       out.frame.protection = input.protection ∧ out.frame.payload = input.payload := by
-  simp [transfer, bad, change, can]
+  simp [transfer, transferUnder, bad, change, can]
 
-/-- Lack of conversion is the only metadata refusal after earlier checks. -/
+/-- Lack of conversion is refused as `.metadata` after earlier checks. -/
 theorem metadata_refusal (route : Route) (input : Frame)
     (src : input.source = route.source) (checked : envelope input)
     (fits : width input ≤ route.envelopeSlots)
     (bad : input.metadata.reusable = false) (missing : input.metadata.conversion = none) :
     limits route input = some .metadata := by
-  simp [limits, src, checked, Nat.not_lt.mpr fits, bad, missing]
+  simp [limits, limitsUnder, src, checked, Nat.not_lt.mpr fits, bad, missing]
 
 /-- Corrupting the protected context violates carrier fidelity on every binding. -/
 theorem context_required (route : Route) (input : Frame) (out : Transfer)
     (bad : out.frame.protection ≠ input.protection) : faithful route input out = false := by
   have ne : out.frame ≠ input := fun h => bad (congrArg Frame.protection h)
-  simp [faithful, ne]
+  simp [faithful, faithfulUnder, ne]
 
 /-- At the accounting edge each actual RPC loss has exactly one terminal report. -/
 theorem rpc_recorded (route : Route) (s : State) (i : Nat) (frame : Frame)
@@ -322,15 +388,17 @@ theorem foreign_untouched (r : Route) (s : State) (f : Frame) (cap : Capacity)
     receiveFrame r s (.message f) cap wall who rev = s := by
   simp [receiveFrame, foreign, reserves, other]
 
-/-- A frame no route reserves is counted once Streamer-wide; every route is unchanged. -/
+/-- A frame no route reserves is counted once Streamer-wide with explicit generation evidence;
+every route is unchanged (`04:STR-03`). -/
 theorem ingest_unreserved (st : Streamer) (f : Frame) (cap : Capacity) (wall : Option Nat)
     (who : CounterOwner) (rev : Reverse) (none_ : ∀ x ∈ st.routes, reserves x.1 f = false) :
     let t := ingest st f cap wall who rev
     t.routes = st.routes ∧ t.unreserved = st.unreserved + 1 ∧
-      t.unsentRpc = st.unsentRpc + (if f.kind = .request then 1 else 0) := by
+      t.unsentRpc = st.unsentRpc + (if f.kind = .request then 1 else 0) ∧
+      t.unreservedLog = st.unreservedLog ++ [unreservedEvent st.unreserved f rev] := by
   have : st.routes.any (fun x => reserves x.1 f) = false := by
     rw [List.any_eq_false]; intro x mem; simp [none_ x mem]
-  simp [ingest, this]
+  by_cases hk : f.kind = .request <;> simp [ingest, this, unreservedEvent, hk]
 
 /-- An expired eviction victim is lost as expired, and its generated reply code is
 DeadlineExceeded, on the overflow path as on every other terminal path. -/
@@ -425,5 +493,284 @@ theorem route_permission_denied_and_internal_fallback :
     code .routeUnauthorized = .permissionDenied ∧
     code (.failed .outOfRange) = .internal ∧
     code (.failed .unknown) = .unknown := by decide
+
+/-! ## Track B Wave TB-1 Theorems (`LB-X1`, `04:STR-01`, `04:STR-02`, `04:STR-03`, Stage 5 `~2`) -/
+
+/-- (`04:STR-01`, `LB-X1`): Streamer traceparent validation agrees identically with
+`UPProtocol.Basics.traceValue` for every string, preserving the allowed empty string. -/
+theorem traceValid_iff_basics (s : String) :
+    traceValid s = (s.isEmpty || UPProtocol.Basics.traceValue s) := by
+  simp [traceValid, UPProtocol.Basics.traceValueOptional,
+    UPProtocol.Basics.traceValue_eq_knownPrefix, UPProtocol.Basics.traceValueKnownPrefix]
+
+/-- (`04:STR-01`): Controls, spaces, newlines, NUL, and version-`00` extensions are rejected
+identically by `traceValid` and `limits`, while empty strings, valid `00`, and valid later-version
+visible-ASCII prefixes pass. -/
+theorem traceValid_controls_and_versions :
+    let good00 := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let good01 := "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext"
+    let bad00Ext := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext"
+    let bad01Nl := "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\nb"
+    let bad01Nul := "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\x00b"
+    let bad01Sp := "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a b"
+    traceValid "" = true ∧ traceValid good00 = true ∧ traceValid good01 = true ∧
+    traceValid bad00Ext = false ∧ traceValid bad01Nl = false ∧
+    traceValid bad01Nul = false ∧ traceValid bad01Sp = false ∧
+    limits r { f with trace := some bad01Nl } = some .envelope ∧
+    limits r { f with trace := some good01 } = none := by decide
+
+/-- (`04:STR-02`, `req~up-streamer-carrier-metadata-conversion-meaning-preserved~1`,
+`req~up-streamer-carrier-metadata-conversion-context-preserved~1`,
+`req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`):
+Admission under `limitsUnder sem` guarantees semantic carrier fidelity (`faithfulUnder`) on
+`transferUnder sem`, decoded egress meaning and protection-context preservation, and dropping of
+any stale protection claim whenever a covered input changed. -/
+theorem transfer_faithfulUnder (sem : MetadataSemantics) (route : Route) (input : Frame)
+    (ok : limitsUnder sem route input = none) :
+    let out := transferUnder sem route input
+    faithfulUnder sem route input out = true ∧
+    sem.decodeEgress route.outputLayout out.metadata = some (input.meaning, input.protection) ∧
+    (sem.coveredInputChanged input.layout input.metadata.raw
+        route.outputLayout out.metadata = true →
+      out.claimed = false) := by
+  have hmeta :
+      (input.metadata.reusable = true → reuseSound sem route input = true) ∧
+      (input.metadata.reusable = false →
+        ∃ bytes, input.metadata.conversion = some bytes ∧
+          conversionSound sem route input bytes = true) := by
+    unfold limitsUnder at ok
+    split at ok
+    · cases ok
+    · split at ok
+      · cases ok
+      · split at ok
+        · rename_i _ _ hreu
+          split at ok
+          · cases ok
+          · rename_i hsound
+            exact ⟨fun _ => by simpa using hsound, fun h => by simp [h] at hreu⟩
+        · rename_i _ _ hreu
+          cases hc : input.metadata.conversion with
+          | none => simp [hc] at ok
+          | some bytes =>
+            simp only [hc] at ok
+            split at ok
+            · cases ok
+            · rename_i hsound
+              exact ⟨fun h => by simp [h] at hreu, fun _ => ⟨bytes, rfl, by simpa using hsound⟩⟩
+  cases hr : input.metadata.reusable with
+  | true =>
+    have hs := hmeta.1 hr
+    simp only [reuseSound, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hs
+    refine ⟨?_, ?_, ?_⟩
+    · simp [faithfulUnder, witnessedUnder, transferUnder, hr, reuseSound, hs.1, hs.2]
+    · simp [transferUnder, hr, hs.1]
+    · intro hchg; simp [transferUnder, hr, hs.2] at hchg
+  | false =>
+    obtain ⟨bytes, hc, hs⟩ := hmeta.2 hr
+    simp only [conversionSound, beq_iff_eq] at hs
+    refine ⟨?_, ?_, ?_⟩
+    · by_cases hchg :
+          sem.coveredInputChanged input.layout input.metadata.raw route.outputLayout bytes = true
+      · simp [faithfulUnder, witnessedUnder, transferUnder, hr, hc, conversionSound, hs, hchg]
+      · have hchgF :
+            sem.coveredInputChanged input.layout input.metadata.raw route.outputLayout bytes =
+              false := Bool.eq_false_iff.mpr hchg
+        simp [faithfulUnder, witnessedUnder, transferUnder, hr, hc, conversionSound, hs, hchgF]
+    · simp [transferUnder, hr, hc, hs]
+    · intro hchg
+      simp [transferUnder, hr, hc] at hchg
+      simp [transferUnder, hr, hc, hchg]
+
+/-- (`04:STR-02`): A conversion outputting bytes whose decoded egress `(meaning, protection)`
+disagrees with ingress `(input.meaning, input.protection)` (such as C3's empty `some []` for
+non-empty meaning `[1]`) fails both `witnessedUnder` and `faithfulUnder`, and is refused as
+`some .metadata` by `limitsUnder`. -/
+theorem corrupt_conversion_rejected (sem : MetadataSemantics) (route : Route) (input : Frame)
+    (outBytes : Bytes)
+    (src : input.source = route.source) (checked : envelope input = true)
+    (fits : width input ≤ route.envelopeSlots)
+    (ineligible : input.metadata.reusable = false)
+    (conv : input.metadata.conversion = some outBytes)
+    (badMeaning : sem.decodeEgress route.outputLayout outBytes
+        ≠ some (input.meaning, input.protection)) :
+    limitsUnder sem route input = some .metadata ∧
+    witnessedUnder sem route (transferUnder sem route input) = false ∧
+    faithfulUnder sem route input (transferUnder sem route input) = false := by
+  have hcs : conversionSound sem route input outBytes = false := by
+    simp [conversionSound, badMeaning]
+  refine ⟨?_, ?_, ?_⟩
+  · simp [limitsUnder, src, checked, Nat.not_lt.mpr fits, ineligible, conv, hcs]
+  · simp [witnessedUnder, transferUnder, ineligible, conv, hcs]
+  · simp [faithfulUnder, witnessedUnder, transferUnder, ineligible, conv, hcs]
+
+/-- (`04:STR-02`, C3 regression): With `raw = [1]`, `meaning = [1]`, `parses = false`, and
+`conversion = some []`, semantic verification rejects `[]` while accepting a meaning-and-context-
+preserving conversion and dropping the stale protection claim on covered-input change. -/
+theorem metadata_c3_regression :
+    let sem : MetadataSemantics :=
+      { decodeEgress := fun _ bs => if bs.isEmpty then none else some (bs, 0)
+        coveredInputChanged := fun _ raw _ out => raw != out }
+    let rt : Route := { r with semantics := sem }
+    let badC3 : Frame :=
+      { f with meaning := [1], claimed := true,
+               metadata := { raw := [1], parses := false, conversion := some [] } }
+    let goodConv : Frame :=
+      { f with meaning := [1], claimed := true,
+               metadata := { raw := [2], parses := false, changed := true,
+                             conversion := some [1] } }
+    limits rt badC3 = some .metadata ∧
+    faithfulUnder sem rt badC3 (transfer rt badC3) = false ∧
+    limits rt goodConv = none ∧
+    faithfulUnder sem rt goodConv (transfer rt goodConv) = true ∧
+    (transfer rt goodConv).claimed = false := by decide
+
+/-- Full forwarding-path regression (`E04` / `B10` / `ODD-B-B02`):
+1. `badC3` (claimed `[1]` converted to undecodable `[]`) yields one `.metadata` refusal, zero
+   invocations, zero physical sends, and no forwarded entry across `receive`/`start`/`finish`.
+2. Valid conversion (`goodConv`) and changed-input conversion even with `changed := false`
+   (`suppressClaim`) both forward faithfully with `claimed = false` (claim suppressed on covered
+   change).
+3. Valid reuse (`goodReuse`) forwards with `converted = false`, `claimed = true`, and
+   `faithfulUnder = true`.
+4. Late successful return (at `wall = some 4`, past TTL `2`) of a timely-started valid conversion
+   still commits as `.forwarded` with `faithfulUnder = true` and zero loss.
+5. Refusal precedence: expiry, unreadable clock, and closed gate beat semantic `.metadata`, while
+   semantic `.metadata` beats payload encoding refusal. -/
+theorem streamer_metadata_forwarding_regression :
+    let sem : MetadataSemantics :=
+      { decodeEgress := fun _ bs => if bs.isEmpty then none else some (bs, 0)
+        coveredInputChanged := fun _ raw _ out => raw != out }
+    let rt : Route := { r with semantics := sem, encoding := some (9, [65535]) }
+    let badC3 : Frame :=
+      { f with meaning := [1], claimed := true, payload := .serialized 1 [9],
+               metadata := { raw := [1], parses := false, conversion := some [] } }
+    let goodConv : Frame :=
+      { f with meaning := [1], claimed := true,
+               metadata := { raw := [2], parses := false, changed := true,
+                             conversion := some [1] } }
+    let suppressClaim : Frame :=
+      { f with meaning := [1], claimed := true,
+               metadata := { raw := [2], parses := false, changed := false,
+                             conversion := some [1] } }
+    let goodReuse : Frame :=
+      { f with meaning := [1], claimed := true,
+               metadata := { raw := [1], parses := true, sameMeaning := true,
+                             fits := true, update := false } }
+    let recv (x : Frame) : Input := { event := .receiveFrame (.message x) .available .worker }
+    let sBad := run rt [recv badC3, beginSend, { event := .finish 0 .success }]
+    let sConv := run rt [recv goodConv, beginSend, { event := .finish 0 .success }]
+    let sSupp := run rt [recv suppressClaim, beginSend, { event := .finish 0 .success }]
+    let sReuse := run rt [recv goodReuse, beginSend, { event := .finish 0 .success }]
+    let sLate := run rt [recv goodConv, beginSend,
+      { event := .finish 0 .success, wall := some 4 }]
+    counter sBad .metadata = 1 ∧ sBad.pending 0 = none ∧ sBad.physical = [] ∧
+    causeAndCode sBad = some (.metadata, some .invalidArgument) ∧
+    sConv.physical = [0] ∧ sConv.journal 0 = some (.forwarded (transfer rt goodConv)) ∧
+    (transfer rt goodConv).claimed = false ∧
+    faithfulUnder sem rt goodConv (transfer rt goodConv) = true ∧
+    sSupp.physical = [0] ∧ sSupp.journal 0 = some (.forwarded (transfer rt suppressClaim)) ∧
+    (transfer rt suppressClaim).claimed = false ∧
+    faithfulUnder sem rt suppressClaim (transfer rt suppressClaim) = true ∧
+    sReuse.physical = [0] ∧ sReuse.journal 0 = some (.forwarded (transfer rt goodReuse)) ∧
+    (transfer rt goodReuse).converted = false ∧ (transfer rt goodReuse).claimed = true ∧
+    faithfulUnder sem rt goodReuse (transfer rt goodReuse) = true ∧
+    sLate.physical = [0] ∧ sLate.violations = [] ∧ counter sLate .expired = 0 ∧
+    sLate.journal 0 = some (.forwarded (transfer rt goodConv)) ∧
+    refusal rt false (some 4) badC3 = some .expired ∧
+    refusal rt false none badC3 = some .clock ∧
+    refusal rt true (some 0) badC3 = some .gated ∧
+    refusal rt false (some 0) badC3 = some .metadata := by decide
+
+/-- (`04:STR-03`): An unreserved answerable RPC request with an available response-ID source
+records exactly one generation attempt with the constructed correlated `ErrorReply` and
+`InvalidArgument` status, zero transport calls, one unsent report, and zero route changes. -/
+theorem ingest_unreserved_request_generated (st : Streamer) (req : Frame) (sink : Uri)
+    (cap : Capacity) (wall : Option Nat) (who : CounterOwner) (rev : Reverse)
+    (none_ : ∀ x ∈ st.routes, reserves x.1 req = false)
+    (kind : req.kind = .request) (idOk : rev.idSourceAvailable = true)
+    (ans : answerable req = true) (hsink : req.sink = some sink) :
+    let t := ingest st req cap wall who rev
+    let expectedReply : ErrorReply :=
+      ⟨(0, st.unreserved), req.id, sink, req.source, req.priority, req.ttl, .invalidArgument⟩
+    let expectedEv : UnreservedEvent :=
+      ⟨st.unreserved, true, some (.generated expectedReply), 0, 1⟩
+    t.routes = st.routes ∧ t.unreserved = st.unreserved + 1 ∧
+      t.unsentRpc = st.unsentRpc + 1 ∧
+      t.unreservedLog = st.unreservedLog ++ [expectedEv] := by
+  have hany : st.routes.any (fun x => reserves x.1 req) = false := by
+    rw [List.any_eq_false]; intro x mem; simp [none_ x mem]
+  simp [ingest, hany, unreservedEvent, attemptUnreservedError, kind, idOk, ans, hsink, code]
+
+/-- (`04:STR-03`): An unreserved RPC request whose generation fails (unavailable response-ID
+source or unanswerable request attributes) explicitly records `generationAttempted = true` and
+`generation = some (.failed ...)`, distinguishing an accounted generation failure from a
+non-request (`generationAttempted = false`), with zero transport calls and one unsent report. -/
+theorem ingest_unreserved_request_gen_failed (st : Streamer) (req : Frame)
+    (cap : Capacity) (wall : Option Nat) (who : CounterOwner) (rev : Reverse)
+    (none_ : ∀ x ∈ st.routes, reserves x.1 req = false)
+    (kind : req.kind = .request)
+    (noGen : rev.idSourceAvailable = false ∨ answerable req = false) :
+    let t := ingest st req cap wall who rev
+    let expectedEv : UnreservedEvent :=
+      ⟨st.unreserved, true, some (.failed rev.idSourceAvailable (answerable req)), 0, 1⟩
+    t.routes = st.routes ∧ t.unreserved = st.unreserved + 1 ∧
+      t.unsentRpc = st.unsentRpc + 1 ∧
+      t.unreservedLog = st.unreservedLog ++ [expectedEv] := by
+  have hany : st.routes.any (fun x => reserves x.1 req) = false := by
+    rw [List.any_eq_false]; intro x mem; simp [none_ x mem]
+  rcases noGen with hid | hans
+  · simp [ingest, hany, unreservedEvent, attemptUnreservedError, kind, hid]
+  · simp [ingest, hany, unreservedEvent, attemptUnreservedError, kind, hans]
+
+/-- (`04:STR-03`, generation-failure contrast): When the response-ID source is unavailable on a
+reserved route, response generation fails before any send condition is taken: zero transport
+calls (`attempts = false`), zero reserved reverse-route slot consumed (`busy` unchanged), and
+one unsent report recorded. -/
+theorem report_id_source_unavailable (route : Route) (s : State) (i : Nat) (req : Frame)
+    (why : Cause) (who : CounterOwner) (rev : Reverse)
+    (free : s.journal i = none) (kind : req.kind = .request)
+    (noId : rev.idSourceAvailable = false) :
+    let t := account route s i (some req) why who rev
+    attempts route req s.busy rev = false ∧
+    report route i req why s.busy rev = ⟨none, .skipped⟩ ∧
+    t.busy = s.busy ∧ t.attemptsLog = s.attemptsLog ∧
+    rpc (t.journal i) = some .skipped := by
+  simp [attempts, report, account, settle, rpc, free, kind, noId]
+
+/-- (`req~up-streamer-refusal-cause-precedence~2`, Stage 5 `~2` verification):
+1. A post-submit format failure (`.invalidArgument`) disposed while the route gate is disabled
+   records `.gatedFailed .invalidArgument` (preserving the underlying next-hop failure detail),
+   increments the egress send-failure counter once with ZERO extra gated count, and answers
+   RPC status `Unavailable`.
+2. Expiry and unreadable clock still preempt the disabled gate on failed submit. -/
+theorem closed_failure_preserves_detail_and_precedence :
+    let s := run r [take, beginSend, close, { event := .finish 0 (.failure .invalidArgument) }]
+    let sExp := run r [take, beginSend, close,
+      { event := .finish 0 (.failure .invalidArgument), wall := some 4 }]
+    let sClk := run r [take, beginSend, close,
+      { event := .finish 0 (.failure .invalidArgument), wall := none }]
+    causeAndCode s = some (.gatedFailed .invalidArgument, some .unavailable) ∧
+    counter s (.failed .unknown) = 1 ∧ counter s .gated = 0 ∧
+    causeAndCode sExp = some (.expired, some .deadlineExceeded) ∧
+    causeAndCode sClk = some (.clock, some .internal) := by decide
+
+-- Concrete Stage 5 `#guard`s for `req~up-streamer-refusal-cause-precedence~2` & `04:STR-03`.
+#guard (match (run r [take, beginSend, close,
+    { event := .finish 0 (.failure .invalidArgument) }]).journal 0 with
+  | some (.discarded l) => l.cause == .gatedFailed .invalidArgument
+  | _ => false) = true
+#guard (ingest { routes := [(r, {})] }
+    { f with source := ⟨"other", 10, 1, 1, 0⟩ } .available (some 0) .worker {}).unreservedLog =
+  [⟨0, true, some (.generated ⟨(0, 0), f.id, ⟨"b", 5, 1, 1, 1⟩, ⟨"other", 10, 1, 1, 0⟩,
+    f.priority, f.ttl, .invalidArgument⟩), 0, 1⟩]
+#guard (ingest { routes := [(r, {})] }
+    { f with source := ⟨"other", 10, 1, 1, 0⟩ } .available (some 0) .worker
+    { idSourceAvailable := false }).unreservedLog =
+  [⟨0, true, some (.failed false true), 0, 1⟩]
+#guard (ingest { routes := [(r, {})] }
+    { f with kind := .publish, source := ⟨"other", 10, 1, 1, 32768⟩, sink := none }
+    .available (some 0) .worker {}).unreservedLog =
+  [⟨0, false, none, 0, 0⟩]
 
 end UPProtocol.Execution.Streamer

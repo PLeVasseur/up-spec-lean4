@@ -13,7 +13,8 @@ import UPProtocol.Spec.Basics.Hex
 basics/uri.adoc:86–123,189–214,267–284,394–528,693–757, `dsn~uri-path-mapping~4`,
 `dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
 basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
-basics/versioning.adoc:34–56,158–167, `dsn~versioning-successor-identity~1`,
+basics/versioning.adoc:45–66,170–210, `dsn~versioning-major-incompatible~2`,
+`dsn~versioning-successor-identity~1`,
 up-core-api/uprotocol/uoptions.proto:55–78,104–110,240–244.
 -/
 
@@ -212,8 +213,9 @@ inductive Successor where
   | newIdentity
   deriving DecidableEq
 
-/-- `dsn~versioning-major-incompatible~1` and `dsn~versioning-successor-identity~1`: a breaking
-change increments the major below `254` and moves to a new identity starting at `1` at `254`. -/
+/-- `dsn~versioning-major-incompatible~2` and `dsn~versioning-successor-identity~1`: on the same
+service artifact line a breaking change increments the major below `254`, while at `254` (`0xFE`)
+it moves to a distinct successor service identity starting at major `1`. -/
 def breakingSuccessor (major : Nat) : Successor :=
   if major < 254 then .bump (major + 1) else .newIdentity
 

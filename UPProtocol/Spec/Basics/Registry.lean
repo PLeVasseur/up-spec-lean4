@@ -8,11 +8,14 @@ import UPProtocol.Spec.Basics.UAttributes
 independent of send validation. `installLevel` consumes already resolved permission claims.
 
 ## Main theorems
-`unique_feature`, `class_iff` and `resolved_levels`.
+`unique_feature`, `vendor_core_prohibited`, `core_exact_lowercase_prefix`, `class_iff` and
+`resolved_levels`.
 
 ## up-spec References
-basics/namespace.adoc:31–63, `dsn~namespace-no-reserved-category~2`,
-basics/name_number_registry.adoc:64–78, `req~up-l3-vendor-uentity-name-core-prohibited~1`,
+basics/namespace.adoc:89–120, `def~namespace-category-match~1`,
+`dsn~namespace-no-reserved-category~2`,
+basics/name_number_registry.adoc:114–136, `req~up-l3-core-uentity-name-prefix~2`,
+`req~up-l3-vendor-uentity-name-core-prohibited~2`,
 basics/payload_encoding_registry.adoc:110–165, `req~payload-encoding-identifier-space-disjoint~1`,
 basics/permissions.adoc:74–93,180–201, `dsn~permissions-install-level-check~1`.
 -/
@@ -22,12 +25,19 @@ namespace UPProtocol.Basics.Registry
 /-- ASCII case folding is confined to entity names, never to address matching. -/
 def folded (name : String) : List Char := name.toList.map Char.toLower
 
-/-- All segments must exist. The complete first segment decides category ownership. -/
+/-- All segments must exist. Eclipse core names require the exact lowercase `core`
+category (`req~up-l3-core-uentity-name-prefix~2`), while non-core issuers reject any
+category folding to `core` (`req~up-l3-vendor-uentity-name-core-prohibited~2`,
+`dsn~namespace-no-reserved-category~2`). -/
 def nameValid (issuer : UUri.Assignment) (name : String) : Bool :=
-  let category := (folded name).takeWhile (· != '.')
+  let rawCategory := name.toList.takeWhile (· != '.')
+  let foldedCategory := (folded name).takeWhile (· != '.')
+  let categoryOk := match issuer with
+    | .core => rawCategory == "core".toList
+    | .covesa | .vendor => foldedCategory != "core".toList
   UUri.hasCategory name &&
     name.toList.all (fun c => c.isAlphanum || "-._~".toList.contains c) &&
-    decide (issuer = .core ↔ category = "core".toList)
+    categoryOk
 
 /-- Feature identifiers do not depend on how many instances have been deployed. -/
 def nameAvailable (registered : List (String × Nat)) (issuer : UUri.Assignment)

@@ -9,6 +9,7 @@ import UPProtocol.Spec.Basics.Permits
 ## Main theorems
 `exact_identity`, `configured_bounds` and `measured_refused` separate evidence from observation.
 `dependency_bound`, `shared_member` and `shared_combined` bind dependencies and shared permits.
+`reconciled_bounds` and `partial_record_unreconciled` tie a shared record to its actual route.
 `unknown_keeps_deadline` and `unsupported_not_no` keep the three evidence states distinct.
 
 ## up-spec References
@@ -76,6 +77,29 @@ theorem shared_combined (s : Scope) (sh : Shared) (h : sh.covers s) :
     sh.peak = .derived (sh.members.map fun m => m.config.limit * m.config.unitBytes).sum := by
   simp only [Shared.covers, Shared.justified, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.2.1.1.2, h.2.2⟩
+
+/-- A reconciled shared record lists exactly the actual participants, so its combined live and
+peak bounds are recomputed from those participants' own scopes, not from the supplied members. -/
+theorem reconciled_bounds (sh : Shared) (participants : List Scope)
+    (h : sh.reconciles participants) :
+    sh.members.Perm participants ∧
+    sh.live = .derived (participants.map fun m => m.config.active * m.config.unitBytes).sum ∧
+    sh.peak = .derived (participants.map fun m => m.config.limit * m.config.unitBytes).sum := by
+  simp only [Shared.reconciles, Shared.justified, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨perm, ⟨-, live, peak⟩⟩ := h
+  refine ⟨perm, ?_, ?_⟩
+  · rw [live, ((perm.map _).sum_nat)]
+  · rw [peak, ((perm.map _).sum_nat)]
+
+/-- A record accurate only about its citing participant never reconciles with a route on which a
+second participant references the same name. -/
+theorem partial_record_unreconciled (sh : Shared) (a b : Scope)
+    (only : sh.members = [a]) : sh.reconciles [a, b] = false := by
+  simp only [Shared.reconciles, only, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  left
+  intro h
+  have := h.length_eq
+  simp at this
 
 /-- The example's two numeric bounds are derived from parameters, independent of measurement. -/
 theorem peer_bounds :

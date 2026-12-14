@@ -9,13 +9,22 @@ Moved from Neutral Transport into the Profile Layer (`L1`) and extended with:
 * per-incarnation occupancy invariant (`occupied ≤ publisher`) deriving room
   for the pinned producing worker from `completion ≥ publisher`.
 * coherent commit disposition per tenure rejecting contradictory fault evidence.
+* exact route attribution: on a budgeted receiver every acquisition is debited to a configured
+  route at `.debit`, so no charged owner escapes its route's retained budget (`routeAttributed`).
+* bounded retired membership: retirement is refused at preflight once retired membership
+  reaches the retired-connection capacity `E` (`retiredCount ≤ extraLimit`).
+* a bounded call-level pull loop (`pullCall`) that consumes one work unit per examined sample,
+  advances past refusals while work, route budget and genuine `H` capacity remain, and
+  distinguishes delivery, empty, work-bound stop, `H`/route exhaustion (an error carrying a
+  `UCode`) and failure.
 
 ## Main definitions
 
 `Bank`, `EndpointProvision`, `EnvelopeFailure`, `ProvisionError`, `firstDuplicate`,
-`diagnoseEnvelope`, `provisionWith`, `provisionEndpoints`, `activeCount`, `routeUsed`,
-`routeBudgetOk`, `winner`, `lifecycle`, `localStep`, `workerStep`, `propose`, `valid`,
-`occupancyBound`, `step`, `receiveHead`.
+`diagnoseEnvelope`, `provisionWith`, `provisionEndpoints`, `activeCount`, `retiredCount`,
+`routeUsed`, `routeBudgetOk`, `routeAttributed`, `winner`, `lifecycle`, `localStep`, `workerStep`,
+`propose`, `valid`, `occupancyBound`, `step`, `receiveHead`, `PullOutcome`, `doneCell`,
+`prepareCell`, `pullCall`.
 
 ## Main theorems
 
@@ -24,12 +33,25 @@ See `UPProtocol.Thm.Profile.Transport.ReturnBank`.
 ## up-spec References
 
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/setup-envelope.adoc`
-  * `req~ssr-binding-iceoryx2-completion-queue-reserved~1`
-  * `req~ssr-binding-iceoryx2-completion-queue-bound~1`
+  * `req~ssr-binding-iceoryx2-completion-queue-reserved~3`
+  * `req~ssr-binding-iceoryx2-completion-queue-bound~2`
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/receive-budgets-and-reclamation.adoc`
+  * `req~ssr-binding-iceoryx2-aggregate-budget~1`
+* `safety/requirements/up-rust/up-l1/bindings/iceoryx2/sample-layout-slots.adoc`
+  * `req~ssr-binding-iceoryx2-sample-charged~1`
+  * `req~ssr-binding-iceoryx2-sample-charged-aggregate~1`
+* `safety/requirements/up-rust/up-l1/bindings/iceoryx2/activation-and-arrival-reporting.adoc`
+  * `req~ssr-binding-iceoryx2-concurrent-receive-ordinary-path~2`
+  * `req~ssr-binding-iceoryx2-genuine-h-exhaustion-refused~2`
+* `safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc`
+  * `req~ssr-bound-work~1`
+* `safety/requirements/up-rust/up-l1/bindings/lifecycle/drop-panics-bounds-and-retirement.adoc`
+  * `req~ssr-binding-receive-bounded-queue~1`
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/cell-reuse-and-teardown.adoc`
   * `req~ssr-binding-iceoryx2-t-reserves-h-before-reserved~1`
   * `req~ssr-binding-iceoryx2-done-ends-h-once~1`
+  * `req~ssr-binding-iceoryx2-reclaim-no-second-h-credit~1`
+  * `req~ssr-binding-iceoryx2-t-acquire-done-before-free~1`
   * `req~ssr-binding-iceoryx2-t-observes-ack-before-replace~1`
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/producer-release-and-accounting.adoc`
   * `req~ssr-binding-iceoryx2-terminal-accounting-window~1`
@@ -66,6 +88,12 @@ inductive Membership where
   /-- Destruction-complete published. -/
   | acknowledged
   deriving DecidableEq
+
+/-- Retired membership: retired but not yet destruction-acknowledged. Physical occupancy (S) is
+counted separately; retired membership is bounded by the retired-connection capacity `E`. -/
+def Membership.retired : Membership → Bool
+  | .retiredOpen | .sealed | .detached | .destroying | .failed => true
+  | _ => false
 
 /-- A lease pins one exact incarnation, never an endpoint number alone. -/
 structure Lease where
@@ -230,10 +258,10 @@ def provisionWith (h active extra : Nat) (q : Bounds)
 def provision (h s : Nat) (q : Bounds) : Bank :=
   provisionWith h s 0 q []
 
-/-- Check the uniform queue, context, flag and producer bounds at 64-bit width. -/
+/-- Check the uniform queue, context, flag and producer bounds at 64-bit width,
+sharing `Routes.bankArithmeticOk` with `SetupEnvelope` validation. -/
 def fitsBank (h s : Nat) (q : Bounds) : Bool :=
-  [q.submission, q.publisher, q.completion, h + s, s * h, 2 * h + 1,
-    s * q.submission, s * q.completion].all (· < 2^64)
+  Routes.bankArithmeticOk h s s q.submission q.publisher q.completion
 
 /-- Specific failed guarantee or resource for queue envelope setup. -/
 inductive EnvelopeFailure where
@@ -343,6 +371,10 @@ def used (b : Bank) : Nat := (b.cells.filter charged).length
 def activeCount (b : Bank) : Nat :=
   (b.endpoints.filter (·.membership == .active)).length
 
+/-- Count of endpoints in retired membership. -/
+def retiredCount (b : Bank) : Nat :=
+  (b.endpoints.filter (·.membership.retired)).length
+
 /-- Count of currently charged owners attributed to a given route. -/
 def routeUsed (b : Bank) (routeId : Nat) : Nat :=
   (b.cells.filter fun c => charged c && c.route == some routeId).length
@@ -353,6 +385,14 @@ def routeBudgetOk (b : Bank) : Bool :=
   decide (b.routeBudgets.map Prod.fst).Nodup &&
     b.routeBudgets.foldl (fun acc p => acc + p.2) 0 ≤ b.capacity &&
     b.routeBudgets.all fun (r, lim) => routeUsed b r ≤ lim
+
+/-- Exact route attribution (`req~ssr-binding-iceoryx2-sample-charged~1`,
+`req~ssr-binding-iceoryx2-sample-charged-aggregate~1`): on a receiver with retained route
+budgets, every charged owner (including refused, forgotten and faulted ones) carries a configured
+route until repayment, so the route charges partition aggregate use. -/
+def routeAttributed (b : Bank) : Bool :=
+  b.routeBudgets.isEmpty ||
+    b.cells.all fun c => !charged c || c.route.any fun r => (b.routeBudgets.lookup r).isSome
 
 /-- Aggregate n is the ledger of all exact endpoint leases, including pre-pop pins. -/
 def pins (b : Bank) (l : Lease) : Nat := (b.cells.filter (·.lease == some l)).length
@@ -449,8 +489,8 @@ structure Event where
 def winner (h : Nat) (e : Endpoint) : Option Nat :=
   ((List.range h).map (fun i => (e.cursor + i) % h)).find? e.requests.contains
 
-/-- T and D coordinate activation within `A`, retirement, Acquire sealing, destruction and
-fresh replacement. -/
+/-- T and D coordinate activation within `A`, retirement within the retired capacity `E`,
+Acquire sealing, destruction and fresh replacement. -/
 def lifecycle (b : Bank) (v : Event) (e : Endpoint) : Option Endpoint := do
   let t := v.actor == .transport
   let manager := v.actor == .manager v.endpoint
@@ -458,7 +498,10 @@ def lifecycle (b : Bank) (v : Event) (e : Endpoint) : Option Endpoint := do
   | .activate, .vacant =>
     guard (t && activeCount b < b.activeLimit)
     return { e with membership := .active }
-  | .retire, .active => guard t; return { e with membership := .retiredOpen }
+  | .retire, .active =>
+    -- Bounded preflight: refuse (nothing retired) once retired membership reaches `E`.
+    guard (t && retiredCount b < b.extraLimit)
+    return { e with membership := .retiredOpen }
   | .seal, .retiredOpen =>
     guard (t && e.incoming.isEmpty && pins b v.endpoint == 0 && e.producer == .free)
     return { e with membership := .sealed }
@@ -493,7 +536,9 @@ def localStep (b : Bank) (v : Event) (c : Owner) : Option Bank := do
       if !b.routeBudgets.isEmpty then
         let some lim := b.routeBudgets.lookup r | none
         guard (routeUsed b r < lim)
-    | none => pure ()
+    | none =>
+      -- A budgeted receiver never acquires without a configured route charge.
+      guard b.routeBudgets.isEmpty
     let booked := put { c with phase := .debited, tenure := b.next, route := v.route }
     return { booked with next := b.next + 1, debits := b.debits + 1 }
   | .reserve, .debited => guard t; return phase .reserved
@@ -681,12 +726,13 @@ def disciplined (b : Bank) : Bool :=
 def within (q : Bounds) (e : Endpoint) : Bool :=
   e.incoming.length ≤ q.submission && e.returned.length ≤ q.completion
 
-/-- Global checks at the commit point, including active ceiling `A`, per-route budgets,
-and per-incarnation occupancy ≤ N. -/
+/-- Global checks at the commit point, including active ceiling `A`, retired capacity `E`,
+per-route budgets with exact route attribution, and per-incarnation occupancy ≤ N. -/
 def valid (b : Bank) : Bool :=
   conserved b && b.cells.length == b.capacity && b.endpoints.length == b.slots &&
     b.activeLimit + b.extraLimit == b.slots && activeCount b ≤ b.activeLimit &&
-    routeBudgetOk b &&
+    retiredCount b ≤ b.extraLimit &&
+    routeBudgetOk b && routeAttributed b &&
     used b ≤ b.capacity && decide (owners b).Nodup && decide b.repayments.Nodup &&
     (disciplined b && b.endpoints.all (within b.bounds) && occupancyBound b)
 
@@ -744,5 +790,100 @@ def receiveHead (b : Bank) (i : Nat) (l : Lease) (h : Handle) (r : Limits)
     let refused := { q with refusals := (id, h.route.number, why) :: q.refusals }
     guard (valid refused)
     return (none, refused)
+
+/-- Call-level result of one bounded receive call. Exhaustion is an error that carries a
+`UCode`, never an empty, Busy or other fabricated result
+(`req~ssr-binding-iceoryx2-genuine-h-exhaustion-refused~2`). -/
+inductive PullOutcome where
+  /-- The first admitted sample of the call. -/
+  | delivered (m : Message)
+  /-- The queue was empty when the call examined it. -/
+  | empty
+  /-- The setup-data work bound was consumed by refusals; later samples stay queued
+  (`req~ssr-bound-work~1`, `req~ssr-binding-receive-bounded-queue~1`). -/
+  | workLimit
+  /-- Genuine aggregate `H` exhaustion, at entry or after a refusal took the last credit. -/
+  | hExhausted
+  /-- The route's own retained budget is full while `H` may still have credit. -/
+  | routeExhausted
+  /-- A modelled transition was disabled or rejected by the ledger. -/
+  | failed
+  deriving DecidableEq
+
+/-- Error code carried by an outcome; `none` for delivery, empty and a work-bound stop. -/
+def PullOutcome.code : PullOutcome → Option UCode
+  | .hExhausted | .routeExhausted => some .resourceExhausted
+  | .failed => some .internal
+  | _ => none
+
+/-- Genuine aggregate `H` credit remains. -/
+def hCredit (b : Bank) : Bool := b.debits < b.capacity && used b < b.capacity
+
+/-- The route's retained budget still has credit (always true on an unbudgeted receiver). -/
+def routeCredit (b : Bank) (r : Nat) : Bool :=
+  b.routeBudgets.isEmpty || (b.routeBudgets.lookup r).any (routeUsed b r < ·)
+
+/-- First physically FREE owner cell. -/
+def freeCell (b : Bank) : Option Nat := b.cells.findIdx? (·.phase == .free)
+
+/-- First physically DONE owner cell eligible for transport reclamation (`DONE -> FREE`). -/
+def doneCell (b : Bank) : Option Nat := b.cells.findIdx? (·.phase == .done)
+
+/-- One transition through the same checked commit boundary as `step`, failing closed. -/
+def commitStep (b : Bank) (v : Event) : Option Bank :=
+  match propose b v with
+  | some q => if valid q then some q else none
+  | none => none
+
+/-- Prepare an owner cell for acquisition on a bank with remaining `H` credit: reuse an
+existing `FREE` cell directly, or else scan bounded cells for the first eligible `DONE`
+cell and reclaim it through the checked transport commit boundary (`commitStep`,
+`req~ssr-binding-iceoryx2-t-acquire-done-before-free~1`) without repaying twice
+(`req~ssr-binding-iceoryx2-reclaim-no-second-h-credit~1`) or consuming an examination. -/
+def prepareCell (b : Bank) (l : Lease) : Option (Nat × Bank) :=
+  match freeCell b with
+  | some i => some (i, b)
+  | none =>
+    match doneCell b with
+    | none => none
+    | some i =>
+      (commitStep b { actor := .transport, action := .reclaim, cell := i, endpoint := l }).map
+        fun b' => (i, b')
+
+/-- Route-bound acquisition for one examination: debit charged to route `r`, reserve and pin. -/
+def acquireOwner (b : Bank) (i : Nat) (l : Lease) (r : Nat) : Option Bank := do
+  let b1 ← commitStep b { actor := .transport, action := .debit, cell := i, endpoint := l,
+                          route := some r }
+  let b2 ← commitStep b1 { actor := .transport, action := .reserve, cell := i, endpoint := l }
+  commitStep b2 { actor := .transport, action := .pin, cell := i, endpoint := l }
+
+/-- Bounded call-level pull (`req~ssr-binding-iceoryx2-concurrent-receive-ordinary-path~2`). The
+work budget `work` counts examined samples: each examination consumes one unit, so a call never
+examines more than `work` samples and never peeks once the budget is spent. Before every
+acquisition both credit checks apply: genuine `H` exhaustion is refused as `hExhausted` (before
+any ownership at entry, or on the next acquisition after a refused sample took the last credit),
+and a full route budget is refused as `routeExhausted`. When both credits remain and no `FREE`
+cell is available, `T` reclaims one eligible `DONE` cell via `prepareCell` without repaying
+twice or spending work; an impossible no-cell state fails closed as `.failed` rather than
+fabricating `.hExhausted`. -/
+def pullCall (b : Bank) (l : Lease) (h : Handle) (r : Limits) (fetch : Nat → Frame)
+    (decode : Bytes → Option Metadata.Decoded) : Nat → PullOutcome × Bank
+  | 0 => (.workLimit, b)
+  | n + 1 =>
+    if !hCredit b then (.hExhausted, b)
+    else if !routeCredit b h.route.number then (.routeExhausted, b)
+    else match prepareCell b l with
+      | none => (.failed, b)
+      | some (i, b0) =>
+        match acquireOwner b0 i l h.route.number with
+        | none => (.failed, b0)
+        | some b3 =>
+          match receiveHead b3 i l h r fetch decode with
+          | none => (.failed, b3)
+          | some (some m, a) => (.delivered m, a)
+          | some (none, a) =>
+            if (a.cells[i]?.map (·.phase)) == some .ready then
+              pullCall a l h r fetch decode n
+            else (.empty, a)
 
 end UPProtocol.Profile.Transport.ReturnBank

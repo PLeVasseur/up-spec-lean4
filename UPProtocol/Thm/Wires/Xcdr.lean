@@ -14,12 +14,12 @@ import UPProtocol.Thm.Wires.Profile
 * up-l1/wires/xcdrv2/types-and-encoding-headers.adoc (req~wire-xcdr2-types~1,
   req~wire-xcdr2-non-profile-refused~1, req~wire-xcdr2-encap-id~1,
   req~wire-xcdr2-delimiter-header-lsb-first~1).
-* up-l1/wires/xcdrv2/encoding-body-and-length.adoc (req~wire-xcdr2-alignment~1,
+* up-l1/wires/xcdrv2/encoding-body-and-length.adoc (req~wire-xcdr2-alignment~2,
   req~wire-xcdr2-length~1, req~wire-xcdr2-padding-zero~1).
 * up-l1/wires/xcdrv2/decoding-and-validation.adoc (req~wire-xcdr2-decode-checks-first~1,
   req~wire-xcdr2-decode-boolean-byte~1, req~wire-xcdr2-value-after-checks~1).
 * up-l1/wires/xcdrv2/type-evolution.adoc (req~wire-xcdr2-evolution~1,
-  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~2).
+  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~3).
 * up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc (req~wire-xcdr2-identity~1).
 -/
 
@@ -568,5 +568,62 @@ theorem oversized_witness :
   · rw [extent,count,List.length_range]
     decide
   · rw [List.length_map,List.length_range]
+
+/-- Every field starts at the first offset at or after `pos` that is a multiple of
+`min 4 (width f.kind)` (`req~wire-xcdr2-alignment~2`). -/
+theorem alignment_start_multiple (pos : Nat) (f : Field) :
+    let a := min 4 (width f.kind)
+    (pos + gap pos f) % a = 0 ∧ gap pos f < a := by
+  cases hk : f.kind <;> simp [gap, width, hk] <;> omega
+
+/-- An array's alignment depends solely on its element primitive, never on its total width
+(`req~wire-xcdr2-alignment~2`). -/
+theorem alignment_array_uses_element (pos : Nat) (f : Field) (ds : List Nat) :
+    gap pos { f with dimensions := ds } = gap pos { f with dimensions := [] } := rfl
+
+/-- In a successful decode (all six byte checks passing), any reader field absent from the
+admitted writer takes its declared default or implicit zero/false bits; on a failed check 6
+boolean scan, `decode` refuses and returns no value (`req~wire-xcdr2-fewer-fields-defaulted~3`). -/
+theorem fewer_fields_defaulted_on_success (e : Endpoint) (bs : Bytes) (w : Schema) (v : Value)
+    (i : Nat) (hstruct : structural e bs = some w) (hok : decode e bs = some v)
+    (hshort : w.length ≤ i) (hexists : i < e.reader.length) :
+    v[i]? = e.reader[i]?.map fallback := by
+  unfold decode at hok
+  split at hok
+  · rw [hstruct] at hok
+    cases hscan : scan 8 w (bodyBytes bs) with
+    | false => simp [hscan, guard, failure, Alternative.failure] at hok
+    | true =>
+      simp [hscan, guard] at hok
+      subst v
+      exact missing_field e.reader w (bodyBytes bs) i hshort hexists
+  · contradiction
+
+-- Concrete Stage 5 `#guard` checks for `req~wire-xcdr2-alignment~2`:
+-- `u64` after `u8` (cursor at 9) aligns to 12 (congruent to 4 mod 8, gap 3, not 7).
+private def fU8 : Field := ⟨"b", .u8, [], false, none⟩
+private def fU16 : Field := ⟨"h", .u16, [], false, none⟩
+private def fU32 : Field := ⟨"w", .u32, [], false, none⟩
+private def fU64 : Field := ⟨"q", .u64, [], false, none⟩
+private def fU16Arr2 : Field := ⟨"a", .u16, [2], false, none⟩
+#guard gap 9 fU64 == 3 && 8 + bodyLength 8 [fU8, fU64] == 20
+-- Array of two `u16` after `u8` aligns to 2 (starts at offset 10, gap 1, total body 6, not 8).
+#guard gap 9 fU16Arr2 == 1 && bodyLength 8 [fU8, fU16Arr2] == 6
+-- Incoming residues mod 2 for `u16` and mod 4 for `u32`/`u64`.
+#guard [0, 1].map (fun r => (8 + r + gap (8 + r) fU16) % 2) == [0, 0]
+#guard [0, 1, 2, 3].map (fun r => (8 + r + gap (8 + r) fU32) % 4) == [0, 0, 0, 0]
+#guard [0, 1, 2, 3].map (fun r => (8 + r + gap (8 + r) fU64) % 4) == [0, 0, 0, 0]
+
+-- Concrete Stage 5 `#guard` checks for `req~wire-xcdr2-fewer-fields-defaulted~3`:
+-- Shorter writer `[bool]` decoded into reader `[bool, u16(default=0x3412), u8(no default)]`.
+private def fBool : Field := ⟨"flag", .boolean, [], true, none⟩
+private def fDefU16 : Field := ⟨"def16", .u16, [], false, some [0x12, 0x34]⟩
+private def fZeroU8 : Field := ⟨"z8", .u8, [], false, none⟩
+private def evolEp : Endpoint :=
+  { reader := [fBool, fDefU16, fZeroU8], alternatives := [[fBool]], maxSize := 64 }
+private def okShortFrame : Bytes := [0, 9, 0, 3, 1, 0, 0, 0, 1, 0, 0, 0]
+private def badBoolFrame : Bytes := [0, 9, 0, 3, 1, 0, 0, 0, 2, 0, 0, 0]
+#guard decode evolEp okShortFrame == some [[1], [0x12, 0x34], [0]]
+#guard decode evolEp badBoolFrame == none
 
 end UPProtocol.Wires.XCDR2

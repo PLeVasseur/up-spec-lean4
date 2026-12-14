@@ -14,7 +14,7 @@ single-use frame accounting.
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc
   (req~wire-e2e-data-id-undeclared-source-response-membership-after-tenure-tie~1)
 * up-l1/wires/native/bounded-execution-and-deadlines.adoc
-  (req~wire-native-deadline-acceptance-events~3, req~wire-native-rpc-ttl-wall-clock~2,
+  (req~wire-native-deadline-acceptance-events~4, req~wire-native-rpc-ttl-wall-clock~2,
   req~wire-native-clock-failure-fail-closed~1)
 -/
 
@@ -142,12 +142,46 @@ structure Deployment where
   serialized : List (Nat × Described)
   deriving DecidableEq, Repr
 
+/-- Whether an encoding identifier lies in the private-use range `0xF000..0xFFFE`. -/
+def isPrivateId (id : Nat) : Bool := decide (0xf000 ≤ id ∧ id ≤ 0xfffe)
+
+/-- All inner and detail format grammar assignments referenced by one serialized description. -/
+def describedGrammars (desc : Described) : List Grammar :=
+  ⟨desc.inner, desc.grammar, desc.version⟩ ::
+    desc.errorDetail.toList ++ desc.controlDetail.toList
+
+/-- Every inner and detail grammar assignment appearing across a deployment's serialized entries:
+the inner success, ordinary error and refusal (control) grammars of every composition. -/
+def deploymentGrammars (dep : Deployment) : List Grammar :=
+  dep.serialized.flatMap (fun p => describedGrammars p.2)
+
+/-- Private-identifier exclusivity across one deployment
+(`req~wire-xcdr2-identifier-not-other-format~2`,
+`req~wire-e2e-serialized-distinct-encoding-id~1`): no inner, error or control private-use
+identifier reuses the deployment's native identifier, any outer serialized composition
+identifier, or a private identifier bound to another format or version in the same deployment.
+`extra` carries further standalone assignments checked by a deployment policy. Unrelated
+deployments remain independent. It sits below both the native and the serialized consumers. -/
+def privateGrammarsConsistent (dep : Deployment) (extra : List Grammar := []) : Bool :=
+  let outerIds := dep.serialized.map (·.1)
+  let gs := deploymentGrammars dep ++ extra
+  gs.all fun g =>
+    g.encoding != 0 &&
+    (!isPrivateId g.encoding ||
+      (dep.native != some g.encoding &&
+       decide (g.encoding ∉ outerIds) &&
+       gs.all fun g' =>
+         decide (g'.encoding = g.encoding → g'.grammar = g.grammar ∧ g'.version = g.version)))
+
 /-- Private-use scope. A colliding registry cannot enable either composition. Identifiers are
-unique, and no description is listed under two identifiers, so the assignment is a bijection. -/
+unique, no description is listed under two identifiers (so the assignment is a bijection), and
+every inner, error and control grammar of every composition keeps its private identifier
+exclusive of the native and outer identifiers (`privateGrammarsConsistent`), so one shared
+registry check gates the native and the serialized routes alike. -/
 def Deployment.valid (d : Deployment) : Bool :=
   let ids := d.native.toList ++ d.serialized.map (·.1)
   decide ids.Nodup && decide (d.serialized.map (·.2)).Nodup &&
-    ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe))
+    ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe)) && privateGrammarsConsistent d
 
 /-- Whether the deployment assigns this identifier to exactly this description. -/
 def Deployment.assigns (d : Deployment) (id : Nat) (c : Described) : Bool :=

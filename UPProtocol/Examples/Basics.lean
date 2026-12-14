@@ -75,7 +75,8 @@ end Address
 section Registries
 open Registry
 
-#guard nameValid .core "Core.climate" && !nameValid .vendor "CoRe.climate"
+#guard nameValid .core "core.climate" && !nameValid .core "Core.climate" &&
+  !nameValid .vendor "CoRe.climate"
 #guard nameValid .vendor "corex.climate" && !nameValid .vendor "acme..climate"
 #guard !nameValid .vendor "acme.é" && !nameValid .vendor "acme.climate/"
 #guard nameAvailable [("Acme.Climate", 2)] .vendor "ACME.climate" 2
@@ -611,7 +612,7 @@ private def unknownButBounded : Policy := { policy with release := .unknown none
 #guard !supports { policy with release := .unsupported } .release
 
 -- Scope status is enumerated from evidence, not from requests
--- (`def~sdk-guarantee-scope-status~2`, `req~sdk-heap-startup-report-guarantee-status~2`).
+-- (`def~sdk-guarantee-scope-status~3`, `req~sdk-heap-startup-report-guarantee-status~3`).
 private def releaseWaits : Policy := { policy with release := .waits (some 42) (some true) }
 private def bindingWith (p : Policy) (svc : Option Service := none) : Entry :=
   let q := { path with policy := p }
@@ -807,7 +808,7 @@ private def requestFor (obj : Lifecycle) : Heap.Request :=
   let id := match obj with
     | .active i => 2 * i
     | .transition i => 2 * i + 1
-  ⟨21, id, path, obj, [42, 7], ⟨(12, 4), 1, true, true⟩⟩
+  ⟨21, id, path, obj, [42, 7], ⟨(12, 4), 1, true, true⟩, 9⟩
 private def add (obj : Lifecycle) : Heap.Event := .reserve (requestFor obj) none
 private def steady : List Heap.Event := (List.range 8).map fun i => add (.active i)
 private def peak := steady ++ [add (.transition 1), add (.transition 2)]
@@ -1078,7 +1079,7 @@ def license : Permit := ⟨"P", sc, .derived 1024, .derived 1280⟩
 /-- Supported call evidence. -/
 def evidence : CallEvidence := ⟨(5, 7), 3, true, true⟩
 /-- One reservation. -/
-def req : Heap.Request := ⟨0, 0, path, .active 1, [42], evidence⟩
+def req : Heap.Request := ⟨0, 0, path, .active 1, [42], evidence, 9⟩
 /-- A moving resize at revision 0. -/
 def move : Attempt := ⟨1, 9, 0, evidence, .resize 64 true⟩
 /-- A release presenting the original revision 0. -/
@@ -1312,13 +1313,30 @@ def sharedRoute (sh : Shared) : Route :=
 --  negative controls: an omitted participant, a single participant's demand or a
 -- duplicated participant is refused.
 #guard issues (sharedRoute ⟨"S", [sc], .derived 1024, .derived 1280⟩) .eachPart =
-  [⟨1, some (.encode 2), .permit⟩]
+  [⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 #guard issues (sharedRoute { shared with live := .derived 1024 }) .eachPart =
-  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩]
+  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 #guard issues (sharedRoute { shared with members := [sc, scEnc, sc] }) .eachPart =
-  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩]
+  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 #guard issues (sharedRoute { shared with members := [sc, { scEnc with dependencies := [44] }] })
-  .eachPart = [⟨1, some (.encode 2), .permit⟩]
+  .eachPart = [⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
+
+-- Tier-1B regression (L01): differing shared permit records under one name produce a route-level
+-- `.sharedRecord` fault even if each participant's own record lists that participant.
+#guard (issues { sharedRoute shared with
+    wires := [⟨2, mwShared { shared with live := .derived 4096 }, plain, true, true⟩] }
+  .eachPart).contains ⟨1, none, .sharedRecord "S"⟩
+
+-- Tier-1B regression (L04 / `def~sdk-guarantee-scope-status~3` /
+-- `req~sdk-heap-startup-report-guarantee-status~3`): a route with an established required scope
+-- and an unestablished required scope is refused at setup with no startup report and marks neither
+-- scope admitted.
+private def partialFailRoute : Route :=
+  { demanded with
+    guarantees := [acq, ⟨.binding 1, .part, .release, true, none⟩] }
+#guard (summary? partialFailRoute).isNone &&
+  !(statusRow partialFailRoute acq.key).admitted &&
+  !(statusRow partialFailRoute ⟨.binding 1, .part, .release⟩).admitted
 
 end UPProtocol.Basics.Examples.Checks.Funds
 
@@ -1346,3 +1364,46 @@ end UPProtocol.Basics.Examples.Checks.Lease
 -- with no timestamp read from non-v7 bits. A zero TTL never expires.
 #guard UPProtocol.Basics.UUID.expired ⟨0, 0⟩ (some 5) 0
 #guard !UPProtocol.Basics.UUID.expired ⟨0, 0⟩ (some 0) 0
+
+-- Tier-1B regression (LB-X1): unified W3C traceparent validation rejects all-zero trace/parent
+-- IDs and uppercase hex, accepts valid version 00, and routes version > 00 extensions through
+-- `TraceExtensionPolicy`.
+#guard UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" &&
+  !UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01" &&
+  !UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01" &&
+  !UPProtocol.Basics.traceValueWithPolicy (fun _ _ => false)
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" &&
+  UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext"
+
+/-! ## Traceparent regressions relocated from `Spec/Basics/UAttributes.lean` (B20)
+
+Concrete regression guards for `01:L12` / `LB-X1` (`dsn~up-attributes-traceparent~3`), moved
+verbatim out of the Spec module so `Spec/` carries no executable tests. They exercise the
+policy-parameterized validator `traceValueWithPolicy` (absent suffix `none` versus empty suffix
+`some ""`), the known-prefix default `traceValueKnownPrefix`, and the optional-field wrapper. -/
+
+namespace UPProtocol.Basics
+
+#guard traceValueWithPolicy (fun _ ext => ext.isNone)
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
+#guard traceValueWithPolicy (fun _ ext => ext.isNone)
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = false
+#guard traceValueWithPolicy (fun v ext => v == ['0', '1'] && ext == some "")
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = true
+#guard traceValueWithPolicy (fun v ext => v == ['0', '1'] && ext == some "extra")
+  "02-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra" = false
+#guard traceValueKnownPrefix "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
+#guard traceValueKnownPrefix "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = false
+#guard traceValueKnownPrefix "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = false
+#guard traceValueKnownPrefix
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\x00b" = false
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\nb" = false
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a b" = false
+#guard traceValueOptional knownPrefixPolicy "" = true
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = true
+
+end UPProtocol.Basics

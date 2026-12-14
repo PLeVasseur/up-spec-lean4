@@ -6,13 +6,15 @@ import UPProtocol.Spec.Transport.Delivery
 ## Main definitions
 
 `Arena`, `allocate`, `send`, `receive`, `replacePayload`, `release`, `releaseSender`,
-`typedSend`, `readHeld`.
+`typedSend`, `readHeld`, `pullScan`, `pullFirstAdmitted`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
 `copy_events`, `consume_once`, `mutation_isolated`, `release_final`, `sender_release_final`,
-`borrowed_stable`, `typed_route_first`, `typed_codec_status`.
+`borrowed_stable`, `typed_route_first`, `typed_codec_status`, `pull_admitted_delivered`,
+`pull_skips_rejected_delivers_first_admitted`, `pullFirstAdmitted_never_exhausted`,
+`pull_early_stop_reports_code`.
 
 ## up-spec References
 
@@ -23,7 +25,7 @@ See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
   * `req~utransport-owned-receive-one-copy~1`
   * `req~utransport-owned-pull-least-recent~1`
 * `up-l1/utransport-owned/wire-formats-and-library-duties.adoc`
-  * `req~sdk-owned-frame-pull-admitted-frame-delivered~1`
+  * `req~sdk-owned-frame-pull-admitted-frame-delivered~2`
 -/
 
 namespace UPProtocol.Transport.Owned
@@ -161,15 +163,17 @@ def release (h : Handle) (a : Arena) (id : Nat) : Option Arena := do
   let done ← cleanup pending t
   return { erase a id with port := done }
 
-/-- Nonblocking FIFO pull scan ( `req~sdk-owned-frame-pull-admitted-frame-delivered~1`):
+/-- Fuel-explicit FIFO pull scan (`req~sdk-owned-frame-pull-admitted-frame-delivered~2`):
 dequeues queued frames in FIFO order, releasing each frame rejected by Library receive checks
 (`accepts`) once without delivering it, and ends the attempt with the first admitted frame as its
-frame outcome (`some id`), never returning empty while an admitted frame is queued. -/
-def pullFirstAdmitted (h : Handle) (a : Arena) (i : Nat) (accepts : Message → Bool)
-    (event := Signal.normal) (fuel : Nat := a.port.queued.length + 1) :
-    Except UCode (Option Nat × Arena) :=
-  match fuel with
-  | 0 => .ok (none, a)
+frame outcome (`some id`). An empty queue ends the attempt with the empty outcome (`none`). An
+intentional early stop after a rejection, when the explicit examination budget `fuel` runs out
+while frames may remain queued, reports `UCode.ResourceExhausted` and is never confused with the
+empty outcome; the remaining frames stay queued. A received frame that cannot be read back is
+reported as `UCode.DataLoss`, never as an empty outcome. -/
+def pullScan (h : Handle) (a : Arena) (i : Nat) (accepts : Message → Bool)
+    (event : Signal) : Nat → Except UCode (Option Nat × Arena)
+  | 0 => .error .resourceExhausted
   | n + 1 => do
     let (res, a1) ← receive h a i false event
     match res with
@@ -180,8 +184,16 @@ def pullFirstAdmitted (h : Handle) (a : Arena) (i : Nat) (accepts : Message → 
         if accepts m then return (some id, a1)
         else
           let a2 := (release h a1 id).getD a1
-          pullFirstAdmitted h a2 i accepts event n
-      | none => return (none, a1)
+          pullScan h a2 i accepts event n
+      | none => throw .dataLoss
+
+/-- Nonblocking FIFO pull attempt (`req~sdk-owned-frame-pull-admitted-frame-delivered~2`): the
+public, total entry point. The examination budget is fixed internally at one more than the
+number of queued frames, which `pullFirstAdmitted_never_exhausted` proves sufficient, so the
+attempt never stops early and never returns empty while an admitted frame is queued. -/
+def pullFirstAdmitted (h : Handle) (a : Arena) (i : Nat) (accepts : Message → Bool)
+    (event := Signal.normal) : Except UCode (Option Nat × Arena) :=
+  pullScan h a i accepts event (a.port.queued.length + 1)
 
 /-- Route-checked sender release: abandon a live, unsent or refused sender block.
 It is single use, copies nothing and never touches another index or the route port. -/

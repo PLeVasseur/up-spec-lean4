@@ -97,8 +97,8 @@ private def selfEnded := (unregister (dispatch queued 1000).2 registration (some
 #guard (unregister service ⟨⟨resourceAt publication.source,none⟩,13⟩ none).1 ==
   some .invalidArgument
 
-#guard serviceName "local" SomeIp.request == "up/service/3/1/1/7"
-#guard serviceName "local" publication == "up/device1/3BA/1/3/9876"
+#guard serviceName "local" SomeIp.request == some "up/service/3/1/1/7"
+#guard serviceName "local" publication == some "up/device1/3BA/1/3/9876"
 #guard iceAdmitted [.inlineBytes 8] [.inlineBytes 8] true true true
 #guard !iceAdmitted [.inlineBytes 8] [.inlineBytes 8] true false true
 -- The Zenoh vector supplies the codec pair. Only the outer framing is modeled.
@@ -146,12 +146,42 @@ private def zenohEmpty := { zenohFields with payload := some [] }
 #guard restoreTtl ["01"] (some 2) == none
 #guard restoreTtl [] (some 4294968) == none && restoreTtl [] (some 0) == none
 #guard restoreTtl [] (some 1) == some 1000
+-- `dsn~up-transport-mqtt5-ttl-receiver-expiry~1` / `-zero-interval~2`: a unique valid TTL user
+-- property governs whatever the Message Expiry Interval says, including `0`; only a zero
+-- interval WITHOUT the property is rejected, and an invalid or duplicated property never falls
+-- back to the interval.
+#guard restoreTtl ["1500"] (some 0) == some 1500
+#guard restoreTtl ["1500"] none == some 1500
+#guard restoreTtl [] (some 0) == none
+#guard restoreTtl ["1500", "1500"] (some 0) == none && restoreTtl ["0"] (some 2) == none
 #guard (mqtt "local" false localTopic).toOption.map Packet.target == some "device1/3BA/1/3/9876"
 #guard (zenoh (fun m => if m.sink.isSome then [4] else []) "local" localTopic).map
   Resource.attachment == some [1,4]
 #guard restoreBody none [] == some (none,none)
 #guard restoreBody (some "0") [] == some (some 0,some [])
 #guard restoreBody none [3] == none && restoreBody (some "65536") [] == none
+-- Binary CloudEvents inbound (`up-l1/bindings/cloudevents.adoc:473-486`): `datacontenttype` is
+-- not a binary discriminator. Valid binary data with a valid `pformat` keeps the exact octets and
+-- the encoding identifier whether the media type is the sender's, missing or different; only a
+-- typed payload variant is refused.
+private def ceBinary := { publication with payload := some [1, 2, 3], encoding := some 7 }
+private def ceInput (f : List (String × String) → List (String × String)) (d : CloudData) :
+    Option CloudInput :=
+  (cloud ceBinary).toOption.map fun e => ⟨f e.strings, e.integers, d⟩
+private def ceNoType (ss : List (String × String)) : List (String × String) :=
+  ss.filter (·.1 != "datacontenttype")
+private def ceReceived (f : List (String × String) → List (String × String)) (d : CloudData) :
+    Option (Option Bytes × Option Nat) :=
+  (ceInput f d).bind fun i =>
+    (uncloudInput fixtureParser i).toOption.map fun m => (m.payload, m.encoding)
+#guard ((cloud ceBinary).toOption.bind (·.strings.lookup "datacontenttype")) ==
+  some "application/octet-stream"
+#guard ceReceived id (.binary [1, 2, 3]) == some (some [1, 2, 3], some 7)
+#guard ceReceived ceNoType (.binary [1, 2, 3]) == some (some [1, 2, 3], some 7)
+#guard ceReceived (fun ss => ceNoType ss ++ [("datacontenttype", "text/plain")])
+  (.binary [1, 2, 3]) == some (some [1, 2, 3], some 7)
+#guard ceReceived id .typed == none
+
 private def withToken := { SomeIp.request with token := some "" }
 #guard withToken.valid && withToken != SomeIp.request
 #guard (mqtt "local" false SomeIp.request).toOption.isSome
@@ -1003,6 +1033,27 @@ theorem neutral_vs_capped_limits :
     Iceoryx2.check { lim with metadataRequired := true } zeroMeta = some .extent := by
   decide +kernel
 
+-- Reverse responses (`dsn~up-transport-someip-result-row7-unavailable~3`): row 7 refuses on a
+-- closed stored association or, for connectionless (UDP) traffic, on the stored remote client
+-- endpoint being known unreachable. The refusal is specific to the matching endpoint, leaves the
+-- journal and the reverse entry in place, and counts one `.responseRefused`.
+private def udpStock : SomeIp.Wire :=
+  { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
+private def udpActive : Cache :=
+  activate (reserve method {} (runtime 1000) udpStock .accepted) 0
+private def udpReq : Message :=
+  ((byTenure udpActive 0).map (·.draft.request)).getD request
+private def udpResp : Message := reply udpReq ⟨0x44C7000, 0x8000000000000012⟩ .ok
+private def udpClientEp : Endpoint := ⟨"client", 30501⟩
+private def udpOtherEp : Endpoint := ⟨"client", 30599⟩
+private def udpRefused := reverseClaim method udpActive (runtime 1100) udpResp [udpClientEp]
+#guard ((byTenure udpActive 0).bind (·.draft.connection)) == none
+#guard (match udpRefused.1 with | .error e => e == .unavailable | .ok _ => false) &&
+  udpRefused.2.journal == udpActive.journal && udpRefused.2.counts == [.responseRefused]
+#guard ((byTenure udpRefused.2 0).map (·.draft.request)) == some udpReq
+#guard (reverseClaim method udpActive (runtime 1100) udpResp [udpOtherEp]).1.toOption.isSome
+#guard (reverseClaim method udpActive (runtime 1100) udpResp []).1.toOption.isSome
+
 end TransportChecks
 
 section LateAckChecks
@@ -1013,3 +1064,26 @@ section LateAckChecks
 end LateAckChecks
 
 end UPProtocol.Transport.Examples
+
+/-! ## Traceparent and raw-priority regressions relocated from `Spec/Transport/Message.lean`
+
+Concrete regression guards for `02:T16` / `LB-X1` (E01 traceparent and E02 raw priority), moved
+verbatim out of the Spec module (B20) so `Spec/` carries no executable tests. -/
+
+namespace UPProtocol.Transport
+
+#guard traceValid "" = true
+#guard traceValid "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
+#guard traceValid "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = false
+#guard traceValid "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\x00b" = false
+#guard traceValid "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\nb" = false
+#guard traceValid "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a b" = false
+#guard traceValid "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = true
+#guard traceValidWith (fun _ ext => ext.isNone)
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = false
+#guard decodeRawKindPriority? 1 8 = none
+#guard decodeRawKindPriority? 1 (-1) = none
+#guard decodeRawKindPriority? 5 2 = none
+#guard decodeRawKindPriority? 2 5 = some (.request, .cs4)
+
+end UPProtocol.Transport

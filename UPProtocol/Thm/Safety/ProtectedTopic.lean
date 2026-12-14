@@ -13,6 +13,10 @@ import UPProtocol.Thm.Safety.Checksum
 ## up-spec References
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc `req~wire-e2e-decode-failure-advances~1`
 * up-l1/wires/e2e-profile-v1/data-id-derivation.adoc `req~wire-e2e-data-id-profile-v1~2`
+* safety/requirements/up-rust/up-l1/wires/e2e/data-id-derivation.adoc
+  `req~ssr-e2e-authority-context-checked~1`, `req~ssr-e2e-locality-agreement-checked~1`
+* safety/requirements/up-rust/up-l1/wires/e2e/receiving-declarations.adoc
+  `req~ssr-e2e-receiving-contexts-compared~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/sender-membership-checks.adoc
   `req~ssr-e2e-membership-check-order~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc
@@ -180,8 +184,8 @@ theorem undeclared_precedes_ttl (c : Channel) (e : Envelope) (h : History) (u : 
     (receive c h e none false).error = some .undeclaredSource ∧
     (receive c h e none false).history.ref = h.ref := by
   have name : (rawSource u).authority.isEmpty = true := empty
-  simp [receive, preflight, Nat.not_lt.mpr bound, Nat.not_lt.mpr metaBound, metadata, source,
-    Wires.E2E.member, Wires.E2E.required, name, channelPlan, publisherRelation, other]
+  simp [receive, receiveCore, preflight, Nat.not_lt.mpr bound, Nat.not_lt.mpr metaBound, metadata,
+    source, Wires.E2E.member, Wires.E2E.required, name, channelPlan, publisherRelation, other]
 
 /-- Raw metadata exceeding `c.maxMetadataBytes` is refused immediately as
 `.oversized` before string traversal or membership checks. -/
@@ -220,8 +224,8 @@ theorem unprotected_before_wire (c : Channel) (e : Envelope) (h : History) (wall
     (missing : e.payload = none ∨ e.attributes.encoding ≠ some c.formats.outer) :
     receive c h e wall busy = ⟨h, some .unprotected, none, none⟩ := by
   rcases missing with absent | wrong
-  · simp [receive, admitted, takeSample, fresh, protection, absent]
-  · simp [receive, admitted, takeSample, fresh, protection, wrong]
+  · simp [receive, receiveCore, admitted, takeSampleCore, fresh, protection, absent]
+  · simp [receive, receiveCore, admitted, takeSampleCore, fresh, protection, wrong]
 
 /-- Wire acceptance is irreversible even if no application value can be produced. -/
 theorem decode_failure_commits (c : Channel) (h : History) (b : Block)
@@ -236,7 +240,7 @@ theorem corrupt_before_lock (c : Channel) (h : History) (e : Envelope) (b : Bloc
     (wall : Option Nat) (busy : Bool) (parsed : parseBlock e.outer = some b)
     (bad : crc (covered b) ≠ b.tag) :
     (receive c h e wall busy).value = none ∧ (receive c h e wall busy).history.ref = h.ref := by
-  unfold receive takeSample
+  unfold receive receiveCore takeSampleCore decodeSample
   cases preflight c e <;> cases expiry e wall <;> cases protection c e <;>
     cases expectedId c e <;> simp [parsed, checkBlock, bad]
 
@@ -258,7 +262,8 @@ theorem takeSample_accepted_checks (c : Channel) (h : History) (e : Envelope) (w
     expiry e wall = none ∧ protection c e = none ∧ busy = false ∧
       ∃ id b, expectedId c e = some id ∧ parseBlock e.outer = some b ∧
         checkBlock c.dataId id e.outer.size b = none ∧ decode b.payload = some v := by
-  unfold takeSample at ok
+  unfold takeSample takeSampleCore decodeSample at ok
+  dsimp only at ok
   repeat split at ok <;> try contradiction
   unfold deliver at ok
   dsimp only at ok
@@ -268,13 +273,31 @@ theorem takeSample_accepted_checks (c : Channel) (h : History) (e : Envelope) (w
   · contradiction
   · grind
 
+/-- Exact stage multiplicity of the single-execution `takeSampleCore` transition: TTL runs once,
+protection runs once iff TTL passes, decode runs once iff both TTL and protection pass, and
+preflight never runs. -/
+theorem takeSampleCore_counts_exact (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
+    (busy : Bool) :
+    (takeSampleCore c h e wall busy).1 = takeSample c h e wall busy ∧
+    (∀ why, expiry e wall = some why →
+      (takeSampleCore c h e wall busy).2 = ⟨0, 1, 0, 0⟩) ∧
+    (expiry e wall = none → ∀ why, protection c e = some why →
+      (takeSampleCore c h e wall busy).2 = ⟨0, 1, 1, 0⟩) ∧
+    (expiry e wall = none → protection c e = none →
+      (takeSampleCore c h e wall busy).2 = ⟨0, 1, 1, 1⟩) := by
+  refine ⟨rfl, ?_, ?_, ?_⟩
+  · intro why hexp; simp [takeSampleCore, hexp]
+  · intro hexp why hprot; simp [takeSampleCore, hexp, hprot]
+  · intro hexp hprot; simp [takeSampleCore, hexp, hprot]
+
 /-- Any successful immediate receive went through outer admission and checksum judgment. -/
 theorem accepted_checks (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
     (busy : Bool) (v : UInt8) (ok : (receive c h e wall busy).value = some v) :
     preflight c e = none ∧ expiry e wall = none ∧ protection c e = none ∧ busy = false ∧
       ∃ id b, expectedId c e = some id ∧ parseBlock e.outer = some b ∧
         checkBlock c.dataId id e.outer.size b = none ∧ decode b.payload = some v := by
-  unfold receive takeSample at ok
+  unfold receive receiveCore takeSampleCore decodeSample at ok
+  dsimp only at ok
   repeat split at ok <;> try contradiction
   unfold deliver at ok
   dsimp only at ok
@@ -315,5 +338,181 @@ theorem failed_five (s : Sender) (five : s.next = 5) :
       retried.block = some (sealBlock (header s.channel ⟨s.epoch.val, 6⟩ 0) []) ∧
       retried.sender.next = 7 := by
   simp [encode, five]
+
+private theorem checkChannel_of_validate_error (c : Channel)
+    (hFmt : originatable c.formats = true)
+    (hEnd : Basics.endpoint (some c.source) Basics.UUri.topic = true)
+    (iss : Wires.E2E.Issue) (orig : Profile.Wires.Identity.IssueOrigin)
+    (hVal : Wires.E2E.validate (channelPlan c) = .error iss)
+    (hOrig : Profile.Wires.Identity.issueOrigin (channelPlan c) = orig) :
+    checkChannel c = .error (.receivingPlanRefused
+      ⟨iss.route, "protected-topic-receiver", orig.sendingRole, iss.sender, iss.problem, orig⟩) ∧
+    channelReady c = false := by
+  have hVR : Profile.Wires.Identity.validateReceiving (channelReceivingPlan c) =
+      .error ⟨iss.route, "protected-topic-receiver", orig.sendingRole,
+        iss.sender, iss.problem, orig⟩ := by
+    unfold Profile.Wires.Identity.validateReceiving
+    dsimp only [channelReceivingPlan]
+    split
+    · next hEq => rw [hVal] at hEq; cases hEq
+    · next err hEq => rw [hVal] at hEq; cases hEq; rw [hOrig]
+  have hChk : checkChannel c = .error (.receivingPlanRefused
+      ⟨iss.route, "protected-topic-receiver", orig.sendingRole,
+        iss.sender, iss.problem, orig⟩) := by
+    simp [checkChannel, hFmt, hEnd, hVR]
+  exact ⟨hChk, by simp [channelReady, hChk, Except.isOk, Except.toBool]⟩
+
+/-- (`req~ssr-e2e-authority-context-checked~1`, LRC-85): when an empty-authority source uses a
+declared locality that disagrees with the receiver's independently configured authority,
+`checkChannel` refuses with `.authorityMismatch` naming the receiving role (and `channelReady`
+is `false`), even when `locality = peer`. -/
+theorem receiver_authority_mismatch_refused (c : Channel) (here peerCtx : String)
+    (hFmt : originatable c.formats = true)
+    (hEnd : Basics.endpoint (some c.source) Basics.UUri.topic = true)
+    (hEmpty : c.source.authorityName.isEmpty = true)
+    (hLocNe : c.locality ≠ .missing) (hPeerNe : c.peer ≠ .missing)
+    (hLoc : Wires.E2E.context c.locality = some here)
+    (hPeer : Wires.E2E.context c.peer = some peerCtx)
+    (hRes : 0x8000 ≤ c.resource ∧ c.resource < 0xffff)
+    (hMis : Wires.E2E.authorityAgreement c.receiverConfigured c.locality = .ok false) :
+    checkChannel c = .error (.receivingPlanRefused
+      ⟨routeKey c, "protected-topic-receiver", none, some (rawSource c.source),
+        .authorityMismatch, .receiver⟩) ∧
+    channelReady c = false := by
+  have hVal : Wires.E2E.validate (channelPlan c) =
+      .error ⟨routeKey c, "receiver", some (rawSource c.source), .authorityMismatch⟩ := by
+    simp [Wires.E2E.validate, channelPlan, routeKey, hLocNe, hLoc, Wires.E2E.validRouteKey,
+      hRes.1, hRes.2, Wires.E2E.collectIDs, Wires.E2E.checkRelation, publisherRelation,
+      hPeerNe, hPeer, Wires.E2E.required, rawSource, hEmpty, hMis]
+    rfl
+  have hOrig : Profile.Wires.Identity.issueOrigin (channelPlan c) = .receiver := by
+    simp [Profile.Wires.Identity.issueOrigin, Profile.Wires.Identity.validateTagged,
+      Profile.Wires.Identity.collectIDsTagged, Profile.Wires.Identity.checkRelationTagged,
+      channelPlan, routeKey, hLocNe, hLoc, Wires.E2E.validRouteKey, hRes.1, hRes.2,
+      publisherRelation, hPeerNe, hPeer, Wires.E2E.required, rawSource, hEmpty, hMis]
+    rfl
+  simpa [Profile.Wires.Identity.IssueOrigin.sendingRole] using
+    checkChannel_of_validate_error c hFmt hEnd _ .receiver hVal hOrig
+
+/-- (`req~ssr-e2e-authority-context-checked~1`, LRC-85): when the receiver's independently
+configured authority matches `locality` but the publisher's independently configured authority
+disagrees with `peer` on an empty-authority source, `checkChannel` refuses with
+`.authorityMismatch` naming `"publisher"`. -/
+theorem peer_authority_mismatch_refused (c : Channel) (here peerCtx : String)
+    (hFmt : originatable c.formats = true)
+    (hEnd : Basics.endpoint (some c.source) Basics.UUri.topic = true)
+    (hEmpty : c.source.authorityName.isEmpty = true)
+    (hLocNe : c.locality ≠ .missing) (hPeerNe : c.peer ≠ .missing)
+    (hLoc : Wires.E2E.context c.locality = some here)
+    (hPeer : Wires.E2E.context c.peer = some peerCtx)
+    (hRes : 0x8000 ≤ c.resource ∧ c.resource < 0xffff)
+    (hRecOk : Wires.E2E.authorityAgreement c.receiverConfigured c.locality = .ok true)
+    (hPeerMis : Wires.E2E.authorityAgreement c.peerConfigured c.peer = .ok false) :
+    checkChannel c = .error (.receivingPlanRefused
+      ⟨routeKey c, "protected-topic-receiver", some "publisher", some (rawSource c.source),
+        .authorityMismatch, .senderRelation "publisher"⟩) ∧
+    channelReady c = false := by
+  have hVal : Wires.E2E.validate (channelPlan c) =
+      .error ⟨routeKey c, "publisher", some (rawSource c.source), .authorityMismatch⟩ := by
+    simp [Wires.E2E.validate, channelPlan, routeKey, hLocNe, hLoc, Wires.E2E.validRouteKey,
+      hRes.1, hRes.2, Wires.E2E.collectIDs, Wires.E2E.checkRelation, publisherRelation,
+      hPeerNe, hPeer, Wires.E2E.required, rawSource, hEmpty, hRecOk, hPeerMis]
+    rfl
+  have hOrig : Profile.Wires.Identity.issueOrigin (channelPlan c) =
+      .senderRelation "publisher" := by
+    simp [Profile.Wires.Identity.issueOrigin, Profile.Wires.Identity.validateTagged,
+      Profile.Wires.Identity.collectIDsTagged, Profile.Wires.Identity.checkRelationTagged,
+      channelPlan, routeKey, hLocNe, hLoc, Wires.E2E.validRouteKey, hRes.1, hRes.2,
+      publisherRelation, hPeerNe, hPeer, Wires.E2E.required, rawSource, hEmpty, hRecOk, hPeerMis]
+    rfl
+  simpa [Profile.Wires.Identity.IssueOrigin.sendingRole] using
+    checkChannel_of_validate_error c hFmt hEnd _ (.senderRelation "publisher") hVal hOrig
+
+/-- (`req~ssr-e2e-locality-agreement-checked~1`, `req~ssr-e2e-receiving-contexts-compared~1`,
+LRC-85): sender-versus-receiver locality disagreement is kept strictly separate from
+configuration-versus-declaration checks; when both configured authorities match their own
+declarations but `peer ≠ locality` on an empty-authority source, `checkChannel` refuses with
+`.localityConflict`. -/
+theorem locality_conflict_separate_from_config (c : Channel) (here peerCtx : String)
+    (hFmt : originatable c.formats = true)
+    (hEnd : Basics.endpoint (some c.source) Basics.UUri.topic = true)
+    (hEmpty : c.source.authorityName.isEmpty = true)
+    (hLocNe : c.locality ≠ .missing) (hPeerNe : c.peer ≠ .missing)
+    (hLoc : Wires.E2E.context c.locality = some here)
+    (hPeer : Wires.E2E.context c.peer = some peerCtx)
+    (hDiff : peerCtx ≠ here)
+    (hRes : 0x8000 ≤ c.resource ∧ c.resource < 0xffff)
+    (hRecOk : Wires.E2E.authorityAgreement c.receiverConfigured c.locality = .ok true)
+    (hPeerOk : Wires.E2E.authorityAgreement c.peerConfigured c.peer = .ok true) :
+    checkChannel c = .error (.receivingPlanRefused
+      ⟨routeKey c, "protected-topic-receiver", some "publisher", some (rawSource c.source),
+        .localityConflict, .senderRelation "publisher"⟩) ∧
+    channelReady c = false := by
+  have hVal : Wires.E2E.validate (channelPlan c) =
+      .error ⟨routeKey c, "publisher", some (rawSource c.source), .localityConflict⟩ := by
+    simp [Wires.E2E.validate, channelPlan, routeKey, hLocNe, hLoc, Wires.E2E.validRouteKey,
+      hRes.1, hRes.2, Wires.E2E.collectIDs, Wires.E2E.checkRelation, publisherRelation,
+      hPeerNe, hPeer, hDiff, Wires.E2E.required, rawSource, hEmpty, hRecOk, hPeerOk]
+    rfl
+  have hOrig : Profile.Wires.Identity.issueOrigin (channelPlan c) =
+      .senderRelation "publisher" := by
+    simp [Profile.Wires.Identity.issueOrigin, Profile.Wires.Identity.validateTagged,
+      Profile.Wires.Identity.collectIDsTagged, Profile.Wires.Identity.checkRelationTagged,
+      channelPlan, routeKey, hLocNe, hLoc, Wires.E2E.validRouteKey, hRes.1, hRes.2,
+      publisherRelation, hPeerNe, hPeer, hDiff, Wires.E2E.required, rawSource, hEmpty,
+      hRecOk, hPeerOk]
+    rfl
+  simpa [Profile.Wires.Identity.IssueOrigin.sendingRole] using
+    checkChannel_of_validate_error c hFmt hEnd _ (.senderRelation "publisher") hVal hOrig
+
+-- Concrete LRC-85 (`E05-17`) guards separating configured deployment authorities from declared
+-- localities on an empty-source named-locality channel:
+private def lrc85Base : Channel :=
+  { source := { authorityName := "", typeId := 0x1234, instanceId := 1, major := 1,
+                resourceId := 0x8001 },
+    resource := 0x8001,
+    locality := .named "publisher.example",
+    peer := .named "publisher.example",
+    dataId := 0x75B13AE9,
+    maxInner := 8,
+    formats := ⟨0xf001, 0xf002, 0xf003, [0xf004], true⟩,
+    increasing := true,
+    limit := 2,
+    receiverConfigured := .unconfigured,
+    peerConfigured := .unconfigured }
+
+-- Unconfigured receiver on empty-source named-locality channel is refused as authorityMismatch.
+#guard match checkChannel lrc85Base with
+  | .error (.receivingPlanRefused iss) =>
+      iss.receivingRole == "protected-topic-receiver" && iss.sendingRole.isNone &&
+        iss.problem == .authorityMismatch
+  | _ => false
+
+-- Matching receiver authority + unconfigured publisher is refused as publisher authorityMismatch.
+#guard match checkChannel { lrc85Base with receiverConfigured := .name "publisher.example" } with
+  | .error (.receivingPlanRefused iss) =>
+      iss.receivingRole == "protected-topic-receiver" &&
+        iss.sendingRole == some "publisher" && iss.problem == .authorityMismatch
+  | _ => false
+
+-- Both configured authorities matching their own declarations, differing localities -> conflict.
+#guard match checkChannel { lrc85Base with
+    locality := .named "a.example", receiverConfigured := .name "a.example",
+    peer := .explicitNone, peerConfigured := .unconfigured } with
+  | .error (.receivingPlanRefused iss) =>
+      iss.receivingRole == "protected-topic-receiver" &&
+        iss.sendingRole == some "publisher" && iss.problem == .localityConflict
+  | _ => false
+
+-- Matching both configured authorities to their agreeing named localities succeeds.
+#guard channelReady { lrc85Base with
+  receiverConfigured := .name "publisher.example",
+  peerConfigured := .name "publisher.example" }
+
+-- Explicit non-empty source with differing contexts passes without requiring locality equality.
+#guard channelReady { lrc85Base with
+  source := { lrc85Base.source with authorityName := "publisher.example" },
+  locality := .explicitNone, receiverConfigured := .unconfigured,
+  peer := .named "other.example", peerConfigured := .name "other.example" }
 
 end UPProtocol.Safety

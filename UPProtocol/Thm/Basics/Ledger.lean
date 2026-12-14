@@ -9,19 +9,31 @@ import UPProtocol.Thm.Basics.Permits
 
 ## Main theorems
 `conserved`, `grant_iff`, `pending_persists`, `no_fallback` and `peer_overlap`.
-`run_issued`, `hold_provenance`, `operate_in_unissued` and `operate_in_release`.
+`run_issued`, `hold_provenance`, `hold_owner_unique`, `grant_binds_owner`,
+`unsupported_release_refused`, `raw_release_marks_record_released`,
+`operate_in_unissued` and `operate_in_release`.
 
 ## up-spec References
 basics/resources/heap-allocators-and-cleanup.adoc, `req~sdk-heap-pending-cleanup-charged~1`,
-basics/resources/memory-providers.adoc:81–238, `req~sdk-owned-frame-provider-no-fallback~1`,
+basics/resources/memory-providers.adoc:81–238,546–592, `req~sdk-owned-frame-provider-no-fallback~1`,
+`req~sdk-owned-frame-provider-contract-policy-release-wait~3`,
 basics/resources/memory-provider-refusals.adoc:30–238, `req~sdk-owned-frame-provider-failure~1`,
-basics/resources/memory-provider-usage.adoc:275–305,633–699,
-`req~sdk-owned-frame-provider-calls-supported~1`, `req~sdk-owned-frame-provider-resize-replaces~1`.
+basics/resources/memory-provider-usage.adoc:275–320,427–445,675–765,
+`req~sdk-owned-frame-provider-calls-supported~1`,
+`req~sdk-owned-frame-provider-calls-conditions-supported~1`,
+`req~sdk-owned-frame-provider-held-not-reused~2`,
+`req~sdk-owned-frame-provider-resize-replaces~1`.
 -/
 
 namespace UPProtocol.Basics.Heap
 
 variable {s : Scope} {p : Permit}
+
+private theorem markReleased_fields (b : Book s p) (t : Ticket) :
+    (b.markReleased t).held = b.held ∧ (b.markReleased t).pending = b.pending ∧
+      (b.markReleased t).next = b.next ∧ (b.markReleased t).operations = b.operations := by
+  unfold Book.markReleased
+  split <;> simp [Book.store]
 
 /-- Local checks pass exactly for fresh in-scope requests that fit every applicable bound. -/
 theorem check_iff (b : Book s p) (r : Request) :
@@ -67,11 +79,22 @@ theorem step_bounded (b : Book s p) (e : Event) (h : within s.config b.held) :
   | reserve r d =>
     cases hc : check b r <;> cases d <;> simp [step, hc] <;> try exact h
     exact ((check_iff b r).mp hc).2.2.2.2
-  | defer t => simp only [step]; split <;> exact h
-  | finish t | release t =>
+  | defer t =>
     simp only [step]
     split
-    · exact remove_bounded _ _ _ h
+    · split <;> exact h
+    · exact h
+  | finish t =>
+    simp only [step]
+    split
+    · simpa [(markReleased_fields b t).1] using remove_bounded _ _ _ h
+    · exact h
+  | release t =>
+    simp only [step]
+    split
+    · split
+      · exact h
+      · simpa [(markReleased_fields b t).1] using remove_bounded _ _ _ h
     · exact h
 
 /-- Every successful public run is charged to its matching permit and actual finite bounds. -/
@@ -129,7 +152,27 @@ theorem denial_preserves (b : Book s p) (r : Request) (c : RefusalCode) (h : che
 theorem denial_persists (b : Book s p) (r : Request) (c : RefusalCode) (e : Event)
     (record : (r, c) ∈ b.operations.refused) :
     (r, c) ∈ (step b e).1.operations.refused := by
-  cases e <;> simp only [step] <;> split <;> simp [deny, record]
+  cases e with
+  | reserve req d =>
+    simp only [step]
+    split <;> simp [deny, record]
+  | defer t =>
+    simp only [step]
+    split
+    · split <;> simp [record]
+    · simp [record]
+  | finish t =>
+    simp only [step]
+    split
+    · simp [(markReleased_fields b t).2.2.2, record]
+    · simp [record]
+  | release t =>
+    simp only [step]
+    split
+    · split
+      · simp [record]
+      · simp [(markReleased_fields b t).2.2.2, record]
+    · simp [record]
 
 /-- No finite suffix can reopen a denied operation, even with a different provider or domain. -/
 theorem no_fallback (b : Book s p) (r q : Request) (c : RefusalCode) (es : List Event)
@@ -164,8 +207,17 @@ theorem supported_grant (b : Book s p) (r : Request) (d : Option RefusalCode) (t
     r.call.selected = (r.path.allocator, r.path.domain) := by
   cases hc : check b r <;> cases d <;> simp [step, hc] at h
   have pass := (check_iff b r).mp hc
-  simp [authorized, callable, Option.any_eq_true] at pass
+  simp [authorized, callable, callPrechecked, Option.any_eq_true] at pass
   grind
+
+/-- A grant also requires that the provider contract does not mark acquisition unsupported. -/
+theorem grant_acquisition_supported (b : Book s p) (r : Request) (d : Option RefusalCode)
+    (t : Ticket) (h : (step b (.reserve r d)).2 = .granted t) :
+    r.path.policy.acquisition ≠ .unsupported := by
+  cases hc : check b r <;> cases d <;> simp [step, hc] at h
+  have pass := ((check_iff b r).mp hc).2.2.2.1
+  simp [callable] at pass
+  exact pass.1
 
 /-- A local context failure cannot be attributed to a provider or consume the request. -/
 theorem local_refusal (b : Book s p) (r : Request) (d : Option RefusalCode)
@@ -175,17 +227,43 @@ theorem local_refusal (b : Book s p) (r : Request) (d : Option RefusalCode)
   simp [step, check, fresh, openOp, listed, illegal]
 
 /-- Successful deferral adds a pending record while preserving all charges. -/
-theorem deferred_charged (b : Book s p) (t : Ticket) (held : t ∈ b.held) (new : t ∉ b.pending) :
+theorem deferred_charged (b : Book s p) (t : Ticket) (held : t ∈ b.held) (new : t ∉ b.pending)
+    (rel : t.request.path.policy.release ≠ .unsupported)
+    (ret : t.request.path.policy.retirement ≠ .unsupported) :
     let after := (step b (.defer t)).1
     t ∈ after.pending ∧ t ∈ after.held ∧ (step after (.defer t)).2 = .refused .invalidTicket := by
-  simp [step, held, new]
+  simp [step, held, new, rel, ret]
 
 /-- No event other than matching completion can discharge a pending charge. -/
 theorem pending_persists (b : Book s p) (t : Ticket) (e : Event) (pending : t ∈ b.pending)
     (held : t ∈ b.held) (other : e ≠ .finish t) :
     t ∈ (step b e).1.pending ∧ t ∈ (step b e).1.held := by
-  cases e <;> simp only [step] <;> split <;>
-    simp [without, pending, held, deny] <;> grind
+  cases e with
+  | reserve r d =>
+    simp only [step]
+    split <;> simp [Book.store, deny, pending, held]
+  | defer t' =>
+    simp only [step]
+    split
+    · split <;> simp [pending, held]
+    · simp [pending, held]
+  | finish t' =>
+    simp only [step]
+    split
+    · have ne : t ≠ t' := fun he => other (he ▸ rfl)
+      simp [without, (markReleased_fields b t').1, (markReleased_fields b t').2.1,
+        pending, held, ne]
+    · simp [pending, held]
+  | release t' =>
+    simp only [step]
+    split
+    · split
+      · simp [pending, held]
+      · rename_i hcond _
+        have ne : t ≠ t' := fun he => hcond.2 (he ▸ pending)
+        simp [without, (markReleased_fields b t').1, (markReleased_fields b t').2.1,
+          pending, held, ne]
+    · simp [pending, held]
 
 /-- A completion for an earlier generation cannot touch a new charge of the same object. -/
 theorem stale_finish (b : Book s p) (old : Ticket)
@@ -217,14 +295,40 @@ theorem pending_trace (b : Book s p) (t : Ticket) (es : List Event) (pending : t
 theorem generation_step (b : Book s p) (e : Event)
     (inv : ∀ t ∈ b.held, t.generation < b.next) :
     ∀ t ∈ (step b e).1.held, t.generation < (step b e).1.next := by
-  cases e <;> simp only [step] <;> split <;> simp [without, issue, deny] <;> grind
+  cases e with
+  | reserve r d =>
+    simp only [step]
+    split <;> simp [issue, deny] <;> grind
+  | defer t' =>
+    simp only [step]
+    split
+    · split <;> exact inv
+    · exact inv
+  | finish t' =>
+    simp only [step]
+    split
+    · intro t ht
+      simp only [without, (markReleased_fields b t').1, (markReleased_fields b t').2.2.1,
+        List.mem_filter] at ht ⊢
+      exact inv t ht.1
+    · exact inv
+  | release t' =>
+    simp only [step]
+    split
+    · split
+      · exact inv
+      · intro t ht
+        simp only [without, (markReleased_fields b t').1, (markReleased_fields b t').2.2.1,
+          List.mem_filter] at ht ⊢
+        exact inv t ht.1
+    · exact inv
 
 /-- Completion retires this generation. Its ticket no longer authorizes a second finish. -/
 theorem finish_once (b : Book s p) (t : Ticket) (pending : t ∈ b.pending) :
     let after := (step b (.finish t)).1
     t ∉ after.held ∧ t ∉ after.pending ∧
       (step after (.finish t)).2 = .refused .invalidTicket := by
-  simp [step, pending, without]
+  simp [step, pending, without, (markReleased_fields b t).1, (markReleased_fields b t).2.1]
 
 /-- A refused resize or release preserves the caller's access, charge and contents. -/
 theorem refused_hold (h : Hold) (a : Attempt) (d : RefusalCode) (ok : mayCall h a) :
@@ -261,13 +365,29 @@ private theorem lifecycle_step (b : Book s p) (e : Event) (life : ∀ r d, e ≠
     (step b e).1.operations = b.operations ∧ ∀ t ∈ (step b e).1.held, t ∈ b.held := by
   cases e with
   | reserve r d => exact absurd rfl (life r d)
-  | defer t' => simp only [step]; split <;> simp
+  | defer t' =>
+    simp only [step]
+    split
+    · split <;> simp
+    · simp
   | finish t' =>
-    simp only [step]; split <;> simp [without]
-    all_goals intro _ h _; exact h
+    simp only [step]
+    split
+    · refine ⟨(markReleased_fields b t').2.2.2, ?_⟩
+      intro t ht
+      simp only [without, (markReleased_fields b t').1, List.mem_filter] at ht
+      exact ht.1
+    · simp
   | release t' =>
-    simp only [step]; split <;> simp [without]
-    all_goals intro _ h _; exact h
+    simp only [step]
+    split
+    · split
+      · simp
+      · refine ⟨(markReleased_fields b t').2.2.2, ?_⟩
+        intro t ht
+        simp only [without, (markReleased_fields b t').1, List.mem_filter] at ht
+        exact ht.1
+    · simp
 
 /-- Every event preserves issuance provenance of held charges. -/
 theorem issued_step (b : Book s p) (e : Event) (h : Issued b) : Issued (step b e).1 := by
@@ -324,8 +444,63 @@ theorem hold_provenance (b : Book s p) (owner : Nat) (t : Ticket) (h : Hold)
       · cases ok
         simpa using List.find?_some hx
       · cases ok
-    · cases ok; rfl
+    · split at ok
+      · cases ok; rfl
+      · cases ok
   · cases ok
+
+/-- A hold obtained from the book is unique across all callers: no two distinct holders
+can obtain a hold for the same ticket (`req~sdk-owned-frame-provider-held-not-reused~2`). -/
+theorem hold_owner_unique (b : Book s p) (o₁ o₂ : Nat) (t : Ticket) (h₁ h₂ : Hold)
+    (ok₁ : b.hold? o₁ t = some h₁) (ok₂ : b.hold? o₂ t = some h₂) :
+    o₁ = o₂ ∧ h₁ = h₂ := by
+  unfold Book.hold? at ok₁ ok₂
+  split at ok₁
+  · rename_i live
+    simp only [live] at ok₂
+    cases hr : b.record? t with
+    | none =>
+      simp only [hr] at ok₁ ok₂
+      split at ok₁ <;> split at ok₂ <;> simp_all
+    | some cur =>
+      simp only [hr] at ok₁ ok₂
+      split at ok₁ <;> split at ok₂ <;> simp_all
+      grind
+  · cases ok₁
+
+/-- A successful grant binds the initial hold record to `r.owner` immediately, so the grantee
+obtains the hold and every other caller is refused
+(`req~sdk-owned-frame-provider-held-not-reused~2`). -/
+theorem grant_binds_owner (b : Book s p) (r : Request) (ok : check b r = none)
+    (fresh : issue b r ∉ b.pending) :
+    let t := issue b r
+    let b' := (step b (.reserve r none)).1
+    let h0 : Hold := { owner := r.owner, ticket := t, size := r.bytes.length }
+    b'.record? t = some h0 ∧ b'.hold? r.owner t = some h0 ∧
+      ∀ other, other ≠ r.owner → b'.hold? other t = none := by
+  dsimp only
+  have hrec : ((step b (.reserve r none)).1).record? (issue b r) =
+      some { owner := r.owner, ticket := issue b r, size := r.bytes.length } := by
+    simp [step, ok, Book.record?, Book.store]
+  refine ⟨hrec, ?_, ?_⟩
+  · unfold Book.hold?
+    rw [hrec]
+    simp [step, ok, Book.store, fresh]
+  · intro other hne
+    unfold Book.hold?
+    rw [hrec]
+    simp [step, ok, Ne.symm hne]
+
+/-- Immediately after a grant, no holder with a different owner can execute `operateIn`
+(including release) on the granted ticket. -/
+theorem grant_non_owner_operate_refused (b : Book s p) (r : Request) (ok : check b r = none)
+    (fresh : issue b r ∉ b.pending) (h : Hold) (a : Attempt) (d : Option RefusalCode)
+    (same : h.ticket = issue b r) (other : h.owner ≠ r.owner) :
+    operateIn (step b (.reserve r none)).1 h a d =
+      ((step b (.reserve r none)).1, h, some .invalidTicket) := by
+  have hnone := (grant_binds_owner b r ok fresh).2.2 h.owner other
+  rw [← same] at hnone
+  simp [operateIn, hnone]
 
 /-- A hold whose charge this book does not hold is refused, changing nothing. -/
 theorem operate_in_unissued (b : Book s p) (h : Hold) (a : Attempt) (d : Option RefusalCode)
@@ -341,11 +516,126 @@ theorem stale_refused (b : Book s p) (h cur : Hold) (a : Attempt) (d : Option Re
   have : b.hold? h.owner h.ticket ≠ some h := by
     unfold Book.hold?
     rw [rec]
-    by_cases o : cur.owner = h.owner <;>
-      by_cases live : h.ticket ∈ b.held ∧ h.ticket ∉ b.pending <;>
-      simp [o, live]
-    exact fun e => stale e.symm
+    by_cases live : h.ticket ∈ b.held ∧ h.ticket ∉ b.pending
+    · simp [live, Ne.symm stale]
+    · simp [live]
   simp [operateIn, this]
+
+/-- An acquisition request on a provider path whose policy marks acquisition `.unsupported`
+is never callable and fails precheck locally without touching the provider. -/
+theorem unsupported_acquisition_refused (b : Book s p) (r : Request) (d : Option RefusalCode)
+    (unsup : r.path.policy.acquisition = .unsupported)
+    (fresh : duplicate b r = false) (openOp : b.operations.closed r = false)
+    (listed : authorized s r) :
+    callable r = false ∧ step b (.reserve r d) = (b, .refused .precheck) := by
+  have hc : callable r = false := by simp [callable, unsup]
+  exact ⟨hc, local_refusal b r d fresh openOp listed hc⟩
+
+/-- A release attempt on a provider path whose policy marks release `.unsupported` cannot pass
+`mayCall`, fails precheck in `operate`, and leaves both book and hold unchanged in `operateIn`
+(`req~sdk-owned-frame-provider-contract-policy-release-wait~3`,
+`req~sdk-owned-frame-provider-calls-conditions-supported~1`). -/
+theorem unsupported_release_refused (b : Book s p) (h : Hold) (a : Attempt)
+    (d : Option RefusalCode) (release : a.action = .release)
+    (unsup : h.ticket.request.path.policy.release = .unsupported)
+    (cur : b.hold? h.owner h.ticket = some h) :
+    mayCall h a = false ∧ operate h a d = (h, some .precheck) ∧
+      operateIn b h a d = (b, h, some .precheck) := by
+  have hm : mayCall h a = false := by simp [mayCall, release, unsup]
+  have ho : operate h a d = (h, some .precheck) := by simp [operate, hm]
+  refine ⟨hm, ho, ?_⟩
+  simp [operateIn, cur, ho]
+
+/-- A raw `step` release on a ticket whose provider policy marks release `.unsupported` is
+refused with `.precheck` and preserves the ledger unchanged. -/
+theorem unsupported_step_release_refused (b : Book s p) (t : Ticket)
+    (held : t ∈ b.held) (notPend : t ∉ b.pending)
+    (unsup : t.request.path.policy.release = .unsupported) :
+    step b (.release t) = (b, .refused .precheck) := by
+  simp [step, held, notPend, unsup]
+
+/-- A raw `step` deferral on a ticket whose provider policy marks release or retirement
+`.unsupported` is refused with `.precheck` and preserves the ledger unchanged. -/
+theorem unsupported_defer_refused (b : Book s p) (t : Ticket)
+    (held : t ∈ b.held) (notPend : t ∉ b.pending)
+    (unsup : t.request.path.policy.release = .unsupported ∨
+      t.request.path.policy.retirement = .unsupported) :
+    step b (.defer t) = (b, .refused .precheck) := by
+  rcases unsup with h | h <;> simp [step, held, notPend, h]
+
+/-- Raw `step (.release t)` marks any stored hold record for `t` as released, keeping `record?`
+consistent with `held` (including after a moving resize). -/
+theorem raw_release_marks_record_released (b : Book s p) (t : Ticket) (h : Hold)
+    (held : t ∈ b.held) (notPend : t ∉ b.pending)
+    (sup : t.request.path.policy.release ≠ .unsupported)
+    (rec : b.record? t = some h) :
+    let after := (step b (.release t)).1
+    after.record? t = some { h with released := true } ∧ t ∉ after.held ∧
+      ∀ o, after.hold? o t = none := by
+  have ht : h.ticket = t := by
+    have := List.find?_some rec
+    simpa using this
+  have hrec : ((step b (.release t)).1).record? t = some { h with released := true } := by
+    simp only [step, held, notPend, ↓reduceIte, beq_iff_eq, sup, Book.markReleased, rec]
+    simp [Book.record?, Book.store, ht]
+  have hheld : t ∉ (step b (.release t)).1.held := by
+    simp [step, held, notPend, sup, without, (markReleased_fields b t).1]
+  refine ⟨hrec, hheld, ?_⟩
+  intro o
+  simp [Book.hold?, hheld]
+
+/-- Raw `step (.finish t)` marks any stored hold record for `t` as released, keeping `record?`
+consistent with `held`. -/
+theorem finish_marks_record_released (b : Book s p) (t : Ticket) (h : Hold)
+    (pending : t ∈ b.pending) (rec : b.record? t = some h) :
+    let after := (step b (.finish t)).1
+    after.record? t = some { h with released := true } ∧ t ∉ after.held ∧
+      ∀ o, after.hold? o t = none := by
+  have ht : h.ticket = t := by
+    have := List.find?_some rec
+    simpa using this
+  have hrec : ((step b (.finish t)).1).record? t = some { h with released := true } := by
+    simp only [step, pending, ↓reduceIte, Book.markReleased, rec]
+    simp [Book.record?, Book.store, ht]
+  have hheld : t ∉ (step b (.finish t)).1.held := by
+    simp [step, pending, without, (markReleased_fields b t).1]
+  refine ⟨hrec, hheld, ?_⟩
+  intro o
+  simp [Book.hold?, hheld]
+
+/-- After a moving resize through `operateIn`, a subsequent raw `step (.release h.ticket)`
+marks the stored post-move hold record as released and invalidates its moved revision. -/
+theorem move_then_raw_release_consistent (b : Book s p) (h : Hold) (a : Attempt) (n : Nat)
+    (move : a.action = .resize n true) (ok : mayCall h a)
+    (cur : b.hold? h.owner h.ticket = some h)
+    (sup : h.ticket.request.path.policy.release ≠ .unsupported) :
+    let (b₁, h₁, _) := operateIn b h a none
+    let b₂ := (step b₁ (.release h.ticket)).1
+    b₂.record? h.ticket = some { h₁ with released := true } ∧
+      current { h₁ with released := true } h.owner (h.revision + 1) = false ∧
+      h.ticket ∉ b₂.held ∧ ∀ o, b₂.hold? o h.ticket = none := by
+  have live : h.released = false := by simp [mayCall, current] at ok; grind
+  have prov := hold_provenance b h.owner h.ticket h cur
+  have changed : (operate h a none).1 ≠ h := by
+    simp [operate, ok, move]
+    intro e
+    have hrev := congrArg Hold.revision e
+    simp at hrev
+  have hop : operateIn b h a none = (b.store (operate h a none).1, (operate h a none).1, none) := by
+    simp only [operateIn, cur, ↓reduceIte, changed]
+    have hnr : (operate h a none).1.released = false := by simp [operate, ok, move, live]
+    have hnone : (operate h a none).2 = none := by simp [operate, ok, move]
+    simp [hnr, hnone]
+  have htk : (operate h a none).1.ticket = h.ticket := by
+    simp [operate, ok, move]
+  have hrec₁ : (b.store (operate h a none).1).record? h.ticket = some (operate h a none).1 := by
+    simp [Book.record?, Book.store, htk]
+  have hheld₁ : h.ticket ∈ (b.store (operate h a none).1).held := prov.2.1
+  have hnotp₁ : h.ticket ∉ (b.store (operate h a none).1).pending := prov.2.2
+  have hrel := raw_release_marks_record_released (b.store (operate h a none).1) h.ticket
+    (operate h a none).1 hheld₁ hnotp₁ sup hrec₁
+  rw [hop]
+  exact ⟨hrel.1, by simp [current], hrel.2.1, hrel.2.2⟩
 
 /-- Every attempt that changes a hold, including a refused one, is recorded as the
 book's current hold for that ticket, so later reconstruction returns it. -/
@@ -376,5 +666,402 @@ theorem operate_in_release (b : Book s p) (h : Hold) (a : Attempt) (release : a.
     simp at live
   simp only [operateIn, cur, ↓reduceIte, changed]
   simp [operate, ok, release, without, Book.store]
+
+/-- Stored hold records stay consistent with live charges: every held ticket has an unreleased
+record bound to `t.request.owner`, and every stored record's `released` flag agrees with `held`. -/
+def HoldConsistent (b : Book s p) : Prop :=
+  (∀ t ∈ b.pending, t ∈ b.held) ∧
+  (∀ h ∈ b.holds, h.ticket.generation < b.next) ∧
+  (∀ t ∈ b.held, ∃ h, b.record? t = some h ∧ h.ticket = t ∧ h.owner = t.request.owner ∧
+    h.released = false) ∧
+  (∀ t h, b.record? t = some h → (h.released = false ↔ t ∈ b.held))
+
+private theorem record?_store_eq (b : Book s p) (h : Hold) :
+    (b.store h).record? h.ticket = some h := by
+  simp [Book.record?, Book.store]
+
+private theorem find?_filter_ne {α : Type} (p q : α → Bool) (xs : List α)
+    (himp : ∀ x, p x = true → q x = true) :
+    (xs.filter q).find? p = xs.find? p := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    cases hpx : p x with
+    | true =>
+      have hqx := himp x hpx
+      simp [hqx, hpx]
+    | false =>
+      cases hqx : q x <;> simp [hqx, hpx, ih]
+
+private theorem record?_store_ne (b : Book s p) (h : Hold) (t : Ticket) (hne : t ≠ h.ticket) :
+    (b.store h).record? t = b.record? t := by
+  simp only [Book.record?, Book.store, List.find?_cons]
+  have hne' : decide (h.ticket = t) = false := by simp [Ne.symm hne]
+  rw [hne']
+  exact find?_filter_ne _ _ _ fun x hx => by
+    simp only [decide_eq_true_eq, ne_eq] at hx ⊢
+    exact hx ▸ hne
+
+private theorem record?_markReleased_ne (b : Book s p) (t₁ t₂ : Ticket) (hne : t₂ ≠ t₁) :
+    (b.markReleased t₁).record? t₂ = b.record? t₂ := by
+  unfold Book.markReleased
+  split
+  · rename_i h hr
+    have ht : h.ticket = t₁ := by simpa using List.find?_some hr
+    exact record?_store_ne b { h with released := true } t₂ (ht ▸ hne)
+  · rfl
+
+/-- Every `step` transition preserves `HoldConsistent`. -/
+theorem hold_consistent_step (b : Book s p) (e : Event) (inv : HoldConsistent b) :
+    HoldConsistent (step b e).1 := by
+  obtain ⟨hsub, hgen, hlive, hrec⟩ := inv
+  have hgenHeld : ∀ t ∈ b.held, t.generation < b.next := by
+    intro t ht
+    obtain ⟨h, hr, htk, _, _⟩ := hlive t ht
+    have hmem : h ∈ b.holds := List.mem_of_find?_eq_some hr
+    exact htk ▸ hgen h hmem
+  cases e with
+  | reserve r denial =>
+    cases hc : check b r with
+    | some _ => simpa [step, hc] using ⟨hsub, hgen, hlive, hrec⟩
+    | none =>
+      cases denial with
+      | some cause =>
+        simpa [step, hc, deny] using ⟨hsub, hgen, hlive, hrec⟩
+      | none =>
+        have hfresh : ∀ t ∈ b.held, t ≠ issue b r := by
+          intro t ht he
+          have := hgenHeld t ht
+          rw [he] at this
+          simp [issue] at this
+        refine ⟨?_, ?_, ?_, ?_⟩
+        · intro t ht
+          simp only [step, hc, Book.store, List.mem_cons] at ht ⊢
+          exact Or.inr (hsub t ht)
+        · intro h hh
+          simp only [step, hc, Book.store, List.mem_cons, List.mem_filter] at hh ⊢
+          rcases hh with rfl | ⟨hm, _⟩
+          · simp [issue]
+          · exact Nat.lt_succ_of_lt (hgen h hm)
+        · intro t ht
+          simp only [step, hc, List.mem_cons] at ht
+          rcases ht with rfl | ht
+          · refine ⟨{ owner := r.owner, ticket := issue b r, size := r.bytes.length }, ?_,
+              rfl, rfl, rfl⟩
+            simp [step, hc, Book.record?, Book.store]
+          · obtain ⟨h, hr, htk, ho, hrel⟩ := hlive t ht
+            refine ⟨h, ?_, htk, ho, hrel⟩
+            have hne := hfresh t ht
+            simp only [step, hc]
+            change (b.store { owner := r.owner, ticket := issue b r,
+                              size := r.bytes.length }).record? t = some h
+            rw [record?_store_ne _ _ _ hne]
+            exact hr
+        · intro t h hr
+          simp only [step, hc] at hr
+          by_cases he : t = issue b r
+          · subst he
+            change (b.store { owner := r.owner, ticket := issue b r,
+                              size := r.bytes.length }).record? (issue b r) = some h at hr
+            rw [record?_store_eq] at hr
+            cases hr
+            simp [step, hc]
+          · change (b.store { owner := r.owner, ticket := issue b r,
+                              size := r.bytes.length }).record? t = some h at hr
+            rw [record?_store_ne _ _ _ he] at hr
+            have := hrec t h hr
+            simp [step, hc, he, this]
+  | defer t =>
+    simp only [step]
+    split
+    · rename_i hcond
+      split
+      · exact ⟨hsub, hgen, hlive, hrec⟩
+      · refine ⟨?_, hgen, hlive, hrec⟩
+        intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · exact hcond.1
+        · exact hsub x hx
+    · exact ⟨hsub, hgen, hlive, hrec⟩
+  | finish t =>
+    simp only [step]
+    split
+    · rename_i hp
+      have hm := markReleased_fields b t
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · intro x hx
+        simp only [without, hm.1, hm.2.1, List.mem_filter, bne_iff_ne, ne_eq] at hx ⊢
+        exact ⟨hsub x hx.1, hx.2⟩
+      · intro h hh
+        rw [hm.2.2.1]
+        unfold Book.markReleased at hh
+        split at hh
+        · rename_i cur hcur
+          simp only [Book.store, List.mem_cons, List.mem_filter] at hh
+          rcases hh with rfl | ⟨hmem, _⟩
+          · exact hgen cur (List.mem_of_find?_eq_some hcur)
+          · exact hgen h hmem
+        · exact hgen h hh
+      · intro x hx
+        simp only [without, hm.1, List.mem_filter, bne_iff_ne, ne_eq] at hx
+        obtain ⟨h, hr, htk, ho, hrel⟩ := hlive x hx.1
+        refine ⟨h, ?_, htk, ho, hrel⟩
+        change (b.markReleased t).record? x = some h
+        rw [record?_markReleased_ne b t x hx.2]
+        exact hr
+      · intro x h hr
+        by_cases he : x = t
+        · subst he
+          obtain ⟨cur, hcur, htk, _, _⟩ := hlive x (hsub x hp)
+          have hmr : (b.markReleased x).record? x = some { cur with released := true } := by
+            unfold Book.markReleased
+            rw [hcur]
+            simpa [htk] using record?_store_eq b { cur with released := true }
+          change (b.markReleased x).record? x = some h at hr
+          rw [hmr] at hr
+          cases hr
+          simp [without, hm.1]
+        · change (b.markReleased t).record? x = some h at hr
+          rw [record?_markReleased_ne b t x he] at hr
+          have := hrec x h hr
+          simp [without, hm.1, he, this]
+    · exact ⟨hsub, hgen, hlive, hrec⟩
+  | release t =>
+    simp only [step]
+    split
+    · rename_i hcond
+      split
+      · exact ⟨hsub, hgen, hlive, hrec⟩
+      · have hm := markReleased_fields b t
+        refine ⟨?_, ?_, ?_, ?_⟩
+        · intro x hx
+          simp only [without, hm.1, hm.2.1, List.mem_filter, bne_iff_ne, ne_eq] at hx ⊢
+          exact ⟨hsub x hx.1, hx.2⟩
+        · intro h hh
+          rw [hm.2.2.1]
+          unfold Book.markReleased at hh
+          split at hh
+          · rename_i cur hcur
+            simp only [Book.store, List.mem_cons, List.mem_filter] at hh
+            rcases hh with rfl | ⟨hmem, _⟩
+            · exact hgen cur (List.mem_of_find?_eq_some hcur)
+            · exact hgen h hmem
+          · exact hgen h hh
+        · intro x hx
+          simp only [without, hm.1, List.mem_filter, bne_iff_ne, ne_eq] at hx
+          obtain ⟨h, hr, htk, ho, hrel⟩ := hlive x hx.1
+          refine ⟨h, ?_, htk, ho, hrel⟩
+          change (b.markReleased t).record? x = some h
+          rw [record?_markReleased_ne b t x hx.2]
+          exact hr
+        · intro x h hr
+          by_cases he : x = t
+          · subst he
+            obtain ⟨cur, hcur, htk, _, _⟩ := hlive x hcond.1
+            have hmr : (b.markReleased x).record? x = some { cur with released := true } := by
+              unfold Book.markReleased
+              rw [hcur]
+              simpa [htk] using record?_store_eq b { cur with released := true }
+            change (b.markReleased x).record? x = some h at hr
+            rw [hmr] at hr
+            cases hr
+            simp [without, hm.1]
+          · change (b.markReleased t).record? x = some h at hr
+            rw [record?_markReleased_ne b t x he] at hr
+            have := hrec x h hr
+            simp [without, hm.1, he, this]
+    · exact ⟨hsub, hgen, hlive, hrec⟩
+
+/-- Every `operateIn` transition preserves `HoldConsistent`. -/
+theorem hold_consistent_operate_in (b : Book s p) (h : Hold) (a : Attempt)
+    (d : Option RefusalCode) (inv : HoldConsistent b) :
+    HoldConsistent (operateIn b h a d).1 := by
+  obtain ⟨hsub, hgen, hlive, hrec⟩ := inv
+  unfold operateIn
+  split
+  · rename_i hcur
+    have prov := hold_provenance b h.owner h.ticket h hcur
+    obtain ⟨cur, hcurRec, hcurTk, hcurOwn, hcurRel⟩ := hlive h.ticket prov.2.1
+    have hEq : h = cur := by
+      unfold Book.hold? at hcur
+      rw [hcurRec] at hcur
+      simp [prov.2.1, prov.2.2] at hcur
+      exact hcur.2.symm
+    have hgenH : h.ticket.generation < b.next := by
+      rw [hEq, hcurTk]
+      exact hcurTk ▸ hgen cur (List.mem_of_find?_eq_some hcurRec)
+    dsimp only
+    split
+    · exact ⟨hsub, hgen, hlive, hrec⟩
+    · rename_i hne
+      have htk : (operate h a d).1.ticket = h.ticket := by
+        unfold operate
+        split
+        · rfl
+        · split
+          · rfl
+          · split <;> rfl
+      have hown : (operate h a d).1.owner = h.owner := by
+        unfold operate
+        split
+        · rfl
+        · split
+          · rfl
+          · split <;> rfl
+      have hgenStore : ∀ x ∈ (b.store (operate h a d).1).holds, x.ticket.generation < b.next := by
+        intro x hx
+        simp only [Book.store, List.mem_cons, List.mem_filter] at hx
+        rcases hx with rfl | ⟨hm, _⟩
+        · rw [htk]; exact hgenH
+        · exact hgen x hm
+      split
+      · rename_i hrelDone
+        simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hrelDone
+        refine ⟨?_, hgenStore, ?_, ?_⟩
+        · intro t ht
+          simp only [without, Book.store, List.mem_filter, bne_iff_ne, ne_eq]
+          refine ⟨hsub t ht, ?_⟩
+          intro he
+          exact prov.2.2 (he ▸ ht)
+        · intro t ht
+          simp only [without, Book.store, List.mem_filter, bne_iff_ne, ne_eq] at ht
+          obtain ⟨x, hx, xtk, xown, xrel⟩ := hlive t ht.1
+          refine ⟨x, ?_, xtk, xown, xrel⟩
+          change (b.store (operate h a d).1).record? t = some x
+          rw [record?_store_ne _ _ _ (htk ▸ ht.2)]
+          exact hx
+        · intro t x hx
+          by_cases he : t = h.ticket
+          · subst he
+            change (b.store (operate h a d).1).record? h.ticket = some x at hx
+            rw [← htk, record?_store_eq] at hx
+            cases hx
+            simp [without, hrelDone.2]
+          · change (b.store (operate h a d).1).record? t = some x at hx
+            rw [record?_store_ne _ _ _ (htk ▸ he)] at hx
+            have := hrec t x hx
+            simp [without, Book.store, he, this]
+      · rename_i hnotRel
+        have hrelFalse : (operate h a d).1.released = false := by
+          unfold operate at hnotRel ⊢
+          split
+          · exact hEq ▸ hcurRel
+          · rename_i hmc
+            split
+            · exact hEq ▸ hcurRel
+            · split
+              · exact hEq ▸ hcurRel
+              · rename_i hact
+                simp [hmc, hact] at hnotRel
+        refine ⟨hsub, hgenStore, ?_, ?_⟩
+        · intro t ht
+          by_cases he : t = h.ticket
+          · subst he
+            refine ⟨(operate h a d).1, ?_, htk, ?_, hrelFalse⟩
+            change (b.store (operate h a d).1).record? h.ticket = some (operate h a d).1
+            rw [← htk, record?_store_eq]
+            rw [hown, hEq, hcurOwn, hcurTk]
+          · obtain ⟨x, hx, xtk, xown, xrel⟩ := hlive t ht
+            refine ⟨x, ?_, xtk, xown, xrel⟩
+            change (b.store (operate h a d).1).record? t = some x
+            rw [record?_store_ne _ _ _ (htk ▸ he)]
+            exact hx
+        · intro t x hx
+          by_cases he : t = h.ticket
+          · subst he
+            change (b.store (operate h a d).1).record? h.ticket = some x at hx
+            rw [← htk, record?_store_eq] at hx
+            cases hx
+            simp [Book.store, hrelFalse, prov.2.1]
+          · change (b.store (operate h a d).1).record? t = some x at hx
+            rw [record?_store_ne _ _ _ (htk ▸ he)] at hx
+            exact hrec t x hx
+  · exact ⟨hsub, hgen, hlive, hrec⟩
+
+/-- Every checked run from `initial?` maintains `HoldConsistent`. -/
+theorem run_hold_consistent (scope : Scope) (permit : Permit) (es : List Event)
+    (b : Book scope permit) (ok : run? scope permit es = some b) : HoldConsistent b := by
+  simp only [run?] at ok
+  obtain ⟨b0, init, rfl⟩ := Option.map_eq_some_iff.mp ok
+  have start : HoldConsistent b0 := by
+    unfold initial? at init
+    split at init
+    · cases init
+      refine ⟨(fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h), ?_⟩
+      intro _ _ hr
+      simp [Book.record?] at hr
+    · cases init
+  clear ok init
+  induction es generalizing b0 with
+  | nil => exact start
+  | cons e es ih => exact ih _ (hold_consistent_step _ _ start)
+
+section DefectGuards
+
+private def gEnd : Ending := ⟨some false, some false⟩
+private def gPol : Policy :=
+  ⟨some .resourceExhausted, some false, some false, .immediate, .immediate, .immediate,
+    gEnd, gEnd, gEnd, some [3]⟩
+private def gNoRelPol : Policy := { gPol with release := .unsupported }
+private def gNoAcqPol : Policy := { gPol with acquisition := .unsupported }
+private def gPath : Path := ⟨3, 5, 7, 11, gPol⟩
+private def gNoRelPath : Path := ⟨4, 5, 7, 12, gNoRelPol⟩
+private def gNoAcqPath : Path := ⟨5, 5, 7, 13, gNoAcqPol⟩
+private def gScope : Scope := ⟨1, .binding 1, peers, [gPath, gNoRelPath, gNoAcqPath], []⟩
+private def gPermit : Permit := ⟨"P", gScope, .derived 1024, .derived 1280⟩
+private def gEv : CallEvidence := ⟨(5, 7), 3, true, true⟩
+private def gReq : Request := ⟨0, 0, gPath, .active 1, [42], gEv, 9⟩
+private def gNoRelReq : Request := ⟨1, 0, gNoRelPath, .active 2, [42], gEv, 9⟩
+private def gNoAcqReq : Request := ⟨2, 0, gNoAcqPath, .active 3, [42], gEv, 9⟩
+private def gMove : Attempt := ⟨1, 9, 0, gEv, .resize 64 true⟩
+private def gRel9 : Attempt := ⟨2, 9, 0, gEv, .release⟩
+private def gRel10 : Attempt := ⟨2, 10, 0, gEv, .release⟩
+
+-- LRC-20 (`01:L02`): hold owner is bound at grant time; a second holder cannot obtain
+-- or release the granted ticket immediately after grant.
+#guard (run? gScope gPermit [.reserve gReq none]).any fun b =>
+  match b.held.head? with
+  | none => false
+  | some t =>
+    let forged10 : Hold := { owner := 10, ticket := t, size := 1 }
+    (b.hold? 9 t).isSome && (b.hold? 10 t).isNone &&
+      (operateIn b forged10 gRel10 none).2.2 == some .invalidTicket &&
+      !(operateIn b forged10 gRel10 none).1.held.isEmpty
+
+-- LRC-21 (`01:L03`): unsupported acquisition is rejected by `callable`/`step`, and
+-- unsupported release is rejected by `mayCall`/`operate`/`operateIn`/`step`.
+#guard !callable gNoAcqReq
+#guard (run? gScope gPermit []).any fun b =>
+  (step b (.reserve gNoAcqReq none)).2 == .refused .precheck
+#guard (run? gScope gPermit [.reserve gNoRelReq none]).any fun b =>
+  match b.held.head? with
+  | none => false
+  | some t =>
+    match b.hold? 9 t with
+    | none => false
+    | some h =>
+      !mayCall h gRel9 &&
+        (operate h gRel9 none).2 == some .precheck &&
+        (operateIn b h gRel9 none).2.2 == some .precheck &&
+        (step b (.release t)).2 == .refused .precheck &&
+        (step b (.defer t)).2 == .refused .precheck
+
+-- LRC-22 (`01:L14`): raw `step (.release t)` after a moving resize marks the stored
+-- `record?` hold as released so `record?` agrees with `held`.
+#guard (run? gScope gPermit [.reserve gReq none]).any fun b =>
+  match b.held.head? with
+  | none => false
+  | some t =>
+    match b.hold? 9 t with
+    | none => false
+    | some h =>
+      let (b₁, h₁, f₁) := operateIn b h gMove none
+      let (b₂, r₂) := step b₁ (.release t)
+      f₁.isNone && h₁.revision == 1 && r₂ == .released &&
+        b₂.held.isEmpty && (b₂.hold? 9 t).isNone &&
+        b₂.record? t == some { h₁ with released := true }
+
+end DefectGuards
 
 end UPProtocol.Basics.Heap

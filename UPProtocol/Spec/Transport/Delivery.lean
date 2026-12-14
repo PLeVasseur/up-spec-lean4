@@ -5,21 +5,28 @@ import UPProtocol.Spec.Transport.Routes
 
 ## Main definitions
 
-`Port`, `plan`, `publish`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`.
+`Port`, `plan`, `publish`, `Port.barrier`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
-`library_lookup_first`, `in_sink_refused`, `closed_receive`.
+`library_lookup_first`, `in_sink_refused`, `closed_receive`, `outside_close_waits`,
+`closed_outside_close_waits`, `self_close_never_waits`.
 
 ## up-spec References
 
 * `up-l1/utransport-owned/receive-and-teardown.adoc`
   * `req~utransport-owned-pull-least-recent~1`
+  * `req~utransport-owned-teardown-waits-running~2`
+  * `req~utransport-owned-teardown-from-sink~2`
+  * `req~utransport-owned-teardown-repeat-noop~2`
   * `req~utransport-owned-push-activate-repeat-refused~1`
   * `req~utransport-owned-unknown-route-activate-not-found~1`
 * `up-l1/utransport-zerocopy/overview-slots-and-send.adoc`
   * `req~utransport-zerocopy-send-multi-receiver-overflow~1`
+* `up-l1/utransport-zerocopy/receive-and-teardown.adoc`
+  * `req~utransport-zerocopy-teardown-waits-running~3`
+  * `req~utransport-zerocopy-teardown-repeat-noop~3`
 -/
 
 namespace UPProtocol.Transport
@@ -146,7 +153,9 @@ inductive Control where
   | close
   deriving DecidableEq
 
-/-- Unsupported direct sink operations follow 's optional Unimplemented convention. -/
+/-- Unknown-route control result: `close` returns `Ok`; unsupported direct-binding sink
+operations when push is unavailable return `Unimplemented`; Library calls and supported push
+bindings return `NotFound`. -/
 def unknown (b : Boundary) (push : Bool) (cmd : Control) : UCode :=
   if cmd == .close then .ok
   else if b == .library || push then .notFound else .unimplemented
@@ -155,12 +164,23 @@ def unknown (b : Boundary) (push : Bool) (cmd : Control) : UCode :=
 def Port.close (s : Port) : Port :=
   { s with closed := true, sink := none, active := false, queued := [] }
 
-/-- None denotes waiting for another invocation, never a completed refusal. -/
+/-- An outside call meets the route's callback barrier while a callback other than the caller
+is still running, including after an earlier in-sink self-close. -/
+def Port.barrier (s : Port) (caller : Option Callback) : Bool :=
+  s.running.isSome && s.running != caller
+
+/-- None denotes waiting for another invocation, never a completed refusal. The outside callback
+barrier is checked BEFORE the closed-route no-op: an outside repeat close of an already closed
+route still waits while a callback dispatched for that route is running
+(`req~utransport-owned-teardown-repeat-noop~2`, `req~utransport-zerocopy-teardown-repeat-noop~3`),
+whereas a close from within that callback never waits for itself
+(`req~utransport-owned-teardown-from-sink~2`). -/
 def control (h : Handle) (s : Port) (b : Boundary) (cmd : Control)
     (caller : Option Callback := none) : Option UCode × Port :=
   let push := h.capability.methods.any (· != .pull)
-  let wait := s.running.isSome && s.running != caller
-  if s.closed then (some (unknown b push cmd), s)
+  let wait := s.barrier caller
+  if cmd == .close && wait then (none, s)
+  else if s.closed then (some (unknown b push cmd), s)
   else match cmd with
     | .close => if wait then (none,s) else (some .ok, s.close)
     | .attach id =>

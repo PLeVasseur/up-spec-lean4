@@ -5,71 +5,52 @@ import UPProtocol.Spec.Transport.Classic
 
 ## Main definitions
 
-`serviceName`, `iceCompatible`, `zenoh`, `cloud`, `mqtt`, `restoreTtl`, `restoreBody`,
-`restoreOptionalString`.
+`serviceName`, `iceCompatible`, `iceAdmitted`, `zenoh`, `cloud`, `CloudData`, `CloudInput`,
+`uncloudInput`, `mqtt`, `restoreTtl`, `restoreBody`, `restoreOptionalString`, `TextParser`,
+`unique`, `uncloud`, `unmqtt`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
-`canonical_ttl`, `mqtt_strings`, `mqtt_string_three_way_round_trip`, `sink_property`.
+`canonical_ttl`, `mqtt_strings`, `mqtt_string_three_way_round_trip`, `sink_property`,
+`cloud_round_trip`, `mqtt_round_trip`.
 
 ## up-spec References
 
 * `up-l1/bindings/mqtt_5.adoc`
-  * `dsn~up-transport-mqtt5-attributes-mapping~5`
+  * `dsn~up-transport-mqtt5-attributes-mapping~6`
   * `dsn~up-transport-mqtt5-segment-authority-value~2`
   * `dsn~up-transport-mqtt5-ttl-receiver-expiry~1`
+  * `dsn~up-transport-mqtt5-ttl-receiver-zero-interval~2`
 * `up-l1/bindings/zenoh.adoc`
   * `dsn~up-transport-zenoh-key-expr~2`
   * `dsn~up-transport-zenoh-attributes-version-order~2`
   * `dsn~up-transport-zenoh-attributes-protobuf-encoding~2`
 * `up-l1/bindings/cloudevents.adoc`
   * `dsn~ce-ttl-plevel-sender-range~1`
+  * `dsn~ce-pformat-receiver-range~1`
   * `dsn~ce-payload-opaque-carriage-datacontenttype~2`
+  * `dsn~ce-payload-inbound-octets~1`
+  * `dsn~ce-payload-inbound-encoding-id~1`
+  * `dsn~ce-payload-inbound-reject-typed-payload~1`
   * `dsn~ce-ttl-plevel-receiver-negative~1`
   * `dsn~cloudevents-uattributes-mapping-table~2`
 * `up-l1/bindings/iceoryx2.adoc`
   * `dsn~up-transport-iceoryx2-service-name~2`
+  * `dsn~up-transport-iceoryx2-uuri-encoding-authority~1`
 -/
 
 namespace UPProtocol.Transport.Classic
 
-/-- RFC 9562 network byte order. -/
-def idBytes (id : Id) : Bytes :=
-  (little 8 id.high.toNat).reverse ++ (little 8 id.low.toNat).reverse
-
-/-- Lower-case, hyphenated UUID independent of machine word order. -/
-def idText (id : Id) : String :=
-  let chars := (idBytes id).flatMap fun b =>
-    let ds := (hex b.toNat).toLower.toList
-    if ds.length == 1 then '0' :: ds else ds
-  String.intercalate "-" ([(0,8),(8,4),(12,4),(16,4),(20,12)].map fun (i,n) =>
-    String.ofList ((chars.drop i).take n))
-
-/-- Names from the protobuf ce_name options. -/
-def typeText : UMessageType → String
-  | .unspecified => ""
-  | .publish => "up-pub.v1"
-  | .notification => "up-not.v1"
-  | .request => "up-req.v1"
-  | .response => "up-res.v1"
-
-/-- Absent priority produces no property. -/
-def priorityText (p : UPriority) : Option String :=
-  if p == .unspecified then none else some ("CS" ++ toString (p.rank - 1))
-
-/-- All three segmented middleware bindings substitute the local host when needed. -/
-def segments (name : String) (u : Uri) : String :=
-  (if u.authority.isEmpty then name else u.authority) ++ "/" ++ u.path
-
-/-- In-vehicle MQTT topic. A Publish sink never adds another five segments. -/
-def topic (name : String) (m : Message) : String :=
-  segments name m.source ++
-    if m.kind == .publish then "" else (m.sink.map ("/" ++ segments name ·)).getD ""
-
-/-- The Classic iceoryx2 request ServiceName uses only the method address. -/
-def serviceName (name : String) (m : Message) : String :=
-  "up/" ++ if m.kind == .request then segments name (m.sink.getD m.source) else topic name m
+/-- Checked Classic iceoryx2 ServiceName constructor: requests emit only the method address, while
+all other kinds emit `topic name m`. Refuses an invalid message or any unchecked local host
+substitute when an emitted segment has an empty authority
+(`dsn~up-transport-iceoryx2-service-name~2`,
+`dsn~up-transport-iceoryx2-uuri-encoding-authority~1`). -/
+def serviceName (name : String) (m : Message) : Option String :=
+  if !m.valid || !substitutionOk .iceoryx name m then none
+  else some ("up/" ++
+    if m.kind == .request then segments name (m.sink.getD m.source) else topic name m)
 
 /-- Abstract field kinds of an iceoryx2 shared-memory representation. -/
 inductive Member where
@@ -91,7 +72,8 @@ def iceCompatible (sender receiver : List Member) (pubSub : Bool) : Bool :=
     | .inlineBytes _ => true
     | _ => false
 
-/--  also requires evidence against the deployed middleware release and shared memory ABI. -/
+/-- `iceAdmitted` also requires evidence against the deployed middleware release and shared
+memory ABI. -/
 def iceAdmitted (sender receiver : List Member) (pubSub typeContract relocatable : Bool) : Bool :=
   iceCompatible sender receiver pubSub && typeContract && relocatable
 
@@ -135,9 +117,10 @@ def zenohReceive (attachment : Option Bytes) (body : Bytes) (parse : Bytes → O
   guard (m.payload.isNone && (m.encoding.isSome || body.isEmpty))
   Option.guard Message.valid { m with payload := m.encoding.map (fun _ => body) }
 
-/-- Build the single version-prefixed Zenoh v1 buffer using the supplied codec. -/
+/-- Build the single version-prefixed Zenoh v1 buffer using the supplied codec, requiring a
+checked `hostNameOk` substitute whenever any emitted segment has an empty authority. -/
 def zenoh (encodeAttrs : Message → Bytes) (name : String) (m : Message) : Option Resource :=
-  if !m.valid then none else
+  if !m.valid || !substitutionOk .zenoh name m then none else
     let pad := if m.kind == .publish then "/{}/{}/{}/{}/{}" else ""
     let attrs := encodeAttrs { m with payload := none }
     if attrs.isEmpty then none else
@@ -148,22 +131,51 @@ def zenoh (encodeAttrs : Message → Bytes) (name : String) (m : Message) : Opti
 /-- Generated protobuf accessor for field 6. -/
 def ttlAccessor (x : Option Nat) : Nat := x.getD 0
 
-/-- A proto3 scalar has already lost presence. omits zero at this boundary. -/
+/-- A proto3 scalar has already lost presence. `implicitTtl` omits zero at this boundary. -/
 def implicitTtl (n : Nat) : Option Nat := if n == 0 then none else some n
 
-/-- CloudEvent core strings, optional extension strings and signed CE Integer properties. -/
+/-- CloudEvent core strings, optional extension strings and signed CE Integer properties.
+`data` represents binary payload octets (`binary_data` or `data_base64`) only; typed data
+variants are represented explicitly in `CloudData` / `CloudInput` and rejected at `uncloudInput`. -/
 structure CloudEvent where
   /-- Core and extension text attributes. -/
   strings : List (String × String)
   /-- Presence-preserving signed 32-bit CE Integer values. -/
   integers : List (String × Int)
-  /-- Optional binary data. -/
+  /-- Optional binary data (`binary_data` / `data_base64` only). -/
   data : Option Bytes
   deriving DecidableEq
 
-/-- Retain explicit zero for every present integer property. -/
-def property {α : Type} (k : String) (x : Option α) : List (String × α) :=
-  x.toList.map (k, ·)
+/-- Inbound CloudEvents payload data variants at the parser boundary
+(`dsn~ce-payload-inbound-reject-typed-payload~1`): only absence or opaque binary octets are
+admissible; typed alternatives (`text_data`, `proto_data`, JSON `data`) are always rejected. -/
+inductive CloudData where
+  /-- No payload data property present. -/
+  | absent
+  /-- Opaque binary payload (`binary_data` or `data_base64`), including empty bytes. -/
+  | binary (bytes : Bytes)
+  /-- Typed CloudEvents payload (`text_data`, `proto_data`, or JSON `data`), always rejected. -/
+  | typed
+  deriving DecidableEq
+
+/-- Inbound CloudEvent at the wire/parser boundary distinguishing absent, binary, and typed
+payload variants (`dsn~ce-payload-inbound-reject-typed-payload~1`). -/
+structure CloudInput where
+  /-- Core and extension text attributes. -/
+  strings : List (String × String)
+  /-- Presence-preserving signed 32-bit CE Integer values. -/
+  integers : List (String × Int)
+  /-- Observed payload data variant. -/
+  data : CloudData
+  deriving DecidableEq
+
+/-- Project an inbound `CloudInput` to a binary-only `CloudEvent`, rejecting any typed payload
+variant before message reconstruction (`dsn~ce-payload-inbound-reject-typed-payload~1`). -/
+def CloudInput.toCloudEvent (i : CloudInput) : Except UCode CloudEvent :=
+  match i.data with
+  | .absent => .ok ⟨i.strings, i.integers, none⟩
+  | .binary bs => .ok ⟨i.strings, i.integers, some bs⟩
+  | .typed => .error .invalidArgument
 
 /-- Decode a signed CloudEvents TTL or permission level before unsigned narrowing. -/
 def cloudUInt (n : Int) : Option UInt32 :=
@@ -217,28 +229,15 @@ structure Packet where
   body : Bytes
   deriving DecidableEq
 
-/-- Map attributes using literal presence for optional strings (`10`, `11`) and signed decimal
-formatting for `commstatus` (`8`). -/
-def properties (m : Message) : List (String × String) :=
-  [("uP","1"), ("1",idText m.id), ("2",typeText m.kind), ("3",m.source.render)] ++
-    property "4" (m.sink.map Uri.render) ++ property "5" (priorityText m.priority) ++
-    property "6" ((m.ttl.filter (· > 0)).map toString) ++
-    property "7" (m.permission.map toString) ++
-    property "8" (m.status.map fun n => toString n.toInt) ++
-    property "10" m.token ++ property "11" m.trace
-
-/-- Construct a packet after validation and the shared intrinsic domain check (
-). Off-vehicle D2D evaluates original sink eligibility before any local substitution
-and substitutes only `source` after eligibility holds. -/
+/-- Construct a packet after validation and the shared intrinsic domain check (`mqttDomain`).
+Off-vehicle D2D evaluates original sink eligibility before any local substitution and substitutes
+only `source` after eligibility holds. -/
 def mqtt (name : String) (remote : Bool) (m : Message) : Except UCode Packet :=
   if !m.valid then .error .invalidArgument
   else if !mqttDomain name remote m then .error .outOfRange
   else
-    let target := if remote then
-        emitted name m.source ++ "/" ++ (m.sink.map Uri.authority).getD ""
-      else topic name m
-    .ok { target, properties := properties m
-          expiry := (m.ttl.filter (· > 0)).map fun n => (n + 999) / 1000
+    .ok { target := mqttTarget name remote m, properties := properties m
+          expiry := mqttExpiry m
           correlation := m.requestId.map idBytes
           contentType := m.encoding.map toString, body := m.bytes }
 
@@ -262,6 +261,168 @@ def restoreBody (content : Option String) (bs : Bytes) :
     let n ← s.toNat?
     guard (n ≤ 65535)
     return (some n, some bs)
+
+/-- Trusted text-parser contract for the Classic receive inverses (`uncloud`, `unmqtt`). The
+inverses delegate URI, UUID, decimal and correlation-byte parsing to these functions; the round-trip
+theorems assume, pointwise for the values actually carried, that each parser inverts the
+corresponding sender rendering. Malformed text simply fails to parse and is refused. -/
+structure TextParser where
+  /-- Parse a rendered `UUri`. -/
+  uri : String → Option Uri
+  /-- Parse a lower-case hyphenated UUID text. -/
+  id : String → Option Id
+  /-- Parse 16 network-order Correlation Data bytes. -/
+  idBytes : Bytes → Option Id
+  /-- Parse an unsigned decimal. -/
+  nat : String → Option Nat
+  /-- Parse a signed decimal. -/
+  int : String → Option Int
+
+/-- Exactly-once lookup of a mapped key: absent, present once, or a duplicate (refused). -/
+def unique {α : Type} (xs : List (String × α)) (k : String) : Except UCode (Option α) :=
+  match xs.filter (·.1 == k) with
+  | [] => .ok none
+  | [(_, v)] => .ok (some v)
+  | _ => .error .invalidArgument
+
+/-- Require a mandatory mapped value. -/
+def required {α : Type} : Option α → Except UCode α
+  | some a => .ok a
+  | none => .error .invalidArgument
+
+/-- Parse an optional textual field, refusing malformed text. -/
+def parseOpt {α β : Type} (f : α → Option β) : Option α → Except UCode (Option β)
+  | none => .ok none
+  | some s => match f s with
+    | some a => .ok (some a)
+    | none => .error .invalidArgument
+
+/-- The message type named by a `ce_name` text. -/
+def kindOf (s : String) : Option UMessageType :=
+  [UMessageType.publish, .notification, .request, .response].find? (typeText · == s)
+
+/-- The priority named by a `CSn` text; absence means unspecified. -/
+def priorityOf : Option String → Except UCode UPriority
+  | none => .ok .unspecified
+  | some s =>
+    match [UPriority.cs0, .cs1, .cs2, .cs3, .cs4, .cs5, .cs6].find? (priorityText · == some s) with
+    | some p => .ok p
+    | none => .error .invalidArgument
+
+/-- A signed 32-bit status, refused outside the Int32 range. -/
+def statusOf (n : Int) : Except UCode Int32 :=
+  if -2147483648 ≤ n ∧ n ≤ 2147483647 then .ok (Int32.ofInt n) else .error .invalidArgument
+
+/-- A received unsigned CE Integer (`ttl`, `plevel`): negative values are rejected before any
+unsigned conversion (`dsn~ce-ttl-plevel-receiver-negative~1`). -/
+def ceUnsigned (n : Int) : Except UCode Nat :=
+  match cloudUInt n with
+  | some v => .ok v.toNat
+  | none => .error .invalidArgument
+
+/-- Mapped CloudEvents string attribute names. -/
+def ceStringAttrs : List String :=
+  ["specversion", "id", "type", "source", "sink", "priority", "token", "reqid",
+   "traceparent", "datacontenttype"]
+
+/-- Mapped CloudEvents integer attribute names. -/
+def ceIntAttrs : List String :=
+  ["ttl", "plevel", "commstatus", "pformat"]
+
+/-- Validate that every mapped CloudEvents attribute appears only in its required collection
+(no string-typed integer attribute, no integer-typed string attribute, no cross-list duplicates)
+and at most once, while preserving unrelated extensions. -/
+def ceAttrsWellTyped (e : CloudEvent) : Bool :=
+  ceStringAttrs.all (fun k =>
+    (e.integers.filter (·.1 == k)).isEmpty && (e.strings.filter (·.1 == k)).length ≤ 1) &&
+  ceIntAttrs.all (fun k =>
+    (e.strings.filter (·.1 == k)).isEmpty && (e.integers.filter (·.1 == k)).length ≤ 1)
+
+/-- Receive inverse of `cloud` on binary-only `CloudEvent` values under a trusted text-parser
+contract. Validates mapped attribute kind and uniqueness across both collections before extraction
+(preserving unrelated extensions); requires `specversion` `"1.0"`; rejects negative `ttl`/`plevel`;
+keeps `commstatus` as a signed Int32; accepts any unique incoming text `datacontenttype` or its
+absence (`dsn~ce-payload-inbound-octets~1`, `dsn~ce-payload-inbound-encoding-id~1`); requires
+binary `data` presence iff integer `pformat` in `0..65535` is present
+(`dsn~ce-pformat-receiver-range~1`); preserves present-empty strings distinct from absence; and
+validates the reconstructed message. -/
+def uncloud (P : TextParser) (e : CloudEvent) : Except UCode Message := do
+  if !ceAttrsWellTyped e then throw .invalidArgument
+  let spec ← unique e.strings "specversion"
+  if spec != some "1.0" then throw .invalidArgument
+  let id ← required (← parseOpt P.id (← unique e.strings "id"))
+  let kind ← required ((← unique e.strings "type").bind kindOf)
+  let source ← required (← parseOpt P.uri (← unique e.strings "source"))
+  let sink ← parseOpt P.uri (← unique e.strings "sink")
+  let priority ← priorityOf (← unique e.strings "priority")
+  let token ← unique e.strings "token"
+  let requestId ← parseOpt P.id (← unique e.strings "reqid")
+  let trace ← unique e.strings "traceparent"
+  let _ ← unique e.strings "datacontenttype"
+  let ttl ← (← unique e.integers "ttl").mapM ceUnsigned
+  let permission ← (← unique e.integers "plevel").mapM ceUnsigned
+  let status ← (← unique e.integers "commstatus").mapM statusOf
+  let pformat ← unique e.integers "pformat"
+  let encoding ← pformat.mapM fun n =>
+    if 0 ≤ n ∧ n ≤ 65535 then (.ok n.toNat : Except UCode Nat) else .error .invalidArgument
+  if e.data.isSome != encoding.isSome then throw .invalidArgument
+  let m : Message := { id, kind, source, sink, priority, ttl, permission, status, requestId,
+                       token, trace, encoding, payload := e.data }
+  if !m.valid then throw .invalidArgument
+  return m
+
+/-- Receive inverse at the full CloudEvents parser boundary, rejecting typed payload variants
+(`text_data`, `proto_data`, JSON `data`) before delegating to `uncloud`
+(`dsn~ce-payload-inbound-reject-typed-payload~1`). -/
+def uncloudInput (P : TextParser) (i : CloudInput) : Except UCode Message := do
+  let e ← i.toCloudEvent
+  uncloud P e
+
+/-- Canonical unsigned decimal through the trusted parser, refusing non-canonical text. -/
+def decimal (P : TextParser) (s : String) : Except UCode Nat :=
+  match P.nat s with
+  | some n => if toString n == s then .ok n else .error .invalidArgument
+  | none => .error .invalidArgument
+
+/-- Canonical signed decimal through the trusted parser, refusing non-canonical text. -/
+def signed (P : TextParser) (s : String) : Except UCode Int :=
+  match P.int s with
+  | some n => if toString n == s then .ok n else .error .invalidArgument
+  | none => .error .invalidArgument
+
+/-- Whole-packet receive inverse of `mqtt` under a trusted text-parser contract. The version
+marker `uP` must be `1`; every mapped User Property key (`uP`, `1`-`8`, `10`, `11`) is read
+exactly once (duplicates refused); TTL reconstruction delegates to `restoreTtl` so a unique valid
+positive u32 property `6` wins even when `expiry` is `0`, malformed/zero/duplicate/overflowing `6`
+or zero/overflowing `expiry` fallback is rejected, and only absent `6` with absent `expiry` yields
+unlimited TTL (`dsn~up-transport-mqtt5-ttl-receiver-expiry~1`,
+`dsn~up-transport-mqtt5-ttl-receiver-zero-interval~2`); `commstatus` (`8`) is a signed decimal
+kept as Int32; Content Type is a canonical decimal at most `65535` and its absence requires zero
+packet bytes; and the reconstructed message must pass validation. -/
+def unmqtt (P : TextParser) (p : Packet) : Except UCode Message := do
+  let marker ← unique p.properties "uP"
+  if marker != some "1" then throw .invalidArgument
+  let id ← required (← parseOpt P.id (← unique p.properties "1"))
+  let kind ← required ((← unique p.properties "2").bind kindOf)
+  let source ← required (← parseOpt P.uri (← unique p.properties "3"))
+  let sink ← parseOpt P.uri (← unique p.properties "4")
+  let priority ← priorityOf (← unique p.properties "5")
+  let ttlText ← unique p.properties "6"
+  let ttlRaw ← required (restoreTtl ttlText.toList p.expiry)
+  let permission ← (← unique p.properties "7").mapM (decimal P)
+  let status ← ((← unique p.properties "8").mapM (signed P)) >>= fun x => x.mapM statusOf
+  let token ← unique p.properties "10"
+  let trace ← unique p.properties "11"
+  let requestId ← parseOpt P.idBytes p.correlation
+  let encoding ← p.contentType.mapM (decimal P)
+  if encoding.any (· > 65535) then throw .invalidArgument
+  if encoding.isNone && !p.body.isEmpty then throw .invalidArgument
+  let payload := encoding.map fun _ => p.body
+  let m : Message := { id, kind, source, sink, priority
+                       ttl := if ttlRaw == 0 then none else some ttlRaw
+                       permission, status, requestId, token, trace, encoding, payload }
+  if !m.valid then throw .invalidArgument
+  return m
 
 /-- Durable connection settings and subscription log. -/
 structure Session where

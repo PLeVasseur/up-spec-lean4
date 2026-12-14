@@ -42,6 +42,38 @@ inductive Wire where
   | native (layout size alignment : Nat)
   deriving DecidableEq
 
+/-- Neutral set of admitted logical payload byte extents for a route, decoupling runtime
+length checks from any wire-specific framing convention. -/
+inductive Extents where
+  /-- Any byte length up to `maxBytes` (subject to `zeroLength`). -/
+  | bounded
+  /-- Exactly one admitted byte extent. -/
+  | single (extent : Nat)
+  /-- Two admitted byte extents (`short ≤ long`, e.g. header-only and value frames). -/
+  | dual (short long : Nat)
+  deriving DecidableEq, Repr
+
+/-- Whether an `Extents` shape is well-formed against `maxBytes` and `zeroLength`. -/
+def Extents.validFor (e : Extents) (maxBytes : Nat) (zeroLength : Bool) : Bool :=
+  match e with
+  | .bounded => true
+  | .single n => n ≤ maxBytes && (n != 0 || zeroLength)
+  | .dual lo hi => lo ≤ hi && hi ≤ maxBytes && (lo != 0 || zeroLength)
+
+/-- Whether a byte length `n` is admitted by `e` within `maxBytes`. -/
+def Extents.admits (e : Extents) (maxBytes n : Nat) : Bool :=
+  n ≤ maxBytes && match e with
+    | .bounded => true
+    | .single exact => n == exact
+    | .dual lo hi => n == lo || n == hi
+
+/-- Shortest producible initialized byte extent for an `Extents` shape. -/
+def Extents.shortest (e : Extents) (maxBytes : Nat) : Nat :=
+  match e with
+  | .bounded => maxBytes
+  | .single exact => exact
+  | .dual lo _ => lo
+
 /-- A route has one delivery method, with a fixed push lifetime. -/
 inductive Delivery where
   /-- Nonblocking receive. -/
@@ -128,6 +160,9 @@ structure Route where
   heap : HeapClass := .class1NoHeap
   /-- Selected consumers and their individual requirements. -/
   paths : List Requirement := [⟨.send, [], none⟩]
+  /-- Optional explicit admitted byte-extent shape overriding the wire's default extent
+  (`.bounded` for serialized, `.single size` for native). -/
+  extents : Option Extents := none
   deriving DecidableEq
 
 /-- Provider declarations and currently available storage. -/
@@ -249,12 +284,22 @@ def unsupported (r : Route) (c : Capability) : Option Setting :=
       (r.policy == .wait || r.policy == .atomic) && !c.atomicFanout) then some .overflow
   else none
 
-/-- Maximum Library-owned byte extent that an accepted sample on this route can produce
-An Owned native route allocates only the fixed native type size, whereas
+/-- Effective neutral admitted byte-extent shape of a route. -/
+def Route.effectiveExtents (r : Route) : Extents :=
+  match r.extents with
+  | some ext => ext
+  | none =>
+    match r.wire with
+    | .serialized => .bounded
+    | .native _ size _ => .single size
+
+/-- Shortest guaranteed Library-owned byte extent that every accepted sample on this route
+can produce. An Owned native route allocates at least the shortest admitted extent (`size`
+for plain native, `E` for single-extent native, `H` for dual-extent `(H, E)`), whereas
 Zero-Copy and serialized routes can initialize up to `maxBytes`. -/
 def Route.producibleExtent (r : Route) : Nat :=
   match r.storage, r.wire with
-  | .owned, .native _ size _ => size
+  | .owned, .native _ _ _ => r.effectiveExtents.shortest r.maxBytes
   | _, _ => r.maxBytes
 
 /-- A settings refusal has priority over a missing backing property. -/
@@ -278,11 +323,19 @@ def setup (r : Route) (c : Capability) : Option Diagnosis :=
     else if r.nonblockingRelease && !c.deferredReturn then reject .release
     else if r.heap != derivedHeap c then reject .heap
     else match r.wire with
-      | .serialized => none
+      | .serialized =>
+        match r.extents with
+        | none | some .bounded => none
+        | some _ => reject .bound
       | .native id size align =>
+        let ext := r.effectiveExtents
+        let extOk := ext.validFor r.maxBytes r.zeroLength &&
+          match ext with
+          | .bounded => false
+          | .single exact => size ≤ exact
+          | .dual _ hi => size ≤ hi
         if !c.layouts.contains id || size > r.maxBytes || !alignmentOk align ||
-            r.alignment % align != 0 || c.wireAllocates ||
-            (size == 0 && !r.zeroLength) then reject (.layout id)
+            r.alignment % align != 0 || c.wireAllocates || !extOk then reject (.layout id)
         else none
 
 /-- A route handle carries the result of both checks. No failed setup yields a handle. -/
@@ -298,12 +351,15 @@ structure Handle where
 def admitRoute (r : Route) (c : Capability) : Option Handle :=
   if h : setup r c = none then some ⟨r,c,h⟩ else none
 
-/-- Metadata and frame bounds, independent of any payload contents. -/
+/-- Metadata and frame bounds, independent of any payload contents. Uses the route's
+effective neutral `Extents` shape across plain serialized, plain native, single-extent,
+and dual-extent routes. -/
 def Route.accepts (r : Route) (m : Message) : Bool :=
-  m.valid && r.source == m.source && r.sink == m.sink && m.bytes.length ≤ r.maxBytes &&
+  m.valid && r.source == m.source && r.sink == m.sink &&
+    r.effectiveExtents.admits r.maxBytes m.bytes.length &&
     (r.zeroLength || m.payload != some []) && match r.wire with
     | .serialized => true
-    | .native _ size _ => m.encoding == some r.encoding && m.bytes.length == size
+    | .native _ _ _ => m.encoding == some r.encoding
 
 /-- Where a byte was last initialized. Library and binding coordinates are disjoint. -/
 inductive Origin where

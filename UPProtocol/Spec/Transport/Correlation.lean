@@ -10,13 +10,16 @@ import UPProtocol.Spec.Transport.SomeIp
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
-`live_keys_unique`, `strict_candidate`, `retry_claims`, `cycle_counterexample`.
+`live_keys_unique`, `strict_candidate`, `retry_claims`, `cycle_counterexample`,
+`restart_loses_open_entries`, `restart_fences_associations`, `assign_full_refused`,
+`refused_transfer_not_release`, `prepare_row1_first`, `commstatus_defaults`,
+`commstatus_defaults_all`.
 
 ## up-spec References
 
 * `up-l1/bindings/someip/uuids.adoc`
   * `dsn~up-transport-someip-boundary-missing-refused~1`
-  * `dsn~up-transport-someip-restart-open-entries-lost~2`
+  * `dsn~up-transport-someip-restart-open-entries-lost~3`
   * `dsn~up-transport-someip-restart-bound-d-released-at-restart~2`
   * `dsn~up-transport-someip-restart-bound-d-key-exclusion~2`
   * `dsn~up-transport-someip-exclusion-after-release~2`
@@ -27,12 +30,16 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
   * `req~up-transport-someip-rpc-scope-delivery-required~1`
   * `req~up-transport-someip-rpc-scope-delivery-refusal-named~1`
 * `up-l1/bindings/someip/entry-lifecycle-rules.adoc`
-  * `dsn~up-transport-someip-entry-lifecycles~2`
+  * `dsn~up-transport-someip-entry-lifecycles~3`
 * `up-l1/bindings/someip/forward-entry-lifecycle.adoc`
   * `dsn~up-transport-someip-fw4-caller-retry-permitted~1`
+  * `dsn~up-transport-someip-connection-loss-policy~1`
 * `up-l1/bindings/someip/reverse-entry-lifecycle.adoc`
   * `dsn~up-transport-someip-rv8-entry-reopened~1`
-  * `dsn~up-transport-someip-connection-loss-policy~1`
+* `up-l1/bindings/someip/caller-results-and-notifications.adoc`
+  * `dsn~up-transport-someip-results~4`
+* `up-l1/bindings/someip/message-type-and-status.adoc`
+  * `dsn~up-transport-someip-commstatus-mapping~3`
 -/
 
 namespace UPProtocol.Transport.SomeIp
@@ -238,8 +245,18 @@ structure Cache where
   outcomes : List (Nat × Transfer) := []
   /-- One-shot FW11 response offers. -/
   timeouts : List Message := []
+  /-- Scheduled next FW8 re-offer timestamps (Unix ms) for retained forward answers,
+  indexed by tenure (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). -/
+  reoffers : List (Nat × Nat) := []
   /-- Last active event session. -/
   eventSession : UInt16 := 0
+  deriving DecidableEq
+
+/-- Documented FW8 re-offer schedule: a positive retry interval governing when a claimed forward
+answer is re-offered until FW7/FW9/FW10 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). -/
+structure OfferSchedule where
+  /-- Milliseconds between consecutive FW8 re-offer attempts (normalized to at least `1`). -/
+  interval : Nat := 10
   deriving DecidableEq
 
 /-- Acceptance chooses exactly one mechanism, including in dual-mode deployments. -/
@@ -262,6 +279,8 @@ structure Service where
   mechanism : Mechanism
   /-- Local pull or callback capacity. -/
   bound : Nat
+  /-- Fixed positive FW8 re-offer interval for retained forward answers. -/
+  offerSchedule : OfferSchedule := {}
   deriving DecidableEq
 
 /-- Check the selected acceptance mechanism against the actual advertised scope. -/
@@ -343,13 +362,24 @@ def store (s : Cache) (e : Entry) : Cache :=
 /-- A withdrawal is distinct from a release and starts no exclusion. -/
 def withdraw (s : Cache) (k : Key) : Cache := { s with journal := (k,none) :: s.journal }
 
-/-- Only an existing tenure can release capacity or start exclusion. -/
+/-- Schedule or advance the next FW8 re-offer timestamp for tenure `tenure`. -/
+def scheduleReoffer (s : Cache) (tenure nextAt : Nat) : Cache :=
+  { s with reoffers := (tenure, nextAt) :: s.reoffers.filter (·.1 != tenure) }
+
+/-- Clear any scheduled FW8 re-offer timestamp for tenure `tenure`. -/
+def clearReoffer (s : Cache) (tenure : Nat) : Cache :=
+  { s with reoffers := s.reoffers.filter (·.1 != tenure) }
+
+/-- Only an existing tenure can release capacity or start exclusion; any scheduled FW8 re-offer
+for that tenure is cleared on release. -/
 def release (s : Cache) (tenure now : Nat) : Cache :=
   match byTenure s tenure with
-  | none => s
+  | none => clearReoffer s tenure
   | some e =>
     let k := e.draft.key
-    { withdraw s k with releases := (k,now) :: s.releases }
+    { withdraw s k with
+      releases := (k,now) :: s.releases
+      reoffers := s.reoffers.filter (·.1 != tenure) }
 
 /-- Session zero is skipped at initialization and wrap. -/
 def successor (n : UInt16) : UInt16 := if n == 65535 then 1 else n + 1
@@ -541,10 +571,11 @@ def restart (c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cache
     | .bound d => some (now + d)
     | _ => none
   { s with cursor := if keepSequence then s.cursor else []
-           journal := [], assignments := [], pending := [], blockedUntil := quarantine
+           journal := [], assignments := [], pending := [], reoffers := []
+           blockedUntil := quarantine
            lost := closed ++ s.associations ++ s.lost }
 
-/--  keeps the original inclusive deadline across loss of a TCP connection. -/
+/-- `eligibleAt` keeps the original inclusive deadline across loss of a TCP connection. -/
 def eligibleAt (now deadline : Nat) : Bool := now ≤ deadline
 
 /-- Parse and claim a complete answer against its activated scoped key. Matchability and

@@ -4,17 +4,118 @@ import UPProtocol.Thm.Wires.Identity
 /-!
 # Profile E2E receiving-route declaration proofs
 
-Proves (profile layer): every receiving-plan refusal preserves `rp.receivingRole`,
-the offending sending role (when a relation fails) and the detailed problem cause.
+Proves (profile layer):
+* `validateTagged` agrees identically with neutral `validate` on every plan.
+* Every receiving-plan refusal preserves `rp.receivingRole`.
+* Every sender-relation refusal preserves its tagged `.senderRelation role` origin and
+  `sendingRole = some role` for arbitrary `role : String`, including `"receiver"`.
 
 ## Main theorems
 
-* `validate_receiving_preserves_role`, `validate_receiving_empty_invalid_rejected`.
+* `validate_tagged_agrees`, `validate_receiving_preserves_role`,
+  `validate_receiving_empty_invalid_rejected`, `validate_receiving_preserves_relation_origin`,
+  `validate_receiving_sender_missing_locality_preserves_role`.
 -/
 
 namespace UPProtocol.Profile.Wires.Identity
 
 open UPProtocol.Wires.E2E
+
+/-- `checkRelationTagged` agrees identically with neutral `checkRelation` on every relation. -/
+theorem check_relation_tagged_agrees (p : Plan) (r : Relation) :
+    (checkRelationTagged p r).mapError Prod.snd = checkRelation p r := by
+  unfold checkRelationTagged checkRelation
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe,
+    MonadExceptOf.throw, Except.mapError]
+  by_cases hRoute : {r.key with locality := p.key.locality} ≠ p.key
+  · simp [hRoute]
+  simp only [hRoute, ↓reduceIte]
+  by_cases hMiss : r.key.locality = .missing
+  · simp [hMiss]
+  simp only [hMiss, ↓reduceIte]
+  cases hPeer : context r.key.locality with
+  | none => simp
+  | some peer =>
+    simp only
+    cases hHere : context p.key.locality with
+    | none => simp
+    | some here =>
+      simp only
+      by_cases hReq : required p.key r.sender = true
+      · simp only [hReq, ↓reduceIte]
+        cases hAuthP : authorityAgreement p.configured p.key.locality with
+        | error why => simp
+        | ok bP =>
+          cases bP with
+          | false => simp
+          | true =>
+            simp only
+            cases hAuthR : authorityAgreement r.configured r.key.locality with
+            | error why => simp
+            | ok bR =>
+              cases bR with
+              | false => simp
+              | true =>
+                simp only
+                by_cases hConf : peer ≠ here
+                · simp [hConf]
+                simp only [hConf, ↓reduceIte]
+                by_cases hRes :
+                    (if (p.key.kind == .request) = true then
+                      (p.key.sink.map RawSource.resource).getD 0
+                    else r.sender.resource) ≠ p.key.resource
+                · simp [hRes]
+                simp only [hRes, ↓reduceIte]
+                cases hDer : deriveID r.key r.sender <;> simp
+      · simp only [hReq, Bool.false_eq_true, ↓reduceIte]
+        by_cases hRes :
+            (if (p.key.kind == .request) = true then
+              (p.key.sink.map RawSource.resource).getD 0
+            else r.sender.resource) ≠ p.key.resource
+        · simp [hRes]
+        simp only [hRes, ↓reduceIte]
+        cases hDer : deriveID r.key r.sender <;> simp
+
+/-- `collectIDsTagged` agrees identically with neutral `collectIDs` on every sender list. -/
+theorem collect_ids_tagged_agrees (p : Plan) (seen : List RawSource) (ids : List Nat)
+    (rs : List Relation) :
+    (collectIDsTagged p seen ids rs).mapError Prod.snd = collectIDs p seen ids rs := by
+  induction rs generalizing seen ids with
+  | nil => rfl
+  | cons r rs ih =>
+    unfold collectIDsTagged collectIDs
+    have hRel := check_relation_tagged_agrees p r
+    cases hT : checkRelationTagged p r with
+    | error e =>
+      rw [hT] at hRel
+      simp [Except.mapError] at hRel
+      simp [← hRel, Except.mapError, Bind.bind, Except.bind]
+    | ok n =>
+      rw [hT] at hRel
+      simp [Except.mapError] at hRel
+      simp only [← hRel, Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+      by_cases hDup : r.sender ∈ seen
+      · simp [hDup, Except.mapError]
+      simp only [hDup, ↓reduceIte]
+      by_cases hCol : n ∈ ids
+      · simp [hCol, Except.mapError]
+      simp only [hCol, ↓reduceIte]
+      exact ih (r.sender :: seen) (n :: ids)
+
+/-- `validateTagged` agrees identically with neutral `validate` on every plan. -/
+theorem validate_tagged_agrees (p : Plan) :
+    (validateTagged p).mapError Prod.snd = validate p := by
+  unfold validateTagged validate
+  by_cases hMiss : p.key.locality = .missing
+  · simp [hMiss, Except.mapError]
+  simp only [hMiss, ↓reduceIte]
+  by_cases hCtx : (context p.key.locality).isNone = true
+  · simp [hCtx, Except.mapError]
+  simp only [hCtx, Bool.false_eq_true, ↓reduceIte]
+  by_cases hValid : validRouteKey p.key = true
+  · simp only [hValid, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact collect_ids_tagged_agrees p [] [] p.senders
+  · simp [hValid, Except.mapError]
 
 /-- Every receiving-plan validation refusal preserves `rp.receivingRole`. -/
 theorem validate_receiving_preserves_role (rp : ReceivingPlan) (iss : ReceivingIssue)
@@ -26,21 +127,108 @@ theorem validate_receiving_preserves_role (rp : ReceivingPlan) (iss : ReceivingI
   · cases err; rfl
 
 /-- An invalid route key with an empty sender roster is rejected with `rp.receivingRole`
-named. -/
+named and `.receiver` origin. -/
 theorem validate_receiving_empty_invalid_rejected (rp : ReceivingPlan)
     (hLoc : rp.plan.key.locality ≠ .missing)
     (hCtx : (context rp.plan.key.locality).isSome = true)
     (hBad : validRouteKey rp.plan.key = false) :
     validateReceiving rp =
       .error ⟨rp.plan.key, rp.receivingRole, none,
-        rp.plan.senders.head?.map Relation.sender, .invalidTuple⟩ := by
+        rp.plan.senders.head?.map Relation.sender, .invalidTuple, .receiver⟩ := by
   have hVal := empty_invalid_route_rejected rp.plan hLoc hCtx hBad
+  have hNone : (context rp.plan.key.locality).isNone = false := by
+    cases hc : context rp.plan.key.locality <;> simp_all
+  have hOrig : issueOrigin rp.plan = .receiver := by
+    unfold issueOrigin validateTagged
+    simp [hLoc, hNone, hBad]
   unfold validateReceiving
   split
   · rename_i _ hOk; rw [hVal] at hOk; contradiction
   · rename_i iss hErr
     rw [hVal] at hErr
     cases hErr
-    rfl
+    simp [hOrig, IssueOrigin.sendingRole]
+
+/-- Every sender-relation refusal preserves both its tagged `.senderRelation role` origin and
+its exact `sendingRole = some role` for arbitrary `role : String` (including `"receiver"`). -/
+theorem validate_receiving_preserves_relation_origin (rp : ReceivingPlan) (role : String)
+    (iss : Issue) (hTag : validateTagged rp.plan = .error (.senderRelation role, iss)) :
+    validateReceiving rp =
+      .error ⟨iss.route, rp.receivingRole, some role, iss.sender, iss.problem,
+        .senderRelation role⟩ := by
+  have hVal : validate rp.plan = .error iss := by
+    have hAg := validate_tagged_agrees rp.plan
+    rw [hTag] at hAg
+    simpa [Except.mapError] using hAg.symm
+  have hOrig : issueOrigin rp.plan = .senderRelation role := by
+    simp [issueOrigin, hTag]
+  unfold validateReceiving
+  split
+  · rename_i _ hOk; rw [hVal] at hOk; contradiction
+  · rename_i iss' hErr
+    rw [hVal] at hErr
+    cases hErr
+    simp [hOrig, IssueOrigin.sendingRole]
+
+/-- A missing locality on a first sending relation preserves the relation's arbitrary role
+label (even when literally `"receiver"`), the receiving role, and the offending sender. -/
+theorem validate_receiving_sender_missing_locality_preserves_role
+    (recvRole sendRole : String) (k : RouteKey) (cfg : Configured) (r : Relation)
+    (rest : List Relation)
+    (hLoc : k.locality ≠ .missing)
+    (hCtx : (context k.locality).isSome = true)
+    (hKey : validRouteKey k = true)
+    (hRole : r.role = sendRole)
+    (hSameRoute : {r.key with locality := k.locality} = k)
+    (hMiss : r.key.locality = .missing) :
+    validateReceiving ⟨recvRole, ⟨k, r :: rest, cfg⟩⟩ =
+      .error ⟨k, recvRole, some sendRole, some r.sender, .missingLocality,
+        .senderRelation sendRole⟩ := by
+  have hNone : (context k.locality).isNone = false := by
+    cases hc : context k.locality <;> simp_all
+  refine validate_receiving_preserves_relation_origin
+    ⟨recvRole, ⟨k, r :: rest, cfg⟩⟩ sendRole
+    ⟨k, sendRole, some r.sender, .missingLocality⟩ ?_
+  unfold validateTagged collectIDsTagged checkRelationTagged
+  simp [hLoc, hNone, hKey, hSameRoute, hMiss, hRole, Bind.bind, Except.bind,
+    throw, throwThe, MonadExceptOf.throw]
+
+/-! ## Executable verification checks (`LRC-12` / `03:W15` / `05:E05-18`) -/
+
+private def sampleKey : RouteKey := ⟨.publish, 0x8001, none, .explicitNone⟩
+private def sampleSrc : RawSource := ⟨"pub.example", 1, 1, 1, 0x8001⟩
+private def receiverLabelledSender : Relation :=
+  ⟨"receiver", sampleSrc, {sampleKey with locality := .missing}, .unconfigured⟩
+private def publisherLabelledSender : Relation :=
+  ⟨"publisher", sampleSrc, {sampleKey with locality := .missing}, .unconfigured⟩
+
+#guard match validateReceiving
+    ⟨"sub-role", ⟨sampleKey, [receiverLabelledSender], .unconfigured⟩⟩ with
+  | .error iss =>
+      iss.receivingRole == "sub-role" &&
+      iss.sendingRole == some "receiver" &&
+      iss.origin == .senderRelation "receiver" &&
+      iss.sender == some sampleSrc &&
+      iss.problem == .missingLocality
+  | .ok _ => false
+
+#guard match validateReceiving
+    ⟨"sub-role", ⟨sampleKey, [publisherLabelledSender], .unconfigured⟩⟩ with
+  | .error iss =>
+      iss.receivingRole == "sub-role" &&
+      iss.sendingRole == some "publisher" &&
+      iss.origin == .senderRelation "publisher" &&
+      iss.problem == .missingLocality
+  | .ok _ => false
+
+#guard match validateReceiving
+    ⟨"sub-role", ⟨{sampleKey with locality := .missing},
+      [publisherLabelledSender], .unconfigured⟩⟩ with
+  | .error iss =>
+      iss.receivingRole == "sub-role" &&
+      iss.sendingRole == none &&
+      iss.origin == .receiver &&
+      iss.problem == .missingLocality
+  | .ok _ => false
 
 end UPProtocol.Profile.Wires.Identity

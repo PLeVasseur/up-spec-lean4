@@ -1,18 +1,23 @@
-# Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite (`v0.5.0`)
+# Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite (`v0.6.0`)
 
 Machine-checked, human-readable Lean 4 (`v4.36.0`) formal specification, invariant proofs,
 specification counterexamples, and executable `#guard` walkthroughs for
-the Eclipse uProtocol specification (`up-spec`, sealed tree
-`tree_oid: 1563402e7290b88b8e19908e86b6adb57441df1e`; every cited SID and `path:line` citation
-resolves identically in that tree).
+the Eclipse uProtocol specification (`up-spec`, frozen Stage 5 Sealed tree
+`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`). Every cited `oft-sid` is verified
+mechanically, by exact literal spelling, against that tree (`scripts/verify.sh` with
+`UP_SPEC_TREE`). `path:line` citations are validated manually for existence and meaning; no
+tool checks that a line range states the cited clause.
 
 ## Architecture (Following `cedar-spec`, `Mathlib4`, `LNSym`, and `Veil`)
 
 The codebase strictly separates executable semantics from proof tactics and tutorials:
 
-- **`UPProtocol/Spec/`** — Pure, computable (`0` `noncomputable`), tactic-free protocol
-  data types, state machines, validators, and transition functions readable directly by
-  Rust and safety engineers.
+- **`UPProtocol/Spec/`** — Pure, computable (`0` `noncomputable`) protocol data types, state
+  machines, validators, and transition functions readable directly by Rust and safety
+  engineers. Spec contains no standalone proofs (`theorem`, `lemma`, `example`), no tutorial
+  commands (`#guard`, `#eval`, ...) and no tactic blocks, except 10 enumerated `by`
+  obligations that discharge proof-carrying evidence fields inside 7 definitions
+  (`SPEC_EVIDENCE_TACTIC_ALLOWLIST` in `scripts/check_layering.py`, checked per declaration).
 - **`UPProtocol/Thm/`** — Machine-checked safety/liveness invariants, boundary lemmas,
   refusal-precedence theorems, and explicit counterexample + conditional-guarantee pairs.
 - **`UPProtocol/Examples/`** — Executable `#guard` / `by decide` walkthrough traces
@@ -44,20 +49,31 @@ CI runs `./scripts/verify.sh`, requiring **0 errors, 0 warnings, full fresh kern
 (`lake env leanchecker --fresh UPProtocol`), 0 forbidden metaprogramming or soundness-bypass tokens
 (`sorry`, `admit`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `csimp`, `opaque`,
 `partial`, `axiom`, `skipKernelTC`, `addDecl`, `addAndCompile`, `modifyEnv`, `maxHeartbeats`),
-0 `noncomputable` in `Spec/`, max line length <= 100, and 0 disallowed axioms**. The axiom audit
+0 `noncomputable` in `Spec/`, max line length <= 100, and 0 disallowed axioms**. One shared Lean
+lexer drives the source scan and the header, role and citation checks: comments act as
+whitespace, string and character-literal bodies are blanked with escape handling, and any
+unterminated or malformed lexical state fails. The full module header is parsed (including
+split and comment-separated imports). Direct imports outside `UPProtocol` are limited to the
+toolchain `Std` library and the single `import Lean` of `Examples/Safety.lean`, checked both in
+source and in the elaborated module headers. The axiom audit
 first checks that the imported `UPProtocol.*` modules exactly match the source files. It then
 covers every declaration defined in those modules, of every kind, and reports a count for each
 kind. Only the standard Lean 4 axioms `[propext, Classical.choice, Quot.sound]` are allowed, and
 the project declares no axioms or opaques of its own.
 
-## Verified `v0.5.0` build
+## Verified `v0.6.0` build
 
-`./scripts/verify.sh` on this release targets `up-spec` tree
-`1563402e7290b88b8e19908e86b6adb57441df1e` and checks 150 modules (`MODULE_COVERAGE_IMPORTED=150`)
-with independent `leanchecker --fresh` kernel replay, 31,001 kernel declarations (including 1,532
-source theorems and 12,186 total theorem constants including compiler-generated lemmas, 15,939
-definitions, 618 inductives, 1,640 constructors, and 618 recursors), 0 opaque or axiom
-declarations, 0 disallowed axioms, 0 import or citation violations, and 0 lines over 100 columns.
+`./scripts/verify.sh` on this release targets frozen Stage 5 Sealed `up-spec` tree
+`44d43ce34f28020c1a7d0ea400c6d661fe86c2ba` (`UP_SPEC_TREE=...`; the tree's Git OID is
+recomputed and must match; 2,431 cited `oft-sid` references are validated by exact spelling with
+0 stale and 0 missing) and checks 150 modules (`MODULE_COVERAGE_IMPORTED=150`) with independent
+`leanchecker --fresh` kernel replay, 37,207 kernel declarations (15,087 theorem constants
+including compiler-generated lemmas, 18,866 definitions, 698 inductives, 1,858 constructors and
+698 recursors), 2,192 source theorems (11 attribute-prefixed; 0 in `Spec/`) and 2,937 `#guard`
+executable checks (0 in `Spec/`; `#guard_msgs` excluded), 0 opaque or axiom declarations,
+0 disallowed axioms, strict L1 vertical layering and `Spec`/`Thm`/`Examples` role direction with
+exact elaborated import-graph parity (370 project edges, `DAG=True`, 0 import, role, citation,
+pin or lexical violations), and 0 `noncomputable` declarations in `Spec/`.
 
 ## Scope & Honest Limitations
 

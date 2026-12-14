@@ -14,6 +14,11 @@ single-use frame accounting.
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc
   (req~wire-e2e-data-id-undeclared-source-response-membership-after-tenure-tie~1)
+* up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc
+  (req~wire-xcdr2-identifier-not-other-format~2): `deployment_private_exclusive`,
+  `deployment_private_version_unique`
+* up-l1/wires/native/bounded-execution-and-deadlines.adoc
+  (req~wire-native-deadline-acceptance-events~4)
 -/
 
 namespace UPProtocol.Wires.Rpc
@@ -473,5 +478,101 @@ theorem unrecognized_status_refused (call : Call) (bs : Bytes)
     checkEcho call bs = some .outerStatus := by
   have differ : (field bs 30 2 : Int) ≠ call.commstatus := by omega
   simp [checkEcho, id, inc, ctr, differ]
+
+/-- A failed wall-clock read (`now = none`) on a pending unclaimed call expires it
+(`req~wire-native-deadline-acceptance-events~4`, `req~wire-native-clock-failure-fail-closed~1`). -/
+theorem timer_clock_failure_expires (c : Client) (live : c.openCall = true)
+    (free : c.claimed = false) :
+    let u := step (α := Unit) c none .timer
+    u.call.openCall = false ∧ u.timeout = some (timeoutName c) := by
+  simp [step, live, free]
+
+/-- Once a call has committed (`openCall = false`), no subsequent timer delivery or failed
+clock read changes the committed state or emits a duplicate timeout
+(`req~wire-native-deadline-acceptance-events~4`). -/
+theorem closed_committed_immutable (c : Client) (now : Option Nat) (closed : c.openCall = false) :
+    step (α := Unit) c now .timer = {call := c} := by
+  simp [step, closed]
+
+/-- The common gates hand a frame to its check exactly when membership, time and protection
+all passed, and then return that check's own result. -/
+theorem screen_eq_checked {α : Type} (plan : Plan) (sender : RawSource)
+    (timed protectedID : Unit → Bool) (check : Unit → α) (r : α) :
+    screen plan sender timed protectedID check = .checked r ↔
+      member plan sender = true ∧ timed () = true ∧ protectedID () = true ∧ r = check () := by
+  unfold screen
+  cases member plan sender <;> cases timed () <;> cases protectedID () <;> simp [eq_comm]
+
+/-! ## Shared private-grammar exclusivity of the deployment registry -/
+
+/-- A valid deployment registry is privately consistent: the exclusivity check is part of the
+one shared validity predicate consulted by both the native and the serialized setup. -/
+theorem deployment_valid_consistent (d : Deployment) (ok : d.valid = true) :
+    privateGrammarsConsistent d = true := by
+  simp only [Deployment.valid, Bool.and_eq_true] at ok
+  exact ok.2
+
+/-- `req~wire-xcdr2-identifier-not-other-format~2`: in a valid deployment, no private inner,
+error or control grammar identifier equals the native identifier or any outer serialized
+identifier. -/
+theorem deployment_private_exclusive (d : Deployment) (ok : d.valid = true) (g : Grammar)
+    (hg : g ∈ deploymentGrammars d) (hpriv : isPrivateId g.encoding = true) :
+    d.native ≠ some g.encoding ∧ g.encoding ∉ d.serialized.map (·.1) := by
+  have hcons := deployment_valid_consistent d ok
+  unfold privateGrammarsConsistent at hcons
+  have h := List.all_eq_true.mp hcons g (by simpa using hg)
+  simp only [hpriv, Bool.not_true, Bool.false_or, Bool.and_eq_true, bne_iff_ne, ne_eq,
+    decide_eq_true_eq] at h
+  exact ⟨h.2.1.1, h.2.1.2⟩
+
+/-- A conflicting private version cannot be assigned: in a valid deployment two grammars with one
+private identifier have the same grammar identity and version. -/
+theorem deployment_private_version_unique (d : Deployment) (ok : d.valid = true)
+    (g₁ g₂ : Grammar) (h₁ : g₁ ∈ deploymentGrammars d) (h₂ : g₂ ∈ deploymentGrammars d)
+    (hpriv : isPrivateId g₁.encoding = true) (same : g₁.encoding = g₂.encoding) :
+    g₁.grammar = g₂.grammar ∧ g₁.version = g₂.version := by
+  have hcons := deployment_valid_consistent d ok
+  unfold privateGrammarsConsistent at hcons
+  have h := List.all_eq_true.mp hcons g₁ (by simpa using h₁)
+  simp only [hpriv, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at h
+  have h' := List.all_eq_true.mp h.2.2 g₂ (by simpa using h₂)
+  simp only [decide_eq_true_eq] at h'
+  have := h' same.symm
+  exact ⟨this.1.symm, this.2.symm⟩
+
+-- ODD-B-B10 / P12: native `0xF0E2` reused as the XCDR2 inner identifier under outer `0xF006`
+-- fails the shared registry check; a consistent unrelated registry passes it.
+private def p12Registry : Deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf0e2, 3, 2, none, none⟩)]⟩
+private def unrelatedRegistry : Deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf001, 3, 2, none, none⟩)]⟩
+#guard !p12Registry.valid
+#guard unrelatedRegistry.valid
+-- An error or control detail grammar reusing the native identifier is refused as well.
+#guard !(Deployment.valid ⟨some 0xf0e2,
+  [(0xf006, ⟨0xf001, 3, 2, some ⟨0xf0e2, 2, 1⟩, none⟩)]⟩)
+#guard !(Deployment.valid ⟨some 0xf0e2,
+  [(0xf006, ⟨0xf001, 3, 2, none, some ⟨0xf0e2, 2, 1⟩⟩)]⟩)
+-- Two versions of one private identifier cannot both be assigned.
+#guard !(Deployment.valid ⟨none,
+  [(0xf006, ⟨0xf001, 3, 2, none, none⟩), (0xf007, ⟨0xf001, 3, 1, none, none⟩)]⟩)
+
+/-! ## Executable verification checks (`req~wire-native-deadline-acceptance-events~4`) -/
+
+private def sampleRpcKey : RouteKey := ⟨.response, 1, none, .explicitNone⟩
+private def sampleRpcPlan : Plan := ⟨sampleRpcKey, [], .unconfigured⟩
+private def sampleClient : Client :=
+  { tenure := ⟨1, 7, 0⟩, plan := sampleRpcPlan, clientID := 1, sent := ⟨0, 1⟩, deadline := 20 }
+
+-- Idle observation at exact deadline `t = 20` commits nothing; first decision strictly after
+-- `D` (`t = 21`) or a failed clock read (`none`) commits expiry.
+#guard (step (α := Unit) sampleClient (some 20) .timer).call.openCall == true
+#guard (step (α := Unit) sampleClient (some 20) .timer).timeout == none
+#guard (step (α := Unit) sampleClient (some 21) .timer).call.openCall == false
+#guard (step (α := Unit) sampleClient (some 21) .timer).timeout == some .deadline
+#guard (step (α := Unit) sampleClient none .timer).call.openCall == false
+#guard (step (α := Unit) sampleClient none .timer).timeout == some .deadline
+
+-- Once committed, later timer deliveries and failed clock reads leave the outcome unchanged.
+#guard (step (α := Unit) {sampleClient with openCall := false} (some 25) .timer).timeout == none
+#guard (step (α := Unit) {sampleClient with openCall := false} none .timer).timeout == none
 
 end UPProtocol.Wires.Rpc

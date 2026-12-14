@@ -23,17 +23,20 @@ def calls : Option Report → Nat
   | some ⟨_, .sent⟩ | some ⟨_, .failed⟩ => 1
   | _ => 0
 
-/-- Including future indices makes fresh allocation safe without assuming a clean slot. -/
-def aligned (s : State) (i : Nat) : Prop :=
+/-- Including future indices makes fresh allocation safe without assuming a clean slot.
+Every live ticket retains a semantically faithful transfer for `r`, and every forwarded
+journal entry satisfies `faithfulUnder r.semantics r`. -/
+def aligned (r : Route) (s : State) (i : Nat) : Prop :=
   match s.journal i with
   | none =>
     (s.pending i).isSome = decide (i < s.next) ∧ (s.pending i).map Ticket.frame = s.taken i ∧
+    (s.pending i).all (fun t => faithfulUnder r.semantics r t.frame t.carrier) = true ∧
     s.primitive.count i = 0 ∧ s.attemptsLog.count i = 0 ∧
     s.occupied.count i = (if i < s.next then 1 else 0) ∧ i ∉ s.released
   | some (.forwarded x) =>
     i < s.next ∧ s.pending i = none ∧ s.occupied.count i = 0 ∧
     s.primitive.count i = 0 ∧ s.attemptsLog.count i = 0 ∧
-    s.taken i = some x.frame ∧ witnessed x = true
+    s.taken i = some x.frame ∧ faithfulUnder r.semantics r x.frame x = true
   | some (.discarded d) =>
     i < s.next ∧ s.pending i = none ∧
     s.occupied.count i = (if i ∈ s.released then 0 else 1) ∧
@@ -44,18 +47,19 @@ def aligned (s : State) (i : Nat) : Prop :=
 /-- Resource capacity covers live work and unreleased discards together. -/
 structure Conserved (r : Route) (s : State) : Prop where
   /-- Every index agrees with the observations. -/
-  atIndex : ∀ i, aligned s i
+  atIndex : ∀ i, aligned r s i
   /-- Total occupancy is bounded independently of the parked FIFO. -/
   fits : s.occupied.length ≤ r.capacity
 
 variable {r : Route} {s : State} {i : Nat} {t : Ticket}
 
 private theorem live (ok : Conserved r s) (p : s.pending i = some t) :
-    s.journal i = none ∧ i < s.next ∧ s.taken i = some t.frame := by
+    s.journal i = none ∧ i < s.next ∧ s.taken i = some t.frame ∧
+    faithfulUnder r.semantics r t.frame t.carrier = true := by
   have h := ok.atIndex i
   unfold aligned at h
   cases e : s.journal i with
-  | none => simp [e, p] at h; exact ⟨rfl, h.1, h.2.1.symm⟩
+  | none => simp [e, p] at h; exact ⟨rfl, h.1, h.2.1.symm, h.2.2.1⟩
   | some x => cases x <;> simp [e, p] at h
 
 private theorem fresh (ok : Conserved r s) :
@@ -64,34 +68,35 @@ private theorem fresh (ok : Conserved r s) :
   have h := ok.atIndex s.next
   unfold aligned at h
   cases e : s.journal s.next with
-  | none => simp [e] at h; exact ⟨rfl, h.2.2⟩
+  | none => simp [e] at h; exact ⟨rfl, h.2.2.2⟩
   | some x => cases x <;> simp [e] at h
 
 private theorem replace (ok : Conserved r s) (p : s.pending i = some t)
-    (u : Ticket) (same : u.frame = t.frame) :
+    (u : Ticket) (same : u.frame = t.frame) (sameC : u.carrier = t.carrier) :
     Conserved r (hold s i u) := by
   refine ⟨fun j => ?_, ok.fits⟩
   have h := ok.atIndex j
   by_cases eq : j = i
   · subst j
-    obtain ⟨free, lt, input⟩ := live ok p
-    simp [aligned, hold, free, lt, input, same, p] at h ⊢
+    obtain ⟨free, lt, input, hf⟩ := live ok p
+    simp [aligned, hold, free, lt, input, same, sameC, hf, p] at h ⊢
     exact h
   · simpa [aligned, hold, eq] using h
 
-private theorem other_take (s : State) (f : Option Frame) (j : Nat) (ne : j ≠ s.next)
-    (h : aligned s j) : aligned (takeSlot s f) j := by
+private theorem other_take (r : Route) (s : State) (f : Option Frame) (j : Nat) (ne : j ≠ s.next)
+    (h : aligned r s j) : aligned r (takeSlot s f) j := by
   have eq : j < s.next + 1 ↔ j < s.next := by omega
   simpa [aligned, takeSlot, eq, ne, List.count_cons, Ne.symm ne] using h
 
 private theorem charge_slot (ok : Conserved r s) (room : s.occupied.length < r.capacity)
-    (u : Ticket) : Conserved r (hold (takeSlot s (some u.frame)) s.next u) := by
+    (u : Ticket) (hf : faithfulUnder r.semantics r u.frame u.carrier = true) :
+    Conserved r (hold (takeSlot s (some u.frame)) s.next u) := by
   refine ⟨fun j => ?_, by simp [hold, takeSlot]; omega⟩
   by_cases eq : j = s.next
   · subst j
     obtain ⟨a,b,c,d,e⟩ := fresh ok
-    simp [aligned, hold, takeSlot, a,b,c,d,e]
-  · simpa [aligned, hold, eq] using other_take s (some u.frame) j eq (ok.atIndex j)
+    simp [aligned, hold, takeSlot, a,b,c,d,e,hf]
+  · simpa [aligned, hold, eq] using other_take r s (some u.frame) j eq (ok.atIndex j)
 
 private theorem increment (xs : List Nat) (flag : Bool) {j : Nat} (ne : j ≠ i) :
     (if flag then i :: xs else xs).count j = xs.count j := by
@@ -102,7 +107,7 @@ private theorem account_at (s : State) (r : Route) (i : Nat) (f : Option Frame)
     (free : s.journal i = none) (lt : i < s.next) (input : s.taken i = f)
     (prim : s.primitive.count i = 0) (sent : s.attemptsLog.count i = 0)
     (paid : s.occupied.count i = 1) (held : i ∉ s.released)
-    (rest : ∀ j, j ≠ i → aligned s j) (fits : s.occupied.length ≤ r.capacity) :
+    (rest : ∀ j, j ≠ i → aligned r s j) (fits : s.occupied.length ≤ r.capacity) :
     Conserved r (account r s i f why who v) := by
   refine ⟨fun j => ?_, by simp [account, settle, free, fits]⟩
   by_cases eq : j = i
@@ -122,10 +127,10 @@ private theorem account_at (s : State) (r : Route) (i : Nat) (f : Option Frame)
 private theorem loss (ok : Conserved r s) (p : s.pending i = some t)
     (c : Cause) (who : CounterOwner) (v : Reverse) :
     Conserved r (account r s i (some t.frame) c who v) := by
-  obtain ⟨free, lt, input⟩ := live ok p
+  obtain ⟨free, lt, input, _⟩ := live ok p
   have h := ok.atIndex i
   simp [aligned, free, lt, p, input] at h
-  exact account_at s r i _ c who v free lt input h.1 h.2.1 h.2.2.1 h.2.2.2
+  exact account_at s r i _ c who v free lt input h.2.1 h.2.2.1 h.2.2.2.1 h.2.2.2.2
     (fun j _ => ok.atIndex j) ok.fits
 
 private theorem dropped (ok : Conserved r s) (n : Nat) (c : Cause) (v : Reverse) :
@@ -136,14 +141,15 @@ private theorem dropped (ok : Conserved r s) (n : Nat) (c : Cause) (v : Reverse)
   · exact loss ok (by assumption) c .worker v
 
 private theorem moved (ok : Conserved r s) (p : s.pending i = some t) (x : Transfer)
-    (same : x.frame = t.frame) (wit : witnessed x = true) :
+    (same : x.frame = t.frame) (wit : faithfulUnder r.semantics r x.frame x = true) :
     Conserved r (settle s i (.forwarded x)) := by
-  obtain ⟨free, lt, input⟩ := live ok p
+  obtain ⟨free, lt, input, _⟩ := live ok p
   refine ⟨fun j => ?_, ?_⟩
   · have h := ok.atIndex j
     by_cases eq : j = i
     · subst j
-      simp [aligned, settle, free, lt, p, input, same, wit] at h ⊢
+      have wit' : faithfulUnder r.semantics r t.frame x = true := same ▸ wit
+      simp [aligned, settle, free, lt, p, input, same, wit'] at h ⊢
       simp [h]
     · simpa [aligned, settle, free, eq, List.count_erase_of_ne eq] using h
   · simp [settle, free]
@@ -152,15 +158,58 @@ private theorem moved (ok : Conserved r s) (p : s.pending i = some t) (x : Trans
 private theorem parked (ok : Conserved r s) (p : s.pending i = some t) (n : Nat)
     (w : Option Nat) (v : Reverse) :
     Conserved r (park r s i { t with fuel := n } w v) := by
-  have kept := replace ok p ⟨t.frame, n, .parked⟩ rfl
+  have kept := replace ok p ⟨t.frame, n, .parked, t.carrier⟩ rfl rfl
   unfold park
   split
   · exact ⟨kept.atIndex, kept.fits⟩
   · split
     · rename_i x _ _ _
-      have old := dropped kept x (victimCause (hold s i ⟨t.frame, n, .parked⟩) x w) v
+      have old := dropped kept x (victimCause (hold s i ⟨t.frame, n, .parked, t.carrier⟩) x w) v
       exact ⟨old.atIndex, old.fits⟩
     · exact loss ok p _ _ _
+
+private theorem transfer_faithful_of_limits (r : Route) (f : Frame) (ok : limits r f = none) :
+    faithfulUnder r.semantics r f (transfer r f) = true := by
+  have hmeta :
+      (f.metadata.reusable = true → reuseSound r.semantics r f = true) ∧
+      (f.metadata.reusable = false →
+        ∃ out, f.metadata.conversion = some out ∧ conversionSound r.semantics r f out = true) := by
+    unfold limits limitsUnder at ok
+    split at ok
+    · cases ok
+    · split at ok
+      · cases ok
+      · split at ok
+        · rename_i hsrc henv hreu
+          split at ok
+          · cases ok
+          · rename_i hs
+            exact ⟨fun _ => by simpa using hs, fun h => by simp [h] at hreu⟩
+        · rename_i hsrc henv hreu
+          cases hc : f.metadata.conversion with
+          | none => simp [hc] at ok
+          | some out =>
+            simp only [hc] at ok
+            split at ok
+            · cases ok
+            · rename_i hs
+              exact ⟨fun h => by simp [h] at hreu, fun _ => ⟨out, rfl, by simpa using hs⟩⟩
+  cases hr : f.metadata.reusable with
+  | true =>
+    have hs := hmeta.1 hr
+    have hnot : r.semantics.coveredInputChanged f.layout f.metadata.raw
+        r.outputLayout f.metadata.raw = false := by
+      simp [reuseSound] at hs; exact hs.2
+    simp [faithfulUnder, witnessedUnder, transfer, transferUnder, hr, hs, hnot]
+  | false =>
+    obtain ⟨out, hc, hs⟩ := hmeta.2 hr
+    by_cases hchg :
+        r.semantics.coveredInputChanged f.layout f.metadata.raw r.outputLayout out = true
+    · simp [faithfulUnder, witnessedUnder, transfer, transferUnder, hr, hc, hs, hchg]
+    · have hchgF :
+          r.semantics.coveredInputChanged f.layout f.metadata.raw r.outputLayout out = false :=
+        Bool.eq_false_iff.mpr hchg
+      simp [faithfulUnder, witnessedUnder, transfer, transferUnder, hr, hc, hs, hchgF]
 
 private theorem takenCore (ok : Conserved r s) (x : Ingress) (c : Capacity) (w : Option Nat)
     (who : CounterOwner) (v : Reverse) : Conserved r (receiveCore r s x c w who v) := by
@@ -178,17 +227,38 @@ private theorem takenCore (ok : Conserved r s) (x : Ingress) (c : Capacity) (w :
       · exact d
       · simp [takeSlot, e]
       · exact g
-      · exact fun j ne => other_take _ _ _ ne (ok.atIndex j)
+      · exact fun j ne => other_take r _ _ _ ne (ok.atIndex j)
       · simp [takeSlot]; omega
     | message f =>
-      let u : Ticket := ⟨f, r.retries, .preparing⟩
-      let a := hold (takeSlot s (some f)) s.next u
-      have good : Conserved r a := charge_slot ok room.2 u
-      have held : a.pending s.next = some u := by simp [a, hold]
       dsimp only
-      split
-      · exact loss good held _ _ _
-      · split
+      cases href : refusal r s.gate.isSome w f with
+      | some why =>
+        obtain ⟨a,b,d,e,g⟩ := fresh ok
+        apply account_at (takeSlot s (some f)) r s.next (some f) why who v a (Nat.lt_succ_self _)
+        · simp [takeSlot]
+        · exact b
+        · exact d
+        · simp [takeSlot, e]
+        · exact g
+        · exact fun j ne => other_take r _ _ _ ne (ok.atIndex j)
+        · simp [takeSlot]; omega
+      | none =>
+        have hlim : limits r f = none := by
+          unfold refusal at href
+          cases he : expiry f w with
+          | some _ => simp [he] at href
+          | none =>
+            simp only [he] at href
+            cases hg : s.gate.isSome <;> simp [hg] at href
+            exact href
+        have hf : faithfulUnder r.semantics r f (transfer r f) = true :=
+          transfer_faithful_of_limits r f hlim
+        let u : Ticket := ⟨f, r.retries, .preparing, transfer r f⟩
+        let a := hold (takeSlot s (some f)) s.next u
+        have good : Conserved r a := charge_slot ok room.2 u hf
+        have held : a.pending s.next = some u := by simp [a, hold]
+        dsimp only
+        split
         · exact parked good held _ _ _
         · exact good
 
@@ -219,7 +289,10 @@ private theorem finished (ok : Conserved r s) (p : s.pending i = some t)
     | success =>
       dsimp only
       split
-      · exact moved sent p _ rfl (by assumption)
+      · rename_i hfu
+        have hfr : t.carrier.frame = t.frame := by
+          simp [faithfulUnder] at hfu; exact hfu.1.1.1.1.1.1.1.1.1.1
+        exact moved sent p t.carrier hfr (by simpa [hfr] using hfu)
       · exact dropped sent _ _ _
     | failure => exact failure ok p _ _ _
     | ackLost => exact failure sent p _ _ _
@@ -261,7 +334,7 @@ theorem conserve_step (ok : Conserved r s) (a : Input) :
       · split
         · exact dropped ok _ _ _
         · have k := replace ok p ⟨t.frame, if t.stage == .parked then t.fuel - 1
-              else t.fuel, .invoked⟩ rfl
+              else t.fuel, .invoked, t.carrier⟩ rfl rfl
           exact ⟨k.atIndex, k.fits⟩
   | finish n =>
     simp only [applyInput, step]
@@ -287,6 +360,40 @@ theorem conservation (r : Route) (xs : List Input) : Conserved r (run r xs) := b
   induction xs with
   | nil => exact fun _ ok => ok
   | cons a _ ih => exact fun _ ok => ih _ (conserve_step ok a)
+
+/-- Every reachable forwarded entry satisfies `faithfulUnder r.semantics r` for the same route,
+preserving egress metadata meaning and protection context and suppressing any protection claim
+when a covered input changed (`E04` / `B10` / `ODD-B-B02`). -/
+theorem reachable_forwarded_faithfulUnder (r : Route) (xs : List Input) (j : Nat)
+    (x : Transfer) (fwd : (run r xs).journal j = some (.forwarded x)) :
+    faithfulUnder r.semantics r x.frame x = true ∧
+    r.semantics.decodeEgress r.outputLayout x.metadata =
+      some (x.frame.meaning, x.frame.protection) ∧
+    (r.semantics.coveredInputChanged x.frame.layout x.frame.metadata.raw
+        r.outputLayout x.metadata = true → x.claimed = false) := by
+  have h := (conservation r xs).atIndex j
+  unfold aligned at h
+  rw [fwd] at h
+  have hfu : faithfulUnder r.semantics r x.frame x = true := h.2.2.2.2.2.2
+  refine ⟨hfu, ?_, ?_⟩
+  · have hw : witnessedUnder r.semantics r x = true := by
+      simp [faithfulUnder] at hfu; exact hfu.1.1.1.1.2
+    unfold witnessedUnder at hw
+    cases hreu : x.frame.metadata.reusable with
+    | true =>
+      simp only [hreu, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hw
+      rw [hw.1]
+      have hrs := hw.2
+      simp [reuseSound] at hrs
+      exact hrs.1
+    | false =>
+      simp only [hreu, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hw
+      have hcs := hw.2
+      simp [conversionSound] at hcs
+      exact hcs
+  · intro hchg
+    simp [faithfulUnder, hchg] at hfu
+    exact hfu.1.1.2
 
 /-- Every taken ordinal owns exactly one live ticket or one terminal record. -/
 theorem trace_balanced (r : Route) (xs : List Input) (j : Nat) (lt : j < (run r xs).next) :

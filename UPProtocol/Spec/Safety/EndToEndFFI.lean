@@ -13,15 +13,16 @@ See `Thm.Safety.EndToEndFFI` for the installation and scoped isolation results.
 
 ## up-spec References
 * safety/requirements/up-rust/up-l1/route-observation/ttl-checking-and-refusal-causes.adoc
-  `req~ssr-qos-ttl-checked-at-arrival~1`
+  `req~ssr-qos-ttl-checked-at-arrival~1`, `req~ssr-qos-ttl-checked-at-take~1`,
+  `req~ssr-qos-ttl-one-cause~1`, `req~ssr-qos-ttl-refused-no-e2e-header-check~1`
 * safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
-  `req~ssr-qos-deadline~3`
+  `req~ssr-qos-deadline~4`
 * safety/requirements/up-rust/up-l1/route-observation/loss-counting-and-reports.adoc
   `req~ssr-error-no-silent-loss~1`, `req~ssr-loss-counted-once~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc
   `req~ssr-e2e-e2e-counter-once~1`, `req~ssr-e2e-unprotected-topic~1`
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~2`
+  `req~ssr-element-configurations~3`
 * safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc `req~ssr-peer-fault-model~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
@@ -123,7 +124,9 @@ metadata validation. -/
 def worst (p : Package) : Nat :=
   charge p.costs ⟨2, 32 + p.channel.maxInner, p.channel.maxMetadataBytes⟩
 
-/-- Mandatory settings, reaction fit, named evidence, image and cleanup gates. -/
+/-- Mandatory settings, reaction fit, named evidence, context coverage, image and cleanup
+gates (`req~ssr-package-compatibility-contexts~1`,
+`req~ssr-guarantee-when-established-context~1`). -/
 def qualified (p : Package) (s : Setup) : Bool :=
   decide (s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
     s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
@@ -132,10 +135,13 @@ def qualified (p : Package) (s : Setup) : Bool :=
     s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
     p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
     p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
-    Source.package p.id p.revision ∈ p.route.sources ∧ reader p.memory = .b ∧
+    Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
+    reader p.memory = .b ∧
     0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
     0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
     worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) &&
+  packageCompatCovered s.evidence (.package p.id p.revision) (routeParts p.route)
+    p.route.contexts &&
   imageMode p.image s.mode && coversSlots p.graph p.slots &&
   releaseGate p.image p.route.sources && channelReady p.channel &&
   access p.memory p.writer && servicesReady p.graph && reactionFits p.timing p.budget
@@ -382,20 +388,38 @@ def Plan.work (d : Plan) : Work :=
     copied + (d.examined.map fun e => e.outer.size).getD 0,
     d.metaExamined⟩
 
+/-- Push executes membership, time, then protection, recording the exact stages executed before
+any short-circuit refusal (`req~ssr-qos-ttl-checked-at-arrival~1`,
+`req~ssr-qos-ttl-one-cause~1`, `req~ssr-qos-ttl-refused-no-e2e-header-check~1`). -/
+def pushCheckTrace (c : Channel) (e : Envelope) (wall : Option Nat) :
+    Option Fault × List AdmissionStage :=
+  match preflight c e with
+  | some why => (some why, [.preflight])
+  | none =>
+    match expiry e wall with
+    | some why => (some why, [.preflight, .ttl])
+    | none => (protection c e, [.preflight, .ttl, .protection])
+
 /-- Push performs membership, time, then the protection check before the queue boundary. -/
 def pushCheck (c : Channel) (e : Envelope) (wall : Option Nat) : Option Fault :=
-  (preflight c e).orElse fun _ => (expiry e wall).orElse fun _ => protection c e
+  (pushCheckTrace c e wall).1
+
+/-- Arrival admission paired with the exact executed stages. Pull checks only physical payload
+and raw metadata bounds before queueing (full `receive` runs at take). -/
+def arrivalCheckTrace (p : Package) (e : Envelope) (wall : Option Nat) :
+    Option Fault × List AdmissionStage :=
+  match p.timing.binding with
+  | .push => pushCheckTrace p.channel e wall
+  | .pull _ =>
+    if 32 + p.channel.maxInner < e.outer.size ||
+        p.channel.maxMetadataBytes < e.metadataWorkBytes then
+      (some .oversized, [])
+    else (none, [])
 
 /-- Only push sees the route's wall reading before enqueue. Pull checks physical payload
 and raw metadata bounds before queueing. -/
 def arrivalCheck (p : Package) (e : Envelope) (wall : Option Nat) : Option Fault :=
-  match p.timing.binding with
-  | .push => pushCheck p.channel e wall
-  | .pull _ =>
-    if 32 + p.channel.maxInner < e.outer.size ||
-        p.channel.maxMetadataBytes < e.metadataWorkBytes then
-      some .oversized
-    else none
+  (arrivalCheckTrace p e wall).1
 
 /-- Metadata bytes validated on a push offer (0 if rejected by size/metadata bound before
 traversal, otherwise `e.metadataWorkBytes` even on later refusals such as expiry). -/
@@ -413,17 +437,16 @@ def reportOK (p : Package) (s : Receiver p) (a : Arrival) : Bool :=
     a.recorded ≤ a.actual + p.timing.latency)
 
 /-- Overflow happens only after the applicable arrival checks. Push stores a
-`.validatedPush` snapshot; pull stores a `.rawPull` sample. -/
+`.validatedPush` snapshot; pull stores a `.rawPull` sample. The recorded `admissionStages`
+come directly from the short-circuiting check branch, independently of zero text bytes. -/
 def offerPlan (p : Package) (s : Receiver p) (writer : Nat) (e : Envelope)
     (wall : Option Nat) (a : Arrival) : Plan :=
   let base : Plan := { history := s.history }
   if writer ≠ p.writer then { base with error := some .excluded } else
   let metaW := offerMetaBytes p e
-  let stages := match p.timing.binding with
-    | .push => if metaW == 0 then [] else [.preflight, .ttl, .protection]
-    | .pull _ => []
-  let checkedBase : Plan := { base with metaExamined := metaW, admissionStages := stages }
-  match arrivalCheck p e wall with
+  let checked := arrivalCheckTrace p e wall
+  let checkedBase : Plan := { base with metaExamined := metaW, admissionStages := checked.2 }
+  match checked.1 with
   | some why => { checkedBase with error := some why }
   | none =>
     if !reportOK p s a then { checkedBase with error := some .arrivalReport }
@@ -435,10 +458,32 @@ def offerPlan (p : Package) (s : Receiver p) (writer : Nat) (e : Envelope)
         | .pull _ => QueuedSample.rawPull e
       { checkedBase with movement := .store staged a }
 
+/-- Project executed `StageCounts` into the ordered list of executed `AdmissionStage`s,
+replicating each stage by its actual execution count. -/
+def stagesOfCounts (sc : StageCounts) : List AdmissionStage :=
+  List.replicate sc.preflight .preflight ++
+  List.replicate sc.ttl .ttl ++
+  List.replicate sc.protection .protection ++
+  List.replicate sc.decode .e2eDecode
+
+/-- Execute push take checks once via `takeSampleCore`, recording exact executed stages
+(`req~ssr-qos-ttl-checked-at-take~1`, `req~ssr-qos-ttl-one-cause~1`,
+`req~ssr-qos-ttl-refused-no-e2e-header-check~1`). -/
+def takeSampleTrace (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
+    (busy : Bool) : Receipt × List AdmissionStage :=
+  let (r, sc) := takeSampleCore c h e wall busy
+  (r, stagesOfCounts sc)
+
+/-- Execute pull receive checks once via `receiveCore`, recording exact executed stages. -/
+def receiveTrace (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
+    (busy : Bool) : Receipt × List AdmissionStage :=
+  let (r, sc) := receiveCore c h e wall busy
+  (r, stagesOfCounts sc)
+
 /-- The take owns the queued bytes until a single verdict transfers or refuses the value.
-Push snapshots (`.validatedPush`) call `takeSample` directly without repeating `preflight`
-pull samples (`.rawPull`) run full `receive` with bounded metadata work
--/
+Push snapshots (`.validatedPush`) call `takeSampleTrace` directly without repeating
+`preflight`; pull samples (`.rawPull`) run full `receiveTrace` with bounded metadata work.
+Each refusal trace stops at the deciding stage. -/
 def takePlan (p : Package) (s : Receiver p) (idx : Nat) (wall : Option Nat)
     (busy : Bool) : Plan :=
   let base : Plan := { history := s.history, probe := some idx }
@@ -449,23 +494,25 @@ def takePlan (p : Package) (s : Receiver p) (idx : Nat) (wall : Option Nat)
       if 32 + p.channel.maxInner < e.outer.size then
         { base with movement := .take, error := some .oversized }
       else
-        let result := takeSample p.channel s.history e wall busy
+        let traced := takeSampleTrace p.channel s.history e wall busy
+        let result := traced.1
         let acquire := result.value.map fun v => (idx, Command.acquire .element [v])
         { base with
           movement := .take, examined := some e, metaExamined := 0,
-          admissionStages := [.ttl, .protection, .e2eDecode],
+          admissionStages := traced.2,
           history := result.history, value := result.value,
           error := result.error, update := acquire }
     | some (.rawPull e) =>
       if 32 + p.channel.maxInner < e.outer.size ||
           p.channel.maxMetadataBytes < e.metadataWorkBytes then
-        { base with movement := .take, error := some .oversized }
+        { base with movement := .take, admissionStages := [.preflight], error := some .oversized }
       else
-        let result := receive p.channel s.history e wall busy
+        let traced := receiveTrace p.channel s.history e wall busy
+        let result := traced.1
         let acquire := result.value.map fun v => (idx, Command.acquire .element [v])
         { base with
           movement := .take, examined := some e, metaExamined := e.metadataWorkBytes,
-          admissionStages := [.preflight, .ttl, .protection, .e2eDecode],
+          admissionStages := traced.2,
           history := result.history, value := result.value,
           error := result.error, update := acquire }
 

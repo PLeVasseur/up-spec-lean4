@@ -10,16 +10,20 @@ import UPProtocol.Spec.Transport.Classic
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
-`table_round_trip`, `generated_echo`, `error_zero_refused`.
+`table_round_trip`, `generated_echo`, `error_zero_refused`, `commstatus_defaults`,
+`commstatus_defaults_all`.
 
 ## up-spec References
 
 * `up-l1/bindings/someip/stock-profile-and-identifiers.adoc`
   * `dsn~up-transport-someip-identifiers~1`
 * `up-l1/bindings/someip/message-type-and-status.adoc`
-  * `dsn~up-transport-someip-commstatus-mapping~2`
+  * `dsn~up-transport-someip-commstatus-mapping~3`
 * `up-l1/bindings/someip/inbound-admission.adoc`
   * `dsn~up-transport-someip-inbound-admission-stop-first~1`
+  * `dsn~up-transport-someip-in1-short-length-ignored~2`
+  * `dsn~up-transport-someip-in1-incomplete-withheld~2`
+  * `dsn~up-transport-someip-in1-uncompletable-discarded~2`
   * `dsn~up-transport-someip-control-units~1`
   * `dsn~up-transport-someip-sd-path-check-order~1`
 * `up-l3/usubscription/v4/someip-sd.adoc`
@@ -144,8 +148,10 @@ structure Contract where
   tables : List Table := []
   /-- Network-wide client agreement. -/
   clients : List Client := []
-  /-- Permitted event destinations. -/
+  /-- Permitted Notification event destinations. -/
   recipients : List Uri := []
+  /-- Authority-to-subscriber-endpoint mapping for Publish events with an optional sink. -/
+  publishEndpoints : List (String × List Endpoint) := []
   /-- Event notifies a field. -/
   fieldNotifier : Bool := false
   /-- Deployment supports per-message subset selection. -/
@@ -164,8 +170,11 @@ structure Contract where
   priorityOverride : Option UPriority := none
   /-- Optional declared expiry code. -/
   expiry : Option UInt8 := none
-  /-- Interface-specific or stronger E_NOT_OK statuses. -/
+  /-- Inbound interface-specific (`0x20..0x3F`) or stronger `E_NOT_OK` (`0x01`) status mappings. -/
   codes : List (UInt8 × UCode) := []
+  /-- Designated outbound interface-specific (`0x20..0x3F`) return code per non-`Ok` `UCode`
+  (`dsn~up-transport-someip-commstatus-mapping~3`). -/
+  outboundCodes : List (UCode × UInt8) := []
   /-- Permit legacy E_NOT_READY. -/
   legacyReady : Bool := false
   /-- Allow loss of token and permission level. -/
@@ -189,6 +198,12 @@ def Contract.priority (c : Contract) : UPriority :=
 /-- An express affinity agreement itself selects association. TCP alone never does. -/
 def Contract.reuse (c : Contract) : Boundary :=
   if c.affinity then .association else c.boundary
+
+/-- Subscriber endpoints mapped by the contract for a Publish sink's authority (non-empty). -/
+def Contract.selectedEndpoints (c : Contract) (authority : String) : Option (List Endpoint) :=
+  match c.publishEndpoints.lookup authority with
+  | some eps => if eps.isEmpty then none else some eps
+  | none => none
 
 /-- Direct use inventory for the one deployed address plus declared sibling uses. -/
 def deployed (c : Contract) (t : Table) : Table :=
@@ -290,6 +305,7 @@ def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
       (!c.subsetSending && c.recipients.length > 1) ||
       (c.fieldNotifier && (c.subsetSending || c.recipients.length != 1)) ||
       !c.recipients.all (fun u => u.concrete && u.resource == 0)) then some (.address c.address)
+  else if !decide (c.publishEndpoints.map Prod.fst).Nodup then some (.address c.address)
   else if c.kind == .request && c.reuse == .missing then some (.boundary c.address)
   else if c.affinity && !(c.boundary == .missing || c.boundary == .association) then
     some (.boundaryConflict c.address)
@@ -302,7 +318,9 @@ def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
   else if c.expiry.any (fun x => x != 1 && (x < 32 || x ≥ 64)) ||
       c.codes.any (fun (k,v) =>
       v == .ok || !(k == 1 || (32 ≤ k && k < 64))) ||
-      !decide (c.codes.map Prod.fst).Nodup then some (.status c.address)
+      !decide (c.codes.map Prod.fst).Nodup ||
+      c.outboundCodes.any (fun (v,k) => v == .ok || !(32 ≤ k && k < 64)) ||
+      !decide (c.outboundCodes.map Prod.fst).Nodup then some (.status c.address)
   else if opaqueForward then some .opaque
   else if endToEnd then some .promise
   else none
@@ -353,16 +371,22 @@ def parse (bs : Bytes) : Option Wire := do
 def generated (w : Wire) (code : UInt8) : Wire :=
   { w with length := 8, protocol := 1, kind := 0x80, code, body := [] }
 
-/-- Outbound defaults plus explicit interface codes. -/
+/-- Outbound status rule (`dsn~up-transport-someip-commstatus-mapping~3`): `Ok` always emits
+`0x00`; every other canonical `UCode` uses its designated outbound interface-specific code
+(`0x20..0x3F`) if declared in `outboundCodes` and in range, else the legacy `E_NOT_READY` pairing
+for `Unavailable`, else the default return code. Inbound-only aliases in `codes` are never
+picked. -/
 def encodeCode (c : Contract) (status : UCode) : UInt8 :=
-  let custom := c.codes.find? (fun (k,v) => k ≥ 32 && v == status)
-  if let some row := custom then row.1
-  else match status with
+  let dflt := match status with
     | .ok => 0
     | .notFound => 2
     | .dataLoss => 9
     | .unavailable => if c.legacyReady then 4 else 1
     | _ => 1
+  if status = .ok then 0
+  else match c.outboundCodes.lookup status with
+    | some code => if 32 ≤ code && code < 64 then code else dflt
+    | none => dflt
 
 /-- Unassigned and reserved values remain admissible and carry a separate diagnostic. -/
 def unlisted (x : UInt8) : Bool := (11 ≤ x && x < 32) || x ≥ 64
@@ -377,7 +401,7 @@ def decodeCode (c : Contract) : UInt8 → UCode
   | 6 => .deadlineExceeded
   | 7 | 8 => .failedPrecondition
   | 9 => .dataLoss
-  | n => (c.codes.lookup n).getD .unknown
+  | n => if n == 1 || (32 ≤ n && n < 64) then (c.codes.lookup n).getD .unknown else .unknown
 
 /-- A nonzero RESPONSE discards its body. ERROR may carry a modelled empty failure. -/
 def answerSlot (c : Contract) (w : Wire) : Option (Option Nat × Option Bytes) := do
@@ -469,18 +493,27 @@ def sdResult (stack : SdStack) (bs : Bytes) : Option Bool := do
   guard (stack.header w)
   stack.body w
 
-/-- IN1–4, including control demultiplexing before application dispatch. -/
+/-- Extract the declared SOME/IP Length field once the 8-byte header prefix is available. -/
+def declaredLength? (bs : Bytes) : Option Nat :=
+  if 8 ≤ bs.length then some (number bs 4 4) else none
+
+/-- IN1–4, including control demultiplexing before application dispatch. Once the 8-byte header
+prefix holding Length is present, a Length below 8 is discarded immediately before withholding
+(`dsn~up-transport-someip-in1-short-length-ignored~2`), and an overlong unit whose length exceeds
+its declared frame size is discarded even when `more = true`. -/
 def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
     (reassembly := Reassembly.pending) : Stage :=
   let short := if more then Stage.withheld else Stage.discarded
-  if bs.take 4 == [255,255,129,0] then .control else
-  match parse bs with
+  if bs.take 4 == [255,255,129,0] then .control
+  else if (declaredLength? bs).any (· < 8) then .discarded
+  else match parse bs with
   | none => short
   | some w =>
     let joint := fun (x : Wire) => if x.kind == 1 then Stage.noReturn else .dispatch x
     if cookie ctx w then .control
     else if w.length < 8 then .discarded
-    else if w.length.toNat + 8 != bs.length then short
+    else if bs.length < w.length.toNat + 8 then short
+    else if bs.length > w.length.toNat + 8 then .discarded
     else if w.protocol != 1 then .badProtocol
     else if [0,1,2,128,129].contains w.kind then joint w
     else if ![32,33,34,160,161].contains w.kind then .unknownType

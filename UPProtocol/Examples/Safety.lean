@@ -14,7 +14,7 @@ See `UPProtocol.Thm.Safety` for the corresponding general proofs.
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~2`
+  `req~ssr-element-configurations~3`
 * safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc `req~ssr-peer-fault-model~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
@@ -50,7 +50,7 @@ private def parts : List Source := [.package 7 2, .part 8 3]
 private def route : Route :=
   { routeId := 12, key := 19, requested := qos, offered := qos, finite := some (.response 182),
     responseBound := some 182, assurance := some .asilB, assessed := some .asilB,
-    budget := some budget.routeLimit, sources := parts, fact := none,
+    budget := some budget.routeLimit, sources := parts, fact := none, contexts := [6],
     timingSupport := { phases := .given [1], reset := .given (.scope 3),
                        faults := .given [5, 7], configuration := .given (.package 7 2),
                        record := .given (.part 8 3, .established) },
@@ -60,7 +60,9 @@ private def setup : Setup :=
   { mode := .locked, routes := [route],
     evidence := { declared := parts, graph := some parts, members := some parts, asil := true,
                   packages := [{ id := 7, revision := 2, authority := some .supported }],
-                  compatibility := [.package 7 2] },
+                  compatibility := [.package 7 2],
+                  compatRecords := [{ package := .package 7 2, releaser := .supported,
+                                      components := [.part 8 3], contexts := [6] }] },
     capacity := 256, provider := 4, contract := .package 7 2,
     readable := true, check := ⟨4, .package 7 2, true⟩, placed := true }
 
@@ -131,6 +133,15 @@ private def platform : Boundaries :=
 #guard (install platform pkg { pkg with slots := 3 } setup 1).isNone
 #guard (install platform pkg { pkg with epoch := 43 } setup 1).isNone
 #guard !(qualified { pkg with costs := ⟨0, 0, 0, 0, 0⟩ } setup)
+-- S04 actual-context checks: the package's execution context must be one of the route's
+-- declared contexts, and the releaser-bound compatibility record must cover it.
+#guard qualified pkg setup
+#guard !(qualified { pkg with context := 7 } setup)
+private def otherCtxEvidence : Evidence :=
+  { setup.evidence with compatRecords := [{ package := .package 7 2, releaser := .supported,
+                                            components := [.part 8 3], contexts := [99] }] }
+#guard !(qualified { pkg with records := otherCtxEvidence }
+  { setup with evidence := otherCtxEvidence })
 #guard !(channelReady { channel with maxInner := 2^32 - 31 })
 #guard channelReady { channel with maxInner := 2^32 - 33 }
 #guard !(access { memory with readerRegion := 22 } 8)
@@ -182,7 +193,8 @@ private def badPackage : Package :=
   finite := none, responseBound := none, assurance := none, assessed := none } = none
 
 private def deviation : Issue :=
-  { source := .part 8 3, id := 42, revision := 2, qualifier := some 5, failure := false }
+  { source := .part 8 3, id := 42, revision := 2, qualifier := some 5, failure := false,
+    superseded := [1] }
 
 private def ack : Ack :=
   { source := .part 8 3, id := 42, revision := 2, reference := "review-12",
@@ -201,6 +213,14 @@ private def strict : Evidence :=
 #guard current deviation { ack with reference := "" } = false
 #guard (ackRows [route] strict).map (·.status) = [.stale, .current]
 #guard (ackRows [route] strict).map (·.valid) = [true, true]
+-- S06: only a revision in the deviation's known superseded history is `stale`; an unknown lower
+-- revision is `unmatched`. Active revision 4 with known history `[3]`: 3 is stale, 1 unmatched.
+private def dev4 : Issue := { deviation with revision := 4, superseded := [3] }
+private def dev4Acks : Evidence :=
+  { strict with issues := [dev4], acks := [{ ack with revision := 3 }, { ack with revision := 1 }] }
+#guard (ackRows [route] dev4Acks).map (·.status) = [.stale, .unmatched]
+#guard (ackRows [route] { strict with acks := [{ ack with revision := 0 }] }).map (·.status) =
+  [.unmatched]
 #guard reached route { deviation with failure := true }
 #guard !(reached { route with fact := some 6 } { deviation with failure := true })
 #guard (finding 19 [ack] { deviation with failure := true }).severity = .forbidden
@@ -237,7 +257,8 @@ private def peerEndpoint (q : QoS) : Route :=
 
 private def pair (q : QoS) : Setup := { setup with routes := [route, peerEndpoint q] }
 
-#guard (prepare (pair { qos with depth := 4, priority := .cs5, timing := none })).errors = []
+#guard (prepare (pair
+  { qos with depth := 4, priority := .cs5, timing := none, eventOnly := true })).errors = []
 #guard modes.all fun m =>
   let cfg := pair { qos with reliable := false, dropOldest := true, history := 1 }
   decide ((prepare { cfg with mode := m }).errors =
@@ -388,9 +409,13 @@ private def functional : Route :=
 #guard (buildRoute .report route { setup.evidence with packages := [] }).findings.map
   Finding.rule = ["req~ssr-strict-rule-package-unoffered~1"]
 private def extended : PackageRow := { id := 7, revision := 2, authority := some (.extension "c") }
-#guard (buildRoute .locked route { setup.evidence with packages := [extended] }).error.isNone
+private def extendedCompat : CompatRecord :=
+  { package := .package 7 2, releaser := .extension "c", components := [.part 8 3],
+    contexts := [6] }
+#guard (buildRoute .locked route
+  { setup.evidence with packages := [extended], compatRecords := [extendedCompat] }).error.isNone
 -- A used part missing from the sources is reached and reported as inconsistent.
-private def knownFailure : Issue := ⟨.part 9 1, 1, 1, none, true⟩
+private def knownFailure : Issue := ⟨.part 9 1, 1, 1, none, true, []⟩
 private def hidden : Route :=
   { route with uses := [{ goodHelper with part := .part 9 1 }] }
 #guard reached hidden knownFailure
@@ -404,9 +429,19 @@ private def hidden : Route :=
 #guard (reportFor setup).guarantees.map GuaranteeRow.declared = [none, none, none, none]
 private def acquireDecl : GuaranteeDecl :=
   { scope := .route 12, guarantee := .acquire, kind := .routeScoped, required := true,
-    state := .established, configuration := some (.package 7 2), evidence := some (.part 8 3) }
+    state := .established, configuration := some (.package 7 2), evidence := some (.part 8 3),
+    covered := some [1], closure := some [1], contexts := some [6], phases := some [1],
+    domain := some .notApplicable, causes := some .notApplicable }
 #guard (reportFor { setup with guarantees := [acquireDecl] }).guarantees.map
   GuaranteeRow.admitted = [false, true, false, false]
+-- S05 field-wise projection: two declarations differing only in covered operations make that
+-- one field ambiguous while the agreeing closure and contexts stay reported verbatim, and the
+-- conflicting row stays unadmitted (fail closed).
+private def acquireDecl9 : GuaranteeDecl := { acquireDecl with covered := some [9] }
+#guard (reportFor { setup with guarantees := [acquireDecl, acquireDecl9] }).guarantees.any
+  fun row => row.declared.isNone && row.fields.covered == .ambiguous &&
+    row.fields.closure == .verbatim [1] && row.fields.contexts == .verbatim [6] && !row.admitted
+#guard reportFor { setup with guarantees := [acquireDecl, acquireDecl9] } ≠ reportFor setup
 private def narrowDecl : GuaranteeDecl := { acquireDecl with kind := .helperLocal }
 #guard (reportFor { setup with guarantees := [narrowDecl] }).guarantees.map
   GuaranteeRow.established = [false, false, false, false]
@@ -520,6 +555,11 @@ private def sender (n : Nat) : Sender := ⟨channel, 42, n⟩
 #guard sendTrace (sender 0) [⟨[], false, false⟩, ⟨[], true, false⟩, ⟨[], false, true⟩] =
   sender 2
 #guard (takeNow good).value = some 7
+-- S09 one traced take: TTL, protection and E2E decode each execute once, in order, and the
+-- traced receipt is the plain take's receipt.
+private def goodTrace := takeSampleTrace channel {} good (some 15) false
+#guard goodTrace.2 = [.ttl, .protection, .e2eDecode]
+#guard goodTrace.1.value = (takeNow good).value
 #guard (takeNow (message (frame 0 []))).value = some 0
 #guard (takeNow { good with payload := some #[], metadataBytes := 0 }).error = some .corrupt
 #guard (receive channel {} wrongSource none false).error = some .undeclaredSource
@@ -575,7 +615,9 @@ private def identityCase (configured observed : String) (id : UInt32) : Bool :=
 private def localPublisher : Channel :=
   { channel with
     source := withHost "", locality := .named "publisher.example",
-    peer := .named "publisher.example" }
+    peer := .named "publisher.example",
+    receiverConfigured := .name "publisher.example",
+    peerConfigured := .name "publisher.example" }
 
 #guard channelReady localPublisher
 #guard (receive localPublisher {} wrongSource (some 15) false).value = some 7
@@ -610,11 +652,11 @@ private def late : Receipt := takeNow (message (frame 5 [])) skipped
 
 #guard pending skipped = 1
 #guard skipped.joinedAt = some ⟨42, 4⟩
-#guard skipped.neverArrived = .exact 0
+#guard skipped.neverArrived = {}
 #guard skipped.adoption = none
 private def contended := (receive channel {} good (some 15) true).history
-#guard (takeNow good contended).history.neverArrived = .exact 0
-#guard (takeNow (message (frame 4 [])) contended).history.neverArrived = .exact 0
+#guard (takeNow good contended).history.neverArrived = {}
+#guard (takeNow (message (frame 4 [])) contended).history.neverArrived = {}
 #guard skipped.gaps = .exact 1
 #guard skipped.lost = .exact 0
 #guard skipped.ref.map (·.window.holes) = some [5]
@@ -642,18 +684,20 @@ private def runOf (h : History) (incarnation : Nat) (cs : List Nat) : History :=
 -- An immediate restart is not an adoption: no publication and zero contributions.
 private def restart := recordStamp atFour ⟨43, 1⟩
 #guard restart.adoption = none
-#guard restart.neverArrived = .exact 0 && restart.undelivered = .exact 0
+#guard restart.neverArrived = {} && restart.undelivered = .exact 0
 #guard restart.restarts = .exact 1 && restart.resyncs = .exact 0
--- A genuine run adoption at counter 2^32 + 1 after two arrivals: an exact maximum never-arrived
--- count beside a saturated not-delivered figure.
+-- A genuine run adoption at counter 2^32 + 1 after two arrivals: the never-arrived count lands on
+-- M = 2^32 - 1, which is saturated (never exact), beside a saturated not-delivered figure.
 private def joinedHigh := recordStamp {} ⟨50, 0⟩
 private def saturated := runOf joinedHigh 42 [2^32 - 1, 2^32, 2^32 + 1]
-#guard saturated.adoption = some ⟨⟨42, 2^32 + 1⟩, .saturated, .exact (2^32 - 1)⟩
-#guard saturated.neverArrived = .exact (2^32 - 1) && saturated.undelivered = .saturated
-#guard (runOf joinedHigh 42 [2^32 + 5, 2^32 + 6, 2^32 + 7]).neverArrived = .saturated
+#guard saturated.adoption = some ⟨⟨42, 2^32 + 1⟩, .saturated, .saturated⟩
+#guard saturated.neverArrived = { value := 2^32 - 1, saturated := true } &&
+  saturated.undelivered = .saturated
+#guard (runOf joinedHigh 42 [2^32 + 5, 2^32 + 6, 2^32 + 7]).neverArrived =
+  { value := 2^32 - 1, saturated := true }
 #guard saturated.complete
 -- Lost history forces unknown at a nonempty run adoption, while an empty prefix stays exact.
-#guard (runOf (recordStamp contended ⟨42, 4⟩) 40 [1, 2, 3]).neverArrived = .unknown
+#guard (runOf (recordStamp contended ⟨42, 4⟩) 40 [1, 2, 3]).neverArrived = { incomplete := true }
 #guard missingPrefix (recordStamp contended ⟨42, 4⟩) ⟨43, 0⟩ = .exact 0
 #guard (runOf { atFour with observed := [⟨41, 0⟩] } 41 [2, 3, 4]).adoption =
   some ⟨⟨41, 4⟩, .exact 4, .exact 1⟩
@@ -692,11 +736,24 @@ private def figuresAdvance (before after : Figure) : Bool :=
     restarted.restarts = after ∧ adopted.resyncs = after) &&
     kinds.all fun k => decide ((refuse h k).refused k = after)
 
-#guard figuresAdvance (.exact (2^32 - 2)) (.exact (2^32 - 1))
-#guard figuresAdvance (.exact (2^32 - 1)) .saturated
+#guard figuresAdvance (.exact (2^32 - 3)) (.exact (2^32 - 2))
+#guard figuresAdvance (.exact (2^32 - 2)) .saturated
 #guard figuresAdvance .saturated .saturated
+-- S07 boundary: `M - 1` is exact and landing on `M = 2^32 - 1` saturates.
+#guard figure (2^32 - 2) = .exact (2^32 - 2) && figure (2^32 - 1) = .saturated
+-- S07/W08 mixed sequence from seed `2^32 - 3`: +5 saturates, unknown keeps the capped count and
+-- saturation while marking incomplete, and +2 changes nothing; an unsaturated control keeps its
+-- known mass beside the incomplete flag.
+private def seeded : CumulativeFigure := { value := 2^32 - 3 }
+#guard seeded.add (.exact 5) = { value := 2^32 - 1, saturated := true }
+#guard ((seeded.add (.exact 5)).add .unknown).add (.exact 2) =
+  { value := 2^32 - 1, saturated := true, incomplete := true }
+#guard ((({} : CumulativeFigure).add (.exact 3)).add .unknown).add (.exact 2) =
+  { value := 5, incomplete := true }
+#guard !(((seeded.add (.exact 5)).add .unknown).isExact)
 #guard (recordStamp through68 ⟨42, 69⟩).complete = false
-#guard (runOf (recordStamp through68 ⟨42, 69⟩) 41 [1, 2, 3]).neverArrived = .unknown
+#guard (runOf (recordStamp through68 ⟨42, 69⟩) 41 [1, 2, 3]).neverArrived =
+  { incomplete := true }
 
 --  FG7 request control. The corresponding Publish late frame fills without delivery.
 private def requestFull := Wires.Replay.judge .request (Wires.Replay.start 4) 68
@@ -898,7 +955,8 @@ private def noLocalityChannel : Channel := { channel with locality := .missing }
 private def emptyAuthPublisher : Basics.UUri := { publisher with authorityName := "" }
 private def badPeerChannel : Channel :=
   { channel with
-    source := emptyAuthPublisher, locality := .named "a.example", peer := .explicitNone }
+    source := emptyAuthPublisher, locality := .named "a.example", peer := .explicitNone,
+    receiverConfigured := .name "a.example", peerConfigured := .unconfigured }
 private def badAccessMemory : Access := { memory with readerRegion := 22 }
 private def badAccessPlatform : Boundaries :=
   { fresh := fun region n => decide (region = 22 ∧ n ≥ 1),
@@ -995,7 +1053,7 @@ private def second : Route :=
 #guard budgetFindings .off [route, second] = []
 -- Equality passes and a deadline-less endpoint contributes nothing.
 #guard budgetFindings .locked [{ route with budget := some 1084 }] = []
-private def q3 : QoS := { q2 with timing := none }
+private def q3 : QoS := { q2 with timing := none, eventOnly := true }
 private def eventOnly : Route := { second with requested := q3, offered := q3 }
 #guard budgetFindings .locked [route, eventOnly] = []
 
@@ -1042,13 +1100,13 @@ example : ¬ ReportObligation auditCase noFind :=
 -- Join and immediate restart are not adoptions. A genuine run adoption counts.
 private def joined : History := recordStamp {} ⟨42, 4⟩
 private def restarted : History := recordStamp joined ⟨43, 1⟩
-example : joined.neverArrived = .exact 0 ∧ joined.adoption = none := by decide
-#guard restarted.undelivered = .exact 0 && restarted.neverArrived = .exact 0 &&
+example : joined.neverArrived = {} ∧ joined.adoption = none := by decide
+#guard restarted.undelivered = .exact 0 && restarted.neverArrived = {} &&
   restarted.adoption.isNone && restarted.resyncs = .exact 0
 private def recovered : History := runOf joined 40 [0, 1, 2]
 #guard recovered.resyncs = .exact 1 && recovered.adoption.any (fun a =>
   a.undelivered == .exact 2 && a.missing == .exact 0)
-#guard recovered.undelivered = .exact 2 && recovered.neverArrived = .exact 0
+#guard recovered.undelivered = .exact 2 && recovered.neverArrived = {}
 
 -- Text is charged by UTF-8 bytes, so the 180-byte string hits the size gate.
 private def utf : String := String.ofList (List.replicate 60 '海')
@@ -1065,7 +1123,7 @@ private def multi : Envelope := { good with attributes := { attrs with tracepare
 -- `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`,
 -- `req~ssr-peer-failure-no-shared-work-release~1`,
 -- `req~ssr-peer-restart-no-shared-work-release~1`,
--- `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`):
+-- `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~4`):
 -- On a non-waiting route, heap-releasing drops go to the release service while proven zero-heap
 -- drops stay eligible inline; on a waiting-tolerant route, EVERY drop in shared peer-death or
 -- peer-restart work (both heap-freeing and zero-heap) defers to a later eligible same-route op.
@@ -1162,8 +1220,8 @@ private def asilEv : Evidence := { asil := true }
 #guard (buildRoute .report neitherRoute asilEv).error.isNone
 #guard (buildRoute .off neitherRoute asilEv).error.isNone
 
---  (`req~ssr-bound-work-iterations~2`, `req~ssr-wait-returns~3`,
--- `req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-returns-on-peer-death~2`):
+--  (`req~ssr-bound-work-iterations~4`, `req~ssr-wait-returns~5`,
+-- `req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-returns-on-peer-death~4`):
 -- `W + 3` wake-pass accounting: W = 2 gives exact ceiling 5 across initial check (1) +
 -- 2 re-entries (2) + switching check into timeOnly (1) + timerResume (1), while spurious wakes
 -- in timeOnly add 0 passes and peerDeath returns promptly.
@@ -1181,21 +1239,96 @@ private def waitAtD : WaitLoop :=
   runWait { deadline := 10, wakeLimit := 2 } [ .check 10 false, .check 10 true ]
 #guard waitAtD.stage == .done .ready
 
---  (`req~ssr-bound-work-iterations~2`, `req~ssr-wait-wake-pass-limit-time-only~1`,
--- `req~ssr-wait-time-only-unsupported-refused~1`): an unbounded flood of non-terminal OS
+--  (`req~ssr-bound-work-iterations~4`, `req~ssr-wait-wake-pass-limit-time-only~1`,
+-- `req~ssr-wait-time-only-unsupported-refused~3`): an unbounded flood of non-terminal OS
 -- interruptions and spurious wakes in the time-only continuation adds 0 passes, so the
--- whole-call total stays at exactly `W + 3 = 5`; a backend that cannot absorb interruptions is
--- refused at setup and never yields a wait loop.
+-- whole-call total stays at exactly `W + 3 = 5`; a backend that cannot absorb interruptions or
+-- provide bounded non-spinning deadline finalization at `t = D` is refused at setup.
 private def waitIntr : WaitLoop :=
   runWait { deadline := 10, wakeLimit := 2 }
     ([ .check 1 false, .wake 2 false, .wake 3 false, .wake 4 false ] ++
       (List.range 50).map (fun i => WaitEvent.timerInterrupt (5 + i % 4)) ++
       [ .wake 9 true, .timerResume 10 true ])
 #guard waitIntr.passes == 5 && waitIntr.stage == .done .ready
+-- S08: an observed ready recheck at `t ≤ D` returns ready with no later rescue event, while a
+-- first ready observation after `D` expires; a false wake is filtered without granting readiness.
+#guard (runWait { deadline := 10, wakeLimit := 0 }
+  [.check 0 false, .wake 1 false, .wake 9 true]).stage == .done .ready
+#guard (runWait { deadline := 10, wakeLimit := 0 }
+  [.check 0 false, .wake 1 false, .wake 11 true]).stage == .done .expired
 #guard (admitWait { wakeLimit := 2, absorbsInterruptions := false } 10).isNone
-#guard (admitWait { wakeLimit := 2, absorbsInterruptions := true } 10).map (·.wakeLimit) == some 2
+#guard (admitWait
+  { wakeLimit := 2, absorbsInterruptions := true, boundedFinalization := false } 10).isNone
+#guard (admitWait { wakeLimit := 2, absorbsInterruptions := true } 10).isNone
+#guard (admitWait { wakeLimit := 2, absorbsInterruptions := true, boundedFinalization := true }
+  10).map (·.wakeLimit) == some 2
+
+-- Tier-1B regression (E05-01/02): guarantee admission is order-independent when conflicting
+-- declarations appear in either order, and rejects incomplete scope declarations.
+private def badAcquireDecl : GuaranteeDecl := { acquireDecl with state := .failed }
+#guard (reportFor { setup with guarantees := [acquireDecl, badAcquireDecl] }).guarantees.map
+    GuaranteeRow.admitted == [false, false, false, false] &&
+  (reportFor { setup with guarantees := [badAcquireDecl, acquireDecl] }).guarantees.map
+    GuaranteeRow.admitted == [false, false, false, false] &&
+  (reportFor { setup with guarantees := [{ acquireDecl with covered := none }] }).guarantees.map
+    GuaranteeRow.admitted == [false, false, false, false]
+
+-- Tier-1B regression (E05-11): early false `timerResume` strictly before `D` in `.timeOnly` is
+-- absorbed internally without consuming a pass or committing premature expiry.
+private def waitEarlyResume : WaitLoop :=
+  runWait { deadline := 10, wakeLimit := 1 }
+    [ .check 1 false, .wake 2 false, .wake 3 false,
+      .timerResume 5 false, .timerResume 8 false, .timerResume 10 true ]
+#guard waitEarlyResume.passes == 4 && waitEarlyResume.stage == .done .ready
+
+-- Tier-1B regression (E05-13): E2E admission trace short-circuits at `[.preflight, .ttl]` on an
+-- expired push offer (never entering `.protection`), while a timely arrival enters all three.
+#guard pushCheckTrace channel good (some 15) == (none, [.preflight, .ttl, .protection]) &&
+  pushCheckTrace channel good (some 16) == (some .expired, [.preflight, .ttl])
+
+-- Tier-1B regression (E05-17): independent configured authorities are enforced on empty-authority
+-- sources; unconfiguring the receiver authority triggers `.authorityMismatch` separately from
+-- `.localityConflict`.
+#guard !(channelReady { localPublisher with receiverConfigured := .unconfigured }) &&
+  match checkChannel { localPublisher with receiverConfigured := .unconfigured } with
+  | .error (.receivingPlanRefused iss) => iss.problem == .authorityMismatch
+  | _ => false
 
 end Examples
+
+/-! ## Element configurations (moved from the Safety Spec root, S10)
+
+`req~ssr-element-configurations~3`: a configuration with no supported composition package is
+not a supported configuration; one whose releaser provides the package and its compatibility
+statement is. A route sourced only from the part, with no composition package among its
+sources, is a distinct negative control. -/
+
+namespace ElementConfigurations
+
+/-- An assured route on composition package 7 revision 2 and part 8 revision 3. -/
+private def assured : Route :=
+  { routeId := 1, key := 1, requested := ⟨1, .cs4, true, 0, false, none, true⟩,
+    offered := ⟨1, .cs4, true, 0, false, none, true⟩, finite := none, responseBound := none,
+    assurance := some .asilB, assessed := some .asilB, budget := none,
+    sources := [.package 7 2, .part 8 3], fact := none, contexts := [1] }
+
+/-- The same route sourced only from the part. -/
+private def partOnly : Route := { assured with sources := [.part 8 3] }
+
+/-- The releaser's revision-bound compatibility statement. -/
+private def statement : CompatRecord :=
+  { package := .package 7 2, releaser := .supported, components := [.part 8 3], contexts := [1] }
+
+private def offered : Evidence :=
+  { packages := [{ id := 7, revision := 2, authority := some .supported }],
+    compatibility := [.package 7 2], compatRecords := [statement] }
+
+#guard (packageTriggers assured {}).map (·.rule) = ["req~ssr-strict-rule-package-unoffered~1"]
+#guard packageTriggers assured offered = []
+#guard (packageTriggers partOnly offered).map (·.rule) =
+  ["req~ssr-strict-rule-package-unoffered~1"]
+
+end ElementConfigurations
 
 end UPProtocol.Safety
 

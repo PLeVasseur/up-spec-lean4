@@ -14,6 +14,9 @@ contention_preserves and epoch_replay distinguish acquisition from counter judgm
 ## up-spec References
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-replay-window~1)
+* The neutral `Cumulative` never-arrived figure keeps its floor and both sticky indications
+  under any optional ceiling (`cumulative_fold_monotone`); a deploying profile supplies the
+  ceiling and its own requirement citations.
 -/
 
 namespace UPProtocol.Wires.Replay
@@ -360,11 +363,69 @@ theorem evidence_independent (x : Slot) (s : Stamp) (p : Policy) (e : Evidence) 
       (j,(account y s j).state)
     step {x with evidence := e} = step x := rfl
 
-/-- A later complete contribution cannot repair the published cumulative figure. -/
+/-- The cumulative floor respects the ceiling: with ceiling `c` it never exceeds `c`. -/
+def Cumulative.Within (c : Option Nat) (x : Cumulative) : Prop := c.all (x.value ≤ ·) = true
+
+/-- One contribution keeps the floor within the ceiling, never decreases it, and never clears
+either sticky indication. -/
+theorem cumulative_add_monotone (c : Option Nat) (x : Cumulative) (k : Count)
+    (w : Cumulative.Within c x) :
+    let y := x.add c k
+    Cumulative.Within c y ∧ x.value ≤ y.value ∧
+      (x.saturated = true → y.saturated = true) ∧ (x.incomplete = true → y.incomplete = true) := by
+  cases c with
+  | none => cases k <;> simp [Cumulative.add, Cumulative.Within, satAt]
+  | some cap =>
+    simp only [Cumulative.Within, Option.all_some, decide_eq_true_eq] at w
+    cases k with
+    | exact n =>
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · exact decide_eq_true (Nat.min_le_right _ _)
+      · simp only [Cumulative.add, satAt]; omega
+      · intro h; simp [Cumulative.add, h]
+      · intro h; simp [Cumulative.add, h]
+    | saturated => simp [Cumulative.add, Cumulative.Within, w]
+    | unknown => simp [Cumulative.add, Cumulative.Within, w]
+
+/-- An unknown contribution marks the figure incomplete and keeps its floor and saturation. -/
+theorem cumulative_unknown_keeps_floor (c : Option Nat) (x : Cumulative) :
+    x.add c .unknown = { x with incomplete := true } := rfl
+
+/-- Over any sequence of contributions the floor never decreases and neither indication
+clears. -/
+theorem cumulative_fold_monotone (c : Option Nat) (x : Cumulative) (ks : List Count)
+    (w : Cumulative.Within c x) :
+    let y := ks.foldl (Cumulative.add c) x
+    Cumulative.Within c y ∧ x.value ≤ y.value ∧
+      (x.saturated = true → y.saturated = true) ∧ (x.incomplete = true → y.incomplete = true) := by
+  induction ks generalizing x with
+  | nil => exact ⟨w, Nat.le_refl _, id, id⟩
+  | cons k ks ih =>
+    obtain ⟨w1, l1, s1, i1⟩ := cumulative_add_monotone c x k w
+    obtain ⟨w2, l2, s2, i2⟩ := ih (x.add c k) w1
+    exact ⟨w2, Nat.le_trans l1 l2, fun h => s2 (s1 h), fun h => i2 (i1 h)⟩
+
+/-- A later complete contribution cannot repair the published cumulative figure, nor lower or
+lose its floor or saturation. -/
 theorem sticky_unknown (x : Slot) (s : Stamp) (j : Result)
-    (h : x.figures.cumulative = .unknown) :
-    (account x s j).figures.cumulative = .unknown := by
-  cases hj : j.event <;> simp [account,observe,charge,hj,h,accumulateAt]
+    (h : x.figures.cumulative.incomplete = true)
+    (w : Cumulative.Within x.figures.ceiling x.figures.cumulative) :
+    let y := (account x s j).figures.cumulative
+    y.incomplete = true ∧ x.figures.cumulative.value ≤ y.value ∧
+      (x.figures.cumulative.saturated = true → y.saturated = true) := by
+  cases hj : j.event <;> simp only [account, observe, charge, hj] <;>
+    first
+    | exact ⟨h, Nat.le_refl _, id⟩
+    | (obtain ⟨_, l, sa, i⟩ := cumulative_add_monotone x.figures.ceiling x.figures.cumulative
+          (absent x.figures.ceiling x.evidence s) w
+       exact ⟨i h, l, sa⟩)
+
+/-- The last adoption's publication is independent of the cumulative figure: seeding any
+cumulative value leaves the never-arrived publication of a run adoption unchanged. -/
+theorem last_adoption_independent (x : Slot) (s : Stamp) (j : Result) (k : Cumulative) :
+    (account {x with figures := {x.figures with cumulative := k}} s j).figures.neverArrived =
+      (account x s j).figures.neverArrived := by
+  cases hj : j.event <;> simp [account, observe, charge, hj]
 
 /-- Every publication at a non-join transition preserves both join coordinates. -/
 theorem join_retained (x : Slot) (s : Stamp) (j : Result) (h : j.event ≠ .join) :
@@ -425,5 +486,27 @@ theorem distinguish_histories :
   · intro h
     have same := congrArg (fun x : Slot => x.figures.neverArrived) h
     exact absurd same (by decide)
+
+-- ODD-C-09: the sealed worked sequence (seed `M - 2`, then `5`, unknown, `2`) under ceiling
+-- `M = 2^32 - 1`, and an uncapped control with the same contributions.
+private def sealedSeq : List Count := [.exact 5, .unknown, .exact 2]
+private def seed : Cumulative := {value := 2^32 - 3}
+#guard (seed.add (some (2^32 - 1)) (.exact 5)) == {value := 2^32 - 1, saturated := true}
+#guard ((sealedSeq.take 2).foldl (Cumulative.add (some (2^32 - 1))) seed) ==
+  {value := 2^32 - 1, saturated := true, incomplete := true}
+#guard (sealedSeq.foldl (Cumulative.add (some (2^32 - 1))) seed) ==
+  {value := 2^32 - 1, saturated := true, incomplete := true}
+#guard (sealedSeq.foldl (Cumulative.add none) seed) ==
+  {value := 2^32 + 4, saturated := false, incomplete := true}
+-- The `M` boundary: `M - 1` stays exact, reaching `M` saturates.
+#guard ((Cumulative.add (some (2^32 - 1)) {} (.exact (2^32 - 2))).reading) == .exact (2^32 - 2)
+#guard ((Cumulative.add (some (2^32 - 1)) {} (.exact (2^32 - 1))).reading) == .saturated
+-- Join and restart leave the cumulative figure untouched; a resync folds the contribution.
+private def seeded : Slot := {figures := {ceiling := some (2^32 - 1), cumulative := seed}}
+private def evt (e : Event) : Result := {next := .init, event := e}
+#guard (account seeded ⟨5, 1⟩ (evt .join)).figures.cumulative == seed
+#guard (account seeded ⟨5, 1⟩ (evt .restart)).figures.cumulative == seed
+#guard (account seeded ⟨0, 1⟩ (evt .resync)).figures.cumulative == seed.add (some (2^32 - 1))
+  (.exact 0)
 
 end UPProtocol.Wires.Replay

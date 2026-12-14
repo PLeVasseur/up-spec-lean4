@@ -5,18 +5,21 @@ import UPProtocol.Spec.Basics.UAttributes
 
 ## Main definitions
 `reply` constructs a service result. `providerCopies` and `providerReply` state the provider copy
-duties. `clientKey` is the separate client correlation key. `consume` and `advance` model the
-client's terminal-outcome duties, including non-terminal arrivals and failed clock reads.
+duties. `clientKey` is the separate client correlation key. `Admission`, `neutralAdmission`,
+`classifyArrival`, `consumeWith`, `consume`, `advanceWith` and `advance` separate receive-side
+admission from send-side `canSend` validation and model the client's terminal-outcome duties,
+including non-terminal arrivals and failed clock reads.
 
 ## Main theorems
-`reply_passes`, `production_fresh`, `expired_not_delivered`, `commit_survives`, `clientKey_iff`
-and `nonterminal_pending`.
+`reply_passes`, `production_fresh`, `expired_not_delivered`, `commit_survives`, `clientKey_iff`,
+`nonterminal_pending`, `admitted_response_commits`, `uncorrelated_keeps_pending` and
+`v4_zero_ttl_response_commits`.
 
 ## up-spec References
-basics/error_model.adoc:125–217, `dsn~service-error-model-failed-rpc~3`,
-basics/uattributes.adoc:721–766, `dsn~up-attributes-response-correlation-id~2`,
-`dsn~up-attributes-client-response-match~1`, basics/payload_encoding_registry.adoc,
-up-l2/api.adoc:410–532, `dsn~communication-layer-rpc-client-terminal-event~1`,
+basics/error_model.adoc:220–314, `dsn~service-error-model-failed-rpc~3`,
+basics/uattributes.adoc:895–967, `dsn~up-attributes-response-correlation-id~2`,
+`dsn~up-attributes-client-response-match~2`, basics/payload_encoding_registry.adoc:100–217,
+up-l2/api.adoc:666–850, `dsn~communication-layer-rpc-client-terminal-event~2`,
 `dsn~communication-layer-rpc-client-advisory-keeps-pending~1`,
 `dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`,
 `dsn~communication-layer-rpc-client-deadline-clock~1`,
@@ -67,7 +70,7 @@ def providerCopies (q r : UAttributes) : Bool :=
 /-- Provider policy uses exact endpoint equality, with no implicit authority normalization. -/
 def providerReply (q r : UAttributes) : Bool := providerCopies q r && decide (r.source = q.sink)
 
-/-- Client correlation key (`dsn~up-attributes-client-response-match~1`): response type, a present
+/-- Client correlation key (`dsn~up-attributes-client-response-match~2`): response type, a present
 `requestId` equal to the sent request's `id`, and exactly reversed endpoints. The response's own
 `id`, `commstatus`, payload, `priority` and `ttl` are not part of the key. Endpoints are compared
 as supplied, that is after any explicitly specified binding translation and configured
@@ -99,7 +102,7 @@ def produce? (request : UMessage) (result : Outcome) (log : History) (rev now bi
   guard (decide (some x.pack ≠ q.id ∧ x.pack ∉ log.map V7.pack))
   return (reply q x.pack result, x :: log)
 
---  settled by `dsn~up-attributes-response-commstatus-unrecognized~1` and
+-- Settled by `dsn~up-attributes-response-commstatus-unrecognized~1` and
 -- `dsn~service-error-model-failed-rpc~3`: a present unknown status is never treated as omitted.
 /-- Observable success payload or failure, retaining the raw number and optional decoded status. -/
 inductive Result where
@@ -120,12 +123,31 @@ def interpret (raw : Option Int32) (encoding : Option Id16) (payload : Option By
   else .failed (raw.getD 0)
     (if extract && encoding == some 2 then payload.bind status? else none)
 
-/-- Restrict the status default to responses correlated by the client key. Provider copy duties
-and transport expiry are checked independently and do not affect correlation. -/
-def consume (q : UAttributes) (m : UMessage) (extract : Bool) : Option Result := do
+/-- Receive-side admission predicate, parameterized separately from send-side `canSend`
+validation (`dsn~communication-layer-rpc-client-terminal-event~2`). A transport or profile may
+enforce stricter admission (for example `canSend`), whereas neutral caller acceptance after
+admission applies only correlation and receive-side checks. -/
+abbrev Admission := UMessage → Bool
+
+/-- Default neutral receive admission: a `.received` event carries a terminal response already
+accepted by the receiving transport's applicable admission and wire checks. -/
+def neutralAdmission : Admission := fun _ => true
+
+/-- Consume a correlated terminal response under an explicit receive-admission predicate `policy`,
+separate from send-side `canSend`. Provider copy duties and transport expiry are checked
+independently and do not affect correlation. -/
+def consumeWith (policy : Admission) (q : UAttributes) (m : UMessage) (extract : Bool) :
+    Option Result := do
   let r ← m.attributes
-  guard (canSend m && clientKey q r)
+  guard (policy m && clientKey q r)
   return interpret r.commstatus r.encoding m.payload extract
+
+/-- Restrict the status default to responses correlated by the client key
+(`dsn~up-attributes-client-response-match~2`), without imposing send-side `canSend` validation.
+Callers modeling strict Classic send-validation admission pass `canSend` to `consumeWith` or
+`advanceWith`. -/
+def consume (q : UAttributes) (m : UMessage) (extract : Bool) : Option Result :=
+  consumeWith neutralAdmission q m extract
 
 /-- A receiver or retry path rechecks the message's own wall-clock expiry. -/
 def deliver? (m : UMessage) (wall : Nat) : Option UMessage := do
@@ -139,6 +161,7 @@ inductive Clock where
   | monotonic (created : MonotonicMs)
   /-- Use the request UUID creation time. -/
   | wall
+  deriving DecidableEq, BEq
 
 /-- An active request with clock provenance, or a stable committed outcome. -/
 inductive Call where
@@ -146,6 +169,7 @@ inductive Call where
   | active (q : UAttributes) (clock : Clock) (deadline : Nat)
   /-- Completion includes abandonment and failed send. -/
   | done (r : Result)
+  deriving DecidableEq, BEq
 
 /-- Begin the timer only for an eligible request with a v7 ID. -/
 def start? (m : UMessage) (clock : Clock) : Option Call := do
@@ -195,10 +219,19 @@ inductive Event where
   | clockFailed
   /-- Terminate before another completion, never with success. -/
   | stop (reason : Stop)
+  deriving DecidableEq
 
-/-- Expiry wins strictly past the invocation deadline, or on a failed required clock read while
-pending. An earlier commit survives every event. Non-terminal arrivals keep the call pending. -/
-def advance (wall mono : Nat) (e : Event) : Call → Call
+/-- Classify an incoming arrival under a receive-admission policy `policy` and wall-clock time
+`wall`: an arrival rejected by `policy` or message-TTL delivery checks becomes `.held m .refused`;
+an admitted unexpired arrival becomes `.received m`. -/
+def classifyArrival (policy : Admission) (wall : Nat) (m : UMessage) : Event :=
+  if policy m && (deliver? m wall).isSome then .received m else .held m .refused
+
+/-- Parameterized call transition under receive-admission policy `policy`
+(`dsn~communication-layer-rpc-client-terminal-event~2`). Expiry wins strictly past the invocation
+deadline, or on a failed required clock read while pending. An earlier commit survives every event.
+Non-terminal arrivals and uncorrelated candidates keep the call pending. -/
+def advanceWith (policy : Admission) (wall mono : Nat) (e : Event) : Call → Call
   | .done r => .done r
   | .active q clk deadline =>
     let now := match clk with
@@ -211,8 +244,15 @@ def advance (wall mono : Nat) (e : Event) : Call → Call
     | .observe | .held _ _ => gate (.active q clk deadline)
     | .stop c => gate (.done (.stopped c.code))
     | .received m =>
-      let accepted := (deliver? m wall).bind fun msg => consume q msg true
+      let accepted := (deliver? m wall).bind fun msg => consumeWith policy q msg true
       gate ((accepted.map Call.done).getD (.active q clk deadline))
+
+/-- Neutral call transition: `.received m` denotes caller acceptance of an already-admitted
+terminal response, checking message-TTL eligibility (`deliver?`) and client correlation
+(`clientKey`) without imposing send-side `canSend` validation. Arrivals refused by an applicable
+admission check are modeled with `.held m .refused` or `classifyArrival`. -/
+def advance (wall mono : Nat) (e : Event) (c : Call) : Call :=
+  advanceWith neutralAdmission wall mono e c
 
 /-- Generic waits use their own documented outcome and keep results already committed. -/
 def waitResult {α : Type} (deadline now : Nat) (passed : α) (committed offered : Option α) :

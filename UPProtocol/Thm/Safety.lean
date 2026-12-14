@@ -21,5 +21,24 @@ See `UPProtocol.Thm.Safety.EndToEndFFI` for `freedom_from_interference`.
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~2`
+  `req~ssr-element-configurations~3`
 -/
+
+namespace UPProtocol.Safety.ElementConfigurations
+
+/-- `req~ssr-element-configurations~3`: the package's compatibility statement must come from its
+releaser and cover the configuration's exact component versions, never the package itself. -/
+example (c : CompatRecord) (row : PackageRow) (parts : List Source) (id rev : Nat)
+    (self : Source.package id rev ∈ c.components) :
+    c.witnesses row parts (.package id rev) = false :=
+  self_compat_not_witness c row parts _ self
+
+/-- A supplier statement offered for an extension-released package. -/
+private def supplierStatement : CompatRecord :=
+  { package := .package 7 2, releaser := .supported, components := [.part 8 3], contexts := [1] }
+
+#guard supplierStatement.witnesses
+    { id := 7, revision := 2, authority := some (.extension "x") } [.package 7 2, .part 8 3]
+    (.package 7 2) = false
+
+end UPProtocol.Safety.ElementConfigurations

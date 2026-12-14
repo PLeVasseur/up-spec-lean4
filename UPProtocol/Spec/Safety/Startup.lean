@@ -14,17 +14,35 @@ See `Thm.Safety.Startup` for consumed handles, refusal reports and one-way trace
   `req~ssr-strict-report-claims-phases~2`, `req~ssr-strict-report-claims-domain~3`,
   `req~ssr-strict-report-claims-fault-sets~2`, `req~ssr-strict-report-claims-evidence-state~2`
 * safety/elements/up-rust/strict-mode/how-checks-run.adoc
-  `req~ssr-strict-reports-caller-storage~2`, `req~ssr-strict-report-capacity-preflight~1`,
+  `req~ssr-strict-reports-caller-storage~2`, `req~ssr-strict-report-capacity-preflight~2`,
   `req~ssr-strict-report-capacity-shortage-refused~1`
 * safety/elements/up-rust/strict-mode/report-guarantees.adoc
-  `req~ssr-strict-report-resource-guarantees~1`, `req~ssr-strict-report-rg-admitted~1`
+  `req~ssr-strict-report-resource-guarantees~1`, `req~ssr-strict-report-rg-covered-ops~1`,
+  `req~ssr-strict-report-rg-transitive-closure~2`, `req~ssr-strict-report-rg-contexts~1`,
+  `req~ssr-strict-report-rg-phases~1`, `req~ssr-strict-report-rg-domain~2`,
+  `req~ssr-strict-report-rg-failure-causes~1`, `req~ssr-strict-report-rg-scope-kind~1`,
+  `req~ssr-strict-report-rg-admitted~1`, `req~ssr-strict-report-rg-required~1`,
+  `req~ssr-strict-report-rg-established~1`,
+  `req~ssr-strict-report-guarantee-admitted-gate-established~1`
+* safety/elements/up-rust/strict-mode/report-duties-and-warnings.adoc
+  `req~ssr-strict-report-skipped-checks~1`
+* basics/resources/resource-guarantees.adoc `def~sdk-guarantee-scope-status~3`,
+  `req~sdk-guarantee-setup-refusal-status~4`
+* safety/requirements/up-rust/basics/resources/heap-invariants-and-guarantees.adoc
+  `req~ssr-guarantee-ambiguous-refused~1`, `req~ssr-guarantee-ambiguous-scope-refused~1`,
+  `req~ssr-guarantee-missing-scope-no-claim~1`, `req~ssr-guarantee-ambiguous-scope-no-claim~1`
+* safety/requirements/up-rust/basics/resources/resource-guarantees-admission.adoc
+  `req~ssr-guarantee-unestablished-refused~1`
+* safety/requirements/up-rust/basics/resources/resource-guarantees-established.adoc
+  `req~ssr-guarantee-when-established~1`, `req~ssr-guarantee-when-established-build~1`,
+  `req~ssr-guarantee-when-established-context~1`, `req~ssr-guarantee-unevidenced-not-established~1`
 * safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc
   `req~ssr-strict-report-refused-request-admission~1`
 * safety/elements/up-rust/strict-mode/report-routes-and-deployment.adoc
   `req~ssr-strict-report-routes-ending-paths~2`
 * safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`
 * safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
-  `req~ssr-mode-one-way~1`, `req~ssr-mode-fresh-checks-again~1`
+  `req~ssr-mode-one-way~2`, `req~ssr-mode-fresh-checks-again~1`
 * safety/elements/up-rust/build/build-checks-and-classic-routes.adoc
   `req~ssr-asil-build-check-refuses-unwind~1`
 * safety/elements/up-rust/assumptions-of-use/build-configuration.adoc
@@ -115,29 +133,6 @@ structure ClockCheck where
   passed : Bool
   deriving DecidableEq
 
-/-- The four closed resource guarantees reported per route scope. -/
-inductive ResourceGuarantee where
-  /-- No abnormal cleanup. -/
-  | cleanup
-  /-- No waiting acquisition. -/
-  | acquire
-  /-- No waiting release. -/
-  | release
-  /-- Recoverable exhaustion. -/
-  | recover
-  deriving DecidableEq
-
-/-- All four guarantees, in report order. -/
-def ResourceGuarantee.all : List ResourceGuarantee := [.cleanup, .acquire, .release, .recover]
-
-/-- A reported guarantee scope: a route or a covered assured helper scope. -/
-inductive GuaranteeScope where
-  /-- One shared route. -/
-  | route (id : Nat)
-  /-- One covered assured helper scope. -/
-  | helper (id : Nat)
-  deriving DecidableEq
-
 /-- Declared breadth of a guarantee's evidence. -/
 inductive ScopeKind where
   /-- Local to one helper. -/
@@ -146,6 +141,16 @@ inductive ScopeKind where
   | routeScoped
   /-- Covers the whole process. -/
   | processWide
+  deriving DecidableEq
+
+/-- Promised failure causes of a guarantee scope, or the explicit `not applicable` marker for
+a guarantee that promises no survival or recovery; distinct from a blank or omitted field
+(`req~ssr-guarantee-ambiguous-refused~1`). -/
+inductive Causes where
+  /-- Named failure causes. -/
+  | named (ids : List Nat)
+  /-- No survival or recovery is promised. -/
+  | notApplicable
   deriving DecidableEq
 
 /-- One supplied guarantee declaration. Every optional field keeps explicit absence, never a
@@ -165,10 +170,10 @@ structure GuaranteeDecl where
   contexts : Option (List Nat) := none
   /-- Execution phases. -/
   phases : Option (List Nat) := none
-  /-- Protected survival or recovery domain. -/
-  domain : Option Nat := none
-  /-- Failure causes. -/
-  causes : Option (List Nat) := none
+  /-- Protected survival or recovery domain, or the explicit `not applicable` marker. -/
+  domain : Option Domain := none
+  /-- Failure causes, or the explicit `not applicable` marker. -/
+  causes : Option Causes := none
   /-- Required by the integrator. -/
   required : Bool := false
   /-- Verbatim evidence state. -/
@@ -179,10 +184,23 @@ structure GuaranteeDecl where
   evidence : Option Source := none
   deriving DecidableEq
 
-/-- Established for its exact declared scope: positive state, a configuration and evidence, and
-never narrower helper evidence reported as a route-wide guarantee. -/
+/-- A supplied, nonblank list field. -/
+def present (x : Option (List Nat)) : Bool := x.any fun l => !l.isEmpty
+
+/-- Every one of the seven scope fields is present and nonblank; domain and failure causes may
+carry `not applicable` but are never blank or omitted (`req~ssr-guarantee-ambiguous-refused~1`,
+`req~ssr-guarantee-missing-scope-no-claim~1`). The seventh field, the scope kind, is always
+present by construction. -/
+def GuaranteeDecl.complete (d : GuaranteeDecl) : Bool :=
+  present d.covered && present d.closure && present d.contexts && present d.phases &&
+    d.domain.isSome &&
+    d.causes.any fun | .named ids => !ids.isEmpty | .notApplicable => true
+
+/-- Established for its exact declared scope as far as the declaration itself shows: positive
+state, all scope fields, a configuration and evidence, and never narrower helper evidence reported
+as a route-wide guarantee. Binding to the installed build is checked by `establishedIn`. -/
 def GuaranteeDecl.established (d : GuaranteeDecl) : Bool :=
-  d.state == .established && d.configuration.isSome && d.evidence.isSome &&
+  d.state == .established && d.complete && d.configuration.isSome && d.evidence.isSome &&
     match d.scope, d.kind with
     | .route _, .helperLocal => false
     | _, _ => true
@@ -211,6 +229,12 @@ structure Setup where
   guarantees : List GuaranteeDecl := []
   /-- Covered assured helper scopes that each receive four guarantee rows. -/
   helperScopes : List Nat := []
+  /-- Actual runnable execution contexts for each covered assured helper scope
+  (`req~ssr-guarantee-when-established-context~1`). -/
+  helperContexts : List (Nat × List Nat) := []
+  /-- Guarantees the integrator requires per scope, by name or through a declared dependency,
+  independently of any declaration being supplied. -/
+  requires : List (GuaranteeScope × ResourceGuarantee) := []
   /-- Cited requirement identifiers adopted by the integrator. -/
   adopted : List String := []
   deriving DecidableEq
@@ -265,15 +289,79 @@ structure ScopeRow where
   unassessed : Bool
   deriving DecidableEq
 
-/-- One of the four guarantees on one scope. It retains the complete declaration, or none when
-unassessed, with separate required, established and admitted fields. -/
+/-- Reported state of one guarantee scope field across matching submissions: unanimously absent
+(`missing`), unanimously agreed verbatim (`verbatim`), or disagreeing (`ambiguous`, including
+mixed presence and absence) (`req~ssr-strict-report-rg-covered-ops~1`,
+`req~ssr-strict-report-rg-transitive-closure~2`, `req~ssr-strict-report-rg-contexts~1`,
+`req~ssr-strict-report-rg-phases~1`, `req~ssr-strict-report-rg-domain~2`,
+`req~ssr-strict-report-rg-failure-causes~1`, `req~ssr-strict-report-rg-scope-kind~1`). -/
+inductive ScopeField (α : Type) where
+  /-- No matching submission supplied a nonblank value for this field. -/
+  | missing
+  /-- Every matching submission supplied this exact nonblank value. -/
+  | verbatim (value : α)
+  /-- Matching submissions disagreed on this field. -/
+  | ambiguous
+  deriving DecidableEq
+
+/-- Independent fieldwise report projection of all seven scope fields for one scope and
+guarantee (`req~ssr-strict-report-rg-transitive-closure~2`). -/
+structure GuaranteeFields where
+  /-- Exact declared covered operations, verbatim, missing or ambiguous. -/
+  covered : ScopeField (List Nat) := .missing
+  /-- Declared transitive closure, verbatim even when other fields are missing or ambiguous. -/
+  closure : ScopeField (List Nat) := .missing
+  /-- Declared execution contexts. -/
+  contexts : ScopeField (List Nat) := .missing
+  /-- Declared execution phases. -/
+  phases : ScopeField (List Nat) := .missing
+  /-- Protected survival or recovery domain, preserving explicit `notApplicable`. -/
+  domain : ScopeField Domain := .missing
+  /-- Failure causes, preserving explicit `notApplicable`. -/
+  causes : ScopeField Causes := .missing
+  /-- Scope kind (`helperLocal`, `routeScoped` or `processWide`). -/
+  kind : ScopeField ScopeKind := .missing
+  deriving DecidableEq
+
+/-- Project one scope field across matching submissions independently of declaration order:
+zero or unanimously absent entries yield `missing`; unanimously agreed values yield `verbatim`;
+any disagreement (including mixed presence and absence) yields `ambiguous`. -/
+def projectField {α : Type} [BEq α] (vals : List (Option α)) : ScopeField α :=
+  match vals with
+  | [] => .missing
+  | x :: rest =>
+    if rest.all (· == x) then
+      match x with
+      | none => .missing
+      | some v => .verbatim v
+    else .ambiguous
+
+/-- Project all seven scope fields independently from the matching submissions for `(sc, g)`. -/
+def projectScopeFields (ds : List GuaranteeDecl) (sc : GuaranteeScope)
+    (g : ResourceGuarantee) : GuaranteeFields :=
+  let ms := ds.filter fun x => x.scope == sc && x.guarantee == g
+  { covered := projectField (ms.map fun d => d.covered.filter fun l => !l.isEmpty),
+    closure := projectField (ms.map fun d => d.closure.filter fun l => !l.isEmpty),
+    contexts := projectField (ms.map fun d => d.contexts.filter fun l => !l.isEmpty),
+    phases := projectField (ms.map fun d => d.phases.filter fun l => !l.isEmpty),
+    domain := projectField (ms.map GuaranteeDecl.domain),
+    causes := projectField (ms.map fun d => d.causes.filter fun
+      | .named ids => !ids.isEmpty
+      | .notApplicable => true),
+    kind := projectField (ms.map fun d => some d.kind) }
+
+/-- One of the four guarantees on one scope. Retains the unique declaration for admission (or
+none when omitted/ambiguous), independent fieldwise projections of all seven scope fields, and
+separate required, established and admitted flags. -/
 structure GuaranteeRow where
   /-- Route or helper scope. -/
   scope : GuaranteeScope
   /-- Guarantee. -/
   guarantee : ResourceGuarantee
-  /-- Complete supplied declaration, or none when unassessed. -/
+  /-- Complete unique supplied declaration for admission, or none when omitted or ambiguous. -/
   declared : Option GuaranteeDecl
+  /-- Independent fieldwise projection of all seven scope fields. -/
+  fields : GuaranteeFields := {}
   /-- Required. -/
   required : Bool
   /-- Established for its exact declared scope. -/
@@ -393,13 +481,137 @@ def buildsFor (s : Setup) : List RouteResult :=
 def policyErrors (m : Mode) (fs : List Finding) : List (Subject × Cause) :=
   fs.filterMap fun f => (dispatch m f).map fun sub => (sub, Cause.policy f)
 
-/-- Core conflicts, endpoint failures, route detection-budget refusals and transition refusals
-all survive. -/
+/-- Whether `sc` is an actually configured route or covered assured helper scope in `s`. -/
+def configuredScope (s : Setup) : GuaranteeScope → Bool
+  | .route id => s.routes.any (·.routeId == id)
+  | .helper id => s.helperScopes.contains id
+
+/-- Every reported guarantee scope: the deduplicated union of configured routes, covered assured
+helper scopes, explicitly required scopes and required declarations. Configured membership stays
+distinct (`configuredScope`), so unconfigured required scopes are still enumerated and refused
+before establishment (`req~ssr-guarantee-unestablished-refused~1`,
+`req~sdk-guarantee-setup-refusal-status~4`). -/
+def guaranteeScopes (s : Setup) : List GuaranteeScope :=
+  ((s.routes.map (fun r => GuaranteeScope.route r.routeId)) ++
+    (s.helperScopes.map GuaranteeScope.helper) ++
+    (s.requires.map Prod.fst) ++
+    ((s.guarantees.filter GuaranteeDecl.required).map GuaranteeDecl.scope)).eraseDups
+
+/-- The source is part of the installed build for the scope: used by every endpoint of the route
+(each wire and direction it uses), or declared for a configured helper scope
+(`req~ssr-guarantee-when-established-build~1`). Unconfigured route and helper scopes have nothing
+installed. -/
+def installedIn (s : Setup) : GuaranteeScope → Source → Bool
+  | .route id, src =>
+    let eps := s.routes.filter (·.routeId == id)
+    !eps.isEmpty && eps.all fun r => decide (src ∈ routeParts r)
+  | .helper id, src => s.helperScopes.contains id && decide (src ∈ s.evidence.declared)
+
+/-- Installed component parts of a guarantee scope. -/
+def scopeParts (s : Setup) : GuaranteeScope → List Source
+  | .route id => ((s.routes.filter (·.routeId == id)).flatMap routeParts).eraseDups
+  | .helper _ => s.evidence.declared
+
+/-- Actual runnable execution contexts of a guarantee scope
+(`req~ssr-guarantee-when-established-context~1`). -/
+def scopeContexts (s : Setup) : GuaranteeScope → List Nat
+  | .route id => ((s.routes.filter (·.routeId == id)).flatMap Route.contexts).eraseDups
+  | .helper id => ((s.helperContexts.filter (·.1 == id)).flatMap Prod.snd).eraseDups
+
+/-- The configuration is a uniquely resolved composition-package revision with a validated
+releaser, sharing `resolvePackage` with `packageTriggers`
+(`req~ssr-guarantee-when-established~1`). -/
+def releaserBound (e : Evidence) : Source → Bool
+  | .package id rev =>
+    match resolvePackage e id rev with
+    | .unique p => p.authority.any Authority.valid
+    | _ => false
+  | .part .. => false
+
+/-- Established against this setup: the scope is configured, the declaration is established for
+its exact scope, its configuration and evidence are installed for that scope, every runnable
+context of the scope is in the declaration, and the uniquely resolved package revision's
+compatibility statement covers the scope's components, every runnable context and every context
+claimed established (`req~ssr-guarantee-when-established-context~1`,
+`req~ssr-package-compatibility-contexts~1`, `req~ssr-guarantee-unevidenced-not-established~1`). -/
+def establishedIn (s : Setup) (d : GuaranteeDecl) : Bool :=
+  configuredScope s d.scope && d.established &&
+    d.evidence.any (installedIn s d.scope) &&
+    d.configuration.any fun cfg =>
+      releaserBound s.evidence cfg && installedIn s d.scope cfg &&
+      d.contexts.any fun declCtxs =>
+        let runnable := scopeContexts s d.scope
+        runnable.all (fun ctx => decide (ctx ∈ declCtxs)) &&
+        packageCompatCovered s.evidence cfg (scopeParts s d.scope) (runnable ++ declCtxs)
+
+/-- How the supplied declarations resolve for one scope and guarantee. -/
+inductive DeclResolution where
+  /-- No declaration. -/
+  | omitted
+  /-- Every matching declaration is this one. -/
+  | unique (d : GuaranteeDecl)
+  /-- Distinct declarations disagree (`req~ssr-guarantee-ambiguous-scope-refused~1`). -/
+  | ambiguous
+  deriving DecidableEq
+
+/-- Resolve the declarations for a scope and guarantee independently of their order: identical
+repeats collapse, distinct ones are ambiguous. -/
+def resolveDecl (ds : List GuaranteeDecl) (sc : GuaranteeScope) (g : ResourceGuarantee) :
+    DeclResolution :=
+  match ds.filter (fun x => x.scope == sc && x.guarantee == g) with
+  | [] => .omitted
+  | d :: rest => if rest.all (· == d) then .unique d else .ambiguous
+
+/-- The unique declaration, if any. -/
+def DeclResolution.decl : DeclResolution → Option GuaranteeDecl
+  | .unique d => some d
+  | _ => none
+
+/-- Required: named in the setup requirements or declared required by any matching declaration
+(`def~sdk-guarantee-scope-status~3`). -/
+def requiredFor (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Bool :=
+  s.requires.contains (sc, g) ||
+    s.guarantees.any fun x => x.scope == sc && x.guarantee == g && x.required
+
+/-- Established: a unique declaration established against this setup. Missing, unconfigured or
+ambiguous scopes establish nothing (`req~ssr-guarantee-missing-scope-no-claim~1`,
+`req~ssr-guarantee-ambiguous-scope-no-claim~1`). -/
+def establishedFor (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Bool :=
+  (resolveDecl s.guarantees sc g).decl.any (establishedIn s)
+
+/-- The refusal reason of a required but unestablished guarantee, or none. Unconfigured required
+scopes are rejected by name before establishment. -/
+def gapFor (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Option GuaranteeGap :=
+  if !requiredFor s sc g then none else
+  if !configuredScope s sc then some .unconfigured else
+  match resolveDecl s.guarantees sc g with
+  | .omitted => some .omitted
+  | .ambiguous => some .ambiguous
+  | .unique d =>
+    if !d.complete then some .missingField
+    else if !establishedIn s d then some .unestablished
+    else none
+
+/-- The subject a guarantee refusal names: the route, or the composition for a helper scope. -/
+def GuaranteeScope.subject : GuaranteeScope → Subject
+  | .route id => .route id
+  | .helper _ => .setup
+
+/-- Every required but unestablished guarantee scope is refused by name, in every mode, before
+entry (`req~sdk-guarantee-setup-refusal-status~4`, `req~ssr-guarantee-ambiguous-refused~1`,
+`req~ssr-guarantee-ambiguous-scope-refused~1`). -/
+def guaranteeErrors (s : Setup) : List (Subject × Cause) :=
+  (guaranteeScopes s).flatMap fun sc => ResourceGuarantee.all.filterMap fun g =>
+    (gapFor s sc g).map fun gap => (sc.subject, .guarantee sc g gap)
+
+/-- Core conflicts, endpoint failures, same-endpoint deadline-choice conflicts, detector and
+guarantee refusals, route detection-budget refusals and transition refusals all survive. -/
 def setupErrors (s : Setup) : List (Subject × Cause) :=
   let routeErrors := (buildsFor s).filterMap fun b =>
     b.error.map fun c => (Subject.route b.route.routeId, c)
   coreErrors s ++ routeErrors ++ policyErrors s.mode (budgetFindings s.mode s.routes) ++
-    policyErrors s.mode (transition s.mode s.evidence)
+    policyErrors s.mode (transition s.mode s.evidence) ++ deadlineChoiceRefusals s.routes ++
+    detectorRefusals s.routes ++ guaranteeErrors s
 
 /-- Every active finding: endpoint checks, route detection-budget checks and transition. -/
 def allFindings (s : Setup) : List Finding :=
@@ -413,55 +625,71 @@ def refusedRoute (errors : List (Subject × Cause)) (id : Nat) : Bool :=
 /-- Scope row for one route. -/
 def scopeRow (r : Route) : ScopeRow := ⟨r.routeId, r.assurance, r.assessed, r.assessed.isNone⟩
 
-/-- Every reported guarantee scope: each distinct route and each covered helper scope. -/
-def guaranteeScopes (s : Setup) : List GuaranteeScope :=
-  (s.routes.map Route.routeId).eraseDups.map .route ++ s.helperScopes.map .helper
-
 /-- A setup refusal applies to a guarantee scope when it names the scope's route, the setup or
 the transport. -/
 def refusedScope (errors : List (Subject × Cause)) : GuaranteeScope → Bool
   | .route id => refusedRoute errors id
   | .helper _ => errors.any fun e => e.1 == .setup || e.1 == .transport
 
-/-- Guarantee row from the supplied declaration, unassessed when absent. A required and
-established guarantee on a refused scope is not admitted, the reachable `(true, true, false)`
-status of `def~sdk-guarantee-scope-status~2`. -/
+/-- Guarantee row from the supplied declarations, unassessed when absent or ambiguous. A required
+and established guarantee on a refused scope is not admitted, the reachable `(true, true, false)`
+status of `def~sdk-guarantee-scope-status~3`; a required unestablished one is `(true, false,
+false)` and its scope is refused by `guaranteeErrors`. -/
 def guaranteeRow (s : Setup) (scope : GuaranteeScope) (g : ResourceGuarantee) : GuaranteeRow :=
-  let d := s.guarantees.find? fun x => x.scope == scope && x.guarantee == g
-  let required := d.any (·.required)
-  let established := d.any GuaranteeDecl.established
-  ⟨scope, g, d, required, established,
+  let required := requiredFor s scope g
+  let established := establishedFor s scope g
+  ⟨scope, g, (resolveDecl s.guarantees scope g).decl,
+    projectScopeFields s.guarantees scope g, required, established,
     required && established && !refusedScope (setupErrors s) scope⟩
 
 /-- One adoption status row per distinct cited rule. -/
 def itemRows (s : Setup) (fs : List Finding) : List (String × Bool) :=
   (fs.map Finding.rule).eraseDups.map fun rule => (rule, s.adopted.contains rule)
 
-/-- Report obligation over setup facts, stated independently of `reportFor`. It is
-quantified over the inputs: every expected finding, refusal, build, record, acknowledgement,
-failure, deviation and requested claim must be present, so erasing nonempty content cannot
-satisfy it. -/
+/-- Checks skipped for a missing prerequisite, stated from the setup inputs alone
+(`req~ssr-strict-report-skipped-checks~1`). -/
+def expectedSkipped (e : Evidence) : List Skipped :=
+  (if e.graph.isNone then [Skipped.graphMembership] else []) ++
+    (if e.members.isNone then [Skipped.buildEnumeration] else [])
+
+/-- Report obligation over setup facts, stated independently of `reportFor`. Every section is
+pinned to the setup inputs: package provenance, skipped checks, the provider under test, the
+issue-inventory diagnostic, one scope row per route with its actual requested and assessed scopes,
+exactly one guarantee row per reported scope and guarantee whose declaration, required,
+established and admitted fields follow the declaration-level status definitions
+(`req~ssr-strict-report-rg-required~1`, `req~ssr-strict-report-rg-established~1`,
+`req~ssr-strict-report-rg-admitted~1`), and every expected finding, refusal, build, record,
+acknowledgement, failure, deviation, claim, class, item and ending path. Erasing or altering any
+field therefore fails it (`report_obligation_unique`). -/
 def ReportObligation (s : Setup) (r : Report) : Prop :=
-  (∀ rt ∈ s.routes, ∃ row ∈ r.scopes, row.route = rt.routeId ∧
-    row.requested = rt.assurance ∧ (row.unassessed ↔ rt.assessed = none)) ∧
-  (∀ sc ∈ guaranteeScopes s, ∀ g : ResourceGuarantee, ∃ row ∈ r.guarantees,
-    row.scope = sc ∧ row.guarantee = g ∧
-      row.admitted = (row.required && row.established && !refusedScope (setupErrors s) sc)) ∧
-  (∀ p ∈ s.evidence.packages, (p, p.classify) ∈ r.classes) ∧
+  r.packages = s.evidence.packages ∧ r.skipped = expectedSkipped s.evidence ∧
+  r.provider = s.provider ∧ r.duplicateIssues = !uniqueIssues s.evidence ∧
+  r.scopes =
+    s.routes.map (fun rt => ⟨rt.routeId, rt.assurance, rt.assessed, rt.assessed.isNone⟩) ∧
+  r.guarantees.map (fun row => (row.scope, row.guarantee)) =
+    (guaranteeScopes s).flatMap (fun sc => ResourceGuarantee.all.map fun g => (sc, g)) ∧
+  (∀ row ∈ r.guarantees,
+    row.declared = (resolveDecl s.guarantees row.scope row.guarantee).decl ∧
+    row.fields = projectScopeFields s.guarantees row.scope row.guarantee ∧
+    row.required = requiredFor s row.scope row.guarantee ∧
+    row.established = establishedFor s row.scope row.guarantee ∧
+    row.admitted = (row.required && row.established &&
+      !refusedScope (setupErrors s) row.scope)) ∧
+  r.classes = s.evidence.packages.map (fun p => (p, p.classify)) ∧
   r.coexistence = (if s.evidence.asil then some s.evidence.sharedQM else none) ∧
-  (∀ f ∈ r.findings, (f.rule, s.adopted.contains f.rule) ∈ r.items) ∧
+  r.items = ((allFindings s).map Finding.rule).eraseDups.map
+    (fun rule => (rule, s.adopted.contains rule)) ∧
   r.findings = allFindings s ∧ r.refusals = setupErrors s ∧ r.builds = buildsFor s ∧
   r.records = s.evidence.issues ∧ r.acknowledgements = ackRows s.routes s.evidence ∧
   r.failures = failureRows s.routes s.evidence ∧
   r.deviations = deviationRows s.routes s.evidence ∧
-  (∀ b ∈ buildsFor s, ∀ c ∈ claimRows (refusedRoute (setupErrors s)) b, c ∈ r.claims) ∧
+  r.claims = (buildsFor s).flatMap (claimRows (refusedRoute (setupErrors s))) ∧
   r.endingPaths = s.routes.map fun rt => (rt.routeId, rt.endingPath)
 
 /-- Complete logical content for an active mode. -/
 def reportFor (s : Setup) : Report :=
   let builds := buildsFor s
-  let skipped := (if s.evidence.graph.isNone then [Skipped.graphMembership] else []) ++
-    (if s.evidence.members.isNone then [Skipped.buildEnumeration] else [])
+  let skipped := expectedSkipped s.evidence
   { packages := s.evidence.packages, records := s.evidence.issues,
     deviations := deviationRows s.routes s.evidence,
     builds, claims := builds.flatMap (claimRows (refusedRoute (setupErrors s))), skipped,
@@ -484,18 +712,20 @@ def transitionBound (e : Evidence) : Nat :=
 /-- Worst-case active findings, from setup data alone, before any check runs. -/
 def findingBound (s : Setup) : Nat :=
   (s.routes.map fun r =>
-      s.evidence.issues.length + 8 * r.uses.length + 2 * r.sources.length + 2).sum +
+      s.evidence.issues.length + 8 * r.uses.length + 2 * r.sources.length + 3).sum +
     s.routes.length + transitionBound s.evidence
 
 /-- Capacity preflight: the complete-report capacity `C` required for this setup
 configuration, computed from setup data alone before any route-build or transition policy check
-runs. It covers every section, finding, named refusal, prerequisite skip and refusal path. -/
+runs. It covers every section, finding, named refusal, prerequisite skip and refusal path,
+enumerating the deduplicated `guaranteeScopes` union in both row and refusal terms. -/
 def requiredCapacity (s : Setup) : Nat :=
   let routes := s.routes.length
   let issues := s.evidence.issues.length
-  4 + 2 * s.evidence.packages.length + issues + 4 * (routes + s.helperScopes.length) +
+  let gScopes := (guaranteeScopes s).length
+  4 + 2 * s.evidence.packages.length + issues + 4 * gScopes +
     2 * findingBound s + (2 * issues + s.evidence.acks.length) * (1 + routes) + 7 * routes +
-    (3 * routes * routes + 3 + 2 * routes + transitionBound s.evidence)
+    (3 * routes * routes + 3 + 4 * routes + transitionBound s.evidence + 4 * gScopes)
 
 /-- Off runs only core checks and emits no report. In active modes the capacity preflight runs
 first: a shortage fails setup immediately with a distinct storage failure, running zero checks

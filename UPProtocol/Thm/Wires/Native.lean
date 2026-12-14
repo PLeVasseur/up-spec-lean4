@@ -9,10 +9,19 @@ setup validates the released layout. assess gates storage, selection, identity a
 
 ## Main theorems
 span_correspondence and selected_value connect meaningful bytes to protected shapes.
+`extent_select_agrees` ties the single admitted-extent comparison to the selector;
+`precopy_value_writer_refused` and `precopy_header_no_identity` place the definite-Value
+identity rule before any copy and keep it off header-only frames.
+`preflight_header_only_unaligned_admitted`, `preflight_value_unaligned_refused`,
+`storage_ok_alignment_free` and `permitted_copy_aligned` check the header-only versus Value
+alignment boundary of `req~wire-native-agreement~3`, with `#guard`s for its three examples.
 
 ## up-spec References
-* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~2)
+* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~3)
 * up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-span-exact~1)
+* up-l1/wires/native/in-place-and-bounds.adoc
+  (req~wire-native-copy-route-identity-validation-before-exposure~3)
+* up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc (req~wire-e2e-common-refusal-by-name~1)
 -/
 
 namespace UPProtocol.Wires.Native
@@ -198,5 +207,186 @@ zero-byte value. -/
 theorem storage_non_null (a : Agreement) (f : Frame) (ok : storageOK a f) : f.base ≠ 0 := by
   simp [storageOK] at ok
   exact ok.2.1
+
+/-- `req~wire-native-agreement~3`: legal outer-extent access checks no alignment, so it is the
+same for every agreed alignment. -/
+theorem storage_ok_alignment_free (a b : Agreement) (f : Frame) : storageOK a f = storageOK b f :=
+  rfl
+
+/-- A copy route's own storage is `A`-aligned whenever the copy path is permitted: the
+header-only branch's only alignment check on a copy route. -/
+theorem permitted_copy_aligned (a : Agreement) (f : Frame) (dest cap : Nat) (res st : Bool)
+    (ok : permitted (.copy dest cap res st) a f = true) : dest % a.expected.alignment = 0 := by
+  simp [permitted] at ok
+  exact ok.2.2.2.1
+
+/-- The carried classification selects exactly the neutral selector's branch on the judged
+bytes, so consuming it never re-compares the extent. -/
+theorem extent_select_agrees (m : Mode) (a : Agreement) (bs : Bytes) (x : AdmittedExtent)
+    (h : admittedExtent m a bs.length = some x) : select m a bs = some (x.branch bs) := by
+  cases m with
+  | plain =>
+    simp only [admittedExtent] at h
+    split at h
+    · cases h; simp_all [select, AdmittedExtent.branch]
+    · cases h
+  | ingress t =>
+    simp only [admittedExtent] at h
+    split at h
+    · cases h; simp_all [select, AdmittedExtent.branch]
+    · cases h
+  | reply c tie =>
+    simp only [admittedExtent, header] at h
+    simp only [select, header, selectResponse]
+    by_cases hE : bs.length = extent a 48
+    · by_cases h48 : extent a 48 = 48
+      · simp only [hE, h48, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        have hl : bs.length = 48 := hE.trans h48
+        by_cases hp : field bs 29 1 = 0 ∧ field bs 30 2 = 0 <;>
+          simp [hl, h48, hp, AdmittedExtent.branch]
+      · simp only [hE, h48, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        have hl : bs.length ≠ 48 := by omega
+        simp [hE, h48, AdmittedExtent.branch]
+    · by_cases hl : bs.length = 48
+      · have hne : extent a 48 ≠ 48 := by omega
+        have hne' : ¬ (48 = extent a 48) := by omega
+        simp only [hl, hne', ↓reduceIte, Option.some.injEq] at h
+        subst h
+        simp [hl, hne, AdmittedExtent.branch]
+      · simp [hE, hl] at h
+
+/-- A passed pre-copy admission had legal storage and an eligible access path. -/
+theorem precopy_ok_access (m : Mode) (a : Agreement) (f : Frame) (x : AdmittedExtent)
+    (h : precopy m a f = .ok x) : storageOK a f = true ∧ permitted a.path a f = true := by
+  unfold precopy at h
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  repeat' split at h
+  all_goals simp_all
+
+/-- `req~wire-native-copy-route-identity-validation-before-exposure~3`: on a definite Value
+(`P = E`, not the equal-extent response), the writer identity is refused by the pre-copy
+admission itself, before any post-admission payload copy. -/
+theorem precopy_value_writer_refused (m : Mode) (a : Agreement) (f : Frame)
+    (hSetup : setup a (header m) = none)
+    (hExit : header m = 0 → f.packet.present = true ∧ f.packet.encoding = a.encoding)
+    (hStore : storageOK a f = true) (hPerm : permitted a.path a f = true)
+    (hX : admittedExtent m a f.packet.bytes.length = some .value)
+    (hW : f.writer.any (matchesWriter a) = false) :
+    precopy m a f = .error .writer := by
+  by_cases h0 : header m = 0
+  · obtain ⟨hp, he⟩ := hExit h0
+    rw [h0] at hSetup
+    simp [precopy, valueIdentity, h0, hSetup, hp, he, hStore, hPerm, hX, hW]
+    rfl
+  · simp [precopy, valueIdentity, h0, hSetup, hStore, hPerm, hX, hW]
+    rfl
+
+/-- A provisional header-only response passes the pre-copy admission without any writer layout or
+ABI comparison and without any outer-address check, whatever its writer evidence
+(`req~wire-native-agreement~3`). -/
+theorem precopy_header_no_identity (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (hSetup : setup a 48 = none) (hStore : storageOK a f = true)
+    (hPerm : permitted a.path a f = true) (hLen : f.packet.bytes.length = 48)
+    (hE : extent a 48 ≠ 48) :
+    precopy (.reply c tie) a f = .ok .header := by
+  have hne : ¬ (48 = extent a 48) := fun e => hE e.symm
+  simp [precopy, header, hSetup, hStore, hPerm, admittedExtent, hLen, hne]
+  rfl
+
+/-- `req~wire-native-agreement~3`: a direct header-only response (`P = H = 48`, `E ≠ H`) is
+admitted to the E2E wire whatever its outer payload address, for example base `65` with
+`A = 2`: no outer-address alignment, inner address, layout or ABI check runs. -/
+theorem preflight_header_only_unaligned_admitted (c : Rpc.Client) (tie : Rpc.Tenure)
+    (a : Agreement) (f : Frame) (hSetup : setup a 48 = none) (hStore : storageOK a f = true)
+    (hPerm : permitted a.path a f = true) (hLen : f.packet.bytes.length = 48)
+    (hE : extent a 48 ≠ 48) :
+    preflight (.reply c tie) a f = .ok .headerOnly := by
+  simp only [preflight, precopy_header_no_identity c tie a f hSetup hStore hPerm hLen hE]
+  rfl
+
+/-- `req~wire-native-agreement~3`: on a definite Value, after writer agreement, an outer payload
+address of the judged storage that is not `A`-aligned (for example `65` with `A = 2`) is refused
+as a native-shape storage failure before any copy, inner pointer or view. -/
+theorem preflight_value_unaligned_refused (m : Mode) (a : Agreement) (f : Frame)
+    (prot : header m ≠ 0) (hSetup : setup a (header m) = none) (hStore : storageOK a f = true)
+    (hPerm : permitted a.path a f = true)
+    (hX : admittedExtent m a f.packet.bytes.length = some .value)
+    (hW : f.writer.any (matchesWriter a) = true)
+    (hMis : (judgedAddress a f + offset a (header m)) % a.expected.alignment ≠ 0) :
+    precopy m a f = .error .storage ∧ preflight m a f = .error .storage := by
+  have hp : precopy m a f = .error .storage := by
+    simp [precopy, valueIdentity, prot, hSetup, hStore, hPerm, hX, hW, hMis]
+    rfl
+  refine ⟨hp, ?_⟩
+  simp only [preflight, hp]
+  rfl
+
+/-- A frame of the given length at the given base on the given agreement, with its writer. -/
+private def at65 (a : Agreement) (base n : Nat) : Frame :=
+  ⟨⟨List.replicate n 0, ⟨"s",1,1,1,1⟩, some 0, a.encoding, true⟩, base, n,
+    some ⟨a.expected, a.peerGeneration, none⟩, 1, n, true⟩
+
+/-- The prose geometry (`A = 4`, `E = 56`) on a direct and on a copy route. -/
+private def boundary (p : Path) : Agreement := {geometry 8 4 [⟨0,1⟩,⟨4,4⟩] with path := p}
+
+-- Direct header-only response at base 65: admitted to E2E verification.
+#guard match preflight (.reply ⟨⟨1,1,1⟩, ⟨⟨.response,1,none,.explicitNone⟩, [], .unconfigured⟩,
+    1, ⟨1,1⟩, 100, true, false, none, none⟩ ⟨1,1,1⟩)
+    (boundary (.direct ⟨some 2,2,true,2⟩)) (at65 (boundary (.direct ⟨some 2,2,true,2⟩)) 65 48) with
+  | .ok .headerOnly => true
+  | _ => false
+-- Copy-route header-only response into aligned copy storage 1024: admitted.
+#guard match preflight (.reply ⟨⟨1,1,1⟩, ⟨⟨.response,1,none,.explicitNone⟩, [], .unconfigured⟩,
+    1, ⟨1,1⟩, 100, true, false, none, none⟩ ⟨1,1,1⟩)
+    (boundary (.copy 1024 128 true true)) (at65 (boundary (.copy 1024 128 true true)) 65 48) with
+  | .ok .headerOnly => true
+  | _ => false
+-- Direct Value response at base 65: refused as a native-shape alignment failure.
+#guard match preflight (.reply ⟨⟨1,1,1⟩, ⟨⟨.response,1,none,.explicitNone⟩, [], .unconfigured⟩,
+    1, ⟨1,1⟩, 100, true, false, none, none⟩ ⟨1,1,1⟩)
+    (boundary (.direct ⟨some 2,2,true,2⟩)) (at65 (boundary (.direct ⟨some 2,2,true,2⟩)) 65 56) with
+  | .error .storage => true
+  | _ => false
+
+private def errOf {α : Type} : Except SendError α → Option SendError
+  | .error e => some e
+  | .ok _ => none
+
+/-- The prose reply geometry (`A = 4`, `E = 56`), which passes protected setup. -/
+private def prose : Agreement := geometry 8 4 [⟨0,1⟩,⟨4,4⟩]
+private def value8 : Bytes := List.replicate 8 0
+
+-- ODD-B-B12: the named tuple check precedes body dispatch in the native producer.
+#guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 4, .ok, 0⟩ (some value8)) ==
+  some (.fieldOutOfRange .result)
+#guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 1, .ok, 0⟩ none) == some (.fieldOutOfRange .status)
+#guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 2, .aborted, 0⟩ none) ==
+  some (.fieldOutOfRange .refusalKind)
+#guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 1, .invalidArgument, 0⟩ (some value8)) ==
+  some .response
+#guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 0, .ok, 0⟩ none) == some .response
+#guard (emitReply prose ⟨1, 1, ⟨0, 1⟩, 0, .ok, 0⟩ (some value8)).isOk
+
+-- ODD-B-B10 / P12: the shared registry check refuses protected native setup when the native
+-- identifier is reused as a serialized inner identifier; an unrelated registry is accepted.
+#guard setup {prose with deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf0e2, 3, 2, none, none⟩)]⟩}
+  48 == some ⟨"RPC", "Padded", .identifier⟩
+#guard setup {prose with deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf001, 3, 2, none, none⟩)]⟩}
+  48 == none
+
+-- PRECHECK B07: a definite 56-byte Value with no writer evidence on a copy route is refused by
+-- the pre-copy admission itself; a header-only response with no writer is not.
+private def noWriter (a : Agreement) (n : Nat) : Frame := {at65 a 4096 n with writer := none}
+private def copyProse : Agreement := boundary (.copy 1024 128 true true)
+private def replyMode : Mode := .reply ⟨⟨1,1,1⟩, ⟨⟨.response,1,none,.explicitNone⟩, [],
+  .unconfigured⟩, 1, ⟨1,1⟩, 100, true, false, none, none⟩ ⟨1,1,1⟩
+#guard match precopy replyMode copyProse (noWriter copyProse 56) with
+  | .error .writer => true
+  | _ => false
+#guard match precopy replyMode copyProse (noWriter copyProse 48) with
+  | .ok .header => true
+  | _ => false
 
 end UPProtocol.Wires.Native

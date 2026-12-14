@@ -1,13 +1,15 @@
-import UPProtocol.Spec.Prelude
+import UPProtocol.Spec.Wires.Epoch
 
 /-!
 # Profile 1 replay and diagnostic accounting
 
 ## Main definitions
-`judgeWindow`, `replay`, `remember` and `observeRun` implement a Publish sender slot.
+`judgeWindow`, `replay`, `pending`, `remember` and `observeRun` implement a Publish sender slot
+by delegating replay-window judgment, epoch classification, retirement, resynchronization runs
+and eviction accounting to the canonical Layer 2 `UPProtocol.Wires.Replay` definitions.
 
 ## Main theorems
-See `Thm.Safety.Replay` for reference continuity and conditional recovery.
+See `Thm.Safety.Replay` for reference continuity, Layer 2 equivalence and conditional recovery.
 
 ## up-spec References
 * safety/requirements/up-rust/up-l1/wires/e2e/arrival-history.adoc
@@ -18,7 +20,9 @@ See `Thm.Safety.Replay` for reference continuity and conditional recovery.
   `req~wire-e2e-other-restart-cost~2`, `req~wire-e2e-receiver-at-most-one-retired~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc
   `req~ssr-e2e-figures-saturating~1`, `req~ssr-e2e-gap-counted-at-once~1`,
-  `req~ssr-e2e-adoption-not-delivered~2`, `req~ssr-e2e-never-arrived-reported-at-adoption~2`
+  `req~ssr-e2e-adoption-not-delivered~2`, `req~ssr-e2e-never-arrived-reported~2`,
+  `req~ssr-e2e-never-arrived-reported-at-adoption~2`, `req~ssr-e2e-never-arrived-unknown~2`,
+  `req~ssr-e2e-cumulative-incomplete~2`
 -/
 
 namespace UPProtocol.Safety
@@ -31,6 +35,10 @@ structure Stamp where
   counter : Nat
   deriving DecidableEq
 
+/-- Convert a Safety stamp to the canonical Layer 2 `Wires.E2E.Stamp`. -/
+def Stamp.toWires (s : Stamp) : Wires.E2E.Stamp :=
+  ⟨s.counter, s.incarnation⟩
+
 /-- Clear bits represented as at most 63 missing counters, never an unbounded history. -/
 structure Window where
   /-- First observed counter of this reference. -/
@@ -40,6 +48,20 @@ structure Window where
   /-- Missing eligible counters. -/
   holes : List Nat := []
   deriving DecidableEq
+
+/-- Embed a sparse Safety window into the canonical Layer 2 64-bit `Wires.Replay.Window`. -/
+def Window.toWires (w : Window) : Wires.Replay.Window :=
+  { floor := w.floor, high := w.high,
+    seenBitmap := Vector.ofFn fun i =>
+      decide (i.val = 0 ∨ w.high < w.floor + i.val ∨ (w.high - i.val) ∉ w.holes) }
+
+/-- Project a canonical Layer 2 `Wires.Replay.Window` to its ordered sparse missing-hole list. -/
+def Window.ofWires (w : Wires.Replay.Window) : Window :=
+  { floor := w.floor, high := w.high,
+    holes := ((List.finRange 64).filterMap fun i =>
+      if decide (0 < i.val ∧ w.floor + i.val ≤ w.high) && !w.seenBitmap[i.val] then
+        some (w.high - i.val)
+      else none).reverse }
 
 /-- Fixed diagnostic causes for the protected topic pipeline. -/
 inductive Fault where
@@ -87,6 +109,19 @@ inductive Fault where
   | excluded
   deriving DecidableEq
 
+/-- Map a canonical Layer 2 `Wires.Replay.Cause` into the Safety `Fault` taxonomy. -/
+def causeToFault : Wires.Replay.Cause → Fault
+  | .belowFloor => .belowFloor
+  | .outOfWindow => .outside
+  | .duplicate => .duplicate
+  | .lateTopic => .late
+  | .stale | .retired | .older => .stale
+  | .contended => .busy
+  | .undeclaredSource => .undeclaredSource
+  | .early .corrupt => .corrupt
+  | .early .undeclaredID => .undeclaredId
+  | .early .identityMismatch => .mismatch
+
 /-- Receiver state after a reference-window decision. -/
 structure Judgment where
   /-- Updated counter state. -/
@@ -99,20 +134,12 @@ structure Judgment where
   gap : Bool := false
   deriving DecidableEq
 
-/-- Slide at most 64 positions. Large skips account for excess loss arithmetically. -/
+/-- Slide or mark via canonical Layer 2 `Wires.Replay.judge .topic`. -/
 def judgeWindow (w : Window) (c : Nat) : Judgment :=
-  if w.high < c then
-    let d := c - w.high
-    let kept := w.holes.filter fun x => c - x < 64
-    let width := min 63 (d - 1)
-    let added := List.range' (c - width) width
-    { window := ⟨w.floor, c, added ++ kept⟩,
-      lost := w.holes.length - kept.length + (d - 64), gap := decide (1 < d) }
-  else if c < w.floor then { window := w, refusal := some .belowFloor }
-  else if 64 ≤ w.high - c then { window := w, refusal := some .outside }
-  else if c ∈ w.holes then
-    { window := { w with holes := w.holes.erase c }, refusal := some .late }
-  else { window := w, refusal := some .duplicate }
+  let ww := w.toWires
+  let j := Wires.Replay.judge .topic ww c
+  let nextWin := if j.window == ww then w else Window.ofWires j.window
+  { window := nextWin, refusal := j.refusal.map causeToFault, lost := j.lost, gap := j.gap }
 
 /-- Run length counts increases after the initial observation. -/
 structure Run where
@@ -123,6 +150,14 @@ structure Run where
   /-- Number of strict advances. -/
   increases : Nat
   deriving DecidableEq
+
+/-- Convert a Safety candidate run to the canonical Layer 2 `Wires.Replay.Run`. -/
+def Run.toWires (r : Run) : Wires.Replay.Run :=
+  ⟨r.candidate, r.increases, r.last⟩
+
+/-- Project a canonical Layer 2 `Wires.Replay.Run` back to a Safety `Run`. -/
+def Run.ofWires (r : Wires.Replay.Run) : Run :=
+  ⟨r.candidate, r.last, r.count⟩
 
 /-- One current reference, one retired register and one competing run. -/
 structure Reference where
@@ -138,9 +173,37 @@ structure Reference where
   run : Option Run := none
   deriving DecidableEq
 
-/-- A fresh reference begins at the observed counter, with no pre-join holes. -/
+/-- Convert a Safety reference (without candidate run) to Layer 2 `Wires.Replay.Reference`. -/
+def Reference.toWires (r : Reference) : Wires.Replay.Reference :=
+  ⟨r.active, r.window.toWires, r.newest, r.retired⟩
+
+/-- Convert an optional Safety reference to canonical Layer 2 `Wires.Replay.State`. -/
+def stateToWires : Option Reference → Wires.Replay.State
+  | none => .init
+  | some r =>
+    match r.run with
+    | none => .synced r.toWires
+    | some run => .resyncing r.toWires run.toWires
+
+/-- Project a Layer 2 `Wires.Replay.State` back to `Option Reference`, preserving an unchanged
+prior window object when the canonical window did not change. -/
+def stateOfWires (prior : Option Reference) : Wires.Replay.State → Option Reference
+  | .init => none
+  | .synced r =>
+    let win := match prior with
+      | some p => if r.window == p.window.toWires then p.window else Window.ofWires r.window
+      | none => Window.ofWires r.window
+    some ⟨r.incarnation, r.newest, win, r.retired, none⟩
+  | .resyncing r run =>
+    let win := match prior with
+      | some p => if r.window == p.window.toWires then p.window else Window.ofWires r.window
+      | none => Window.ofWires r.window
+    some ⟨r.incarnation, r.newest, win, r.retired, some (Run.ofWires run)⟩
+
+/-- A fresh reference begins at the observed counter using canonical `Wires.Replay.start`. -/
 def joinAt (s : Stamp) : Reference :=
-  { active := s.incarnation, newest := s.incarnation, window := ⟨s.counter, s.counter, []⟩ }
+  { active := s.incarnation, newest := s.incarnation,
+    window := Window.ofWires (Wires.Replay.start s.counter) }
 
 /-- A non-increase in the same candidate neither advances nor restarts the run. -/
 def extendRun (prior : Option Run) (s : Stamp) : Run :=
@@ -163,6 +226,13 @@ inductive Change where
   | resync
   deriving DecidableEq
 
+/-- Map canonical Layer 2 `Wires.Replay.Event` to Safety `Change`. -/
+def eventToChange : Wires.Replay.Event → Change
+  | .ordinary => .same
+  | .join => .joined
+  | .restart => .restart
+  | .resync => .resync
+
 /-- A decision is retained even when an inner decoder subsequently refuses a value. -/
 structure Decision where
   /-- Committed reference. -/
@@ -177,54 +247,111 @@ structure Decision where
   gap : Bool := false
   deriving DecidableEq
 
-/-- Topic run handling preserves newest and retired on adoption. -/
-def candidate (limit : Nat) (r : Reference) (s : Stamp) : Decision :=
-  let run := extendRun r.run s
-  if run.increases = limit then
-    { next := some { r with active := s.incarnation, run := none,
-                            window := ⟨s.counter, s.counter, []⟩ },
-      change := .resync, lost := r.window.holes.length }
-  else { next := some { r with run := some run }, refusal := some .stale }
+/-- Project a canonical Layer 2 `Wires.Replay.Result` to a Safety `Decision`. -/
+def resultOfWires (prior : Option Reference) (res : Wires.Replay.Result) : Decision :=
+  let keep := if res.event = .ordinary then prior else none
+  { next := stateOfWires keep res.next,
+    refusal := res.refusal.map causeToFault,
+    change := eventToChange res.event,
+    lost := res.lost,
+    gap := res.gap }
 
-/-- Topic rules have no strict older-incarnation RPC option. -/
+/-- Build the canonical Layer 2 non-strict topic replay policy for a valid limit. -/
+def topicPolicy (increasing : Bool) (lim : Wires.Replay.Limit) : Wires.Replay.Policy :=
+  { route := .topic, increasing, strict := false, limit := lim }
+
+/-- Topic run handling delegates to canonical `Wires.Replay.track` on admitted limits `[1, 255]`
+and preserves newest and retired registers on adoption. -/
+def candidate (limit : Nat) (r : Reference) (s : Stamp) : Decision :=
+  match Wires.Replay.configure (some limit) with
+  | some lim =>
+    resultOfWires (some r) (Wires.Replay.track lim r.toWires (r.run.map Run.toWires) s.toWires)
+  | none =>
+    let run := extendRun r.run s
+    if run.increases = limit then
+      { next := some { r with active := s.incarnation, run := none,
+                              window := Window.ofWires (Wires.Replay.start s.counter) },
+        change := .resync, lost := Wires.Replay.evicted r.window.toWires 64 }
+    else { next := some { r with run := some run }, refusal := some .stale }
+
+/-- Topic replay dispatcher delegating to canonical Layer 2 `Wires.Replay.dispatch` on every
+admitted limit `[1, 255]` (and reusing `judgeWindow`/`Wires.Replay.evicted` outside it). -/
 def replay (increasing : Bool) (limit : Nat) (state : Option Reference) (s : Stamp) :
     Decision :=
-  match state with
-  | none => { next := some (joinAt s), change := .joined }
-  | some r =>
-    if s.incarnation = r.active then
-      let j := judgeWindow r.window s.counter
-      let next := { r with window := j.window, run := if j.refusal.isSome then r.run else none }
-      { next := some next, refusal := j.refusal, gap := j.gap, lost := j.lost }
-    else if increasing && r.newest < s.incarnation then
-      { next := some { joinAt s with retired := some r.active },
-        change := .restart, lost := r.window.holes.length }
-    else if increasing && r.retired = some s.incarnation then
-      { next := some r, refusal := some .stale }
-    else candidate limit r s
+  match Wires.Replay.configure (some limit) with
+  | some lim =>
+    resultOfWires state
+      (Wires.Replay.dispatch (topicPolicy increasing lim) (stateToWires state) s.toWires)
+  | none =>
+    match state with
+    | none => { next := some (joinAt s), change := .joined }
+    | some r =>
+      if s.incarnation = r.active then
+        let j := judgeWindow r.window s.counter
+        let next := { r with window := j.window, run := if j.refusal.isSome then r.run else none }
+        { next := some next, refusal := j.refusal, gap := j.gap, lost := j.lost }
+      else if increasing && r.newest < s.incarnation then
+        { next := some { joinAt s with retired := some r.active },
+          change := .restart, lost := Wires.Replay.evicted r.window.toWires 64 }
+      else if increasing && r.retired = some s.incarnation then
+        { next := some r, refusal := some .stale }
+      else candidate limit r s
 
 /-- Increment a diagnostic figure without wrapping. -/
 def saturating (n add : Nat) : Nat := min (2^32 - 1) (n + add)
 
-/-- The maximum itself can be exact. An attempted increment beyond it is visible. -/
+/-- Saturated figures stop at `M = 2^32 - 1` and are never reported as exact; only strict
+`n < 2^32 - 1` is exact (`req~ssr-e2e-saturation-not-exact~1`,
+`req~ssr-e2e-figures-saturating~1`). -/
 inductive Figure where
-  /-- Proven, representable count. -/
+  /-- Proven, representable count strictly below `2^32 - 1`. -/
   | exact (value : Nat)
-  /-- A known contribution exceeded the arithmetic ceiling. -/
+  /-- Count reached or exceeded the arithmetic ceiling `2^32 - 1` (never exact). -/
   | saturated
   /-- Necessary distinct-arrival evidence was lost. -/
   | unknown
-  deriving DecidableEq
+  deriving DecidableEq, Repr
 
-/-- Apply the 32-bit arithmetic ceiling after addition. -/
+/-- Apply the 32-bit saturation boundary `M = 2^32 - 1`: strict `n < M` is exact, while
+landing on or crossing `M` is saturated (`req~ssr-e2e-saturation-not-exact~1`). -/
 def figure (n : Nat) : Figure :=
-  if n < 2^32 then .exact n else .saturated
+  if n < 2^32 - 1 then .exact n else .saturated
 
-/-- Incompleteness is sticky, even if a different contribution saturated. -/
+/-- Add two per-event/per-adoption figures. -/
 def Figure.add : Figure → Figure → Figure
   | .unknown, _ | _, .unknown => .unknown
   | .saturated, _ | _, .saturated => .saturated
   | .exact a, .exact b => figure (a + b)
+
+/-- Cumulative `neverArrived` figure keeping the saturating capped count (at `M = 2^32 - 1`)
+separate from sticky incompleteness, so a cumulative figure can be both saturated and
+incomplete simultaneously (`req~ssr-e2e-saturation-not-exact~1`,
+`req~ssr-e2e-cumulative-incomplete~2`). -/
+structure CumulativeFigure where
+  /-- Proven known mass capped at `2^32 - 1`. -/
+  value : Nat := 0
+  /-- Whether the cumulative count reached or crossed `2^32 - 1` (never exact). -/
+  saturated : Bool := false
+  /-- Sticky flag set once any run adoption contributed `unknown` (never cleared). -/
+  incomplete : Bool := false
+  deriving DecidableEq, Repr
+
+/-- Exactness indication: exact only when neither saturated nor incomplete. -/
+def CumulativeFigure.isExact (c : CumulativeFigure) : Bool :=
+  !c.saturated && !c.incomplete
+
+/-- Accumulate a per-adoption `Figure` into the cumulative `neverArrived` figure:
+proven contributions add to the capped count (landing on `2^32 - 1` saturates); `unknown`
+preserves the known count and saturation flag while stickily setting `incomplete := true`. -/
+def CumulativeFigure.add (c : CumulativeFigure) : Figure → CumulativeFigure
+  | .exact n =>
+    let total := c.value + n
+    if c.saturated || 2^32 - 1 ≤ total then
+      { c with value := 2^32 - 1, saturated := true }
+    else
+      { c with value := total }
+  | .saturated => { c with value := 2^32 - 1, saturated := true }
+  | .unknown => { c with incomplete := true }
 
 /-- The last adoption's publication is separate from both cumulative figures. -/
 structure Adoption where
@@ -236,7 +363,7 @@ structure Adoption where
   missing : Figure
   deriving DecidableEq
 
-/-- Per-sender diagnostic projection. Pending is derived from the current holes. -/
+/-- Per-sender diagnostic projection. Pending is derived from canonical `Wires.Replay.pending`. -/
 structure History where
   /-- Current sender slot. -/
   ref : Option Reference := none
@@ -258,8 +385,8 @@ structure History where
   observed : List Stamp := []
   /-- Once lost, history completeness is never inferred again in this instance. -/
   complete : Bool := true
-  /-- Unknown differs from a proven zero, including after contention. -/
-  neverArrived : Figure := .exact 0
+  /-- Cumulative never-arrived count with independent saturation and sticky incompleteness. -/
+  neverArrived : CumulativeFigure := {}
   /-- Publication retained until the next reference change. -/
   adoption : Option Adoption := none
   /-- Saturating totals per refusal kind. -/
@@ -269,9 +396,9 @@ structure History where
 def refuse (h : History) (why : Fault) : History :=
   { h with refused := fun k => if k = why then (h.refused k).add (.exact 1) else h.refused k }
 
-/-- Current missing bits, separate from finalized loss. -/
+/-- Current missing bits, delegated directly to canonical Layer 2 `Wires.Replay.pending`. -/
 def pending (h : History) : Nat :=
-  (h.ref.map fun r => r.window.holes.length).getD 0
+  Wires.Replay.pending (stateToWires h.ref)
 
 /-- Count distinct observations before this adoption. An empty prefix needs no history. -/
 def missingPrefix (h : History) (s : Stamp) : Figure :=

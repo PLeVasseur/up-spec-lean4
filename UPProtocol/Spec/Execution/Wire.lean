@@ -1,25 +1,52 @@
 import UPProtocol.Spec.Prelude
 import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Basics.UUri
 
 /-!
 # Shared execution projections
 
 ## Main definitions
-`Uri` uses decoded fields. `RawCode` and `ReceivedStatus` reuse the signed 32-bit wire status
-representation from `UPProtocol.Spec.Basics.Proto` so unrecognized signed codes (such as `17`
-or `-1`) reach callers intact while outbound `Status` codes remain canonical `UCode`.
-`Proto` writes small protobuf field numbers and uint64 values.
+`Uri` enforces both instance validity and canonical host-only grammar + 128-character authority
+length (`validHost`, delegating to `UPProtocol.Basics.UUri.hostOnly`) at `Uri.valid`, with
+proof-carrying checked constructors `ValidHost` and `Uri.checked`. `RawCode` and `ReceivedStatus`
+reuse the signed 32-bit wire status representation from `UPProtocol.Spec.Basics.Proto` so
+unrecognized signed codes (such as `17` or `-1`) reach callers intact while outbound `Status`
+codes remain canonical `UCode`. `Proto` writes small protobuf field numbers and uint64 values.
 
 ## up-spec References
-* basics/uri.adoc, req~uri-data-model-proto-read-width-version-major~2
-* basics/error_model.adoc:196,208-214, `dsn~service-error-model-failed-rpc~3`
-* basics/uattributes.adoc:750, `dsn~up-attributes-response-commstatus-unrecognized~1`
-* up-core-api/uprotocol/v1/uri.proto, ustatus.proto, uuid.proto
+* `basics/uri.adoc`: `req~uri-data-model-proto-read-width-version-major~2`,
+  `dsn~uri-authority-name-length~2`, `dsn~uri-authority-name-length-reject~1`,
+  `dsn~uri-host-only~3`, `dsn~uri-host-only-reject~2`
+* `basics/error_model.adoc`: `dsn~service-error-model-failed-rpc~3`
+* `basics/uattributes.adoc`: `dsn~up-attributes-response-commstatus-unrecognized~1`
+* `up-core-api/uprotocol/v1/{uri,ustatus,uuid}.proto`
 -/
 
 namespace UPProtocol.Execution
 
-/-- Post-decoding UUri. Host grammar, normalization and lossless width checks precede this API. -/
+private def hostChar (c : Char) : Bool :=
+  c.isLower || c.isDigit || c == '-' || c == '.' || c == '_' || c == '~'
+
+/-- Canonical authority validation matching `UPProtocol.Basics.UUri.hostOnly` and the
+128-character limit (`dsn~uri-authority-name-length~2`, `dsn~uri-authority-name-length-reject~1`,
+`dsn~uri-host-only~3`, `dsn~uri-host-only-reject~2`): length `≤ 128`, no slash, and either
+empty (local authority), wildcard `"*"`, lowercase unreserved host/IPv4, or bracketed
+RFC 3986 IP literal delegated to `UPProtocol.Basics.UUri.hostOnly`. -/
+def validHost (s : String) : Bool :=
+  let cs := s.toList
+  cs.length ≤ 128 &&
+    match cs with
+    | [] => true
+    | ['*'] => true
+    | '[' :: _ => UPProtocol.Basics.UUri.hostOnly s && !cs.contains '/'
+    | _ => cs.all hostChar
+
+/-- Proof-carrying validated authority name. -/
+abbrev ValidHost := { s : String // validHost s = true }
+
+/-- Post-decoding UUri. Checked operations validate both authority grammar/length and
+nonzero `instanceId` via `Uri.valid` (or construct a proof-carrying `ValidUri` via
+`Uri.checked`). -/
 structure Uri where
   /-- Authority name. -/
   host : String
@@ -33,8 +60,27 @@ structure Uri where
   resource : UInt16
   deriving DecidableEq, Repr
 
-/-- Checked-use rule after host and width decoding, even for filters (uri.adoc §instance). -/
-def Uri.valid (u : Uri) : Bool := u.instanceId != 0
+/-- Project an execution `Uri` to the canonical Layer-1 `UPProtocol.Basics.UUri`. -/
+def Uri.toBasics (u : Uri) : UPProtocol.Basics.UUri :=
+  ⟨u.host, ⟨u.service.toNat, u.service.toNat_lt⟩,
+    ⟨u.instanceId.toNat, u.instanceId.toNat_lt⟩,
+    ⟨u.major.toNat, u.major.toNat_lt⟩,
+    ⟨u.resource.toNat, u.resource.toNat_lt⟩⟩
+
+/-- Checked-use rule at the decoded boundary (`basics/uri.adoc`, `04:WIRE-01`): enforces
+both host-only grammar + 128-character authority limit (`validHost`) and `instanceId ≠ 0`,
+matching `UPProtocol.Basics.UUri.wellFormed` identically. -/
+def Uri.valid (u : Uri) : Bool := validHost u.host && u.instanceId != 0
+
+/-- Proof-carrying checked `Uri` at the decoded boundary. -/
+abbrev ValidUri := { u : Uri // u.valid = true }
+
+/-- Checked `Uri` constructor enforcing authority grammar, 128-character limit, and nonzero
+`instanceId` at entry (`04:WIRE-01`). -/
+def Uri.checked (host : String) (service instanceId : UInt16) (major : UInt8)
+    (resource : UInt16) : Option ValidUri :=
+  let u : Uri := ⟨host, service, instanceId, major, resource⟩
+  if h : u.valid = true then some ⟨u, h⟩ else none
 
 /-- No wildcard component. Empty authority refers to the local system. -/
 def Uri.concrete (u : Uri) : Bool :=
@@ -158,4 +204,5 @@ def receivedStatus (s : ReceivedStatus) : Bytes :=
   UPProtocol.Basics.Proto.status s.toBasics
 
 end Proto
+
 end UPProtocol.Execution

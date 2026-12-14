@@ -11,7 +11,8 @@ import UPProtocol.Spec.Transport.Correlation
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
-`generated_echo`, `reverse_count`, `retry_claims`.
+`generated_echo`, `reverse_count`, `retry_claims`, `sequential_unregister_push`,
+`ingest_tick_reoffers`.
 
 ## up-spec References
 
@@ -19,9 +20,13 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
   * `dsn~up-transport-someip-request-list~2`
 * `up-l1/bindings/someip/caller-results-and-notifications.adoc`
   * `dsn~up-transport-someip-results-return-first~1`
-  * `dsn~up-transport-someip-results~3`
+  * `dsn~up-transport-someip-results~4`
   * `dsn~up-transport-someip-result-row7-unavailable~3`
+* `up-l1/bindings/someip/forward-entry-lifecycle.adoc`
+  * `dsn~up-transport-someip-fw5-response-offered~1`
+  * `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`
 * `up-l1/bindings/someip/service-translation-delivery.adoc`
+  * `req~up-transport-someip-delivery-acceptance~3`
   * `req~up-transport-someip-push-commit-all-or-none~1`
 * `up-l1/bindings/someip/uuids.adoc`
   * `dsn~up-transport-someip-event-session~1`
@@ -53,12 +58,16 @@ def dispatchPush (s : Service) (now : Nat) : Option Classic.Invocation × Servic
 def returnedPush (s : Service) (i : Nat) : Service :=
   { s with classic := Classic.returned s.classic i }
 
-/-- Translator push unregistration barrier (`req~up-transport-someip-delivery-acceptance~2`,
-). Unlike ordinary `Classic.unregister`, committed `owed` invocations are never
-cancelled: completion waits until every owed invocation of the ending generation has started
-or been discharged by expiry at dispatch, and every other running invocation of that
-generation has returned (exempting only `caller`). Returns `none` while waiting. -/
-def unregisterPush (s : Service) (k : Classic.Registration) (caller : Option Nat) :
+/-- Translator push unregistration barrier (`req~up-transport-someip-delivery-acceptance~3`).
+Unlike ordinary `Classic.unregister`, committed `owed` invocations are never cancelled:
+completion waits until every owed invocation of the ending generation has started or been
+discharged by expiry at dispatch (`ttl > 0` and `t_current > t_id + ttl`). Provided `callers`
+are validated against running invocations of the ending generation; valid in-callback callers
+are deduplicated and persisted in `classic.unregistering` even on wait, and marks are reused
+only for a live inside caller (`dsn~utransport-unregisterlistener-no-self-wait~2`). An outside
+caller waits for every running invocation of the ending generation, including marked ones.
+Returns `none` while waiting. -/
+def unregisterPushMany (s : Service) (k : Classic.Registration) (callers : List Nat) :
     Option UCode × Service :=
   let a := s.classic
   if !a.config.push then (some .unimplemented, s)
@@ -67,15 +76,38 @@ def unregisterPush (s : Service) (k : Classic.Registration) (caller : Option Nat
   else
     let g := Classic.generation a k
     let ending := fun (i : Classic.Invocation) => i.key == k && some i.generation == g
-    if a.owed.any ending || a.running.any (fun i => ending i && some i.number != caller) then
-      (none, s)
+    let liveCallers :=
+      (a.running.filter fun i => ending i && callers.contains i.number).map (·.number)
+    let inside := !liveCallers.isEmpty
+    let newMarks := (liveCallers.filter fun n => !a.unregistering.contains n).eraseDups
+    let marked : Classic.Service := { a with unregistering := newMarks ++ a.unregistering }
+    let blocked := fun (i : Classic.Invocation) =>
+      ending i && (!inside ||
+        (!liveCallers.contains i.number && !a.unregistering.contains i.number))
+    if a.owed.any ending || a.running.any blocked then
+      (none, { s with classic := marked })
     else
-      let cleaned := { a with
+      let cleaned := { marked with
         listeners := a.listeners.erase k
         generations := a.generations.filter (·.1 != k) }
       (some .ok, { s with classic := cleaned })
 
-/-- Offer a claimed answer again only while its original deadline still permits delivery. -/
+/-- Single-caller push unregistration barrier delegating to `unregisterPushMany`. -/
+def unregisterPush (s : Service) (k : Classic.Registration) (caller : Option Nat) :
+    Option UCode × Service :=
+  unregisterPushMany s k caller.toList
+
+/-- Scheduled re-offer timestamps after `firstAt` while `t ≤ deadline`, followed by `deadline + 1`
+so FW10 terminates any unaccepted claim once the original deadline passes. -/
+def scheduledTimes (sched : OfferSchedule) (firstAt deadline : Nat) : List Nat :=
+  let step := max 1 sched.interval
+  let count := if firstAt < deadline then (deadline - firstAt) / step else 0
+  ((List.range count).map fun i => firstAt + (i + 1) * step) ++ [deadline + 1]
+
+/-- Offer a claimed answer again only while its original deadline still permits delivery.
+On a refused offer within the deadline (FW8), retains the answer and advances the per-tenure
+next due timestamp by `max 1 s.offerSchedule.interval` without backdating. On FW7, FW9 or FW10,
+`release` clears the scheduled re-offer entry. -/
 def offer (c : Contract) (s : Service) (n now : Nat) : Service :=
   match byTenure s.cache n with
   | some e => match e.phase with
@@ -84,9 +116,61 @@ def offer (c : Contract) (s : Service) (n now : Nat) : Service :=
       else
         let (result,t) := deliver s answer now
         -- A forward offer never produces a generated wire reply; the last argument is inert.
-        { t with cache := (endOffer c t.cache n now result .accepted).2 }
+        let c1 := (endOffer c t.cache n now result .accepted).2
+        let c2 := if result == .refused then
+            scheduleReoffer c1 n (now + max 1 t.offerSchedule.interval)
+          else c1
+        { t with cache := c2 }
     | _ => s
   | none => s
+
+/-- Drive a claimed forward entry `n` along scheduled timestamps until a terminal outcome
+(FW7 accepted, FW9 indeterminate, or FW10 expired) is reached. Returns the final service and
+the timestamps at which an offer or terminal expiry ran. -/
+def runOfferSchedule (c : Contract) (s : Service) (n : Nat) (times : List Nat)
+    (env : Nat → Service → Service := fun _ s => s) : Service × List Nat :=
+  times.foldl (fun (acc : Service × List Nat) t =>
+    let (cur, log) := acc
+    match byTenure cur.cache n with
+    | some e => match e.phase with
+      | .forwardOffer _ => (offer c (env t cur) n t, log ++ [t])
+      | _ => acc
+    | none => acc) (s, [])
+
+/-- Identify the newly claimed forward entry if `forward` transitions a matchable entry on `w`. -/
+def claimedByForward (c : Contract) (s : Cache) (r : Runtime) (w : Wire) : Option Entry :=
+  let k := Key.outgoing (scope c r.ctx w.client) w.session
+  match find s k with
+  | some e =>
+    if matchable e r.now then
+      match byTenure (forward c s r w) e.draft.tenure with
+      | some e' => match e'.phase with
+        | .forwardOffer _ => some e'
+        | _ => none
+      | none => none
+    else none
+  | none => none
+
+/-- FW5 claim followed immediately by the mandatory first offer to uProtocol delivery
+(`dsn~up-transport-someip-fw5-response-offered~1`). A duplicate, unmatched, or FW6-refused
+answer triggers no offer. -/
+def receiveAnswer (c : Contract) (s : Service) (r : Runtime) (w : Wire) : Service :=
+  let claimed := forward c s.cache r w
+  match claimedByForward c s.cache r w with
+  | some e' => offer c { s with cache := claimed } e'.draft.tenure r.now
+  | none => { s with cache := claimed }
+
+/-- End-to-end forward answer handling: FW5 claim with immediate first offer, followed by
+scheduled FW8 re-offers under `sched` until FW7, FW9 or FW10 terminates the entry. -/
+def driveForwardAnswer (c : Contract) (sched : OfferSchedule) (s : Service) (r : Runtime)
+    (w : Wire) (env : Nat → Service → Service := fun _ s => s) : Service × List Nat :=
+  match claimedByForward c s.cache r w with
+  | none => ({ s with cache := forward c s.cache r w }, [])
+  | some e' =>
+    let afterFirst := offer c { s with cache := forward c s.cache r w } e'.draft.tenure r.now
+    let (final, reoffers) := runOfferSchedule c afterFirst e'.draft.tenure
+      (scheduledTimes sched r.now e'.deadline) env
+    (final, r.now :: reoffers)
 
 /-- Input barrier: IN5 may count a refusal, generate a reply, or privately reserve a request. -/
 inductive Decision where
@@ -155,13 +239,28 @@ def selected (s : Cache) (m : Message) (now : Nat) : Option Entry :=
     | .incoming _ => m.requestId == some e.draft.request.id && matchable e now
   found.map Prod.snd
 
+/-- Stored remote client endpoint of an incoming reverse entry, when present. -/
+def Entry.remoteEndpoint (e : Entry) : Option Endpoint :=
+  match e.draft.key with
+  | .incoming rk => some rk.remote
+  | .outgoing .. => none
+
+/-- Row 7 peer-absence check for a reverse entry: true iff the entry's stored client association
+is known closed (`r.closedClients`) OR its stored remote client endpoint (including for a
+connectionless entry with `connection = none`) is known unreachable (`unreachableEndpoints`). -/
+def reverseClientAbsent (r : Runtime) (e : Entry)
+    (unreachableEndpoints : List Endpoint := []) : Bool :=
+  e.draft.connection.any r.closedClients.contains ||
+    e.remoteEndpoint.any unreachableEndpoints.contains
+
 /-- Caller rows 1–7 for a response. Uses the contract captured on the reverse entry so an
-alternate contract cannot override slots or status mappings. Row 7 applies to a
-response only when the selected entry's stored client connection is known closed, disconnected
-or unreachable before the transfer; otherwise the response proceeds to transfer
-(`dsn~up-transport-someip-result-row7-unavailable~3`, `dsn~up-transport-someip-results~3`). -/
-def reversePreflight (c : Contract) (s : Cache) (r : Runtime) (m : Message) :
-    Except UCode (Entry × Wire) := do
+alternate contract cannot override slots or status mappings. Row 7 applies to a response when
+the selected entry's stored client association or remote client endpoint (connectionless or
+connection-oriented) is known closed, disconnected or unreachable before transfer; otherwise the
+response proceeds to transfer (`dsn~up-transport-someip-result-row7-unavailable~3`,
+`dsn~up-transport-someip-results~4`). -/
+def reversePreflight (c : Contract) (s : Cache) (r : Runtime) (m : Message)
+    (unreachableEndpoints : List Endpoint := []) : Except UCode (Entry × Wire) := do
   if !m.valid || m.kind != .response then throw .invalidArgument
   if forbidden r m then throw .permissionDenied
   let some e := selected s m r.now | throw .notFound
@@ -171,43 +270,62 @@ def reversePreflight (c : Contract) (s : Cache) (r : Runtime) (m : Message) :
   if orig != c || orig.address != m.source || orig.server != r.ctx.server then throw .outOfRange
   let some w := reverseWire orig e.draft.wire m | throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
-  if e.draft.connection.any r.closedClients.contains then throw .unavailable
+  if reverseClientAbsent r e unreachableEndpoints then throw .unavailable
   return (e,w)
 
 /-- Single RV6/RV11 count on refusal. A successful claim retains the original endpoint key. -/
-def reverseClaim (c : Contract) (s : Cache) (r : Runtime) (m : Message) :
-    Except UCode Wire × Cache :=
-  match reversePreflight c s r m with
+def reverseClaim (c : Contract) (s : Cache) (r : Runtime) (m : Message)
+    (unreachableEndpoints : List Endpoint := []) : Except UCode Wire × Cache :=
+  match reversePreflight c s r m unreachableEndpoints with
   | .error code => (.error code,count s .responseRefused)
   | .ok (e,w) => (.ok w,store s { e with phase := .reverseOffer w })
 
 /-- Delivery context returned alongside the unchanged SOME/IP wire. A Notification is
-transferred only within its destination's declared single-recipient binding; a Publish needs no
-particular peer and may reach every current subscriber. -/
+transferred only within its destination's declared single-recipient binding; a sinkless Publish
+may reach every current subscriber; a Publish with a sink authority selects the subscriber
+endpoints mapped by the contract for that authority. -/
 inductive DeliveryContext where
   /-- Exactly the destination uEntity and no other. -/
   | single (destination : Uri)
-  /-- Every current subscriber of a Publish. -/
+  /-- Every current subscriber of a sinkless Publish. -/
   | fanout
+  /-- Subscriber endpoints selected by a Publish sink's authority. -/
+  | selected (authority : String) (endpoints : List Endpoint)
   deriving DecidableEq
 
 /-- Recipients reached by a context, given the current subscriber set. -/
 def DeliveryContext.recipients (subscribers : List Uri) : DeliveryContext → List Uri
   | .single d => [d]
   | .fanout => subscribers
+  | .selected authority _ => subscribers.filter (·.authority == authority)
+
+/-- Subscriber endpoints reached by a Publish context, given the current subscribed endpoints. -/
+def DeliveryContext.selectedSubscribers (subscribedEndpoints : List Endpoint) :
+    DeliveryContext → List Endpoint
+  | .single _ => []
+  | .fanout => subscribedEndpoints
+  | .selected _ eps => subscribedEndpoints.filter eps.contains
 
 /-- Event image with an explicit subscriber set for Notification row 7
-(`dsn~up-transport-someip-result-row7-unavailable~3`). Row 7 refuses a Notification only when the
-available subscription state establishes that its bound subscriber is absent; when that state is
-`delayed`, the Notification proceeds within its single-recipient binding. -/
+(`dsn~up-transport-someip-result-row7-unavailable~3`, `dsn~up-transport-someip-results~4`).
+Row 4 refuses a Notification sink absent from `c.recipients` or a Publish sink whose authority
+`c.selectedEndpoints` maps to no endpoint. Row 7 refuses a Notification only when the available
+subscription state establishes that its bound subscriber is absent; a Publish is never refused
+at row 7 even when no selected endpoint is currently subscribed. -/
 def sendEventCore (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subscribers : List Uri)
     (delayed : Bool := false) : Except UCode (Wire × Cache) := do
   if !m.valid then throw .invalidArgument
   if forbidden r m then throw .permissionDenied
   let some ids := image c | throw .outOfRange
+  let sinkInvalid := match m.kind, m.sink with
+    | .notification, some u => !c.recipients.contains u
+    | .notification, none => true
+    | .publish, some u => (c.selectedEndpoints u.authority).isNone
+    | .publish, none => false
+    | _, _ => true
   if (checkContract c).isSome || ![.publish,.notification].contains c.kind ||
       m.kind != c.kind || m.source != c.address || c.server != r.ctx.server ||
-      !c.input.accepts m || m.sink.any (fun u => !c.recipients.contains u) ||
+      !c.input.accepts m || sinkInvalid ||
       (!c.segment && m.bytes.length > c.maxBody) || m.bytes.length + 8 ≥ 2^32 then
     throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
@@ -220,15 +338,20 @@ def sendEventCore (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subscr
                     length := UInt32.ofNat (8 + m.bytes.length) }
   return (w, if active then { s with eventSession := session } else s)
 
-/-- The context a message is delivered in: its destination alone for a Notification. -/
-def contextFor (m : Message) : Option DeliveryContext :=
-  if m.kind = .notification then m.sink.map .single else some .fanout
+/-- The context a message is delivered in: its destination alone for a Notification, the
+contract-selected subscriber endpoints for a Publish with a sink authority, or unrestricted
+subscriber fanout for a sinkless Publish. -/
+def contextFor (c : Contract) (m : Message) : Option DeliveryContext :=
+  if m.kind = .notification then m.sink.map .single
+  else match m.sink with
+    | none => some .fanout
+    | some u => (c.selectedEndpoints u.authority).map (.selected u.authority)
 
 /-- Send with the explicit delivery context returned next to the unchanged wire. -/
 def sendEventCtx (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subscribers : List Uri)
     (delayed : Bool := false) : Except UCode (Wire × DeliveryContext × Cache) := do
   let (w, t) ← sendEventCore c s r m subscribers delayed
-  let some ctx := contextFor m | throw .invalidArgument
+  let some ctx := contextFor c m | throw .outOfRange
   return (w, ctx, t)
 
 /-- The wire and cache result with fully known subscription state. -/
@@ -283,7 +406,7 @@ def ingest (c : Contract) (s : Service) (r : Runtime) (bs : Bytes)
     | .dispatch w =>
       if w.kind == 0 then receiveRequest c s r w generatedResult
       else if w.kind == 2 then receiveEvent c s r w recipient
-      else { s with cache := forward c s.cache r w }
+      else receiveAnswer c s r w
 
 /-- Claim a pending timeout once and record the actual offer result on that tenure. -/
 def offerTimeout (s : Service) (n now : Nat) : Service :=
@@ -296,9 +419,21 @@ def offerTimeout (s : Service) (n now : Nat) : Service :=
                           outcomes := (n,result) :: b.outcomes }
     { a with cache := if result == .accepted then done else count done .timeoutFailed }
 
-/-- Settlement and clock observations use the same terminal offer transition. -/
+/-- Settlement and clock observations drive both due FW8 re-offers (at most once per tick when
+`dueAt ≤ now ≤ e.deadline`, never backdating) and terminal expiry / one-shot FW11 timeout offers
+(`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). -/
 def tick (c : Contract) (s : Service) (n now : Nat) (wireResult := Transfer.accepted) : Service :=
-  offerTimeout { s with cache := expire c s.cache n now wireResult } n now
+  let s1 := match byTenure s.cache n with
+    | some e => match e.phase with
+      | .forwardOffer _ =>
+        if now ≤ e.deadline then
+          match s.cache.reoffers.lookup n with
+          | some dueAt => if dueAt ≤ now then offer c s n now else s
+          | none => s
+        else s
+      | _ => s
+    | none => s
+  offerTimeout { s1 with cache := expire c s1.cache n now wireResult } n now
 
 /-- Even late reentrant settlement must complete the service-level offer. -/
 def settleRequest (c : Contract) (s : Service) (n now : Nat) (result generated : Transfer) :

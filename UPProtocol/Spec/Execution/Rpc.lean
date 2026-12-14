@@ -14,7 +14,9 @@ handler `dispatch`. `step` closes all due tenures across both slots before advan
 any event.
 
 ## up-spec References
-* up-l2/api.adoc:303-538 and basics/error_model.adoc:112-214
+* up-l2/api.adoc:303-538,733,821 (`dsn~communication-layer-rpc-client-terminal-event~2`,
+  `dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`)
+* basics/error_model.adoc:112-214
 * basics/uattributes.adoc:511-582,644-792
 * up-l1/utransport.adoc:491,675
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc:734-742,832-848
@@ -144,8 +146,7 @@ def answer (r : Request) (kind : ResultType) (f : Finish) : Option Response :=
         body := if details then some (Proto.status err) else none }
 
 /-- Application outcome. Retains exact signed `RawCode`, optional matched diagnostics, optional
-mismatched diagnostic candidate, and explicit tag for admitted final wire refusals (
-). -/
+mismatched diagnostic candidate, and explicit tag for admitted final wire refusals. -/
 structure Delivery where
   /-- Exact completion status (`0` = OK; nonzero includes unrecognized signed codes). -/
   code : RawCode
@@ -220,14 +221,14 @@ inductive End where
   | lost
   deriving DecidableEq, Repr
 
-/-- Diagnostic reason attached to a logical deadline expiry. -/
+/-- Diagnostic reason attached to a logical deadline expiry. Computed identically whether expiry
+occurred strictly past the deadline or on a failed required deadline-clock read (recorded
+separately in `Slot.clockFailed`). -/
 inductive TimeoutReason where
   /-- Last admitted non-terminal wire advisory kind (highest priority). -/
   | advisory (kind : Nat)
   /-- Last admission/wire refusal reason (never promoted to advisory). -/
   | refused (reason : UCode)
-  /-- Required deadline-clock read failed while pending. -/
-  | clockReadFailed
   /-- Pure deadline expiry with no prior refusal. -/
   | deadline
   deriving DecidableEq, Repr
@@ -271,15 +272,15 @@ structure Slot where
   deriving DecidableEq, Repr
 
 /-- Diagnostic for a deadline on a route. An admitted advisory takes precedence over ordinary
-refusals; unprotected or refused arrivals NEVER populate `advisory`. -/
+refusals; unprotected or refused arrivals NEVER populate `advisory`. A failed deadline-clock
+read (recorded in `Slot.clockFailed`) never overwrites a prior advisory or refusal diagnostic. -/
 def timeoutReason (s : Slot) : TimeoutReason :=
-  if s.clockFailed then .clockReadFailed
-  else match s.advisory with
-    | some k => .advisory k
-    | none =>
-      match s.lastRefusal with
-      | some c => .refused c
-      | none => .deadline
+  match s.advisory with
+  | some k => .advisory k
+  | none =>
+    match s.lastRefusal with
+    | some c => .refused c
+    | none => .deadline
 
 /-- No action can install a caller-supplied request. -/
 def beginCall (tenure id now : Nat) (i : Invocation) : Slot :=

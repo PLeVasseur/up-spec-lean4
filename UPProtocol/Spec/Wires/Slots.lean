@@ -13,6 +13,8 @@ contention_preserves and epoch_replay distinguish acquisition from counter judgm
 ## up-spec References
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-replay-window~1)
+* The cumulative never-arrived figure keeps a numeric floor with separate sticky saturation and
+  completeness indications, under the deploying profile's optional ceiling.
 -/
 
 namespace UPProtocol.Wires.Replay
@@ -41,6 +43,40 @@ def accumulateAt (c : Option Nat) : Count → Count → Count
   | .unknown, _ | _, .unknown => .unknown
   | .exact n, .exact m => readingAt c (n + m)
   | _, _ => .saturated
+
+/-- Saturate at an optional publication ceiling; `none` keeps the exact value. -/
+def satAt : Option Nat → Nat → Nat
+  | none, n => n
+  | some c, n => min n c
+
+/-- The cumulative never-arrived figure under an optional publication ceiling: the saturating sum
+of every proven contribution (its numeric floor, never decreasing), a sticky saturation
+indication set once a proven sum reaches the ceiling, and a sticky incompleteness indication set
+by any unknown contribution. The two indications are independent: neither hides the other and
+neither loses the floor. With no ceiling the sum is exact neutral arithmetic. -/
+structure Cumulative where
+  /-- Saturating sum of proven contributions. -/
+  value : Nat := 0
+  /-- A proven sum reached the ceiling. -/
+  saturated : Bool := false
+  /-- Some contribution was unknown. -/
+  incomplete : Bool := false
+  deriving Repr, DecidableEq
+
+/-- Fold one adoption's contribution into the cumulative figure under ceiling `c`. An exact
+contribution adds with saturation at `c`; a saturated contribution is a proven count at or
+beyond `c`; an unknown contribution only marks the figure incomplete, keeping the floor. -/
+def Cumulative.add (c : Option Nat) (x : Cumulative) : Count → Cumulative
+  | .exact n =>
+    let total := x.value + n
+    { x with value := satAt c total, saturated := x.saturated || c.any (· ≤ total) }
+  | .saturated => { x with value := c.getD x.value, saturated := true }
+  | .unknown => { x with incomplete := true }
+
+/-- Publication of the cumulative figure as one count: exact only when complete and
+unsaturated. -/
+def Cumulative.reading (x : Cumulative) : Count :=
+  if x.incomplete then .unknown else if x.saturated then .saturated else .exact x.value
 
 /-- Fixed budgets for distinct stamps and loss markers.
 If even the marker budget is exhausted, conservatively distrust every nonempty prefix. -/
@@ -92,8 +128,8 @@ structure Figures where
   notDelivered : Count := .exact 0
   /-- Latest adoption, distinct from having had no adoption. -/
   neverArrived : Option Count := none
-  /-- Sticky cumulative indication. -/
-  cumulative : Count := .exact 0
+  /-- Cumulative never-arrived figure with its own saturation and completeness indications. -/
+  cumulative : Cumulative := {}
   /-- Posted losses. -/
   lost : Nat := 0
   /-- Late arrivals including delivered requests. -/
@@ -111,11 +147,6 @@ structure Figures where
 
 /-- The route-counter u32 ceiling is independent of 48-bit counters. -/
 def sat (n : Nat) : Nat := min n (2^32 - 1)
-
-/-- Saturate at an optional publication ceiling; `none` keeps the exact value. -/
-def satAt : Option Nat → Nat → Nat
-  | none, n => n
-  | some c, n => min n c
 
 /-- A held stamp belongs to the winner only. History supports refusal classification. -/
 structure Slot where
@@ -154,7 +185,7 @@ def observe (x : Slot) (s : Stamp) (j : Result) : Figures :=
     {f with
       notDelivered := accumulateAt f.ceiling f.notDelivered (readingAt f.ceiling s.counter)
       neverArrived := some n
-      cumulative := accumulateAt f.ceiling f.cumulative n}
+      cumulative := f.cumulative.add f.ceiling n}
   | _ => f
 
 /-- Apply all increments once in the same logical transaction as the replay decision. -/

@@ -9,8 +9,9 @@ import UPProtocol.Spec.Transport.ZeroCopy
 
 * `prepare`, `setup`, `admitRoute`, `ready`, `consume`, `readFrame`.
 * `Offer`, `Ledger`, `deposit`, `supports`, `reasons`, `cross`.
-* `Port`, `plan`, `publish`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`.
-* `Arena`, `allocate`, `send`, `receive`, `replacePayload`, `release`, `typedSend`, `readHeld`.
+* `Port`, `plan`, `publish`, `Port.barrier`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`.
+* `Arena`, `allocate`, `send`, `receive`, `replacePayload`, `release`, `typedSend`, `readHeld`,
+  `pullScan`, `pullFirstAdmitted`.
 * `releaseSender`, `routeKnown`, `CodecFailure.status`.
 
 ## Main theorems
@@ -18,6 +19,10 @@ import UPProtocol.Spec.Transport.ZeroCopy
 * `unsupported_first`, `refused_setup`, `consumption_freezes`, `opaque_forward`.
 * `bypass_unchanged`, `loss_preserved`.
 * `library_lookup_first`, `in_sink_refused`, `closed_receive`.
+* `outside_close_waits`, `closed_outside_close_waits`, `self_close_never_waits`,
+  `outside_close_ok_quiescent`, `entry_points_share_barrier`.
+* `pull_admitted_delivered`, `pull_skips_rejected_delivers_first_admitted`,
+  `pull_early_stop_reports_code`, `pullScan_sufficient`, `pullFirstAdmitted_never_exhausted`.
 * `copy_events`, `consume_once`, `mutation_isolated`, `release_final`.
 
 ## up-spec References
@@ -27,7 +32,7 @@ import UPProtocol.Spec.Transport.ZeroCopy
   * `req~binding-lending-handoff-waits-binding-fact~2`
 * `up-l1/utransport-owned/wire-formats-and-library-duties.adoc`
   * `req~sdk-owned-frame-wire-forward-no-decode~1`
-  * `req~sdk-owned-frame-pull-admitted-frame-delivered~1`
+  * `req~sdk-owned-frame-pull-admitted-frame-delivered~2`
 * `up-l1/payload-paths/classic-coexistence-and-crossings.adoc`
   * `req~sdk-owned-frame-adapter~1`
   * `req~sdk-owned-frame-adapter-crossing-ownership-stated~1`
@@ -39,6 +44,12 @@ import UPProtocol.Spec.Transport.ZeroCopy
   * `req~utransport-owned-push-activate-repeat-refused~1`
   * `req~utransport-owned-unknown-route-activate-not-found~1`
   * `req~utransport-owned-receive-one-copy~1`
+  * `req~utransport-owned-teardown-waits-running~2`
+  * `req~utransport-owned-teardown-from-sink~2`
+  * `req~utransport-owned-teardown-repeat-noop~2`
+* `up-l1/utransport-zerocopy/receive-and-teardown.adoc`
+  * `req~utransport-zerocopy-teardown-waits-running~3`
+  * `req~utransport-zerocopy-teardown-repeat-noop~3`
 * `up-l1/utransport-zerocopy/overview-slots-and-send.adoc`
   * `req~utransport-zerocopy-send-multi-receiver-overflow~1`
 * `up-l1/utransport-owned/overview-and-send.adoc`
@@ -391,10 +402,11 @@ private theorem lookup_range (n i : Nat) (o : Origin) (lt : i < n) :
         omega
       simp [none]
 
-/-- Realizability: on an admitted route a fully written, filled, unconsumed
-sample of the route's producible extent is ready for every selected path. -/
-theorem admitted_realizable (h : Handle) (m : Message) (o : Origin) (ob : o ≠ .binding)
-    (full : m.bytes.length = h.route.producibleExtent) (p : Requirement)
+/-- Generalized conditional byte readiness: on an admitted route, any message whose length is
+at least the route's shortest `producibleExtent` yields a fully written, filled, unconsumed
+sample ready for every selected path (covering both lengths of dual-extent native routes). -/
+theorem admitted_realizable_ge (h : Handle) (m : Message) (o : Origin) (ob : o ≠ .binding)
+    (full : h.route.producibleExtent ≤ m.bytes.length) (p : Requirement)
     (mem : p ∈ h.route.paths) :
     ready h.route ⟨m, none, (List.range m.bytes.length).map (·, o), h.capability.complement, []⟩
       p.path := by
@@ -444,17 +456,29 @@ theorem admitted_realizable (h : Handle) (m : Message) (o : Origin) (ob : o ≠ 
           have h1 := inside q qm
           have h2 : l.all (· < h.route.producibleExtent) = true := by simpa [hl] using h1
           have h3 := List.all_eq_true.mp h2 i (by simpa [hl] using hi)
-          rw [full]
-          simpa using h3
+          have h4 : i < h.route.producibleExtent := by simpa using h3
+          exact Nat.lt_of_lt_of_le h4 full
       exact init i lt
     · intro i hi
       have h1 : q.complement.all h.capability.complement.contains = true := by
         simpa using keep q qm
       simpa using List.all_eq_true.mp h1 i hi
 
+/-- Conditional byte readiness (not route realizability): on an admitted route, IF a message of
+the route's producible extent exists, a fully written, filled, unconsumed sample of it is ready for
+every selected path. This says nothing about whether any message is accepted by the route; see
+`method_source_sinkless_unrealizable` and `topic_route_realizable`. -/
+theorem admitted_realizable (h : Handle) (m : Message) (o : Origin) (ob : o ≠ .binding)
+    (full : m.bytes.length = h.route.producibleExtent) (p : Requirement)
+    (mem : p ∈ h.route.paths) :
+    ready h.route ⟨m, none, (List.range m.bytes.length).map (·, o), h.capability.complement, []⟩
+      p.path :=
+  admitted_realizable_ge h m o ob (by rw [full]; exact Nat.le_refl _) p mem
+
 /-- Operational reachability from `Owned.allocate`: on any admitted Owned native
-route, EVERY route-accepted message allocates a live sender sample that is ready for every
-selected path (including `.send`), so `consume h s.send` always succeeds. -/
+route (single-extent or dual-extent), EVERY route-accepted message allocates a live sender
+sample that is ready for every selected path (including `.send`), so `consume h s .send`
+always succeeds for every permitted initialized extent. -/
 theorem owned_native_allocate_send_ready (h : Handle) (m : Message) (id size align : Nat)
     (hOwn : h.route.storage = .owned) (hNat : h.route.wire = .native id size align)
     (hAcc : h.route.accepts m = true) :
@@ -463,9 +487,58 @@ theorem owned_native_allocate_send_ready (h : Handle) (m : Message) (id size ali
       a.live.lookup n = some (.sender s) ∧
       (∀ p ∈ h.route.paths, ready h.route s p.path = true) ∧
       (consume h s .send).isSome = true := by
-  have hLen : m.bytes.length = h.route.producibleExtent := by
-    simp only [Route.accepts, hNat, Bool.and_eq_true, beq_iff_eq] at hAcc
-    simp [Route.producibleExtent, hOwn, hNat, hAcc.2.2]
+  have hExtValid :
+      h.route.effectiveExtents.validFor h.route.maxBytes h.route.zeroLength = true ∧
+      h.route.effectiveExtents ≠ .bounded := by
+    have adm := h.admitted
+    unfold setup at adm
+    cases hp : prepare h.route h.capability with
+    | some _ => simp [hp] at adm
+    | none =>
+      simp only [hp, Option.orElse_none] at adm
+      split at adm; · simp at adm
+      split at adm; · simp at adm
+      split at adm; · simp at adm
+      simp only [hNat] at adm
+      cases he : h.route.effectiveExtents with
+      | bounded =>
+        simp [he] at adm
+      | single exact =>
+        simp only [he, Bool.or_eq_true, Bool.not_eq_true'] at adm
+        split at adm; · simp at adm
+        rename_i hCond
+        have hvf : (Extents.single exact).validFor h.route.maxBytes h.route.zeroLength = true := by
+          cases hv : (Extents.single exact).validFor h.route.maxBytes h.route.zeroLength with
+          | true => rfl
+          | false => simp [hv] at hCond
+        exact ⟨hvf, by intro hB; cases hB⟩
+      | dual lo hi =>
+        simp only [he, Bool.or_eq_true, Bool.not_eq_true'] at adm
+        split at adm; · simp at adm
+        rename_i hCond
+        have hvf : (Extents.dual lo hi).validFor h.route.maxBytes h.route.zeroLength = true := by
+          cases hv : (Extents.dual lo hi).validFor h.route.maxBytes h.route.zeroLength with
+          | true => rfl
+          | false => simp [hv] at hCond
+        exact ⟨hvf, by intro hB; cases hB⟩
+  have hLen : h.route.producibleExtent ≤ m.bytes.length := by
+    simp only [Route.accepts, hNat, Bool.and_eq_true] at hAcc
+    have hAdmExt := hAcc.1.1.2
+    simp only [Route.producibleExtent, hOwn, hNat]
+    cases he : h.route.effectiveExtents with
+    | bounded => exact absurd he hExtValid.2
+    | single exact =>
+      simp only [Extents.admits, he, Bool.and_eq_true, beq_iff_eq] at hAdmExt
+      simp only [Extents.shortest, hAdmExt.2]
+      exact Nat.le_refl _
+    | dual lo hi =>
+      have hV := hExtValid.1
+      simp only [Extents.validFor, he, Bool.and_eq_true, decide_eq_true_eq] at hV
+      simp only [Extents.admits, he, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hAdmExt
+      simp only [Extents.shortest]
+      rcases hAdmExt.2 with rfl | rfl
+      · exact Nat.le_refl _
+      · exact hV.1.1
   have hFillAll : h.capability.complement.all h.capability.complement.contains = true := by
     rw [List.all_eq_true]
     intro x hx
@@ -488,7 +561,7 @@ theorem owned_native_allocate_send_ready (h : Handle) (m : Message) (id size ali
   let s : Sample := ⟨m, none, (List.range m.bytes.length).map (·, Origin.fields),
     h.capability.complement, []⟩
   have hReady : ∀ p ∈ h.route.paths, ready h.route s p.path = true :=
-    fun p hp => admitted_realizable h m Origin.fields (by decide) hLen p hp
+    fun p hp => admitted_realizable_ge h m Origin.fields (by decide) hLen p hp
   have hSendReady : ready h.route s .send = true := by
     obtain ⟨p, hpMem, hpEq⟩ := hHasSend
     simpa [hpEq] using hReady p hpMem
@@ -498,19 +571,50 @@ theorem owned_native_allocate_send_ready (h : Handle) (m : Message) (id size ali
     simp [Owned.allocate, guard, hOwn, hAcc, Sample.write, Sample.fill, hFillAll, hWireNe, s]
   · simp [consume, hSendReady]
 
-/--  (`req~sdk-owned-frame-pull-admitted-frame-delivered~1`): when a nonblocking pull
+/-- Dual-extent Owned native allocation witness: on an admitted dual-extent `(48, 64)` Owned
+native route with a path requirement on bytes `[0, 47]`, BOTH length-48 and length-64
+accepted messages allocate and satisfy `ready` and `consume` for `.send` and `.inspect`,
+while a path requirement at byte `48` (outside the shortest extent `48`) is refused at
+`prepare` with `.requiredExtent`. -/
+theorem dual_extent_owned_allocate_both_lengths :
+    let src : Uri := ⟨"ecu2", 0x200, 1, 1, 1⟩
+    let reply : Uri := ⟨"ecu1", 0x100, 1, 1, 0⟩
+    let rt : Route :=
+      { number := 42, source := src, sink := some reply, storage := .owned,
+        wire := .native 9 16 8, maxBytes := 64, alignment := 8, zeroLength := false,
+        extents := some (.dual 48 64),
+        paths := [⟨.send, [], none⟩, ⟨.inspect, [], some [0, 47]⟩] }
+    let badRt : Route := { rt with paths := [⟨.send, [], none⟩, ⟨.inspect, [], some [48]⟩] }
+    let cap : Capability :=
+      { storage := .owned, maxBytes := 64, alignment := 8, zeroLength := false,
+        backingBytes := 1024, layouts := [9] }
+    let h : Handle := ⟨rt, cap, by decide⟩
+    let id : Id := ⟨0x03E87000, 0x8000000000000001⟩
+    let mShort : Message :=
+      { id := id, kind := .response, source := src, sink := some reply, requestId := some id,
+        encoding := some 0, payload := some (List.replicate 48 0) }
+    let mLong : Message :=
+      { id := id, kind := .response, source := src, sink := some reply, requestId := some id,
+        encoding := some 0, payload := some (List.replicate 64 0) }
+    prepare badRt cap = some ⟨42, .failedPrecondition, .requiredExtent .inspect⟩ ∧
+    rt.producibleExtent = 48 ∧
+    (Owned.allocate h {} mShort).isSome = true ∧
+    (Owned.allocate h {} mLong).isSome = true := by
+  decide +kernel
+
+/-- (`req~sdk-owned-frame-pull-admitted-frame-delivered~2`): when a nonblocking pull
 attempt dequeues a frame that passes Library receive checks (`accepts m = true`), the attempt
 ends with that frame as its frame outcome (`some id`), delivering `m` and never returning empty. -/
 theorem pull_admitted_delivered (h : Handle) (a a1 : Owned.Arena) (i id : Nat)
     (accepts : Message → Bool) (m : Message) (fuel : Nat)
     (hRecv : Owned.receive h a i false .normal = .ok (some id, a1))
     (hRead : Owned.read a1 id = some m) (hAccepts : accepts m = true) :
-    Owned.pullFirstAdmitted h a i accepts .normal (fuel + 1) = .ok (some id, a1) := by
-  simp [Owned.pullFirstAdmitted, hRecv, hRead, hAccepts, bind, Except.bind, pure, Except.pure]
+    Owned.pullScan h a i accepts .normal (fuel + 1) = .ok (some id, a1) := by
+  simp [Owned.pullScan, hRecv, hRead, hAccepts, bind, Except.bind, pure, Except.pure]
 
-/--  (`req~sdk-owned-frame-pull-admitted-frame-delivered~1`): if the head pull-dequeued
+/-- (`req~sdk-owned-frame-pull-admitted-frame-delivered~2`): if the head pull-dequeued
 frame fails Library receive checks (`accepts m1 = false`) and is followed by an admitted frame,
-`pullFirstAdmitted` releases the rejected head frame once and delivers the first admitted frame. -/
+the scan releases the rejected head frame once and delivers the first admitted frame. -/
 theorem pull_skips_rejected_delivers_first_admitted (h : Handle) (a a1 a2 a3 : Owned.Arena)
     (i id1 id2 : Nat) (accepts : Message → Bool) (m1 m2 : Message) (fuel : Nat)
     (hRecv1 : Owned.receive h a i false .normal = .ok (some id1, a1))
@@ -518,8 +622,243 @@ theorem pull_skips_rejected_delivers_first_admitted (h : Handle) (a a1 a2 a3 : O
     (hRel1 : Owned.release h a1 id1 = some a2)
     (hRecv2 : Owned.receive h a2 i false .normal = .ok (some id2, a3))
     (hRead2 : Owned.read a3 id2 = some m2) (hAcc2 : accepts m2 = true) :
-    Owned.pullFirstAdmitted h a i accepts .normal (fuel + 2) = .ok (some id2, a3) := by
-  simp [Owned.pullFirstAdmitted, hRecv1, hRead1, hRej1, hRel1, hRecv2, hRead2, hAcc2,
+    Owned.pullScan h a i accepts .normal (fuel + 2) = .ok (some id2, a3) := by
+  simp [Owned.pullScan, hRecv1, hRead1, hRej1, hRel1, hRecv2, hRead2, hAcc2,
     bind, Except.bind, pure, Except.pure]
+
+/-- An explicit early stop is reported with a `UCode`, never as the empty outcome: a zero
+examination budget ends the scan with `UCode.ResourceExhausted` and takes no frame. -/
+theorem pull_early_stop_reports_code (h : Handle) (a : Owned.Arena) (i : Nat)
+    (accepts : Message → Bool) (event : Signal) :
+    Owned.pullScan h a i accepts event 0 = .error .resourceExhausted := rfl
+
+private theorem takeNext_shrinks (h : Handle) (s s' : Port) (i : Nat) (push : Bool) (ev : Signal)
+    (b : Boundary) (t : Ticket) (ok : takeNext h s i push ev b = .ok (some t, s')) :
+    s'.queued.length + 1 = s.queued.length := by
+  simp only [takeNext] at ok
+  split at ok; · cases ok
+  split at ok; · cases ok
+  split at ok; · cases ok
+  split at ok; · cases ok
+  split at ok; · cases ok
+  split at ok; · cases ok
+  split at ok; · cases ok
+  split at ok
+  · cases ok
+  · rename_i t0 hd
+    simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at ok
+    obtain ⟨rfl, rfl⟩ := ok
+    have mem : t0 ∈ s.queued := (List.mem_filter.mp (List.mem_of_head? hd)).1
+    have := List.length_erase_of_mem mem
+    have pos := List.length_pos_of_mem mem
+    simp only [this]
+    omega
+
+private theorem takeNext_code (h : Handle) (s : Port) (i : Nat) (push : Bool) (ev : Signal)
+    (b : Boundary) (c : UCode) (bad : takeNext h s i push ev b = .error c) :
+    c ≠ .resourceExhausted := by
+  simp only [takeNext] at bad
+  split at bad; · cases bad; decide
+  split at bad; · cases bad; decide
+  split at bad; · cases bad; decide
+  split at bad; · cases bad; decide
+  split at bad; · cases bad; decide
+  split at bad; · cases bad; decide
+  split at bad; · cases bad; cases ev <;> decide
+  split at bad <;> cases bad
+
+private theorem receive_shrinks (h : Handle) (a a1 : Owned.Arena) (i id : Nat) (ev : Signal)
+    (ok : Owned.receive h a i false ev = .ok (some id, a1)) :
+    a1.port.queued.length + 1 = a.port.queued.length := by
+  simp only [Owned.receive, bind, Except.bind, pure, Except.pure] at ok
+  split at ok; · cases ok
+  split at ok
+  · cases ok
+  · rename_i tp hTake
+    obtain ⟨t, p⟩ := tp
+    cases t with
+    | none => cases ok
+    | some ticket =>
+      dsimp only at ok
+      split at ok
+      · rename_i blk hl
+        split at ok
+        · cases ok
+        · simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at ok
+          obtain ⟨_, rfl⟩ := ok
+          simpa [Owned.collect, Owned.copyTo] using takeNext_shrinks _ _ _ _ _ _ _ _ hTake
+      · cases ok
+
+private theorem receive_code (h : Handle) (a : Owned.Arena) (i : Nat) (ev : Signal) (c : UCode)
+    (bad : Owned.receive h a i false ev = .error c) : c ≠ .resourceExhausted := by
+  simp only [Owned.receive, bind, Except.bind, pure, Except.pure] at bad
+  split at bad; · cases bad; decide
+  split at bad
+  · rename_i e hTake; cases bad; exact takeNext_code _ _ _ _ _ _ _ hTake
+  · rename_i tp _
+    obtain ⟨t, p⟩ := tp
+    cases t with
+    | none => cases bad
+    | some ticket =>
+      dsimp only at bad
+      split at bad
+      · split at bad
+        · cases bad; decide
+        · cases bad
+      · cases bad; decide
+
+private theorem release_queued (h : Handle) (a b : Owned.Arena) (id : Nat)
+    (ok : Owned.release h a id = some b) : b.port.queued = a.port.queued := by
+  unfold Owned.release at ok
+  cases hl : a.live.lookup id with
+  | none => simp [hl] at ok
+  | some blk =>
+    cases blk with
+    | sender _ => simp [hl] at ok
+    | middleware _ => simp [hl] at ok
+    | receiver m t =>
+      cases hd : drop h a.port t with
+      | none => simp [hl, hd, guard] at ok
+      | some pend =>
+        cases hc : cleanup pend t with
+        | none => simp [hl, hd, hc, guard] at ok
+        | some dn =>
+          simp [hl, hd, hc, guard] at ok
+          split at ok
+          · cases ok
+            show dn.queued = a.port.queued
+            simp only [drop] at hd
+            split at hd; · cases hd
+            cases hd
+            simp only [cleanup] at hc
+            split at hc
+            · cases hc; rfl
+            · cases hc
+          · cases ok
+
+/-- A scan with a budget of at least one more than the queued frames never stops early:
+every round either ends the attempt or dequeues one frame, and release never refills the queue. -/
+theorem pullScan_sufficient (h : Handle) (i : Nat) (accepts : Message → Bool) (ev : Signal)
+    (n : Nat) (a : Owned.Arena) (enough : a.port.queued.length < n) :
+    Owned.pullScan h a i accepts ev n ≠ .error .resourceExhausted := by
+  induction n generalizing a with
+  | zero => omega
+  | succ k ih =>
+    simp only [Owned.pullScan, bind, Except.bind, pure, Except.pure]
+    cases hr : Owned.receive h a i false ev with
+    | error c => exact fun e => receive_code h a i ev c hr (by cases e; rfl)
+    | ok r =>
+      obtain ⟨res, a1⟩ := r
+      try dsimp only
+      cases res with
+      | none => intro e; cases e
+      | some id =>
+        try dsimp only
+        have shrink := receive_shrinks h a a1 i id ev hr
+        cases hRead : Owned.read a1 id with
+        | none => intro e; cases e
+        | some m =>
+          try dsimp only
+          cases hAcc : accepts m with
+          | true => intro e; cases e
+          | false =>
+            try dsimp only
+            apply ih
+            cases hRel : Owned.release h a1 id with
+            | none => simp only [Option.getD_none]; omega
+            | some a2 => simp only [Option.getD_some, release_queued h a1 a2 id hRel]; omega
+
+/-- The public pull attempt never stops early: its internal budget is always sufficient, so a
+`UCode.ResourceExhausted` early stop can never be observed from `pullFirstAdmitted`. -/
+theorem pullFirstAdmitted_never_exhausted (h : Handle) (a : Owned.Arena) (i : Nat)
+    (accepts : Message → Bool) (ev : Signal) :
+    Owned.pullFirstAdmitted h a i accepts ev ≠ .error .resourceExhausted :=
+  pullScan_sufficient h i accepts ev _ a (Nat.lt_succ_self _)
+
+/-- Outside callback barrier (`req~utransport-owned-teardown-waits-running~2`,
+`req~utransport-zerocopy-teardown-waits-running~3`): an outside close while a callback other than
+the caller runs waits (`none`), whether or not the route is already closed. -/
+theorem outside_close_waits (h : Handle) (s : Port) (b : Boundary) (c : Callback)
+    (caller : Option Callback) (running : s.running = some c) (other : caller ≠ some c) :
+    control h s b .close caller = (none, s) := by
+  have hb : s.barrier caller = true := by
+    simp [Port.barrier, running]
+    exact fun e => other e.symm
+  simp [control, hb]
+
+/-- Repeat-close barrier (`req~utransport-owned-teardown-repeat-noop~2`,
+`req~utransport-zerocopy-teardown-repeat-noop~3`): after an in-callback self-close, a second,
+outside close of the closed route still waits while that callback runs, instead of returning Ok. -/
+theorem closed_outside_close_waits (h : Handle) (s : Port) (b : Boundary) (c : Callback)
+    (running : s.running = some c) :
+    control h s.close b .close none = (none, s.close) := by
+  apply outside_close_waits h s.close b c none (by simp [Port.close, running])
+  simp
+
+/-- Self-close never waits (`req~utransport-owned-teardown-from-sink~2`): a close from within
+the running callback completes with Ok and ends admission. -/
+theorem self_close_never_waits (h : Handle) (s : Port) (b : Boundary) (c : Callback)
+    (running : s.running = some c) (open_ : s.closed = false) :
+    control h s b .close (some c) = (some .ok, s.close) := by
+  simp [control, Port.barrier, running, open_]
+
+/-- A successful outside close (`some .ok` with no caller) implies that no callback is running
+on the route: the barrier is never bypassed through the closed-route no-op. -/
+theorem outside_close_ok_quiescent (h : Handle) (s : Port) (b : Boundary)
+    (ok : (control h s b .close none).1 = some .ok) : s.running = none := by
+  cases hr : s.running with
+  | none => rfl
+  | some c =>
+    have := outside_close_waits h s b c none hr (by simp)
+    rw [this] at ok
+    cases ok
+
+/-- Shared rule across entry points: `Owned.manage` and `ZeroCopy.step` both delegate to
+`control`, so an outside repeat close on an already closed route with a running callback
+waits and changes nothing in either storage model. -/
+theorem entry_points_share_barrier (h : Handle) (a : Owned.Arena) (p : ZeroCopy.Pool)
+    (c : Callback) (boundA : a.bound.all (· == h.route) = true)
+    (runA : a.port.running = some c) (runP : p.port.running = some c) :
+    Owned.manage h a .close none = (none, a) ∧
+      ZeroCopy.step h p (.control .close none) = ZeroCopy.reconcile p p.port := by
+  have hA := outside_close_waits h a.port .library c none runA (by simp)
+  have hP := outside_close_waits h p.port .library c none runP (by simp)
+  constructor
+  · simp [Owned.manage, boundA, hA]
+  · simp [ZeroCopy.step, hP]
+
+/-- Setup does not imply realizability (eval-02 T19, C03/C04): a route whose source is a concrete
+method address (resource 1) with no sink accepts no valid message at all, since no message type's
+shape admits that source/sink pair. No setup refusal is mandated for such a route. -/
+theorem method_source_sinkless_unrealizable (r : Route) (m : Message)
+    (src : r.source.resource = 1) (noSink : r.sink = none) : r.accepts m = false := by
+  cases hv : m.valid
+  · simp [Route.accepts, hv]
+  · cases hs : (r.source == m.source) with
+    | false => simp [Route.accepts, hv, hs]
+    | true =>
+      have hsrc : m.source.resource = 1 := by rw [← beq_iff_eq.mp hs, src]
+      cases hk : (r.sink == m.sink) with
+      | false => simp [Route.accepts, hv, hs, hk]
+      | true =>
+        have hsink : m.sink = none := by rw [← beq_iff_eq.mp hk, noSink]
+        exfalso
+        simp only [Message.valid, Bool.and_eq_true] at hv
+        have hShape := hv.1.1.1.1.2
+        cases hkind : m.kind <;> simp [Message.shape, hkind, hsrc, hsink] at hShape
+
+/-- Fixture: an admitted Owned topic route (source resource `0x9876`, no sink). -/
+private def topicRoute : Route :=
+  { number := 23, source := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩, storage := .owned, encoding := 9 }
+
+/-- Realizable class witness: a topic route with no sink accepts a valid Publish, and allocation
+plus a successful send transition exist for it (eval-02 T19). -/
+theorem topic_route_realizable :
+    let h : Handle := ⟨topicRoute, { storage := .owned }, by decide⟩
+    let m : Message :=
+      { id := ⟨0x03E87000, 0x8000000000000001⟩, source := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩,
+        kind := .publish, encoding := some 9, payload := some [2, 4, 6] }
+    topicRoute.accepts m = true ∧ (Owned.allocate h {} m).isSome = true := by
+  decide
 
 end UPProtocol.Transport

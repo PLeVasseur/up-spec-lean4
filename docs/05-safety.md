@@ -1,7 +1,7 @@
 # 05 · A protected Publish route
 
-This v0.5.0 model targets the sealed up-spec tree
-`1563402e7290b88b8e19908e86b6adb57441df1e`. Start with the
+This v0.6.0 model targets the sealed Stage 5 up-spec tree
+`44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Start with the
 [executable scenarios](../UPProtocol/Examples/Safety.lean). In the push example a sample
 created at 10 with TTL 5 expires at wall time 16. A fresh sample then occupies the sole
 queue slot and the application receives 8. The pull example records a binding arrival
@@ -19,9 +19,11 @@ separate cross-check. This model grants zero SDK or certification credit.
 [Strict mode](../UPProtocol/Spec/Safety/StrictMode.lean) distinguishes the shared route
 identifier from the endpoint key. Reliability, discard policy and history must agree on
 one transport. Each endpoint checks its own depth, required priority and deadline against
-its offered capability. This profile uses only drop-newest and drop-oldest. See
+its offered capability. Omitted reliability or overflow settings resolve to their documented
+defaults before order-independent comparison, and overflow comparison covers canonical policy
+kind and parameters; this profile uses only drop-newest and drop-oldest. See
 `safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc`,
-`req~ssr-qos-consistent-declarations~1` and `req~ssr-qos-consistent-overflow~1`.
+`req~ssr-qos-consistent-declarations~2` and `req~ssr-qos-consistent-overflow~2`.
 
 [Startup](../UPProtocol/Spec/Safety/Startup.lean) applies core checks in every mode.
 Duplicate endpoint keys fail normalization. Repeated policy records are reported separately.
@@ -49,12 +51,24 @@ severity of a reached deviation. It cannot clear a known failure.
   build passed and no setup refusal names its route, the setup or the transport. Package
   disclosures include supplier authority. Every route and covered helper scope gets four
   guarantee rows with the full declaration and separate required, established and admitted
-  fields. A refused scope admits nothing, so `(true, true, false)` is reachable. Each acknowledgement has a current, stale or unmatched status, separate from its
-  validity. `ReportObligation` also requires every expected finding, refusal, build and record,
+  fields. A refused scope admits nothing, so `(true, true, false)` is reachable. Each row also
+  carries a field-wise projection (`GuaranteeFields`): a field on which matching declarations
+  agree is reported verbatim, a field on which they disagree is `ambiguous` on that field only,
+  and an omitted field stays `missing`; a conflicting row is never admitted
+  (`fieldwise_report_preserves_common`, `req~ssr-strict-report-rg-transitive-closure~2`).
+  Installation requires the package's actual execution context to be one of the route's
+  declared contexts and covered by the releaser-bound compatibility record
+  (`installed_context_covered`, `admitted_context_coverage`). Each acknowledgement has a
+  current, stale or unmatched status, separate from its validity. A lower revision is stale
+  only when it is in the deviation's known superseded history; an unknown lower revision is
+  unmatched, and neither discharges the deviation (`stale_or_unmatched_cannot_discharge`,
+  `req~ssr-strict-report-ack-freshness~3`). `ReportObligation` also requires every expected finding, refusal, build and record,
   so erasing content cannot satisfy it (`erased_findings_fail`). See
   `report-claims-and-packages.adoc` in the same directory,
   `req~ssr-strict-report-claims-evidence-state~2`, and `how-checks-run.adoc`,
-  `req~ssr-strict-report-capacity-preflight~1`. Counts are logical rows. Fixed Rust layout,
+  `req~ssr-strict-report-capacity-preflight~2` (covering all applicable sections, findings,
+  named refusals, prerequisite skips and group-call survivor capacity). Counts are logical rows.
+  Fixed Rust layout,
   inline capacity, graph completeness and supplier authority need independent evidence.
 
 ## Admission and wire checks
@@ -69,36 +83,54 @@ identifiers do not confer permission to originate a format. See
 `up-l1/wires/e2e/headers-and-records.adoc`, `req~wire-e2e-serialized-distinct-encoding-id~1`.
 
 [Wires identity](../UPProtocol/Spec/Wires/Identity.lean) provisions the sending relation
-and checks explicit locality declarations. An empty source needs exact raw membership
-before substitution. Explicit none differs from missing. The element derives one numeric
-expected ID per wire invocation. ID14/15 and ID16/17 exercise equivalent IPv6 and IPvFuture
-names through delivery. The wire compares extent and CRC first, then declared and expected
-numbers. A colliding ID offers no authentication. See the E2E files under
-`safety/requirements/up-rust/up-l1/wires/e2e/` including `receiving-declarations.adoc`,
-`req~ssr-e2e-receiving-contexts-compared~1`, and `expected-data-id-and-setup.adoc`.
+and checks explicit locality declarations separately from the independently configured
+receiver and publisher deployment authorities (`Channel.receiverConfigured`,
+`Channel.peerConfigured`), so configuration-versus-declaration mismatches
+(`receiver_authority_mismatch_refused`, `peer_authority_mismatch_refused`) stay distinct from
+sender-versus-receiver locality conflicts (`locality_conflict_separate_from_config`). An empty
+source needs exact raw membership before substitution. Explicit none differs from missing. The
+element derives one numeric expected ID per wire invocation. ID14/15 and ID16/17 exercise
+equivalent IPv6 and IPvFuture names through delivery. The wire compares extent and CRC first,
+then declared and expected numbers. A colliding ID offers no authentication. See the E2E files
+under `safety/requirements/up-rust/up-l1/wires/e2e/` including `data-id-derivation.adoc`,
+`req~ssr-e2e-authority-context-checked~1`, `req~ssr-e2e-locality-agreement-checked~1`,
+`receiving-declarations.adoc`, `req~ssr-e2e-receiving-contexts-compared~1`, and
+`expected-data-id-and-setup.adoc`.
 
 Push checks physical size, metadata, raw membership, wall time and protection before queue
-admission. A positive TTL is valid at equality. Take rechecks expiry. Pull reports represent
-observed bounded queue entries and the element runs admission at acquisition. An absent
-payload with no identifier or a different format gives `unprotected` after earlier checks.
-Present zero-length protected bytes reach framing and fail as corrupt. The route records
-one loss category. E2E wire refusals share the E2E total, with the precise reason on the
-step. A failed owner poll consumes no sample. An observable overflow still ends a gap.
-See `refusals-and-unprotected.adoc`, `req~ssr-e2e-unprotected-topic~1`, and
+admission, recording the exact short-circuiting admission stages (`pushCheckTrace`,
+`takeSampleTrace`, `receiveTrace`) independently of whether raw metadata text byte count is
+zero (`push_offer_expired_stops_at_ttl`, `push_offer_zero_meta_still_records_stages`,
+`push_take_expired_stops_at_ttl`, `pull_take_expired_stops_at_ttl`). A positive TTL is valid at
+equality. Take rechecks expiry: a passing push take executes exactly one TTL, one protection
+and one decode stage and no preflight, and the plain take returns the traced take's receipt
+(`push_take_passing_stages_once`, `push_take_skips_preflight`). Pull reports represent observed bounded queue entries and the
+element runs admission at acquisition. An absent payload with no identifier or a different
+format gives `unprotected` after earlier checks. Present zero-length protected bytes reach
+framing and fail as corrupt. The route records one loss category. E2E wire refusals share the
+E2E total, with the precise reason on the step. A failed owner poll consumes no sample. An
+observable overflow still ends a gap. See `refusals-and-unprotected.adoc`,
+`req~ssr-e2e-unprotected-topic~1`, and
 `safety/requirements/up-rust/up-l1/route-observation/ttl-checking-and-refusal-causes.adoc`,
-`req~ssr-qos-ttl-checked-at-arrival~1` and `req~ssr-qos-ttl-checked-at-take~1`.
+`req~ssr-qos-ttl-checked-at-arrival~1`, `req~ssr-qos-ttl-checked-at-take~1`,
+`req~ssr-qos-ttl-one-cause~1`, and `req~ssr-qos-ttl-refused-no-e2e-header-check~1`.
 
-The [CRC proof](../UPProtocol/Thm/Safety/Checksum.lean) covers one substituted covered
-octet with the original tag. [Publisher and delivery proofs][topic] bind the fault to a
-prior encode. A publisher retains its channel and incarnation over serialized attempts.
+[Checksum](../UPProtocol/Spec/Safety/Checksum.lean) delegates big-endian encoding and CRC-64/XZ
+directly to canonical Layer 2 `UPProtocol.Spec.Wires.Profile`, and the
+[CRC proof](../UPProtocol/Thm/Safety/Checksum.lean) derives `single_octet_detected` directly
+from `Wires.E2E.single_byte_detected`. [Publisher and delivery proofs][topic] bind the fault to
+a prior encode. A publisher retains its channel and incarnation over serialized attempts.
 Contention precedes consumption. Later encode failure consumes the counter. Exhaustion
 persists. The caller must thread the unique returned state and supply fresh incarnation
 samples. The model does not enforce Rust ownership on arbitrary Lean terms.
 
 ## Replay and diagnostics
 
-[Replay](../UPProtocol/Spec/Safety/Replay.lean) and [its proofs][replay] implement the
-following E2E replay cases. A failed inner decode retains the accepted replay transition.
+[Replay](../UPProtocol/Spec/Safety/Replay.lean) and [its proofs][replay] delegate replay-window
+judgment (`judgeWindow`), epoch/reference dispatch (`replay`), and pending-hole accounting
+(`pending`) to canonical Layer 2 `UPProtocol.Spec.Wires.Epoch` / `Wires.Window`
+(`replay_eq_wires_dispatch`, `pending_eq_wires_pending`), implementing the following E2E replay
+cases. A failed inner decode retains the accepted replay transition.
 
 * Resynchronization (RR6 and RR7 in `up-l1/wires/e2e/incarnations-and-resync.adoc`).
   A declared increasing sender with a newer start is accepted immediately. For a sender
@@ -116,10 +148,16 @@ following E2E replay cases. A failed inner decode retains the accepted replay tr
   finalizes it. A reference change also flushes holes. A late fill needs an actual copy.
 * Arrival history (FG7 in `arrival-history.adoc`). The pending gauge has at most 63 holes.
   From 4 to 68, then a first 30, it goes from 0 to 63 to 62. A request delivers 30.
-  Publish counts it late. Cumulative figures distinguish exact maximum from overflow.
-  Each run adoption, re-adoption included, publishes a separate contribution. A join and an
-  immediate restart are not adoptions and add nothing to either figure. Eviction or contention
-  can force unknown for a nonempty prefix. An unknown cumulative contribution remains unknown.
+  Publish counts it late. Only a count strictly below `M = 2^32 - 1` is exact: landing on,
+  crossing or incrementing at `M` is saturated, never an exact maximum
+  (`saturation_distinct`). Each run adoption, re-adoption included, publishes a separate
+  contribution. A join and an immediate restart are not adoptions and add nothing to either
+  figure. Eviction or contention can force unknown for a nonempty prefix
+  (`incomplete_unknown`). The cumulative never-arrived figure keeps a capped count with two
+  independent sticky flags, `saturated` and `incomplete`: an unknown contribution keeps the
+  known count and saturation and marks the figure incomplete, so from `M - 2` the contributions
+  5, unknown and 2 give `{ value := M, saturated := true, incomplete := true }`
+  (`saturated_sticky`, `req~ssr-e2e-cumulative-incomplete~2`).
   See `req~ssr-e2e-adoption-not-delivered~2`.
   See `req~ssr-e2e-saturation-not-exact~1` and `req~ssr-e2e-lost-history-safe~1`.
 
@@ -189,7 +227,10 @@ and deployed Rust behavior need their own evidence.
   `ordinary` refuses an unestablished claim in every mode, with the claim and the missing
   condition. `admitted_claims_established` proves the converse of admission.
 * For a route that claims assurance, each exact package revision must have a
-  disclosure, an authority and a compatibility record. The findings cite
+  disclosure, an authority and a compatibility record, and a route whose sources contain no
+  composition package at all is refused as unoffered (`part_only_assured_refused`).
+  Conflicting disclosures of one `(id, revision)` are ambiguous in either order
+  (`ambiguous_package_refused`, `resolvePackage_perm`). The findings cite
   `req~ssr-strict-rule-package-unoffered~1`, `req~ssr-strict-rule-package-releaser-missing~1`
   and `req~ssr-strict-rule-package-compat-missing~1`.
 * Declared and observed roles are checked independently for helpers and adapters.
@@ -208,7 +249,7 @@ and deployed Rust behavior need their own evidence.
   that lists every failing deadline endpoint, sorted by key, with D, L, r, J, its bound or an
   explicit absence, the clock units and the budget. `budget_no_escape`, `mem_failing` and
   `budget_dispatch` cover escape, order independence and Report versus Enforce. See
-  `req~ssr-detection-bound-finding-names-endpoint~1`.
+  `req~ssr-detection-bound-finding-names-endpoint~2`.
 * `ClaimSupport.missing` refuses a backing configuration that names a revision the
   route did not install (`Missing.uninstalled`), in every mode. `admitted_claims_bound` proves
   admission against the independent `SupportBound` relation. See
@@ -227,7 +268,7 @@ and deployed Rust behavior need their own evidence.
   `req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
   `req~ssr-destruction-inline-permitted~2`, `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`,
   `req~ssr-peer-failure-no-shared-work-release~1`, `req~ssr-peer-restart-no-shared-work-release~1`,
-  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`):
+  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~4`):
   [PendingCleanup.lean](../UPProtocol/Spec/Safety/PendingCleanup.lean) models `PeerFailureKind`,
   `ExecContext.peerFailureSharedHeapNone`, `EndingPathChoice`, `excludedForMode`,
   `inlinePermitted`, `mustHandoffToReleaseService`, `selectEndingPath`, `AsyncCleanupTrigger`,
@@ -250,17 +291,34 @@ and deployed Rust behavior need their own evidence.
   `ackMatches`: `0` `zeroTargets`, `1` `resolved`, `> 1` `sourceCollision`), proved in
   `ack_target_resolution_precedence`, `ack_single_entry_count`, `ack_collision_unmatched`, and
   `ack_resolution_order_independent`.
+* `req~ssr-qos-deadline-and-event-only~2`: omitting `event_only()` means `false`, and one
+  endpoint that declares both a deadline and `event_only()` is refused in every mode, naming
+  its route, both settings and the endpoint keys (`deadline_and_event_only_refused`); detector
+  event-only keys are collected independently of deadline absence
+  (`detector_event_only_refused`).
 * `req~ssr-qos-neither-asil-refusal-forbidden~1`: `neitherTriggers` emits a `Severity.forbidden`
   finding for ASIL non-detector receive routes declaring neither a deadline nor `event_only()`
   (`asil_neither_forbidden_refused`).
-* `req~ssr-bound-work-iterations~2`, `req~ssr-wait-returns~3`, `req~ssr-wait-returns-on-wake~2`,
-  `req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-time-only-unsupported-refused~1`,
-  and `req~ssr-wait-returns-on-peer-death~2`: `WaitLoop` / `stepTimeOnly` / `stepWait` /
+* `req~ssr-bound-work-iterations~4`, `req~ssr-wait-returns~5`, `req~ssr-wait-returns-on-wake~4`,
+  `req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-time-only-unsupported-refused~3`,
+  and `req~ssr-wait-returns-on-peer-death~4`: `WaitLoop` / `stepTimeOnly` / `stepWait` /
   `runWait` / `admitWait` in [Timing.lean](../UPProtocol/Spec/Safety/Timing.lean) prove the
-  `W + 3` recheck-pass ceiling with interruption-absorbing time-only continuation, setup refusal
-  for non-absorbing backends, prompt peer-death return, and `t = D` non-re-entry
-  (`wait_passes_bounded`, `time_only_absorbs_interruptions`, `wait_setup_refuses_unsupported`,
-  `time_only_filters_wakes_preserves_peer_death`, `exact_deadline_commits_nothing`).
+  `W + 3` recheck-pass ceiling, attained with equality in the interruption walkthrough
+  (`W = 2`, exactly 5 passes), with interruption-absorbing time-only continuation (absorbing
+  early false `timerResume` strictly before `D` without premature expiry or pass consumption),
+  no repeated equality check at `t = D` and at most one bounded finalization step
+  (`repeated_equality_check_rejected`, `finalization_steps_le_one`). An observed ready recheck
+  `.wake t true` at `t ≤ D` returns ready with no later rescue event, while a first ready
+  observation after `D` expires; false wakes are filtered without granting readiness. Setup
+  refuses backends lacking either interruption absorption or bounded non-spinning deadline
+  finalization (`WaitSetup.boundedFinalization`, which defaults to `false` and must be
+  declared), prompt peer-death and terminal
+  send-failure return (`WaitEvent.sendFail` / `WaitOutcome.sendFailed`), `t = D` non-re-entry,
+  and temporal outcome correctness (`wait_passes_bounded`, `time_only_absorbs_interruptions`,
+  `early_false_timer_resume_absorbed`, `early_resume_preserves_peer_death`,
+  `wait_setup_refuses_unsupported`, `time_only_filters_wakes_preserves_peer_death`,
+  `exact_deadline_commits_nothing`, `done_immutable`, `no_early_expiry`,
+  `late_terminal_expires`).
 * `req~ssr-nonwaiting-release-service-starts-autonomously~1` and
   `req~ssr-nonwaiting-release-service-destroys~3`: `autonomous_dispatch` shows the service
   starts destruction with no further application call; `normal_completion` and `no_replay` show
@@ -268,6 +326,6 @@ and deployed Rust behavior need their own evidence.
   completion conditional on policy-named dependency progress.
 * Claim fields keep their exact 3-way absence state (`req~ssr-strict-report-claims-phases~2`,
   `req~ssr-strict-report-claims-domain~3`, `req~ssr-strict-report-claims-fault-sets~2`,
-  `req~ssr-strict-report-claims-evidence-state~2`) and `req~ssr-qos-deadline~3` matches
-  `Timing.detection`.
-* Every cited SID resolves identically in `1563402e7290b88b8e19908e86b6adb57441df1e`.
+  `req~ssr-strict-report-claims-evidence-state~2`) and `req~ssr-qos-deadline~4` matches
+  `Timing.detection`, `arrival_recorded`, and `prequeue_expiry_no_arrival`.
+* Every cited SID resolves identically in `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`.

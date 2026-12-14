@@ -8,7 +8,7 @@ import UPProtocol.Thm.Safety.EndToEndFFI
 
 ## up-spec References
 * safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
-  `req~ssr-qos-deadline~3`
+  `req~ssr-qos-deadline~4`
 * safety/requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc
   `req~ssr-qos-detection-bound-stated~3`
 * safety/requirements/up-rust/up-l1/runtime/ownership-passing-and-no-replay.adoc
@@ -42,7 +42,7 @@ theorem queue_source (p : Package) (s : Receiver p) (x : Input) (q : QueuedSampl
     · simp [move] at stored
       subst stored
       right
-      cases hB : p.timing.binding <;> simp [QueuedSample.envelope] at *
+      cases hB : p.timing.binding <;> simp [QueuedSample.envelope, arrivalCheck] at *
       · exact ⟨wall, a, by grind, by grind, by grind⟩
       · exact ⟨wall, a, by grind, by grind, by grind⟩
   | take i time busy =>
@@ -123,7 +123,7 @@ theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
         split at delivered
         · contradiction
         · exact ⟨by omega, by grind, .validatedPush e, rfl, by simp [QueuedSample.envelope]; omega,
-            delivered⟩
+            by simpa using delivered⟩
       | rawPull e =>
         simp only [hq] at delivered
         split at delivered
@@ -132,7 +132,7 @@ theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
           simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hBounds
           exact ⟨by omega, by grind, .rawPull e, rfl,
             by simp [QueuedSample.envelope]; exact Nat.le_of_not_lt hBounds.1,
-            Nat.le_of_not_lt hBounds.2, delivered⟩
+            Nat.le_of_not_lt hBounds.2, by simpa using delivered⟩
 
 /-- Installation through take, including actual origin, per-frame binding and owner transfer. -/
 theorem delivery_provenance (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
@@ -166,11 +166,11 @@ theorem delivery_provenance (b : Boundaries) (p actual : Package) (s : Setup) {s
       | pull b => simp [hB] at tag
     have hPre : preflight p.channel e = none := by
       dsimp only [QueuedSample.envelope] at adm
-      unfold arrivalCheck pushCheck at adm
+      unfold arrivalCheck arrivalCheckTrace pushCheckTrace at adm
       simp only [hPush] at adm
       cases hp : preflight p.channel e with
       | none => rfl
-      | some f => simp [hp, Option.orElse] at adm
+      | some f => simp [hp] at adm
     have hMeta : e.metadataWorkBytes ≤ p.channel.maxMetadataBytes :=
       Nat.le_of_not_lt fun hGt => by
         rw [metadata_oversized_refused_first p.channel e hGt] at hPre
@@ -243,25 +243,31 @@ theorem enabled_after_prefix (p : Package) (serial : Nat) (xs : List (Nat × Env
   have good : reportOK p before ⟨0, 0⟩ = true := by simp [reportOK, start, origin, enterMonitor]
   have hPre : preflight p.channel e = none := (accepted_checks _ _ _ _ _ _ valid).1
   have hTakeVal : (takeSample p.channel {} e wall false).value = some v := by
-    simpa [receive, hPre] using valid
+    have hFst : ∀ sc, (takeSampleCore p.channel {} e wall false sc).1 =
+        takeSample p.channel {} e wall false := by
+      intro sc; unfold takeSample takeSampleCore
+      cases expiry e wall <;> try rfl
+      cases protection p.channel e <;> rfl
+    simpa [receive, receiveCore, hPre, hFst] using valid
   have hFits := arrival_fits p e wall pass
+  have hPass : (arrivalCheckTrace p e wall).1 = none := pass
   let q := (step p before (.offer p.writer e wall ⟨0, 0⟩)).next
   cases hB : p.timing.binding with
   | push =>
     apply (enabled_delivery p q 0 (.validatedPush e) wall false v slot _ _ hFits.1 hFits.2 _).1
-    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, applyUpdate, free,
+    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, applyUpdate, free,
         BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, move, hB,
+    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, move, hB,
         BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, hist, hTakeVal,
+    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, hist, hTakeVal,
         BindingQueue.sample]
   | pull b =>
     apply (enabled_delivery p q 0 (.rawPull e) wall false v slot _ _ hFits.1 hFits.2 _).1
-    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, applyUpdate, free,
+    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, applyUpdate, free,
         BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, move, hB,
+    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, move, hB,
         BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, hist, valid,
+    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, hist, valid,
         BindingQueue.sample]
 
 /-- An accepted queue arrival resets the gap, including a drop on a full route. -/
@@ -274,9 +280,31 @@ theorem arrival_recorded (p : Package) (s : Receiver p) (e : Envelope) (wall : O
   simp [reportOK] at ordered
   have time := Nat.not_lt.mpr ordered.1
   have real := Nat.not_lt.mpr ordered.2.2.1
+  have hPass : (arrivalCheckTrace p e wall).1 = none := pass
   dsimp only [step, planStep, offerPlan, commit]
-  simp only [pass, valid, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ite_false]
+  simp only [hPass, valid, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ite_false]
   split <;> simp [track, monitorStep, time, real]
+
+/-- (`req~ssr-qos-deadline~4`): a push frame refused before reaching the queue (e.g., already
+expired at route-arrival TTL check) has not arrived and leaves the deadline monitor gap origin,
+serial, `lastActual` and queue unchanged; by contrast, an accepted arrival resets the gap even
+when overflow (`drop-newest`) subsequently discards it (`arrival_recorded`). -/
+theorem prequeue_expiry_no_arrival (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : Arrival)
+    (hPush : p.timing.binding = .push)
+    (hPre : preflight p.channel e = none)
+    (hExp : expiry e wall = some .expired) :
+    let out := step p s (.offer p.writer e wall a)
+    out.refusal = some .expired ∧
+    out.next.monitor = s.monitor ∧
+    out.next.lastActual = s.lastActual ∧
+    out.next.binding = s.binding := by
+  have hBad : arrivalCheck p e wall = some .expired :=
+    push_time_first p e wall .expired hPush hPre hExp
+  have hRef := ingress_refused p s e wall a .expired hBad
+  refine ⟨hRef.1, hRef.2.2.1, ?_, hRef.2.1⟩
+  have hTr : (arrivalCheckTrace p e wall).1 = some .expired := hBad
+  simp [step, planStep, offerPlan, hTr, commit, track]
 
 /-- The receiver's actual sequence of competing service opportunities realizes the gap fold. -/
 theorem probes_agree (p : Package) (s : Receiver p) (xs : List Probe) :
@@ -335,6 +363,43 @@ theorem installed_clock (b : Boundaries) (p actual : Package) (s : Setup)
   rw [(entry_clock s clear).2]
   simp [qualified] at qualifiedSetup
   grind
+
+/-- Installation via either `install` or `installChecked` entails that `p.context` is a runnable
+context of `p.route` and is covered (together with every runnable context and used part of
+`p.route`) by a revision-bound compatibility statement from the uniquely resolved validated
+releaser of `Source.package p.id p.revision` (`req~ssr-package-compatibility-contexts~1`,
+`req~ssr-guarantee-when-established-context~1`). -/
+theorem installed_context_covered (b : Boundaries) (p actual : Package) (s : Setup)
+    {serial : Nat} (r : Receiver p)
+    (ok : install b p actual s serial = some r ∨
+      installChecked b p actual s serial = .ok r) :
+    p.context ∈ p.route.contexts ∧
+    ∃ row c,
+      resolvePackage s.evidence p.id p.revision = .unique row ∧
+      c ∈ s.evidence.compatRecords ∧
+      c.witnesses row (routeParts p.route) (.package p.id p.revision) p.route.contexts = true ∧
+      p.context ∈ c.contexts ∧ p.context ∉ row.uncovered := by
+  have hInst : install b p actual s serial = some r := by
+    rcases ok with h | h
+    · exact h
+    · rw [← install_checked_to_option, h]; rfl
+  obtain ⟨_, _, _, hQual, _, _⟩ := installed_evidence _ _ _ _ _ hInst
+  simp only [qualified, Bool.and_eq_true, decide_eq_true_eq] at hQual
+  have hCtxMem : p.context ∈ p.route.contexts := by grind
+  have hCov : packageCompatCovered s.evidence (.package p.id p.revision) (routeParts p.route)
+      p.route.contexts = true := by grind
+  unfold packageCompatCovered at hCov
+  cases hRes : resolvePackage s.evidence p.id p.revision with
+  | missing => simp [hRes] at hCov
+  | ambiguous => simp [hRes] at hCov
+  | unique row =>
+    simp only [hRes, Bool.and_eq_true, List.any_eq_true] at hCov
+    obtain ⟨⟨_, _⟩, c, hcMem, hcWit⟩ := hCov
+    have hIn : p.context ∈ c.contexts ∧ p.context ∉ row.uncovered := by
+      simp only [CompatRecord.witnesses, Bool.and_eq_true, List.all_eq_true,
+        decide_eq_true_eq] at hcWit
+      exact hcWit.2 p.context hCtxMem
+    exact ⟨hCtxMem, row, c, rfl, hcMem, hcWit, hIn.1, hIn.2⟩
 
 /-- Reinstallation checks quiescence and changes the serial independently of the sender. -/
 theorem reinstall_fresh (b : Boundaries) (p actual : Package) (s : Setup)

@@ -9,6 +9,10 @@ and re-run the file to inspect a boundary. All checks use the executable layer.
 
 ## up-spec References
 * up-l2/api.adoc:303-538 and up-l2/execution/notifications-abandonment-and-timers.adoc
+* up-l2/api.adoc:731-733 `dsn~communication-layer-rpc-client-terminal-event~2` (first qualifying
+  terminal event, delivery at `t = D`) and up-l2/api.adoc:819-821
+  `dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2` (`DeadlineExceeded` strictly
+  after `D` or on a failed required deadline-clock read)
 * up-l2/streamer/loss-accounting-and-rpc-errors.adoc and up-l2/dispatchers/README.adoc
 * up-l3/usubscription/v3/README.adoc and up-l3/usubscription/v4/overview-and-subscriber.adoc
 * up-l3/udiscovery/v3/{service,client}.adoc and up-l3/utwin/v2/README.adoc
@@ -196,11 +200,11 @@ private def foreign := { frame with source := { client with host := "c" } }
 #guard (run route [closed, take foreign]).journal 0 = none
 #guard (run route [closed, take foreign]).next = 0
 #guard (run route [take foreign]).occupied = []
-#guard (ingest ⟨[(route, {})], 0, 0⟩ foreign .available (some 0) .worker {}).unreserved = 1
-#guard (ingest ⟨[(route, {})], 0, 0⟩ foreign .available (some 0) .worker {}).unsentRpc = 1
-#guard ((ingest ⟨[(route, {})], 0, 0⟩ foreign .available (some 0) .worker {}).routes.map
+#guard (ingest ⟨[(route, {})], 0, 0, []⟩ foreign .available (some 0) .worker {}).unreserved = 1
+#guard (ingest ⟨[(route, {})], 0, 0, []⟩ foreign .available (some 0) .worker {}).unsentRpc = 1
+#guard ((ingest ⟨[(route, {})], 0, 0, []⟩ foreign .available (some 0) .worker {}).routes.map
   (·.2.next)) = [0]
-#guard ((ingest ⟨[(route, {}), ({ route with id := 4, source := topic }, {})], 0, 0⟩ frame
+#guard ((ingest ⟨[(route, {}), ({ route with id := 4, source := topic }, {})], 0, 0, []⟩ frame
   .available (some 0) .worker {}).routes.map (·.2.next)) = [1, 0]
 #guard (run route [wait, wait]).parked = [0]
 #guard (run { route with overflow := .oldest } [wait, wait]).parked = [1]
@@ -448,9 +452,9 @@ private def sync : Sync := ⟨7, topic⟩
 private def topicsQuery : Query :=
   { query with method := .topics, pattern := some { topic with resource := 65535 } }
 private def shortRow : Entry :=
-  ⟨.topic { record with ttl := 1 }, 0, some 1000, some 1000, .parentFresh, 0, 0⟩
+  ⟨.topic { record with ttl := 1 }, 0, some 1000, some 1000, .parentFresh, 0, 0, 0⟩
 private def foreverRow : Entry :=
-  ⟨.topic record2, 0, none, none, .parentFresh, 0, 0⟩
+  ⟨.topic record2, 0, none, none, .parentFresh, 0, 0, 0⟩
 #guard resolveWith (fun _ => none) topicsQuery 101
   (select topicsQuery 101 [shortRow, foreverRow]) 100 = .error .unavailable
 #guard (match resolveWith
@@ -474,7 +478,7 @@ private def foreverRow : Entry :=
 private def one := resync false sync 8 {} (.success [record] true 8 none)
 private def both := resync false { sync with child := 8 } 8 one (.success [record] true 8 none)
 #guard both.rows.map Row.child = [8, 7]
-#guard both.upward.length = 2
+#guard both.upward.length = 1
 #guard outbound localSearch = some 500
 #guard outbound { localSearch with now := 500 } = none
 
@@ -557,13 +561,13 @@ private def upTopic : Uri := ⟨"ecu1", 0x8123, 1, 2, 0x8000⟩
 private def upRec (perm : UInt32) : Discovery.Topic :=
   ⟨upTopic, 0x8000, "A", "Msg", [], some perm, 60⟩
 private def upG1 : Discovery.Entry :=
-  ⟨.topic (upRec 3), 0, none, none, .directGrantee, 0, 0⟩
+  ⟨.topic (upRec 3), 0, none, none, .directGrantee, 0, 0, 1⟩
 private def upG2 : Discovery.Entry :=
-  ⟨.topic (upRec 1), 0, none, none, .directGrantee, 0, 1⟩
+  ⟨.topic (upRec 1), 0, none, none, .directGrantee, 0, 1, 2⟩
 private def upChild : Discovery.Entry :=
-  ⟨.topic (upRec 1), 0, none, none, .childReplicated, 0, 0⟩
+  ⟨.topic (upRec 1), 0, none, none, .childReplicated, 0, 0, 7⟩
 private def upParentCache : Discovery.Entry :=
-  ⟨.topic (upRec 1), 0, some 5000, some 5000, .parentCached, 0, 0⟩
+  ⟨.topic (upRec 1), 0, some 5000, some 5000, .parentCached, 0, 0, 99⟩
 private def upQ : Discovery.Query := ⟨.topics, some upTopic, false, true, 3, 1000, [], false⟩
 
 #guard Discovery.upwardWinner 100 upTopic [upParentCache, upChild, upG2, upG1] == some upG1
@@ -584,7 +588,7 @@ section ReconciliationScoping
 -- with A alone it answers `NotFound`.
 private def recTopicB : Uri := ⟨"ecu1", 0x8123, 1, 2, 0x8001⟩
 private def recRecB : Discovery.Topic := ⟨recTopicB, 0x8001, "B", "Msg", [], some 1, 60⟩
-private def recB : Discovery.Entry := ⟨.topic recRecB, 0, none, none, .childReplicated, 0, 0⟩
+private def recB : Discovery.Entry := ⟨.topic recRecB, 0, none, none, .childReplicated, 0, 0, 7⟩
 private def recWild : Uri := ⟨"ecu1", 0x8123, 1, 2, 0xFFFF⟩
 private def recQ : Discovery.Query := ⟨.topics, some recWild, false, true, 3, 1000, [], false⟩
 private def itemKeys : Discovery.Result → List Uri
@@ -601,7 +605,7 @@ section ReconciliationPrecedence
 -- Recognized parent reconciliation read with either `recursive` value versus an ordinary
 -- recursive wildcard query (`dsn~discovery-query-evaluation-order~2`,
 -- `dsn~discovery-recursive-local-first~3`, `dsn~discovery-recursive-central~4`,
--- `dsn~discovery-recursive-async~4`, `dsn~discovery-reconciliation-snapshot-branch-winners~1`).
+-- `dsn~discovery-recursive-async~5`, `dsn~discovery-reconciliation-snapshot-branch-winners~1`).
 private def rpWild : Uri := ⟨"*", 0x8123, 1, 2, 0xFFFF⟩
 private def rpRecFalse : Discovery.Query := ⟨.topics, some rpWild, false, true, 3, 1000, [], true⟩
 private def rpRecTrue : Discovery.Query := ⟨.topics, some rpWild, true, true, 3, 1000, [], true⟩
@@ -627,6 +631,106 @@ private def rpFinish : Discovery.Hop := .finish (fun _ => none)
   == none
 #guard (Discovery.visit (Discovery.start rpOrdTrue 100 [upParentCache] false) 1101 rpFinish).result
   == some (.error .deadlineExceeded)
+-- Stage 5 `dsn~discovery-recursive-async~5`: parent reply lacking assured full visibility
+-- terminates immediately as a failed branch (`Unavailable`), never returning partial local data.
+#guard (Discovery.visit (Discovery.start rpOrdTrue 100 [upParentCache] false) 150
+  (.parent [recB] false)).result == some (.error .unavailable)
 end ReconciliationPrecedence
 
+section Tier1BRegressions
+-- Tier-1B regression (RPC-01): strict `t > D` deadline boundary; delivery at exact equality
+-- `t = D` succeeds, while abandoning at `t = D + 1` commits `DeadlineExceeded` first.
+private def t1bCall : Rpc.Invocation := { method, source := client, micros := 10000 }
+private def t1bStart : Rpc.Slot :=
+  Rpc.drive (Rpc.beginCall 0 0 100 t1bCall) 0 100 (.submit .ok)
+private def t1bOkResp : Rpc.Response :=
+  ⟨1, 0, method, client, 10, .cs4, some (RawCode.ofUCode .ok), some [1], none, .terminal⟩
+#guard (Rpc.drive t1bStart 0 110 (.response t1bOkResp)).outcome ==
+  some (.delivered ⟨0, some [1], none, none, none⟩) &&
+  (Rpc.drive t1bStart 0 111 (.abandon {})).outcome ==
+  some (.delivered (Rpc.Delivery.ofUCode .deadlineExceeded))
+
+-- Tier-1B regression (RPC-05): failed required deadline-clock read records `clockFailed = true`
+-- and `DeadlineExceeded` while preserving the last admitted advisory ahead of ordinary refusals.
+private def t1bProt : Rpc.Slot :=
+  Rpc.drive (Rpc.beginCall 0 0 100 { t1bCall with protectedRoute := true }) 0 100 (.submit .ok)
+private def t1bAdv : Rpc.Response :=
+  { t1bOkResp with code := some (RawCode.ofUCode .aborted), arrival := .advisory 5 }
+private def t1bOrd : Rpc.Response :=
+  { t1bOkResp with code := some (RawCode.ofUCode .aborted), arrival := .refused .unauthenticated }
+private def t1bClockSlot : Rpc.Slot :=
+  Rpc.drive (Rpc.drive (Rpc.drive t1bProt 0 101 (.response t1bAdv)) 0 102 (.response t1bOrd))
+    0 103 .clockFailed
+#guard t1bClockSlot.clockFailed &&
+  t1bClockSlot.outcome == some (.delivered (Rpc.Delivery.ofUCode .deadlineExceeded)) &&
+  Rpc.timeoutReason t1bClockSlot == .advisory 5
+
+-- Tier-1B regression (DISC-01): distinct equal-rank writers on one topic produce an order-
+-- independent deterministic winner in `Discovery.upwardWinner`.
+private def t1bTopic : Uri := ⟨"ecu1", 0x8123, 1, 2, 0x8002⟩
+private def t1bRec (p : UInt32) : Discovery.Topic :=
+  ⟨t1bTopic, 0x8002, "T", "Msg", [], some p, 60⟩
+private def t1bW1 : Discovery.Entry := ⟨.topic (t1bRec 2), 0, none, none, .directGrantee, 0, 0, 1⟩
+private def t1bW2 : Discovery.Entry := ⟨.topic (t1bRec 1), 0, none, none, .directGrantee, 0, 0, 2⟩
+#guard Discovery.upwardWinner 100 t1bTopic [t1bW1, t1bW2] == some t1bW1 &&
+  Discovery.upwardWinner 100 t1bTopic [t1bW2, t1bW1] == some t1bW1
+
+-- Every incoming parent/root row becomes `.parentFresh` at the child: parent-local authority,
+-- direct-grantee and child-replicated provenance never enters the child's own branch.
+private def t1bParentLocal : Discovery.Entry := { t1bW1 with provenance := .localAuth }
+#guard (Discovery.markFreshHop t1bParentLocal).provenance == .parentFresh &&
+  (Discovery.markFreshHop t1bW1).provenance == .parentFresh &&
+  (Discovery.markFreshHop { t1bW1 with provenance := .parentCached }).provenance == .parentFresh
+#guard Discovery.Provenance.inBranch .localAuth &&
+  !Discovery.Provenance.inBranch (Discovery.markFreshHop t1bParentLocal).provenance
+
+-- Tier-1B regression (SUB-04): stop retry retains the logical stop command identity `stopCmdOf`.
+-- Settlement is attributed to the logical stop at `U1`, observed at the exact boundary `t = D`
+-- BEFORE `U2` arrives; `U2` is then idempotent (no send, debt or second settlement).
+private def t1bSubPol : Subscription.Policy := { orderedPeer := false, rpcTimeout := some 360000 }
+private def t1bRetry : List Subscription.Event :=
+  [.join 1 {}, .leave 1, .tick 300001, .timer 1, .queue 1, .retry 1]
+private def t1bRetrySt := Subscription.run t1bSubPol t1bRetry
+private def t1bU1 := Subscription.run t1bSubPol (t1bRetry ++ [.tick 360000, .reply 1 .confirmed])
+private def t1bSettled := Subscription.run t1bSubPol
+  (t1bRetry ++ [.tick 360000, .reply 1 .confirmed, .reply 2 .confirmed])
+#guard t1bRetrySt.stopCmdOf 1 == some 0 && t1bRetrySt.stopCmdOf 2 == some 0
+-- Control: before `U1` the stop is pending, the retry sibling is live and debt is owed.
+#guard t1bRetrySt.pendingStops == [0] && t1bRetrySt.debt &&
+  t1bRetrySt.calls.map (·.id) == [2] && t1bRetrySt.settledStops.isEmpty
+-- After `U1` alone: settled `[0]`, no pending sibling, no debt.
+#guard t1bU1.settledStops == [0] && t1bU1.pendingStops.isEmpty && t1bU1.calls.isEmpty &&
+  !t1bU1.debt
+-- `U2` adds no send, transmission, debt or second settlement.
+#guard t1bSettled.settledStops == [0] && !t1bSettled.debt && t1bSettled.calls.isEmpty &&
+  Subscription.sends t1bSettled == Subscription.sends t1bU1 &&
+  Subscription.wireSends t1bSettled == Subscription.wireSends t1bU1
+end Tier1BRegressions
+
 end UPProtocol.Execution.Examples
+
+/-! ## Host-grammar regressions relocated from `Spec/Execution/Wire.lean` (B20)
+
+Concrete regression guards for `04:WIRE-01` (T2 host grammar and T3 128-character authority
+limit), moved verbatim out of the Spec module so `Spec/` carries no executable tests. -/
+
+namespace UPProtocol.Execution
+
+#guard validHost "a*b" = false
+#guard Uri.topic ⟨"a*b", 7, 1, 1, 32768⟩ = false
+#guard validHost (String.ofList (List.replicate 129 'a')) = false
+#guard Uri.topic ⟨String.ofList (List.replicate 129 'a'), 7, 1, 1, 32768⟩ = false
+#guard validHost (String.ofList (List.replicate 128 'a')) = true
+#guard Uri.topic ⟨String.ofList (List.replicate 128 'a'), 7, 1, 1, 32768⟩ = true
+#guard validHost "VCU.example" = false
+#guard validHost "" = true
+#guard Uri.topic ⟨"", 7, 1, 1, 32768⟩ = true
+#guard validHost "*" = true
+#guard Uri.valid ⟨"*", 7, 1, 1, 32768⟩ = true
+#guard Uri.topic ⟨"*", 7, 1, 1, 32768⟩ = false
+#guard validHost "[2001:db8::1]" = true
+#guard (Uri.checked "a*b" 7 1 1 32768).isNone = true
+#guard (Uri.checked "vcu.example" 7 0 1 32768).isNone = true
+#guard (Uri.checked "vcu.example" 7 1 1 32768).isSome = true
+
+end UPProtocol.Execution

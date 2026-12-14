@@ -3,7 +3,7 @@
 
 Shared foundational data types aligned with the Eclipse uProtocol core protobuf
 contracts (`up-core-api/uprotocol/v1/*.proto`) and the sealed `up-spec`
-tree (`tree_oid: 1563402e7290b88b8e19908e86b6adb57441df1e`).
+tree (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 
 Following the `cedar-spec` separation pattern, this file contains only computable
 specifications and core data definitions. Proofs of Prelude properties live in

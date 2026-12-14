@@ -7,20 +7,34 @@ import UPProtocol.Spec.Execution.Wire
 An operation carries its original creation time and deadline across hops. Lifetimes are
 half-open `[received, untilMs)` and `[invoked, expires)` computed from response creation or
 origin time. Deduplication ranks complete records by strict authoritative provenance,
-update rank and branch priority. Sub-second refresh is integrated with search state,
-budget, type, freshness and visibility re-checks. Reconciliation requires explicit
-full-scope visibility assurance before replacement or `NotFound` flush and uses response origin
-time.
+per-writer recency and stable total writer priority order. Sub-second refresh is integrated
+with search state, admitted scope, authoritative writer precedence, budget, type, freshness
+and visibility re-checks. Parent/root hops are reclassified relative to the child and require
+explicit complete-visibility assurance. Reconciliation requires explicit full-scope visibility
+assurance before replacement or `NotFound` flush, uses response origin time, computes upward
+replication deltas solely from branch upward winners, and supports sender-side replication delay
+bounds separating calculation from receipt.
 
 ## up-spec References
 * up-l3/udiscovery/v3/client.adoc:58-140,193-268
-* up-l3/udiscovery/v3/service.adoc:47-217,255-271,317-458,561-651
+* up-l3/udiscovery/v3/service.adoc:47-217,255-395,451-651,875-971
   (`dsn~discovery-query-evaluation-order~2`, `dsn~discovery-getservicetopics-wildcard-support~3`,
   `dsn~discovery-recursive-local-first~3`, `dsn~discovery-recursive-central~4`,
-  `dsn~discovery-recursive-async~4`, `def~discovery-upward-candidate-set~1`,
+  `dsn~discovery-recursive-async~5`, `dsn~discovery-recursive-budget-propagation~2`,
+  `dsn~discovery-recursive-failed-branch-status~2`,
+  `dsn~discovery-recursive-failed-branch-stop~1`,
+  `dsn~discovery-recursive-parent-full-visibility-assured~1`,
+  `dsn~discovery-recursive-caller-visibility-at-child~1`,
+  `dsn~discovery-recursive-merge-precedence~3`,
+  `dsn~discovery-setservicetopic-update~4`,
+  `dsn~discovery-setservicetopic-update-finite-entry-ttl~1`,
+  `dsn~discovery-setservicetopic-update-subsecond-not-sent~1`,
+  `dsn~discovery-setservicetopic-update-forever~2`,
+  `def~discovery-upward-candidate-set~1`,
   `dsn~discovery-upward-replication-branch-winner~1`,
   `dsn~discovery-reconciliation-snapshot-branch-winners~1`,
-  `dsn~discovery-upward-replication-last-winner-removed~1`)
+  `dsn~discovery-upward-replication-last-winner-removed~1`,
+  `dsn~discovery-data-reconciliation-replicator-api~3`)
 * up-core-api/uprotocol/core/udiscovery/v3/{udiscovery,udiscovery_replicator}.proto
 -/
 
@@ -70,7 +84,7 @@ def earlier : Option Nat → Option Nat → Option Nat
   | a, none => a
   | none, b => b
 
-/-- Strict authoritative provenance classes (`service.adoc:268-271`,
+/-- Strict authoritative provenance classes (`service.adoc:389-391,533-537`,
 `def~discovery-upward-candidate-set~1`). -/
 inductive Provenance where
   /-- 1. Live locally authored authoritative data of this instance. -/
@@ -100,8 +114,8 @@ def Provenance.inBranch : Provenance → Bool
   | .localAuth | .directGrantee | .childReplicated => true
   | .parentFresh | .parentCached => false
 
-/-- Read-only recursive copy or authoritative record with provenance and tie-breaking rank
--/
+/-- Read-only recursive copy or authoritative record with provenance, writer identity, and
+tie-breaking rank (`dsn~discovery-recursive-merge-precedence~3`). -/
 structure Entry where
   /-- Complete selection unit (metadata, permissions and lifetime together). -/
   item : Item
@@ -114,41 +128,61 @@ structure Entry where
   /-- Authoritative provenance class (`localAuth` > `directGrantee` > `childReplicated` >
   `parentFresh` > `parentCached`). -/
   provenance : Provenance := .parentCached
-  /-- Authoritative update sequence (higher wins on same-provenance tie). -/
+  /-- Authoritative per-writer update sequence (higher wins ONLY within the same writer). -/
   updateSeq : Nat := 0
-  /-- Stable deployment branch priority (lower number = higher priority on equal-rank tie). -/
+  /-- Stable deployment writer/branch priority (lower number = higher priority across distinct
+  equal-rank writers). -/
   branchPriority : Nat := 0
+  /-- Authoritative writer identity separating distinct equal-rank writers. -/
+  writer : Nat := 0
   deriving DecidableEq, Repr
 
-/-- Strict preference relation over candidate records (`service.adoc:268-271`). -/
+/-- Stable total writer preference across distinct equal-rank writers
+(`dsn~discovery-recursive-merge-precedence~3`): strict provenance rank first, then stable
+deployment-configured `branchPriority`, tie-broken by `writer` for totality. -/
+def Entry.writerOutranks (a b : Entry) : Bool :=
+  a.provenance.rank < b.provenance.rank ||
+    (a.provenance.rank == b.provenance.rank &&
+      (a.branchPriority < b.branchPriority ||
+        (a.branchPriority == b.branchPriority && a.writer < b.writer)))
+
+/-- Strict preference relation over candidate records
+(`dsn~discovery-recursive-merge-precedence~3`):
+strict provenance rank first; within equal rank, same-writer records break ties by latest
+authoritative `updateSeq`, while distinct equal-rank writers compare by stable total deployment
+writer priority (`branchPriority`, then `writer`) regardless of `updateSeq`. -/
 def Entry.outranks (a b : Entry) : Bool :=
   a.provenance.rank < b.provenance.rank ||
     (a.provenance.rank == b.provenance.rank &&
-      (a.updateSeq > b.updateSeq ||
-        (a.updateSeq == b.updateSeq && a.branchPriority < b.branchPriority)))
+      if a.writer == b.writer then
+        a.updateSeq > b.updateSeq ||
+          (a.updateSeq == b.updateSeq && a.branchPriority < b.branchPriority)
+      else
+        a.branchPriority < b.branchPriority ||
+          (a.branchPriority == b.branchPriority && a.writer < b.writer))
 
 /-- Construct a parent entry. Both residence and metadata bounds are ALWAYS computed from
-response creation time `created` (never `received`), retaining any earlier `sourceLimit`
--/
+response creation time `created` (never `received`), retaining any earlier `sourceLimit`. -/
 def fromParent (created received : Nat) (ttl : UInt32) (i : Item)
     (provenance : Provenance := .parentCached) (updateSeq : Nat := 0)
-    (branchPriority : Nat := 0) (sourceLimit : Option Nat := none) : Entry :=
+    (branchPriority : Nat := 0) (sourceLimit : Option Nat := none)
+    (writer : Nat := 0) : Entry :=
   let inner := earlier sourceLimit (match i with
     | .service _ => none
     | .topic t => limit created (t.ttl.toNat * 1000))
   ⟨i, received, earlier (limit created ttl.toNat) inner, inner,
-    provenance, updateSeq, branchPriority⟩
+    provenance, updateSeq, branchPriority, writer⟩
 
 /-- Construct a fresh parent response entry from the current lookup. -/
 def fromFreshParent (created received : Nat) (ttl : UInt32) (i : Item)
     (updateSeq : Nat := 0) (branchPriority : Nat := 0)
-    (sourceLimit : Option Nat := none) : Entry :=
-  fromParent created received ttl i .parentFresh updateSeq branchPriority sourceLimit
+    (sourceLimit : Option Nat := none) (writer : Nat := 0) : Entry :=
+  fromParent created received ttl i .parentFresh updateSeq branchPriority sourceLimit writer
 
 /-- A conforming parent copies the request's positive TTL. -/
 def produced (request response : UInt32) : Bool := request > 0 && response == request
 
-/-- Half-open validity `[received, untilMs)` (`service.adoc:256-259`): usable strictly
+/-- Half-open validity `[received, untilMs)` (`service.adoc:371-373`): usable strictly
 before the expiry instant (`now < stop`), never at the expiry instant itself. -/
 def fresh (now : Nat) (e : Entry) : Bool :=
   e.received ≤ now && e.untilMs.all (now < ·)
@@ -205,7 +239,7 @@ def isReconciliationRead (q : Query) : Bool :=
 /-- Recursive traversal requires an exact wildcard authority and excludes any child-recognized
 parent reconciliation `GetServiceTopics` read, which stays local-only whatever `recursive` is
 (`dsn~discovery-recursive-local-first~3`, `dsn~discovery-recursive-central~4`,
-`dsn~discovery-recursive-async~4`, `dsn~discovery-reconciliation-snapshot-branch-winners~1`). -/
+`dsn~discovery-recursive-async~5`, `dsn~discovery-reconciliation-snapshot-branch-winners~1`). -/
 def ascends (q : Query) : Bool :=
   !isReconciliationRead q && q.recursive && q.pattern.any (·.host == "*")
 
@@ -230,13 +264,37 @@ def allowed (q : Query) (x : Item) : Bool :=
 /-- Key of a timed selection, before any TTL narrowing. -/
 def Entry.key (e : Entry) : Uri := e.item.key
 
-/-- Select the highest-ranked record for key `k` as an indivisible unit. -/
-def bestForKey (k : Uri) : List Entry → Option Entry
+/-- Distinct `(provenance, writer)` slots preserving first-seen order. -/
+def distinctWriters : List (Provenance × Nat) → List (Provenance × Nat)
+  | [] => []
+  | pw :: pws => pw :: (distinctWriters pws).filter (· != pw)
+
+/-- Latest record for one `(key, provenance, writer)` slot by `updateSeq` (tie-breaking equal
+`updateSeq` by `branchPriority`). -/
+def latestForWriter (k : Uri) (p : Provenance) (w : Nat) : List Entry → Option Entry
   | [] => none
   | e :: es =>
-    match bestForKey k es with
-    | none => if e.key == k then some e else none
-    | some b => if e.key == k then some (if e.outranks b then e else b) else some b
+    match latestForWriter k p w es with
+    | none =>
+      if e.key == k && e.provenance == p && e.writer == w then some e else none
+    | some b =>
+      if e.key == k && e.provenance == p && e.writer == w then
+        some (if e.updateSeq > b.updateSeq ||
+            (e.updateSeq == b.updateSeq && e.branchPriority < b.branchPriority) then e else b)
+      else some b
+
+/-- Select the highest-ranked record for key `k` as an indivisible unit
+(`dsn~discovery-recursive-merge-precedence~3`): first select the latest version per
+`(provenance, writer)` slot by `updateSeq`, then select the winner across distinct writers by
+strict provenance rank and stable total deployment priority (`writerOutranks`). -/
+def bestForKey (k : Uri) (es : List Entry) : Option Entry :=
+  let matching := es.filter (fun e => e.key == k)
+  let slots := distinctWriters (matching.map fun e => (e.provenance, e.writer))
+  let perWriter := slots.filterMap fun pw => latestForWriter k pw.1 pw.2 matching
+  perWriter.foldl (fun acc e =>
+    match acc with
+    | none => some e
+    | some b => some (if e.writerOutranks b then e else b)) none
 
 /-- Deduplicate URI keys preserving first-seen key order. -/
 def distinctKeys : List Uri → List Uri
@@ -292,12 +350,28 @@ inductive EmitStep where
   | unavailable
   deriving DecidableEq, Repr
 
+/-- Whether an entry's provenance belongs to the admitted lookup scope of `q`
+(`dsn~discovery-query-evaluation-order~2`,
+`dsn~discovery-reconciliation-snapshot-branch-winners~1`): a child-recognized parent
+reconciliation read admits ONLY live own-branch records (ranks 1–3). -/
+def inAdmittedScope (q : Query) (e : Entry) : Bool :=
+  if isReconciliationRead q then e.provenance.inBranch else true
+
+/-- Whether refresh replacement `f` is authoritatively eligible to supersede subsecond winner `e`:
+either it is a current/newer version from the same `(provenance, writer)` slot, or it comes from
+a strictly higher-ranked authoritative writer (`f.writerOutranks e`). -/
+def refreshEligible (e f : Entry) : Bool :=
+  (f.provenance == e.provenance && f.writer == e.writer && e.updateSeq ≤ f.updateSeq) ||
+    f.writerOutranks e
+
 /-- Emit an entry or refresh a subsecond entry within remaining budget `budgetLeft`.
-Refreshes MUST preserve key, `fresh now`, `matchesItem q`, non-stale provenance, and re-check
-`allowed q`. -/
+Both direct emission and refreshes MUST stay within `inAdmittedScope q`, and refreshes MUST
+preserve key, `fresh now`, `matchesItem q`, non-stale provenance, authoritative precedence
+(`refreshEligible e f`), and re-check `allowed q` before emission. -/
 def emitOrRefresh (q : Query) (now budgetLeft : Nat) (refresh : Entry → Option Entry)
     (e : Entry) : EmitStep :=
-  match emit now e with
+  if !inAdmittedScope q e then .unavailable
+  else match emit now e with
   | some x => .emitted x
   | none =>
     if budgetLeft == 0 then .timedOut
@@ -305,7 +379,8 @@ def emitOrRefresh (q : Query) (now budgetLeft : Nat) (refresh : Entry → Option
       | none => .unavailable
       | some f =>
         if f.key != e.key || !fresh now f || !matchesItem q f.item ||
-            f.provenance == .parentCached then
+            !inAdmittedScope q f || f.provenance == .parentCached ||
+            !refreshEligible e f then
           .unavailable
         else if !allowed q f.item then .hidden
         else match emit now f with
@@ -378,23 +453,36 @@ explicit removal replication to the parent
 def upwardRemovalNeeded (replicated : List Uri) (now : Nat) (es : List Entry) : List Uri :=
   replicated.filter fun k => (upwardWinner now k es).isNone
 
-/-- Promote entries arriving on a parent/root hop of the current lookup from `.parentCached` to
-`.parentFresh` so fresh parent responses strictly outrank older cached copies. -/
+/-- Reclassify EVERY entry arriving on a parent/root hop relative to the receiving child as
+`.parentFresh` (`dsn~discovery-recursive-merge-precedence~3`,
+`dsn~discovery-recursive-caller-visibility-at-child~1`): parent-local `.localAuth`,
+`.directGrantee`, or `.childReplicated` provenance NEVER enters the child's own branch
+(ranks 1–3), and older `.parentCached` copies are promoted to `.parentFresh`. -/
 def markFreshHop (e : Entry) : Entry :=
-  if e.provenance == .parentCached then { e with provenance := .parentFresh } else e
+  { e with provenance := .parentFresh }
 
-/-- One parent step, root completion, failure, or finish (with optional refresh hook). -/
+/-- One parent step, root completion, failure, or finish (with optional refresh hook).
+Parent and root hops carry explicit complete-visibility assurance (`fullScope`,
+`dsn~discovery-recursive-parent-full-visibility-assured~1`); an unassured or filtered reply
+(`fullScope = false`) terminates the recursive lookup immediately as a failed parent branch
+(`dsn~discovery-recursive-async~5`, `dsn~discovery-recursive-failed-branch-stop~1`,
+`dsn~discovery-recursive-failed-branch-status~2`). -/
 inductive Hop where
-  /-- Another non-root node answered. -/
-  | parent (rows : List Entry)
-  /-- Root answered. -/
-  | root (rows : List Entry)
-  /-- Early upstream failure. -/
-  | failure
+  /-- Another non-root node answered, with explicit complete-visibility assurance. -/
+  | parent (rows : List Entry) (fullScope : Bool := true)
+  /-- Root answered, with explicit complete-visibility assurance. -/
+  | root (rows : List Entry) (fullScope : Bool := true)
+  /-- Early upstream failure (`timedOut = true` for timeout / parent `DeadlineExceeded` /
+  undispatchable budget `B < 1 ms`; `false` for `Unavailable`, parent `PermissionDenied`, or
+  other non-timeout branch failure). -/
+  | failure (timedOut : Bool := false)
   /-- Complete the search, optionally refreshing any subsecond winner within remaining budget. -/
   | finish (refresh : Entry → Option Entry := fun _ => none)
 
-/-- Search state between visits, retaining the original invocation creation time & deadline. -/
+/-- Search state between visits, retaining the original invocation creation time, deadline,
+and positive parent-dispatch evidence across recursive hops
+(`dsn~discovery-recursive-budget-propagation~2`, `dsn~discovery-recursive-failed-branch-stop~1`,
+`dsn~discovery-recursive-failed-branch-status~2`). -/
 structure Search where
   /-- Original query binds method, access and pattern across all visits. -/
   query : Query
@@ -410,15 +498,30 @@ structure Search where
   complete : Bool
   /-- Returned only once. -/
   result : Option Result := none
+  /-- Positive granted budget (`≥ 1 ms`) for the currently outstanding parent branch, if any. -/
+  dispatchedBudget : Option Nat := none
+  /-- Positive dispatch budgets consumed by accepted parent/root replies (most recent first). -/
+  consumedDispatches : List Nat := []
   deriving Repr
 
-/-- Start a search carrying the original request creation time `createdAt` (defaults to `now`,
-). -/
+/-- Start a search carrying the original request creation time `createdAt` (defaults to `now`).
+After validation and authorization, a required initial parent ascent with remaining budget
+`B < 1 ms` fails immediately with `DeadlineExceeded`; a positive remaining budget records
+the initial dispatch evidence (`dispatchedBudget = some B`). Local, root, and recognized
+reconciliation reads start locally complete with no outbound parent dispatch. -/
 def start (q : Query) (now : Nat) (rows : List Entry) (root : Bool)
     (createdAt : Nat := now) : Search :=
-  let fail := if !valid q then some (Result.error .invalidArgument)
-              else if !q.permitted then some (.error .permissionDenied) else none
-  ⟨q, createdAt, now, createdAt + q.ttl.toNat, rows, root || !ascends q, fail⟩
+  let complete := root || !ascends q
+  let deadline := createdAt + q.ttl.toNat
+  let budget := deadline - now
+  let fail :=
+    if !valid q then some (Result.error .invalidArgument)
+    else if !q.permitted then some (.error .permissionDenied)
+    else if !complete && budget == 0 then some (.error .deadlineExceeded)
+    else none
+  let dispatchedBudget := if fail.isNone && !complete then some budget else none
+  { query := q, createdAt, now, deadline, rows, complete, result := fail,
+    dispatchedBudget, consumedDispatches := [] }
 
 /-- Milliseconds remaining to visit the next node. -/
 def remaining (s : Search) : Nat := s.deadline - s.now
@@ -427,15 +530,23 @@ def remaining (s : Search) : Nat := s.deadline - s.now
 def outbound (s : Search) : Option Nat :=
   if s.result.isSome || s.complete || remaining s == 0 then none else some (remaining s)
 
-/-- Keep one total deadline, promote fresh parent/root hop rows, scope recognized parent
+/-- Keep one total deadline, consume recorded positive dispatch evidence on every parent/root
+hop and independently guard any subsequent ascent (`B < 1 ms` fails immediately with
+`DeadlineExceeded`), reclassify fresh parent/root hop rows relative to the child,
+require assured complete parent visibility (`fullScope = true`) on every parent/root hop,
+terminate failed parent branches immediately with timeout-aware status, scope recognized parent
 reconciliation reads to local upward candidates (ranks 1–3) with no parent search, and integrate
-budget-aware refresh at `.finish` (`dsn~discovery-query-evaluation-order~2`,
-`dsn~discovery-recursive-central~4`, `dsn~discovery-recursive-async~4`,
+scope-checked, budget-aware refresh at `.finish` (`dsn~discovery-query-evaluation-order~2`,
+`dsn~discovery-recursive-central~4`, `dsn~discovery-recursive-async~5`,
+`dsn~discovery-recursive-budget-propagation~2`,
+`dsn~discovery-recursive-failed-branch-stop~1`, `dsn~discovery-recursive-failed-branch-status~2`,
+`dsn~discovery-recursive-parent-full-visibility-assured~1`,
 `dsn~discovery-reconciliation-snapshot-branch-winners~1`). -/
 def visit (s : Search) (now : Nat) (e : Hop) : Search :=
   let t := { s with now }
   if s.result.isSome || now < s.now then s
-  else if now > s.deadline then { t with result := some (.error .deadlineExceeded) }
+  else if now > s.deadline then
+    { t with result := some (.error .deadlineExceeded), dispatchedBudget := none }
   else if s.complete then
     match e with
     | .finish refresh =>
@@ -445,19 +556,55 @@ def visit (s : Search) (now : Nat) (e : Hop) : Search :=
       { t with result := some (resolveWith refresh s.query now selected (remaining t)) }
     | _ => t
   else match e with
-    | .parent rows => { t with rows := s.rows ++ rows.map markFreshHop }
-    | .root rows => { t with rows := s.rows ++ rows.map markFreshHop, complete := true }
-    | .failure => { t with result := some (.error .unavailable) }
+    | .parent rows fullScope =>
+      match s.dispatchedBudget with
+      | some b =>
+        if b == 0 then
+          { t with result := some (.error .deadlineExceeded), dispatchedBudget := none }
+        else if !fullScope then
+          { t with result := some (.error .unavailable), dispatchedBudget := none }
+        else
+          let nextBudget := remaining t
+          let nextRows := s.rows ++ rows.map markFreshHop
+          let consumed := b :: s.consumedDispatches
+          if nextBudget == 0 then
+            { t with
+              rows := nextRows, dispatchedBudget := none, consumedDispatches := consumed,
+              result := some (.error .deadlineExceeded) }
+          else
+            { t with
+              rows := nextRows, dispatchedBudget := some nextBudget,
+              consumedDispatches := consumed }
+      | none =>
+        { t with result := some (.error .deadlineExceeded), dispatchedBudget := none }
+    | .root rows fullScope =>
+      match s.dispatchedBudget with
+      | some b =>
+        if b == 0 then
+          { t with result := some (.error .deadlineExceeded), dispatchedBudget := none }
+        else if !fullScope then
+          { t with result := some (.error .unavailable), dispatchedBudget := none }
+        else
+          { t with
+            rows := s.rows ++ rows.map markFreshHop, complete := true,
+            dispatchedBudget := none, consumedDispatches := b :: s.consumedDispatches }
+      | none =>
+        { t with result := some (.error .deadlineExceeded), dispatchedBudget := none }
+    | .failure timedOut =>
+      { t with
+        result := some (.error (if timedOut then .deadlineExceeded else .unavailable)),
+        dispatchedBudget := none }
     | .finish _ => t
 
-/-- Clock-aware wrapper around `visit` (`client.adoc:136-140,264-268`): a failed
+/-- Clock-aware wrapper around `visit` (`client.adoc:64-68`): a failed
 required read of the deadline clock (`wall = none`) expires a still-pending search immediately
 with `DeadlineExceeded`, whereas a still-pending observation at exactly `now = deadline` ends
 nothing. -/
 def visitTimed (s : Search) (wall : Option Nat) (e : Hop) : Search :=
   match wall with
   | none =>
-    if s.result.isSome then s else { s with result := some (.error .deadlineExceeded) }
+    if s.result.isSome then s
+    else { s with result := some (.error .deadlineExceeded), dispatchedBudget := none }
   | some now => visit s now e
 
 /-- Registry row, kept separate from the recursive parent cache. -/
@@ -472,7 +619,7 @@ structure Row where
   expires : Option Nat
   deriving DecidableEq, Repr
 
-/-- Half-open registry lifetime `[invoked, expires)` (`service.adoc:395-398`):
+/-- Half-open registry lifetime `[invoked, expires)` (`service.adoc:581-583,747-751`):
 expired at `now = expires`. -/
 def current (now : Nat) (r : Row) : Bool :=
   r.invoked ≤ now && r.expires.all (now < ·)
@@ -527,7 +674,7 @@ structure Sync where
   deriving Repr
 
 /-- A child response or reconciliation failure carrying explicit full-scope visibility assurance
-and response origin time (`service.adoc:597-625`). -/
+and response origin time (`service.adoc:355-364,879-881,908-919`). -/
 inductive Refresh where
   /-- Data returned with full-scope visibility assurance, response origin timestamp, and optional
   outer remaining lifetime cap in ms. -/
@@ -544,18 +691,50 @@ inductive Delta where
   | remove (info : Topic)
   deriving DecidableEq, Repr
 
-/-- Apply one upward update at the destination invocation time under the domain grant. -/
-def propagate (w : Writer) (now : Nat) (old : List Row) (d : Delta) : Mutation :=
-  match d with
-  | .remove t => replicate true w now (some 0) [t] old
-  | .put row =>
-    match reexport now row with
-    | none => (.error .deadlineExceeded, old)
-    | some t => replicate true w now (if t.ttl == 0 then none else some t.ttl) [t] old
+/-- Sender-side upward replication re-export debiting the declared maximum replication delay bound
+`delayBoundMs` before flooring whole seconds (`dsn~discovery-setservicetopic-update~4`,
+`dsn~discovery-setservicetopic-update-finite-entry-ttl~1`,
+`dsn~discovery-setservicetopic-update-subsecond-not-sent~1`,
+`dsn~discovery-setservicetopic-update-forever~2`):
+unlimited entries (`bound = none`) are unaffected; finite entries require a declared delay bound
+and at least one guaranteed remaining whole second after debiting `delayBoundMs`. -/
+def reexportWithDelay (calcNow : Nat) (delayBoundMs : Option Nat) (r : Row) : Option Topic :=
+  let inner := limit r.invoked (r.info.ttl.toNat * 1000)
+  let bound := earlier r.expires inner
+  if !current calcNow r then none
+  else match bound with
+    | none => some r.info
+    | some stop =>
+      match delayBoundMs with
+      | none => none
+      | some dBound =>
+        if stop ≤ calcNow + dBound then none
+        else exportTopic (calcNow + dBound) r.info (some stop)
 
-/-- Persistent cache, resynchronization schedule and diagnostics. -/
+/-- Apply one upward update separating sender calculation time `calcNow`, declared maximum
+replication delay bound `delayBoundMs`, and receiver invocation time `recvNow`
+(`dsn~discovery-setservicetopic-update~4`,
+`dsn~discovery-setservicetopic-update-finite-entry-ttl~1`,
+`dsn~discovery-setservicetopic-update-subsecond-not-sent~1`). -/
+def propagateDelayed (w : Writer) (calcNow : Nat) (delayBoundMs : Option Nat) (recvNow : Nat)
+    (old : List Row) (d : Delta) : Mutation :=
+  match d with
+  | .remove t => replicate true w recvNow (some 0) [t] old
+  | .put row =>
+    match reexportWithDelay calcNow delayBoundMs row with
+    | none => (.error .deadlineExceeded, old)
+    | some t => replicate true w recvNow (if t.ttl == 0 then none else some t.ttl) [t] old
+
+/-- Apply one upward update at the destination invocation time under the domain grant,
+defaulting to zero declared delay bound and immediate receipt (`recvNow = now`). -/
+def propagate (w : Writer) (now : Nat) (old : List Row) (d : Delta)
+    (delayBoundMs : Option Nat := some 0) (recvNow : Nat := now) : Mutation :=
+  propagateDelayed w now delayBoundMs recvNow old d
+
+/-- Persistent cache, writer provenance/priority configuration, advertised upward winners,
+resynchronization schedule and diagnostics. -/
 structure Registry where
-  /-- Child data. -/
+  /-- Branch writer-slice data. -/
   rows : List Row := []
   /-- Failure log. -/
   errors : List UCode := []
@@ -565,30 +744,123 @@ structure Registry where
   frequency : Nat := 1000
   /-- Parent-bound changes in emission order. -/
   upward : List Delta := []
+  /-- Authoritative provenance class per writer slice ID (defaults to `.childReplicated`). -/
+  writerProvenance : Nat → Provenance := fun _ => .childReplicated
+  /-- Stable deployment-configured writer priority (lower = higher priority; defaults to `id`). -/
+  writerPriority : Nat → Nat := id
+  /-- Per-key advertised upward winner history folded strictly from emitted upward deltas
+  (absent key = initial no-history fallback to `branchWinner`; `some r` = last `.put r`;
+  `none` = last `.remove`). -/
+  advertised : List (Uri × Option Row) := []
+
+/-- Project a registry `Row` into a branch `Entry` using `s`'s provenance and stable total
+deployment writer priority configuration. -/
+def Registry.rowEntry (s : Registry) (r : Row) : Entry :=
+  { item := .topic r.info
+    received := r.invoked
+    untilMs := r.expires
+    metadataUntil := earlier r.expires (limit r.invoked (r.info.ttl.toNat * 1000))
+    provenance := s.writerProvenance r.child
+    updateSeq := r.invoked
+    branchPriority := s.writerPriority r.child
+    writer := r.child }
+
+/-- Distinct writer IDs preserving first-seen order. -/
+def distinctNats : List Nat → List Nat
+  | [] => []
+  | n :: ns => n :: (distinctNats ns).filter (· != n)
+
+/-- Latest row for one `(key, writer)` slot by `invoked`. -/
+def latestRowForWriter (k : Uri) (w : Nat) : List Row → Option Row
+  | [] => none
+  | r :: rs =>
+    match latestRowForWriter k w rs with
+    | none => if r.info.uri == k && r.child == w then some r else none
+    | some b =>
+      if r.info.uri == k && r.child == w then
+        some (if r.invoked > b.invoked then r else b)
+      else some b
+
+/-- Current live upward winner row for topic `k` across all own-branch slices in `s`
+(`def~discovery-upward-candidate-set~1`, `dsn~discovery-upward-replication-branch-winner~1`):
+first picks the latest live row per writer slice, then selects the winner across distinct
+writers using `Entry.writerOutranks` over `s.rowEntry`. -/
+def Registry.branchWinner (s : Registry) (now : Nat) (k : Uri) : Option Row :=
+  let live := s.rows.filter fun r =>
+    current now r && (s.writerProvenance r.child).inBranch && r.info.uri == k
+  let writers := distinctNats (live.map Row.child)
+  let perWriter := writers.filterMap fun w => latestRowForWriter k w live
+  perWriter.foldl (fun acc r =>
+    match acc with
+    | none => some r
+    | some b => some (if (s.rowEntry r).writerOutranks (s.rowEntry b) then r else b)) none
+
+/-- Prior live upward winner advertised to the parent for topic `k` at time `now`.
+An explicit per-key history entry governs when present (respecting its original lifetime);
+an untouched key preserves the initial no-history fallback (`branchWinner`) without synthesizing
+unseen entries across unrelated reconciliations. -/
+def Registry.priorAdvertised (s : Registry) (now : Nat) (k : Uri) : Option Row :=
+  match s.advertised.find? (·.1 == k) with
+  | some (_, some r) => if current now r && r.info.uri == k then some r else none
+  | some (_, none) => none
+  | none => s.branchWinner now k
+
+/-- Fold one actually emitted upward delta into the per-key advertised state, preserving every
+unrelated key and its lifetime unchanged (`dsn~discovery-upward-replication-branch-winner~1`,
+`dsn~discovery-data-reconciliation-replicator-api~3`). -/
+def applyAdvertisedDelta (adv : List (Uri × Option Row)) (d : Delta) :
+    List (Uri × Option Row) :=
+  match d with
+  | .put row => (row.info.uri, some row) :: adv.filter (·.1 != row.info.uri)
+  | .remove info => (info.uri, none) :: adv.filter (·.1 != info.uri)
+
+/-- All current live upward winner rows in `s` (at most one per distinct topic URI). -/
+def Registry.currentWinners (s : Registry) (now : Nat) : List Row :=
+  (distinctKeys (s.rows.map (·.info.uri))).filterMap (s.branchWinner now)
+
+/-- Compute parent-bound upward deltas by comparing prior advertised winners against new
+branch upward winners per affected key (`dsn~discovery-upward-replication-branch-winner~1`,
+`dsn~discovery-upward-replication-last-winner-removed~1`):
+forwards only the winning record, suppresses losing updates, replaces from a surviving
+lower-ranked writer on winner removal, and emits `.remove` ONLY on last non-expiry loss. -/
+def Registry.upwardChanges (s sNext : Registry) (now : Nat) (affected : List Uri) : List Delta :=
+  (distinctKeys affected).filterMap fun k =>
+    match s.priorAdvertised now k, sNext.branchWinner now k with
+    | some oldW, none => some (.remove oldW.info)
+    | none, some newW => some (.put newW)
+    | some oldW, some newW => if newW == oldW then none else some (.put newW)
+    | none, none => none
 
 /-- Test child and pattern together, independently of other provenances. -/
 def owned (q : Sync) (r : Row) : Bool :=
   r.child == q.child && q.pattern.accepts r.info.uri
 
-/-- Compute deletions by key and forward the new snapshot with its actual data. -/
+/-- Compute per-slice deletions by key and forward new slice rows (low-level slice diff). -/
 def changes (old freshRows : List Row) : List Delta :=
   let removed := old.filter fun x => !freshRows.any (·.info.uri == x.info.uri)
   removed.map (fun x => .remove x.info) ++ freshRows.map Delta.put
 
-/-- Replace the authenticated child slice ONLY when `fullScope = true` (`service.adoc:597-625`).
+/-- Replace the authenticated child slice ONLY when `fullScope = true` (`service.adoc:875-971`).
 Without full-scope visibility assurance, BOTH `.success` and `.failure.notFound` log
 an error and preserve all current unexpired cached rows without inferring deletion. Full-scope
-replacement computes each row's lifetime from response `origin` (never `now`). -/
+replacement computes each row's lifetime from response `origin` (never `now`), emits upward
+deltas strictly from prior vs new branch upward winners (`Registry.upwardChanges`), and folds
+ONLY those actually emitted `.put`/`.remove` deltas into `advertised`. -/
 def reconcile (q : Sync) (now : Nat) (s : Registry) (r : Refresh) : Registry :=
   let old := s.rows.filter (owned q)
   let other := s.rows.filter fun x => !owned q x
   match r with
   | .failure code fullScope =>
     let doFlush := decide (code = .notFound) && fullScope
-    { s with
-      errors := code :: s.errors
-      rows := if doFlush then other else s.rows
-      upward := if doFlush then s.upward ++ changes old [] else s.upward }
+    if doFlush then
+      let sNext : Registry := { s with rows := other }
+      let deltas := s.upwardChanges sNext now (old.map (·.info.uri))
+      { sNext with
+        errors := code :: s.errors
+        upward := s.upward ++ deltas
+        advertised := deltas.foldl applyAdvertisedDelta s.advertised }
+    else
+      { s with errors := code :: s.errors }
   | .success items fullScope origin capMs =>
     if !fullScope then
       { s with errors := .permissionDenied :: s.errors }
@@ -598,7 +870,12 @@ def reconcile (q : Sync) (now : Nat) (s : Registry) (r : Refresh) : Registry :=
         let cap := capMs.bind (fun d => limit origin d)
         Row.mk q.child i origin (earlier cap (limit origin (i.ttl.toNat * 1000)))).filter
           (current now)
-      { s with rows := updated ++ other, upward := s.upward ++ changes old updated }
+      let sNext : Registry := { s with rows := updated ++ other }
+      let affected := old.map (·.info.uri) ++ updated.map (·.info.uri)
+      let deltas := s.upwardChanges sNext now affected
+      { sNext with
+        upward := s.upward ++ deltas
+        advertised := deltas.foldl applyAdvertisedDelta s.advertised }
 
 /-- Change-driven or periodic reconciliation. Only the queried child's due time advances. -/
 def resync (changed : Bool) (q : Sync) (now : Nat) (s : Registry) (r : Refresh) :

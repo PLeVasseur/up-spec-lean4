@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Basics.HeapClasses
+import UPProtocol.Spec.Basics.Ledger
 import UPProtocol.Thm.Basics.Permits
 
 /-!
@@ -10,13 +11,17 @@ import UPProtocol.Thm.Basics.Permits
 ## Main theorems
 `admitted_exact`, `permit_survives`, `reason_applies` and scoped establishment checks.
 `allocation_declared`, `undeclared_refused`, `survival_composed` and `survival_domain`.
+`supplied_permits_valid`, `shared_reconciled`, `derived?_prepared`, `refusal_complete`,
+`runtime_rows_ignore_setup`, `survival_resolved`, `permit_identity` and `ledger_initialized`.
 
 ## up-spec References
 basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-route-class-checked~2`,
 basics/resources/heap-refusals-and-reports.adoc:383–473,583–585,
-`req~sdk-heap-missing-class-refused~3`, `req~sdk-heap-startup-report-class2-permit~2`,
-`req~sdk-heap-startup-report-guarantee-status~2`,
+`req~sdk-heap-missing-class-refused~3`, `req~sdk-heap-startup-report-class2-permit~3`,
+`req~sdk-heap-startup-report-guarantee-status~3`,
 basics/resources/resource-guarantees.adoc:29–77,108–208,258–348,
+`def~sdk-guarantee-scope-status~3`, `def~sdk-guarantee-refusal-record~1`,
+`req~sdk-guarantee-setup-refusal-diagnostic~1`, `req~sdk-guarantee-deployed-scope~1`,
 `req~sdk-guarantee-destructor-nothing-else~1`, `req~sdk-guarantee-policy-mechanism-established~1`,
 basics/configurations.adoc, `req~sdk-owned-frame-extension-admitted-by-setup-checks~2`.
 -/
@@ -41,32 +46,130 @@ theorem includes_each (classes : List HeapClass) (c : HeapClass) (used : c ∈ c
 
 variable {r : Route}
 
-/-- Refusal always selects an applicable issue from this route's computed set. -/
-theorem reason_applies (i : Issue) (h : prepare r = .error i) : i ∈ issues r .eachPart := by
+/-- A refusal is the complete structured refusal of this route, and it is never empty. -/
+theorem reason_applies (e : Refusal) (h : prepare r = .error e) :
+    e = refusal r ∧ issues r .eachPart ≠ [] := by
   unfold prepare at h
   split at h
   · contradiction
-  · rename_i he
+  · rename_i i is he
     cases h
-    simp [he]
+    exact ⟨rfl, by simp [he]⟩
+
+/-- Every issue of an admitted route is absurd: the computed set is empty. -/
+theorem no_issue (w : Prepared r) {i : Issue} (h : i ∈ issues r .eachPart) : False := by
+  rw [w.checked] at h
+  cases h
+
+/-- A part fault appears in the route's findings, attributed to its part. -/
+theorem part_issue (r : Route) (ch : Attachment) (site : Site) (mem : site ∈ inventory r)
+    (c : Cause) (fault : c ∈ faults r.id r.native ch site) :
+    ⟨r.id, some site.actor, c⟩ ∈ issues r ch := by
+  have hx : (⟨r.id, some site.actor, c⟩ : Issue) ∈ (inventory r).flatMap fun site =>
+      (faults r.id r.native ch site).map (fun c => ⟨r.id, some site.actor, c⟩) :=
+    List.mem_flatMap.mpr ⟨site, mem, List.mem_map.mpr ⟨_, fault, rfl⟩⟩
+  simp only [issues, List.mem_append]
+  simp only [hx, true_or, or_true]
+
+/-- An admitted route has no part fault anywhere in its inventory. -/
+theorem prepared_faults (w : Prepared r) (site : Site) (mem : site ∈ inventory r) :
+    faults r.id r.native .eachPart site = [] := by
+  cases hf : faults r.id r.native .eachPart site with
+  | nil => rfl
+  | cons c cs =>
+    exact (no_issue w (part_issue r .eachPart site mem c (by simp [hf]))).elim
 
 /-- An admitted route contains a used wire, and every installed declaration passed. -/
 theorem inventory_checked (w : Prepared r) :
     (∃ wire ∈ r.wires, wire.sends ∨ wire.receives) ∧
     ∀ site ∈ inventory r, faults r.id r.native .eachPart site = [] := by
+  refine ⟨?_, prepared_faults w⟩
   have h := w.checked
   simp [issues] at h
   grind
 
+/-- `mapM` over parts that each state their class is the list of those classes. -/
+theorem mapM_some {α β : Type} (f : α → Option β) (g : α → β) (l : List α)
+    (h : ∀ x ∈ l, f x = some (g x)) : l.mapM f = some (l.map g) := by
+  induction l with
+  | nil => rfl
+  | cons a as ih =>
+    rw [List.mapM_cons, h a (List.mem_cons_self ..),
+      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+    rfl
+
+/-- `filterMap` over parts that each state their class is the list of those classes. -/
+theorem filterMap_some {α β : Type} (f : α → Option β) (g : α → β) (l : List α)
+    (h : ∀ x ∈ l, f x = some (g x)) : l.filterMap f = l.map g := by
+  induction l with
+  | nil => rfl
+  | cons a as ih =>
+    rw [List.filterMap_cons, h a (List.mem_cons_self ..),
+      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+    rfl
+
+/-- A used part with no stated class leaves the route maximum unavailable. -/
+theorem mapM_none {α β : Type} (f : α → Option β) (l : List α) (x : α) (mem : x ∈ l)
+    (h : f x = none) : l.mapM f = none := by
+  induction l with
+  | nil => cases mem
+  | cons a as ih =>
+    rw [List.mapM_cons]
+    rcases List.mem_cons.mp mem with rfl | m
+    · simp [h]
+    · cases f a <;> simp [ih m]
+
+/-- A used part stating no class makes `derived?` unavailable, so no route-level class
+comparison is made against a maximum that silently omitted that part. -/
+theorem derived?_none (r : Route) (site : Site) (mem : site ∈ inventory r) (used : site.used)
+    (absent : site.entry.declaration.stated = none) :
+    derived? r = none ∧ ((derived? r).elim [] fun m => compareClass m r.declared) = [] := by
+  have h : derived? r = none := by
+    unfold derived?
+    rw [mapM_none _ _ site (List.mem_filter.mpr ⟨mem, used⟩) absent]
+    rfl
+  exact ⟨h, by rw [h]; rfl⟩
+
+/-- On an admitted route every used part states its class, so the maximum is available and equals
+the fold. -/
+theorem derived?_prepared (w : Prepared r) : derived? r = some (derived r) := by
+  have stated (site : Site) (mem : site ∈ (inventory r).filter (·.used)) :
+      site.entry.declaration.stated = some (actual site.entry) := by
+    have h := (prepared_faults w site (List.mem_filter.mp mem).1)
+    have c : compareClass (actual site.entry) site.entry.declaration.stated = [] := by
+      simp [faults] at h
+      grind
+    cases hc : site.entry.declaration.stated <;> simp [compareClass, hc] at c ⊢
+    exact c
+  unfold derived? derived
+  rw [mapM_some _ (fun s => actual s.entry) _ stated,
+    filterMap_some _ (fun s => actual s.entry) _ stated]
+  rfl
+
+/-- A route-level class finding appears in the route's findings. -/
+theorem route_class_issue (r : Route) (ch : Attachment) (m : HeapClass) (hd : derived? r = some m)
+    (c : Cause) (hc : c ∈ compareClass m r.declared) : ⟨r.id, none, c⟩ ∈ issues r ch := by
+  have hx : (⟨r.id, none, c⟩ : Issue) ∈
+      ((derived? r).elim [] (fun m => compareClass m r.declared)).map
+        (fun cause => Issue.mk r.id none cause) := by
+    rw [hd]
+    exact List.mem_map.mpr ⟨c, hc, rfl⟩
+  simp only [issues, List.mem_append]
+  simp only [hx, true_or, or_true]
+
 /-- The route cannot overstate or understate its used-part maximum. -/
 theorem admitted_exact (w : Prepared r) : r.declared = some (startupReport r w).level := by
-  have h := w.checked
-  have compare : compareClass (derived r) r.declared = [] := by
-    simp [issues] at h
-    grind
+  have hd := derived?_prepared w
   change r.declared = some (derived r)
-  cases hc : r.declared <;> simp [compareClass, hc] at compare ⊢
-  exact compare
+  cases hc : r.declared with
+  | none =>
+    exact (no_issue w (route_class_issue r .eachPart _ hd .missingClass
+      (by simp [compareClass, hc]))).elim
+  | some c =>
+    by_cases eq : c = derived r
+    · rw [eq]
+    · exact (no_issue w (route_class_issue r .eachPart _ hd (.mismatch (derived r) c)
+        (by simp [compareClass, hc, eq]))).elim
 
 /-- Every used declaration contributes to the admitted maximum. -/
 theorem covers_part (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
@@ -173,7 +276,8 @@ theorem used_only (r : Route)
     exact Nat.le_refl _
   cases hd : derived r <;> simp [hd, rank] at le ⊢
 
-/--  requires all mixed binding permit details even when Class 3 sets the maximum. -/
+/-- The startup report requires all mixed binding permit details
+even when Class 3 sets the maximum. -/
 theorem mixed_report (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
     (used : site.used) (bind : binding site.actor)
     (level : actual site.entry = .class2PermittedMiddleware) :
@@ -212,12 +316,8 @@ theorem native_inputs (w : Prepared r) (native : r.native) (s : Site) (mem : s �
 /-- A missing class always appears as an attributed reason, even in an unused direction. -/
 theorem missing_direction (r : Route) (a : Attachment) (site : Site) (mem : site ∈ inventory r)
     (absent : site.entry.declaration.stated = none) :
-    ⟨r.id, some site.actor, .missingClass⟩ ∈ issues r a := by
-  have fault : Cause.missingClass ∈ faults r.id r.native a site := by
-    simp [faults, compareClass, absent]
-  simp only [issues, List.mem_append]
-  left; left; left; left; left; left; left; right
-  exact List.mem_flatMap.mpr ⟨site, mem, List.mem_map.mpr ⟨_, fault, rfl⟩⟩
+    ⟨r.id, some site.actor, .missingClass⟩ ∈ issues r a :=
+  part_issue r a site mem _ (by simp [faults, compareClass, absent])
 
 /-- Absence alone cannot establish acquisition or recoverability, even in decoder scope. -/
 theorem absent_limits (req : Requirement) (e : Entry) (h : e.teardown = .absent)
@@ -300,15 +400,17 @@ theorem conflict_exact (r : Route) (k : ScopeKey) :
 /-- Every unestablished required key appears by actor and key in the findings. -/
 theorem named_conflict (r : Route) (ch : Attachment) (k : ScopeKey) (mem : k ∈ conflicts r) :
     ⟨r.id, some k.actor, .conflict k⟩ ∈ issues r ch := by
+  have hx : (⟨r.id, some k.actor, .conflict k⟩ : Issue) ∈
+      (conflicts r).map (fun k => (⟨r.id, some k.actor, .conflict k⟩ : Issue)) :=
+    List.mem_map.mpr ⟨k, mem, rfl⟩
   simp only [issues, List.mem_append]
-  left; left; left; right
-  exact List.mem_map.mpr ⟨k, mem, rfl⟩
+  simp only [hx, true_or, or_true]
 
 /-- An admitted route has no conflicting key. -/
 theorem prepared_no_conflict (w : Prepared r) : conflicts r = [] := by
-  have h := w.checked
-  simp only [issues, List.append_eq_nil_iff, List.map_eq_nil_iff] at h
-  exact h.1.1.1.2
+  cases hc : conflicts r with
+  | nil => rfl
+  | cons k ks => exact (no_issue w (named_conflict r .eachPart k (by simp [hc]))).elim
 
 /-- Each explicitly required key is established by the same resolution as its report row. -/
 theorem required_established (w : Prepared r) (g : Requirement)
@@ -328,14 +430,57 @@ theorem services_release_only (r : Route) (k : ScopeKey) (other : k.property ≠
 
 /-- Every service mechanism names a valid service of the part. -/
 theorem service_valid (r : Route) (k : ScopeKey) (m : Option Nat)
-    (mem : m ∈ serviceMechanisms r k) : ∃ svc : Service, svc.valid ∧ m = some svc.id := by
+    (mem : m ∈ serviceMechanisms r k) :
+    ∃ svc ∈ scopedServices r k, svc.valid ∧ m = some svc.id := by
   unfold serviceMechanisms at mem
   split at mem
-  · obtain ⟨svc, -, h⟩ := List.mem_filterMap.mp mem
+  · obtain ⟨svc, hs, h⟩ := List.mem_filterMap.mp mem
     split at h
-    · exact ⟨svc, by assumption, (Option.some.inj h).symm⟩
+    · exact ⟨svc, hs, by assumption, (Option.some.inj h).symm⟩
     · cases h
   · cases mem
+
+/-- A runtime key draws service evidence only from the part's runtime inventory entry, never from
+a setup site. -/
+theorem runtime_services (r : Route) (k : ScopeKey) (runtime : k.scope ≠ .startup) :
+    scopedServices r k =
+      ((inventory r).filter (fun s => decide (s.actor = k.actor))).filterMap (·.entry.service) := by
+  simp [scopedServices, runtime]
+
+/-- Setup data never changes the establishment or mechanism of a runtime scope: adding unrelated
+startup evidence (sites, their services and policies) cannot change a runtime row. -/
+theorem runtime_rows_ignore_setup (r : Route) (setup : List SetupSite) (k : ScopeKey)
+    (runtime : k.scope ≠ .startup) :
+    keyEstablished { r with setup } k = keyEstablished r k ∧
+      keyMechanism { r with setup } k = keyMechanism r k := by
+  have hm : mechanismsFor { r with setup } k = mechanismsFor r k := by
+    simp [mechanismsFor, requestedMechanisms, recordedMechanisms, serviceMechanisms, scopedServices,
+      runtime, inventory]
+  have he (m : Option Nat) :
+      established { r with setup } (probe { r with setup } k m) = established r (probe r k m) := by
+    unfold established probe keyRequired
+    cases hs : k.scope with
+    | startup => exact absurd hs runtime
+    | _ => rfl
+  simp only [keyEstablished, keyMechanism, hm, he, and_self]
+
+/-- A recorded startup-scope mechanism never establishes a runtime scope. -/
+theorem runtime_rows_ignore_startup_mechanisms (r : Route) (extra : List ScopedMechanism)
+    (startup : ∀ m ∈ extra, m.scope = .startup) (k : ScopeKey) (runtime : k.scope ≠ .startup) :
+    keyEstablished { r with scopedMechanisms := r.scopedMechanisms ++ extra } k =
+      keyEstablished r k := by
+  have hf : extra.filter (fun m => decide (m.actor = k.actor ∧ m.property = k.property) &&
+      m.scope.covers k.scope) = [] := by
+    apply List.filter_eq_nil_iff.mpr
+    intro m mem
+    rw [startup m mem]
+    cases hs : k.scope <;> simp_all [CoverageScope.covers]
+  have hm : mechanismsFor { r with scopedMechanisms := r.scopedMechanisms ++ extra } k =
+      mechanismsFor r k := by
+    simp only [mechanismsFor, recordedMechanisms, List.filter_append, hf, List.append_nil]
+    rfl
+  simp only [keyEstablished, hm]
+  rfl
 
 /-- Every requested key is a candidate, independently of its status. -/
 theorem requested_candidate (r : Route) (q : Requirement) (mem : q ∈ r.guarantees) :
@@ -378,7 +523,7 @@ theorem scope_unique (w : Prepared r) :
   rw [keys]
   exact (nodup_uniq _).filter _
 
-/-- The three flags follow `def~sdk-guarantee-scope-status~2`: admitted exactly when required
+/-- The three flags follow `def~sdk-guarantee-scope-status~3`: admitted exactly when required
 and established on a route whose preparation succeeded. An unrequested established scope is never
 admitted, and a refused route admits nothing. -/
 theorem row_flags (r : Route) (k : ScopeKey) :
@@ -410,41 +555,62 @@ theorem independent_part (r : Route) (level : Option HeapClass) (site : Site) :
       faults changed.id changed.native .eachPart site = faults r.id r.native .eachPart site :=
   ⟨rfl, rfl⟩
 
+/-- Agreement of the declared and derived maxima alone cannot authorize a route: an
+omitted allocating part is always reported by name. -/
+theorem undeclared_refused (r : Route) (ch : Attachment) (a : Actor) (listed : a ∈ allocators r)
+    (missing : a ∉ r.allocating) : ⟨r.id, some a, .undeclaredAllocation⟩ ∈ issues r ch := by
+  have hx : (⟨r.id, some a, .undeclaredAllocation⟩ : Issue) ∈
+      ((allocators r).filter (fun a => !r.allocating.contains a)).map
+        (fun a => (⟨r.id, some a, .undeclaredAllocation⟩ : Issue)) :=
+    List.mem_map.mpr ⟨a, List.mem_filter.mpr ⟨listed, by simpa using missing⟩, rfl⟩
+  simp only [issues, List.mem_append]
+  simp only [hx, true_or, or_true]
+
+/-- A declared allocation for a part that is unused or does not allocate is reported by name. -/
+theorem spurious_refused (r : Route) (ch : Attachment) (a : Actor) (declared : a ∈ r.allocating)
+    (absent : a ∉ allocators r) : ⟨r.id, some a, .spuriousAllocation⟩ ∈ issues r ch := by
+  have hx : (⟨r.id, some a, .spuriousAllocation⟩ : Issue) ∈
+      (r.allocating.filter (fun a => !(allocators r).contains a)).map
+        (fun a => (⟨r.id, some a, .spuriousAllocation⟩ : Issue)) :=
+    List.mem_map.mpr ⟨a, List.mem_filter.mpr ⟨declared, by simpa using absent⟩, rfl⟩
+  simp only [issues, List.mem_append]
+  simp only [hx, true_or, or_true]
+
 /-- Every used allocating part of an admitted route is named in its route-level
 allocation declaration, independently of the class maximum. -/
 theorem allocation_declared (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
     (used : site.used) (allocates : actual site.entry ≠ .class1NoHeap) :
     site.actor ∈ r.allocating := by
-  have h := w.checked
   have listed : site.actor ∈ allocators r :=
     List.mem_map.mpr ⟨site, List.mem_filter.mpr ⟨mem, by simp [used, allocates]⟩, rfl⟩
-  simp only [issues, List.append_eq_nil_iff, List.map_eq_nil_iff, List.filter_eq_nil_iff] at h
-  have := h.1.1.2 _ listed
-  simpa using this
+  by_cases h : site.actor ∈ r.allocating
+  · exact h
+  · exact (no_issue w (undeclared_refused r .eachPart _ listed h)).elim
 
 /-- The declaration never names a part that is unused or does not allocate. -/
 theorem allocation_exact (w : Prepared r) (a : Actor) (mem : a ∈ r.allocating) :
     a ∈ allocators r := by
-  have h := w.checked
-  simp only [issues, List.append_eq_nil_iff, List.map_eq_nil_iff, List.filter_eq_nil_iff] at h
-  have := h.1.2 _ mem
-  simpa using this
+  by_cases h : a ∈ allocators r
+  · exact h
+  · exact (no_issue w (spurious_refused r .eachPart a mem h)).elim
 
-/-- Agreement of the declared and derived maxima alone cannot authorize a route: an
-omitted allocating part is always reported by name. -/
-theorem undeclared_refused (r : Route) (ch : Attachment) (a : Actor) (listed : a ∈ allocators r)
-    (missing : a ∉ r.allocating) : ⟨r.id, some a, .undeclaredAllocation⟩ ∈ issues r ch := by
+/-- A failing required survival claim is refused by name with its exposed operations. -/
+theorem survival_refused (r : Route) (ch : Attachment) (c : SurvivalClaim) (mem : c ∈ r.survival)
+    (needed : c.required) (bad : survives r c = false) :
+    ⟨r.id, none, .survival c (exposures r c)⟩ ∈ issues r ch := by
+  have hx : (⟨r.id, none, .survival c (exposures r c)⟩ : Issue) ∈
+      (r.survival.filter (fun c => c.required && !survives r c)).map
+        (fun c => Issue.mk r.id none (.survival c (exposures r c))) :=
+    List.mem_map.mpr ⟨c, List.mem_filter.mpr ⟨mem, by simp [needed, bad]⟩, rfl⟩
   simp only [issues, List.mem_append]
-  left; left; right
-  exact List.mem_map.mpr ⟨a, List.mem_filter.mpr ⟨listed, by simpa using missing⟩, rfl⟩
+  simp only [hx, true_or, or_true]
 
 /-- A required process survival claim holds on an admitted route as a composition. -/
 theorem survival_composed (w : Prepared r) (c : SurvivalClaim) (mem : c ∈ r.survival)
     (needed : c.required) : survives r c := by
-  have h := w.checked
-  simp only [issues, List.append_eq_nil_iff, List.map_eq_nil_iff, List.filter_eq_nil_iff] at h
-  have := h.2 _ mem
-  simpa [needed] using this
+  cases h : survives r c
+  · exact (no_issue w (survival_refused r .eachPart c mem needed h)).elim
+  · rfl
 
 /-- Survival covers every used part, so a local fact about one part never
 suffices; every covered provider's own policy, including cleanup, is also locally
@@ -455,7 +621,7 @@ theorem survival_domain (r : Route) (c : SurvivalClaim) (ok : survives r c) (s :
       providerLocal s := by
   simp only [survives, exposures, List.isEmpty_iff, List.append_eq_nil_iff,
     List.flatMap_eq_nil_iff] at ok
-  have h := ok.1 s (List.mem_filter.mpr ⟨mem, by simp [used]⟩)
+  have h := ok.1.1 s (List.mem_filter.mpr ⟨mem, by simp [used]⟩)
   simp only [List.map_eq_nil_iff, List.filter_eq_nil_iff] at h
   obtain ⟨⟨⟨d, paths⟩, -⟩, prov⟩ := h
   refine ⟨?_, fun p hp => ?_, ?_⟩
@@ -469,17 +635,293 @@ theorem survival_domain (r : Route) (c : SurvivalClaim) (ok : survives r c) (s :
     · exact hl
     · simp [hl] at prov
 
-/-- A failing required survival claim is refused by name with its exposed operations. -/
-theorem survival_refused (r : Route) (ch : Attachment) (c : SurvivalClaim) (mem : c ∈ r.survival)
-    (needed : c.required) (bad : survives r c = false) :
-    ⟨r.id, none, .survival c (exposures r c)⟩ ∈ issues r ch := by
-  simp only [issues, List.mem_append]
-  right
-  exact List.mem_map.mpr ⟨c, List.mem_filter.mpr ⟨mem, by simp [needed, bad]⟩, rfl⟩
+/-- A surviving claim names only actors that resolve to an explicit inventory part or setup site,
+so an unknown co-resident can never be silently absorbed into the domain. -/
+theorem survival_resolved (r : Route) (c : SurvivalClaim) (ok : survives r c) (a : Actor)
+    (mem : a ∈ c.domain) : resolved r a := by
+  simp only [survives, exposures, List.isEmpty_iff, List.append_eq_nil_iff, List.map_eq_nil_iff,
+    List.filter_eq_nil_iff] at ok
+  have := ok.2 a mem
+  simpa using this
 
 /-- The report keeps each survival claim with its composed result. -/
 theorem report_survival (w : Prepared r) (c : SurvivalClaim) (mem : c ∈ r.survival) :
     (c, survives r c) ∈ (startupReport r w).survival :=
   List.mem_map.mpr ⟨c, mem, rfl⟩
+
+/-- Every supplied permit of an admitted Class 2 part is justified for its exact scope (LRC-19):
+a valid shared reference never masks an unjustified direct attachment, nor the converse. -/
+theorem supplied_permits_valid (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
+    (used : site.used) (level : actual site.entry = .class2PermittedMiddleware) :
+    ∃ c, site.entry.middleware = some c ∧
+      (∀ p, site.entry.declaration.permit = some p → matchesScope (siteScope r.id site c) p) ∧
+      (∀ sh, site.entry.declaration.shared = some sh → sh.covers (siteScope r.id site c)) := by
+  have h := prepared_faults w site mem
+  have need : needsPermit .eachPart site.actor (actual site.entry) := by simp [needsPermit, level]
+  have hv : covered r.id site = true ∧ attachmentsValid r.id site = true := by
+    cases hc : covered r.id site <;> cases ha : attachmentsValid r.id site <;>
+      simp [faults, need, used, hc, ha] at h ⊢
+  obtain ⟨cov, valid⟩ := hv
+  simp only [covered, Option.any_eq_true] at cov
+  obtain ⟨c, hc, cov⟩ := cov
+  have sj : suppliedJustified (siteScope r.id site c) site.entry.declaration := by
+    simp only [attachmentsValid, hc, Option.all_some] at valid
+    exact valid
+  refine ⟨c, hc, fun p hp => ?_, fun sh hs => ?_⟩
+  · cases hs : site.entry.declaration.shared with
+    | none => simpa [coveredBy, hp, hs] using cov
+    | some sh => simp only [suppliedJustified, hp, hs, Bool.and_eq_true] at sj; exact sj.1
+  · cases hp : site.entry.declaration.permit with
+    | none => simpa [coveredBy, hp, hs] using cov
+    | some p => simp only [suppliedJustified, hp, hs, Bool.and_eq_true] at sj; exact sj.2
+
+/-- A shared-record finding appears in the route's findings. -/
+theorem shared_issue (r : Route) (ch : Attachment) (i : Issue) (mem : i ∈ sharedFaults r) :
+    i ∈ issues r ch := by
+  simp only [issues, List.mem_append]
+  simp only [mem, or_true]
+
+/-- Each shared name on an admitted route resolves to one reconciled record (LRC-18): every
+actual referencing participant cites the identical record, and that record's members are exactly
+the participants' scopes from the independent inventory. -/
+theorem shared_reconciled (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
+    (used : site.used) (c : Configuration) (hc : site.entry.middleware = some c) (sh : Shared)
+    (hs : site.entry.declaration.shared = some sh) :
+    (∀ x ∈ participantsOf r sh.name, x.1 = sh) ∧
+      sh.reconciles ((participantsOf r sh.name).map (·.2)) := by
+  have hp : (sh, siteScope r.id site c) ∈ participantsOf r sh.name := by
+    refine List.mem_filter.mpr ⟨List.mem_filterMap.mpr ⟨site, List.mem_filter.mpr ⟨mem, used⟩, ?_⟩,
+      by simp⟩
+    simp [hc, hs]
+  have hn : sh.name ∈ uniq ((sharedParticipants r).map (·.1.name)) :=
+    (mem_uniq _ _).mpr (List.mem_map.mpr ⟨_, (List.mem_filter.mp hp).1, rfl⟩)
+  have hr : sharedReconciled r sh.name = true := by
+    cases h : sharedReconciled r sh.name
+    · have hx : (⟨r.id, none, .sharedRecord sh.name⟩ : Issue) ∈ sharedFaults r :=
+        List.mem_map.mpr ⟨_, List.mem_filter.mpr ⟨hn, by simp [h]⟩, rfl⟩
+      exact (no_issue w (shared_issue r .eachPart _ hx)).elim
+    · rfl
+  simp only [sharedReconciled, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hr
+  exact ⟨fun x hx => hr.1 x hx _ hp, hr.2 _ hp⟩
+
+/-- The combined bounds of every shared record on an admitted route are recomputed from the
+actual participating scopes, so no participant can understate the combined demand. -/
+theorem shared_bounds (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
+    (used : site.used) (c : Configuration) (hc : site.entry.middleware = some c) (sh : Shared)
+    (hs : site.entry.declaration.shared = some sh) :
+    let actual := (participantsOf r sh.name).map (·.2)
+    sh.live = .derived (actual.map fun m => m.config.active * m.config.unitBytes).sum ∧
+    sh.peak = .derived (actual.map fun m => m.config.limit * m.config.unitBytes).sum :=
+  (reconciled_bounds _ _ (shared_reconciled w site mem used c hc sh hs).2).2
+
+/-- The refusal returned to the caller is observably complete (LRC-25,
+`def~sdk-guarantee-refusal-record~1`,
+`def~sdk-guarantee-scope-status~3`): it names the route, carries every issue (setup conflicts and
+transition faults together), and holds a `(true, false, false)` entry for every failing scope. -/
+theorem refusal_complete (e : Refusal) (h : prepare r = .error e) :
+    e.route = r.id ∧ e.issues = issues r .eachPart ∧ e.issues ≠ [] ∧
+      ∀ k ∈ conflicts r, statusRow r k ∈ e.diagnostic ∧ (statusRow r k).request.key = k ∧
+        (statusRow r k).request.required = true ∧ (statusRow r k).established = false ∧
+        (statusRow r k).admitted = false := by
+  obtain ⟨rfl, ne⟩ := reason_applies e h
+  refine ⟨rfl, rfl, ne, fun k mem => ?_⟩
+  obtain ⟨-, kr, ke⟩ := (conflict_exact r k).mp mem
+  exact ⟨List.mem_map.mpr ⟨k, mem, rfl⟩, rfl, by simp [statusRow, probe, kr],
+    by simp [statusRow, ke], by simp [statusRow, ke]⟩
+
+/-- Diagnostic entries are selected only from failing required scopes. -/
+theorem diagnostic_sound (e : Refusal) (h : prepare r = .error e) (c : Coverage)
+    (mem : c ∈ e.diagnostic) : ∃ k ∈ conflicts r, c = statusRow r k := by
+  obtain ⟨rfl, -⟩ := reason_applies e h
+  obtain ⟨k, hk, rfl⟩ := List.mem_map.mp mem
+  exact ⟨k, hk, rfl⟩
+
+/-- `req~sdk-heap-startup-report-class2-permit~3`: every used Class 2 part of an admitted route
+has a reported permit identity, keyed by that part, naming the validated exact middleware build,
+version/patch and configuration. -/
+theorem permit_identity (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
+    (used : site.used) (level : actual site.entry = .class2PermittedMiddleware) :
+    ∃ c, site.entry.middleware = some c ∧ ∃ pid, (site.actor, pid) ∈ (startupReport r w).permits ∧
+      pid.build = c.build ∧ pid.patch = c.patch ∧ pid.config = c.config := by
+  obtain ⟨c, hc, cov⟩ := (permit_survives w site mem used level).2
+  refine ⟨c, hc, ?_⟩
+  have sel : site ∈ (inventory r).filter
+      (fun s => s.used && decide (actual s.entry = .class2PermittedMiddleware)) :=
+    List.mem_filter.mpr ⟨mem, by simp [used, level]⟩
+  show ∃ pid, (site.actor, pid) ∈ permitIdentities r ∧ _
+  simp only [coveredBy, Bool.or_eq_true, Option.any_eq_true] at cov
+  rcases cov with ⟨p, hp, m⟩ | ⟨sh, hs, -⟩
+  · have hsc := (exact_identity _ p m).1
+    exact ⟨.of p.name p.scope.config, List.mem_flatMap.mpr ⟨site, sel, by simp [hc, hp]⟩,
+      by simp [PermitIdentity.of, hsc, siteScope], by simp [PermitIdentity.of, hsc, siteScope],
+      by simp [PermitIdentity.of, hsc, siteScope]⟩
+  · exact ⟨.of sh.name c, List.mem_flatMap.mpr ⟨site, sel, by simp [hc, hs]⟩, rfl, rfl, rfl⟩
+
+/-- Ledger initialization follows from admission: every direct permit of an admitted Class 2 part
+opens its usage ledger for that exact scope. -/
+theorem ledger_initialized (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
+    (used : site.used) (level : actual site.entry = .class2PermittedMiddleware) (p : Permit)
+    (hp : site.entry.declaration.permit = some p) :
+    ∃ c, site.entry.middleware = some c ∧ (initial? (siteScope r.id site c) p).isSome := by
+  obtain ⟨c, hc, pv, -⟩ := supplied_permits_valid w site mem used level
+  exact ⟨c, hc, by simp [initial?, pv p hp]⟩
+
+namespace Regression
+
+/-- A path policy that waits for nothing and never ends the process. -/
+def calm : Policy :=
+  ⟨some .resourceExhausted, some false, some false, .immediate, .immediate, .immediate,
+    ⟨some false, some false⟩, ⟨some false, some false⟩, ⟨some false, some false⟩, some [1]⟩
+/-- One reached middleware allocation path. -/
+def step : Path := ⟨31, 12, 4, 22, calm⟩
+/-- A small configuration for padding members. -/
+def tiny : Configuration := ⟨"middleware", "1.0.2", "tiny", 1, 0, 128, none⟩
+/-- The binding's exact scope on route 1. -/
+def scB : Scope := ⟨1, .binding 1, peers, [step], []⟩
+/-- The encoder's exact scope on route 1. -/
+def scE : Scope := ⟨1, .encode 2, peers, [step], []⟩
+/-- A fictitious padding member. -/
+def scX : Scope := ⟨1, .provider 77, tiny, [step], []⟩
+/-- A second fictitious padding member. -/
+def scY : Scope := ⟨1, .provider 78, tiny, [step], []⟩
+/-- A justified direct permit for the binding. -/
+def good : Permit := ⟨"lock", scB, .derived 1024, .derived 1280⟩
+/-- A direct permit justified only by a measured peak. -/
+def measuredOnly : Permit := { good with peak := .measured 10 }
+/-- A Class 2 middleware part with the given permits. -/
+def part (p : Option Permit) (sh : Option Shared) (stated : Option HeapClass :=
+    some .class2PermittedMiddleware) : Entry :=
+  { middleware := some peers, paths := [step]
+    declaration := { stated, paths := [step], domains := [(12, 4)], permit := p, shared := sh } }
+/-- A nonallocating Class 1 part. -/
+def quiet : Entry := { declaration := { stated := some .class1NoHeap } }
+/-- Route 1 with a binding and one send-only wire. -/
+def route (binding encoder : Entry) (allocating : List Actor) : Route :=
+  { id := 1, native := false, declared := some .class2PermittedMiddleware,
+    transport := (1, binding), wires := [⟨2, encoder, quiet, true, false⟩], allocating }
+
+/-- A single shared record naming both actual participants with their combined demand. -/
+def whole : Shared := ⟨"S", [scB, scE], .derived 2048, .derived 2560⟩
+/-- A record accurate only about the binding, padded with a fictitious member. -/
+def partialB : Shared := ⟨"S", [scB, scX], .derived 1152, .derived 1408⟩
+/-- A record accurate only about the encoder, padded with another fictitious member. -/
+def partialE : Shared := ⟨"S", [scE, scY], .derived 1152, .derived 1408⟩
+
+-- LRC-18 / L01: two different records named `S`, each accurate only about its citing part, are
+-- refused by name; one record for both actual participants is admitted.
+#guard partialB.covers scB && partialE.covers scE
+#guard issues (route (part none (some partialB)) (part none (some partialE))
+    [.binding 1, .encode 2])
+  .eachPart = [⟨1, none, .sharedRecord "S"⟩]
+#guard issues (route (part none (some whole)) (part none (some whole)) [.binding 1, .encode 2])
+  .eachPart = []
+-- A record listing a participant that never references it is refused too.
+#guard issues (route (part none (some whole)) quiet [.binding 1]) .eachPart =
+  [⟨1, none, .sharedRecord "S"⟩]
+
+/-- A shared record covering only the binding. -/
+def soloB : Shared := ⟨"S", [scB], .derived 1024, .derived 1280⟩
+
+-- LRC-19 / L06: an unjustified direct permit is no longer masked by a valid shared reference.
+#guard (soloB.covers scB && !matchesScope scB measuredOnly)
+#guard issues (route (part (some measuredOnly) (some soloB)) quiet [.binding 1]) .eachPart =
+  [⟨1, some (.binding 1), .permit⟩]
+#guard issues (route (part (some good) (some soloB)) quiet [.binding 1]) .eachPart = []
+#guard issues (route (part none (some soloB)) quiet [.binding 1]) .eachPart = []
+
+-- LRC-26 / L07: a used part with no stated class leaves the maximum unavailable, so only the
+-- attributed missing class is reported, with no spurious route-level mismatch.
+#guard derived (route (part (some good) none none) quiet [.binding 1]) = .class1NoHeap
+#guard derived? (route (part (some good) none none) quiet [.binding 1]) = none
+#guard issues (route (part (some good) none none) quiet [.binding 1]) .eachPart =
+  [⟨1, some (.binding 1), .missingClass⟩]
+
+/-- The admitted base route. -/
+def base : Route := route (part (some good) none) quiet [.binding 1]
+
+-- LRC-27 / L08: a domain member absent from the route inventory is exposed as unresolved, so the
+-- composition fails until the member resolves to an explicit part.
+#guard exposures base ⟨[.binding 1, .encode 2, .provider 3], true⟩ = [.unresolved (.provider 3)]
+#guard survives base ⟨[.binding 1, .encode 2], true⟩
+#guard !survives base ⟨[.binding 1, .encode 2, .provider 3], true⟩
+
+/-- Provider 3 with a non-waiting release policy at runtime and no mechanism of its own. -/
+def provider3 : Entry :=
+  { providerPolicy := some calm,
+    declaration := { stated := some .class1NoHeap, policy := some calm } }
+/-- A valid isolated release service. -/
+def isolated (id : Nat) : Service :=
+  ⟨id, .immediate, true, [.bounded, .releases, .transfers, .accounting, .health, .slots]⟩
+/-- The runtime release key of provider 3. -/
+def releaseKey : ScopeKey := ⟨.provider 3, .part, .release⟩
+/-- Provider 3 at runtime, plus a startup-only disposition service 777 on the same provider. -/
+def startupOnly : Route :=
+  { base with
+    providers := [(3, provider3)]
+    setup := [⟨.provider 3, calm, calm, some (isolated 777)⟩]
+    guarantees := [⟨.provider 3, .part, .release, true, none⟩] }
+
+-- LRC-23 / L04: startup-only evidence never establishes the runtime release row; an explicit
+-- runtime-scoped mechanism does, and a startup-scoped one does not.
+#guard !keyEstablished startupOnly releaseKey
+#guard issues startupOnly .eachPart = [⟨1, some (.provider 3), .conflict releaseKey⟩]
+#guard keyEstablished startupOnly ⟨.provider 3, .startup, .release⟩
+#guard keyEstablished { startupOnly with scopedMechanisms := [⟨.provider 3, .part, .release, 5⟩] }
+  releaseKey
+#guard !keyEstablished { startupOnly with
+    scopedMechanisms := [⟨.provider 3, .startup, .release, 5⟩] }
+  releaseKey
+#guard keyEstablished { startupOnly with mechanisms := [⟨.provider 3, .release, 5⟩] } releaseKey
+#guard !keyEstablished { startupOnly with mechanisms := [⟨.provider 3, .release, 5⟩] }
+  ⟨.provider 3, .startup, .acquire⟩
+
+/-- Acquisition required on the binding with no mechanism. -/
+def acquireKey : ScopeKey := ⟨.binding 1, .part, .acquire⟩
+/-- A route that both omits the binding's class and leaves required acquisition unestablished. -/
+def hidden : Route :=
+  { route (part (some good) none none) quiet [.binding 1] with
+    guarantees := [⟨.binding 1, .part, .acquire, true, none⟩] }
+
+/-- The refusal summary: issue count, diagnostic keys and diagnostic status triples. -/
+def refusalSummary (r : Route) : Option (List Issue × List (ScopeKey × Bool × Bool × Bool)) :=
+  match prepare r with
+  | .ok _ => none
+  | .error e => some (e.issues, e.diagnostic.map fun c =>
+      (c.request.key, c.request.required, c.established, c.admitted))
+
+-- LRC-25 / L05 and `def~sdk-guarantee-scope-status~3`,
+-- `req~sdk-heap-startup-report-guarantee-status~3`:
+-- the caller receives the missing class and the conflict together, plus a `(true, false, false)`
+-- diagnostic entry for the failing scope.
+#guard refusalSummary hidden = some
+  ([⟨1, some (.binding 1), .missingClass⟩, ⟨1, some (.binding 1), .conflict acquireKey⟩],
+   [(acquireKey, true, false, false)])
+
+/-- The report of an admitted route, if admitted. -/
+def report? (r : Route) : Option Report := (prepare r).toOption.map (startupReport r)
+
+-- `req~sdk-heap-startup-report-class2-permit~3`: the reported permit identity is the name with the
+-- validated build, version/patch and configuration, keyed by part.
+#guard (report? base).map (·.permits) =
+  some [(.binding 1, ⟨"lock", "middleware", "1.0.2", "eight-peers"⟩)]
+#guard (report? (route (part none (some whole)) (part none (some whole))
+    [.binding 1, .encode 2])).map
+  (·.permits) = some [(.binding 1, ⟨"S", "middleware", "1.0.2", "eight-peers"⟩),
+    (.encode 2, ⟨"S", "middleware", "1.0.2", "eight-peers"⟩)]
+
+/-- The admitted base route with acquisition required and recorded. -/
+def demanded : Route :=
+  { base with guarantees := [⟨.binding 1, .part, .acquire, true, none⟩],
+              mechanisms := [⟨.binding 1, .acquire, 7⟩] }
+
+-- `def~sdk-guarantee-scope-status~3`: a required established scope of an admitted route reports
+-- `(true, true, true)`; an unrequested established scope reports `(false, true, false)`.
+#guard (report? demanded).any fun rep => rep.scopes.any fun c =>
+  c.request.key == acquireKey && c.request.required && c.established && c.admitted
+#guard (report? { base with mechanisms := [⟨.binding 1, .acquire, 7⟩] }).any fun rep =>
+  rep.scopes.any fun c =>
+    c.request.key == acquireKey && !c.request.required && c.established && !c.admitted
+
+end Regression
 
 end UPProtocol.Basics.Heap

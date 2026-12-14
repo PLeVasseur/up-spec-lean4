@@ -9,15 +9,20 @@ import UPProtocol.Spec.Basics.Status
 
 ## Main theorems
 `conserved`, `grant_iff`, `pending_persists`, `no_fallback` and `peer_overlap`.
-`run_issued`, `hold_provenance`, `operate_in_unissued`, `operate_in_release` and
-`stale_refused`.
+`run_issued`, `hold_provenance`, `hold_owner_unique`, `grant_binds_owner`,
+`unsupported_release_refused`, `raw_release_marks_record_released`,
+`operate_in_unissued`, `operate_in_release` and `stale_refused`.
 
 ## up-spec References
 basics/resources/heap-allocators-and-cleanup.adoc, `req~sdk-heap-pending-cleanup-charged~1`,
-basics/resources/memory-providers.adoc:81–238, `req~sdk-owned-frame-provider-no-fallback~1`,
+basics/resources/memory-providers.adoc:81–238,546–592, `req~sdk-owned-frame-provider-no-fallback~1`,
+`req~sdk-owned-frame-provider-contract-policy-release-wait~3`,
 basics/resources/memory-provider-refusals.adoc:30–238, `req~sdk-owned-frame-provider-failure~1`,
-basics/resources/memory-provider-usage.adoc:275–305,633–699,
-`req~sdk-owned-frame-provider-calls-supported~1`, `req~sdk-owned-frame-provider-resize-replaces~1`.
+basics/resources/memory-provider-usage.adoc:275–320,427–445,675–765,
+`req~sdk-owned-frame-provider-calls-supported~1`,
+`req~sdk-owned-frame-provider-calls-conditions-supported~1`,
+`req~sdk-owned-frame-provider-held-not-reused~2`,
+`req~sdk-owned-frame-provider-resize-replaces~1`.
 -/
 
 namespace UPProtocol.Basics.Heap
@@ -36,7 +41,9 @@ structure CallEvidence where
   selected : Nat × Nat
   /-- Actual calling context. -/
   context : Nat
-  /-- Validity, ownership and concurrent-use conditions are positively supported. -/
+  /-- Validity, ownership, concurrent-use and operation-specific contract conditions are
+  positively supported (policy-level unsupported acquisition/release is checked directly
+  against `Policy`). -/
   conditionsSupported : Bool
   /-- Checkable process-end and abnormal termination conditions have been excluded. -/
   prechecked : Bool
@@ -56,6 +63,9 @@ structure Request where
   bytes : List UInt8
   /-- Reviewed before dispatch, even when the permit lists this allocator. -/
   call : CallEvidence
+  /-- Authenticated holder to whom the granted block is bound
+  (`req~sdk-owned-frame-provider-held-not-reused~2`). -/
+  owner : Nat := 0
   deriving DecidableEq
 
 /-- The grant key includes both issuing scope and a monotonic generation. -/
@@ -192,10 +202,16 @@ def issue (b : Book s p) (r : Request) : Ticket := ⟨s, p.name, b.next, r⟩
 def duplicate (b : Book s p) (r : Request) : Bool :=
   b.held.any fun t => decide (t.request.object = r.object)
 
-/-- Unstated contexts and conditions confer no permission to send the request. -/
+/-- Context, condition and termination-precheck review shared by provider calls. -/
+def callPrechecked (policy : Policy) (call : CallEvidence) : Bool :=
+  policy.contexts.any (·.contains call.context) &&
+    call.conditionsSupported && call.prechecked
+
+/-- Unstated contexts, unsupported acquisition, and unsupported conditions confer no
+permission to send the acquisition request. -/
 def callable (r : Request) : Bool :=
-  r.path.policy.contexts.any (·.contains r.call.context) &&
-    r.call.conditionsSupported && r.call.prechecked
+  r.path.policy.acquisition != .unsupported &&
+    callPrechecked r.path.policy r.call
 
 /-- The reached operation must match the configured trigger and domain in full. -/
 def authorized (s : Scope) (r : Request) : Bool :=
@@ -217,6 +233,21 @@ def check (b : Book s p) (r : Request) : Option Failure :=
 /-- Remove precisely one tenure from the charge or pending list. -/
 def without (t : Ticket) (xs : List Ticket) : List Ticket := xs.filter (· != t)
 
+/-- The book's current record for a ticket's hold, if recorded. -/
+def Book.record? (b : Book s p) (t : Ticket) : Option Hold :=
+  b.holds.find? fun h => decide (h.ticket = t)
+
+/-- Replace the record for one hold. -/
+def Book.store (b : Book s p) (h : Hold) : Book s p :=
+  { b with holds := h :: b.holds.filter fun x => decide (x.ticket ≠ h.ticket) }
+
+/-- Mark any stored hold record for `t` as released so `record?` agrees with `held`
+after raw ledger lifecycle transitions. -/
+def Book.markReleased (b : Book s p) (t : Ticket) : Book s p :=
+  match b.record? t with
+  | some h => b.store { h with released := true }
+  | none => b
+
 /-- Failed dispatch adds a terminal record with the original request and denial. -/
 def deny (b : Book s p) (r : Request) (cause : RefusalCode) : Book s p :=
   { b with operations := { b.operations with refused := (r, cause) :: b.operations.refused } }
@@ -229,20 +260,30 @@ def step (b : Book s p) : Event → Book s p × Result
     | none, some cause => (deny b r cause, .refused (.provider r cause))
     | none, none =>
       let t := issue b r
-      ({ b with next := b.next + 1, held := t :: b.held
-                operations := { b.operations with granted := r :: b.operations.granted } },
+      let b' := b.store { owner := r.owner, ticket := t, size := r.bytes.length }
+      ({ b' with next := b.next + 1, held := t :: b.held
+                 operations := { b.operations with granted := r :: b.operations.granted } },
         .granted t)
   | .defer t =>
     if t ∈ b.held ∧ t ∉ b.pending then
-      ({ b with pending := t :: b.pending }, .deferred)
+      if t.request.path.policy.release == .unsupported ||
+          t.request.path.policy.retirement == .unsupported then
+        (b, .refused .precheck)
+      else
+        ({ b with pending := t :: b.pending }, .deferred)
     else (b, .refused .invalidTicket)
   | .finish t =>
     if t ∈ b.pending then
-      ({ b with held := without t b.held, pending := without t b.pending }, .released)
+      let b' := b.markReleased t
+      ({ b' with held := without t b'.held, pending := without t b'.pending }, .released)
     else (b, .refused .invalidTicket)
   | .release t =>
     if t ∈ b.held ∧ t ∉ b.pending then
-      ({ b with held := without t b.held, pending := without t b.pending }, .released)
+      if t.request.path.policy.release == .unsupported then
+        (b, .refused .precheck)
+      else
+        let b' := b.markReleased t
+        ({ b' with held := without t b'.held, pending := without t b'.pending }, .released)
     else (b, .refused .invalidTicket)
 
 /-- A complete run begins with checked initialization, never a supplied ledger. -/
@@ -279,15 +320,18 @@ structure Attempt where
 def current (h : Hold) (caller revision : Nat) : Bool :=
   !h.released && h.owner == caller && h.revision == revision
 
-/-- Recheck the original provider pair. This slice uses one policy across all three actions. -/
+/-- Recheck the original provider pair, context/condition review, and contract support for the
+requested action. An action whose policy operation is `.unsupported` cannot be called. -/
 def mayCall (h : Hold) (a : Attempt) : Bool :=
   let r := h.ticket.request
   current h a.caller a.revision && !h.spent.contains a.operation &&
     decide (a.evidence.selected = (r.path.allocator, r.path.domain)) &&
-    callable { r with call := a.evidence } &&
+    callPrechecked r.path.policy a.evidence &&
     match a.action with
-    | .release => true
-    | .resize n _ => decide (0 < n ∧ n ≤ h.ticket.scope.config.unitBytes)
+    | .release => r.path.policy.release != .unsupported
+    | .resize n _ =>
+      r.path.policy.acquisition != .unsupported &&
+      decide (0 < n ∧ n ≤ h.ticket.scope.config.unitBytes)
 
 /-- Refusal consumes the attempt only. A moved replacement continues the same hold.
 This one-hold step assumes provenance: the caller presents a hold issued by a live book
@@ -307,23 +351,19 @@ def operate (h : Hold) (a : Attempt) (denial : Option RefusalCode) :
         ({ next with revision := if moved then h.revision + 1 else h.revision, size := n }, none)
       | .release => ({ next with released := true }, none)
 
-/-- The book's current record for a ticket's hold, if any action has been recorded. -/
-def Book.record? (b : Book s p) (t : Ticket) : Option Hold :=
-  b.holds.find? fun h => decide (h.ticket = t)
-
-/-- Construct a hold only from a ticket this book currently charges and has not deferred. Once
-an action is recorded, the book's current record is returned: the same owner gets the
-current size, revision and spent attempts, and any other caller gets nothing. -/
+/-- Construct a hold only from a ticket this book currently charges and has not deferred,
+and only for the owner bound to that ticket's hold record (or grant request). Once
+recorded, the same owner gets the current size, revision and spent attempts, and any
+other caller gets nothing. -/
 def Book.hold? (b : Book s p) (owner : Nat) (t : Ticket) : Option Hold :=
   if t ∈ b.held ∧ t ∉ b.pending then
     match b.record? t with
-    | some h => if h.owner = owner then some h else none
-    | none => some { owner, ticket := t, size := t.request.bytes.length }
+    | some h => if h.owner = owner ∧ !h.released then some h else none
+    | none =>
+      if t.request.owner = owner then
+        some { owner, ticket := t, size := t.request.bytes.length }
+      else none
   else none
-
-/-- Replace the record for one hold. -/
-def Book.store (b : Book s p) (h : Hold) : Book s p :=
-  { b with holds := h :: b.holds.filter fun x => decide (x.ticket ≠ h.ticket) }
 
 /-- Book-checked hold action. The presented hold must be exactly the book's
 current hold for its live charge, so a stale revision, forgotten spent attempt or other owner is

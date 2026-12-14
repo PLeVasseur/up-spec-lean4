@@ -10,7 +10,9 @@ actual releases by identity. `cumulative_cleanup` spans arbitrarily many disjoin
 Explicit regression theorems defeat all counterexample witnesses.
 
 ## up-spec References
-* up-l2/api.adoc:303-538 and basics/error_model.adoc:112-214
+* up-l2/api.adoc:303-538,733,821 (`dsn~communication-layer-rpc-client-terminal-event~2`,
+  `dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`)
+* basics/error_model.adoc:112-214
 * basics/uattributes.adoc:511-582,644-792
 * up-l1/utransport.adoc:491,675
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc:734-742,832-848
@@ -524,5 +526,46 @@ theorem explicit_transport_receipt_blocks_late_dispatch :
     lateRecv.dispatched = [] ∧
     lateRecv.refusals = [.deadlineExceeded, .notFound] ∧
     timelyRecv.dispatched = [0] := by decide
+
+/-- Clock-read failure is recorded separately in `Slot.clockFailed` and never overwrites
+the expiry refusal diagnostic (`timeoutReason`). -/
+theorem timeoutReason_clockFailed_independent (s : Slot) (b : Bool) :
+    timeoutReason { s with clockFailed := b } = timeoutReason s := rfl
+
+/-- An admitted advisory kind always wins `timeoutReason`, ahead of any later ordinary refusal
+and regardless of whether expiry occurred by deadline or by failed deadline-clock read. -/
+theorem timeoutReason_advisory_precedence (s : Slot) (k : Nat) (h : s.advisory = some k) :
+    timeoutReason s = .advisory k := by
+  simp [timeoutReason, h]
+
+/-- Ending a pending call via `.clockFailed` records `clockFailed = true` and `DeadlineExceeded`
+while preserving the exact same `timeoutReason` (advisory, else last refusal, else deadline). -/
+theorem clockFailed_preserves_timeoutReason (s : Slot) (r : Request) :
+    let t := active s r .clockFailed
+    t.outcome = some (.delivered (Delivery.ofUCode .deadlineExceeded)) ∧
+    t.clockFailed = true ∧
+    timeoutReason t = timeoutReason s := by
+  unfold active activeCore Action.async wakeRetired finish
+  cases s.reg <;> simp [timeoutReason] <;> split <;> simp [timeoutReason]
+
+/-- An admitted advisory followed by an ordinary refusal and then a failed deadline-clock read
+still names the advisory in `timeoutReason` while recording `clockFailed = true`; without an
+advisory, a prior ordinary refusal survives `.clockFailed` intact. -/
+theorem clockFailed_advisory_and_refusal_trace :
+    let pinv := { w4Inv with protectedRoute := true }
+    let ps := drive (beginCall 0 0 100 pinv) 0 100 (.submit .ok)
+    let advResp : Response :=
+      { w4Ans with code := some (RawCode.ofUCode .aborted), arrival := .advisory 5 }
+    let ordRef : Response :=
+      { w4Ans with code := some (RawCode.ofUCode .aborted), arrival := .refused .unauthenticated }
+    let sAdv := drive (drive (drive ps 0 101 (.response advResp)) 0 102 (.response ordRef))
+      0 103 .clockFailed
+    let sRef := drive (drive ps 0 101 (.response ordRef)) 0 102 .clockFailed
+    sAdv.clockFailed = true ∧
+    sAdv.outcome = some (.delivered (Delivery.ofUCode .deadlineExceeded)) ∧
+    timeoutReason sAdv = .advisory 5 ∧
+    sRef.clockFailed = true ∧
+    sRef.outcome = some (.delivered (Delivery.ofUCode .deadlineExceeded)) ∧
+    timeoutReason sRef = .refused .unauthenticated := by decide
 
 end UPProtocol.Execution.Rpc

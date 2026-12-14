@@ -11,25 +11,45 @@ See `Thm.Safety.StrictMode` for refusal precedence and reachable subjects.
 
 ## up-spec References
 * safety/elements/up-rust/strict-mode/declared-graph-admitted.adoc
-  `req~ssr-strict-declared-graph-admit-asil-helper~1`
+  `req~ssr-strict-declared-graph-admit-asil-helper~2`
 * safety/elements/up-rust/strict-mode/declared-graph-findings.adoc
+  `req~ssr-strict-graph-not-by-name~2`
 * safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc
-  `req~ssr-qos-consistent-declarations~1`, `req~ssr-qos-consistent-overflow~1`,
-  `req~ssr-qos-consistent-history~1`, `req~ssr-qos-endpoint-settings-not-refused~1`
+  `req~ssr-qos-consistent-declarations~2`, `req~ssr-qos-consistent-overflow~2`,
+  `req~ssr-qos-consistent-history~2`, `req~ssr-qos-endpoint-settings-not-refused~1`
 * safety/elements/up-rust/strict-mode/states.adoc `req~ssr-strict-states~1`
 * safety/elements/up-rust/strict-mode/how-checks-run.adoc `req~ssr-strict-init-only~1`
 * safety/elements/up-rust/strict-mode/acknowledgements-and-deviations.adoc
-  `req~ssr-strict-known-failure-scope-no-unproved-exclusion~1`
+  `req~ssr-strict-known-failure-scope-no-unproved-exclusion~1`, `req~ssr-strict-ack-revision~1`,
+  `req~ssr-strict-ack-names-identifier~1`, `req~ssr-strict-ack-scope-bound~1`,
+  `req~ssr-strict-deviation-refused~2`
 * safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc `req~ssr-strict-report~2`,
-  `req~ssr-strict-report-ack-freshness~3`, `req~ssr-strict-report-ack-target-resolution~1`
+  `req~ssr-strict-report-ack-freshness~3`, `req~ssr-strict-report-ack-target-resolution~1`,
+  `req~ssr-strict-report-ack-deviation-id~2`, `req~ssr-strict-report-ack-deviation-revision~2`,
+  `req~ssr-strict-report-ack-route-reach~2`, `req~ssr-strict-report-reached-deviation-ack-state~2`
+* safety/elements/up-rust/strict-mode/enforce-authority-and-report-state.adoc
+  `req~ssr-strict-rule-package-unoffered~1`, `req~ssr-strict-rule-package-releaser-missing~1`,
+  `req~ssr-strict-rule-package-compat-missing~1`
+* safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
+  `req~ssr-package-compatibility-evidence~1`, `req~ssr-package-compatibility-coverage~1`,
+  `req~ssr-package-compatibility-contexts~1`
 * safety/elements/up-rust/strict-mode/report-routes-and-deployment.adoc
   `req~ssr-strict-report-routes-ending-paths~2`
 * safety/requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc
-  `req~ssr-qos-neither-asil-refusal-forbidden~1`
+  `req~ssr-qos-deadline-and-event-only~2`, `req~ssr-qos-deadline-event-only-route-named~1`,
+  `req~ssr-qos-deadline-event-only-setting-named~1`,
+  `req~ssr-qos-neither-asil-refusal-forbidden~1`,
+  `req~ssr-qos-neither-asil-refusal-names-endpoint~1`,
+  `req~ssr-qos-neither-asil-finding-names-endpoint~1`, `req~ssr-qos-detector-deadline~2`,
+  `req~ssr-qos-detector-no-deadline-refused~2`, `req~ssr-qos-detector-event-only-names-endpoint~1`,
+  `req~ssr-qos-detector-no-deadline-names-endpoint~1`
 * safety/requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc
   `req~ssr-claim-unestablished-refused~1`, `req~ssr-detection-bound-refused~2`,
   `req~ssr-claim-admitted-on-evidence~1`, `req~ssr-detection-bound-reported~2`,
-  `req~ssr-detection-bound-finding-names-endpoint~1`
+  `req~ssr-detection-bound-finding-names-endpoint~2`
+* basics/resources/resource-guarantees.adoc `def~sdk-guarantee-scope-status~3`
+* safety/requirements/up-rust/basics/resources/heap-invariants-and-guarantees.adoc
+  `req~ssr-guarantee-ambiguous-refused~1`, `req~ssr-guarantee-ambiguous-scope-refused~1`
 -/
 
 namespace UPProtocol.Safety
@@ -112,6 +132,9 @@ structure Issue where
   qualifier : Option Nat
   /-- Known failure rather than deviation. -/
   failure : Bool
+  /-- Known earlier, superseded revisions of this exact source and deviation
+  (`req~ssr-strict-report-ack-freshness~3`). -/
+  superseded : List Nat := []
   deriving DecidableEq
 
 /-- A single parsed acknowledgement, with optional explicit supplied-ID list to exercise
@@ -132,12 +155,49 @@ structure Ack where
   /-- Optional explicit supplied `(source?, id)` entries (`none` = single `[ (some source, id) ]`;
   `some []` = missing identifier; `some [_, _,..]` = bundled multi-target record). -/
   suppliedIds : Option (List (Option Source × Nat)) := none
+  /-- Optional explicit supplied revisions, verbatim, each `none` where the record omits it
+  (`req~ssr-strict-report-ack-deviation-revision~2`). `none` = one revision `[some revision]`
+  per supplied identifier. -/
+  suppliedRevisions : Option (List (Option Nat)) := none
   deriving DecidableEq
 
-/-- Incomplete, stale or unrelated records cannot discharge a deviation. -/
+/-- The deviation identifiers the record supplies, verbatim (`[]` = the explicit `missing`
+marker of `req~ssr-strict-report-ack-deviation-id~2`). -/
+def Ack.ids (a : Ack) : List (Option Source × Nat) :=
+  a.suppliedIds.getD [(some a.source, a.id)]
+
+/-- The revisions the record supplies, verbatim, each paired by position with its identifier. -/
+def Ack.revisions (a : Ack) : List (Option Nat) :=
+  a.suppliedRevisions.getD (a.ids.map fun _ => some a.revision)
+
+/-- The one revision of a single-deviation record, or none when it is missing or bundled. -/
+def Ack.singleRevision (a : Ack) : Option Nat :=
+  match a.revisions with
+  | [some r] => some r
+  | _ => none
+
+/-- The one supplied identifier of a single-deviation record (`req~ssr-strict-ack-revision~1`). -/
+def Ack.single (a : Ack) : Option (Option Source × Nat) :=
+  match a.ids with
+  | [x] => some x
+  | _ => none
+
+/-- Provenance values: reference, approver and date are all present. -/
+def Ack.complete (a : Ack) : Bool :=
+  !a.reference.isEmpty && !a.approver.isEmpty && !a.date.isEmpty
+
+/-- A supplied `(source?, id)` entry names the issue: by identifier, never by type, and within
+the stated source when qualified (`req~ssr-strict-ack-names-identifier~1`). -/
+def entryNames (x : Option Source × Nat) (i : Issue) : Bool :=
+  x.2 == i.id && x.1.all fun s => decide (s = i.source)
+
+/-- Incomplete, stale, bundled, identifier-less, revision-less or unrelated records cannot
+discharge a deviation (`req~ssr-strict-ack-revision~1`, `req~ssr-strict-ack-scope-bound~1`).
+Only the supplied entry is used; the record's default source and identifier are never a fallback
+for an explicitly missing or bundled identifier. -/
 def current (i : Issue) (a : Ack) : Bool :=
-  !i.failure && decide (a.source = i.source ∧ a.id = i.id ∧ a.revision = i.revision) &&
-    !a.reference.isEmpty && !a.approver.isEmpty && !a.date.isEmpty
+  !i.failure && a.single.any (entryNames · i) && a.singleRevision == some i.revision &&
+    a.complete
 
 /-- Identifies the endpoint and the required maximum elapsed time in route ticks. -/
 inductive Claim where
@@ -161,9 +221,10 @@ structure QoS where
   dropOldest : Bool
   /-- Monitor declaration or event-only. -/
   timing : Option Timing
-  /-- Explicit `event_only` declaration when `timing = none`
-  ( `req~ssr-qos-neither-asil-refusal-forbidden~1`). -/
-  eventOnly : Bool := true
+  /-- Explicit `event_only` declaration; omission defaults to `false` so deadline-bearing
+  declarations never silently carry `event_only()` (`req~ssr-qos-deadline-and-event-only~2`,
+  `req~ssr-qos-neither-asil-refusal-forbidden~1`). -/
+  eventOnly : Bool := false
   deriving DecidableEq
 
 /-- A reported record's state. Absence of the entire record is a separate option. -/
@@ -339,6 +400,10 @@ structure Route where
   /-- Declared ending path (or `inapplicable`), or exact 3-way absence state
   ( `req~ssr-strict-report-routes-ending-paths~2`). -/
   endingPath : Field EndingPath := .given .inapplicable
+  /-- Actual runnable execution contexts for this route
+  (`req~ssr-package-compatibility-contexts~1`,
+  `req~ssr-guarantee-when-established-context~1`). -/
+  contexts : List Nat := []
   deriving DecidableEq
 
 /-- The package authority is supplied explicitly. Extensions identify their composer. -/
@@ -368,6 +433,42 @@ structure PackageRow where
   /-- Missing evidence identifiers. -/
   missing : List Nat := []
   deriving DecidableEq
+
+/-- A validated releaser identity: the element supplier, or an extension composer that is
+actually named. An unnamed composer (`extension ""`) or a gap names no releaser
+(`req~ssr-strict-rule-package-releaser-missing~1`). -/
+def Authority.valid : Authority → Bool
+  | .supported => true
+  | .extension composer => !composer.isEmpty
+  | .gap => false
+
+/-- A revision-bound compatibility statement supplied by the package's releaser
+(`req~ssr-package-compatibility-evidence~1`): the exact package revision it is about, the releaser
+that provides it, the exact component versions it covers
+(`req~ssr-package-compatibility-coverage~1`) and the execution contexts it covers
+(`req~ssr-package-compatibility-contexts~1`). -/
+structure CompatRecord where
+  /-- Exact package revision the statement is about. -/
+  package : Source
+  /-- Releaser providing the statement. -/
+  releaser : Authority
+  /-- Exact component versions covered; never the package itself. -/
+  components : List Source
+  /-- Execution contexts covered. -/
+  contexts : List Nat
+  deriving DecidableEq
+
+/-- The record witnesses compatibility of package revision `src` for a route using `parts` and
+running in `contexts`: it is about exactly `src`, provided by the disclosed validated releaser,
+names at least one context, is not self-referential, covers the exact version of every other part
+used, and covers every required execution context without any required context being disclosed as
+uncovered (`req~ssr-package-compatibility-contexts~1`). -/
+def CompatRecord.witnesses (c : CompatRecord) (row : PackageRow) (parts : List Source)
+    (src : Source) (contexts : List Nat := []) : Bool :=
+  decide (c.package = src) && decide (row.authority = some c.releaser) && c.releaser.valid &&
+    !c.contexts.isEmpty && !c.components.isEmpty && decide (src ∉ c.components) &&
+    parts.all (fun p => decide (p = src) || decide (p ∈ c.components)) &&
+    contexts.all fun ctx => decide (ctx ∈ c.contexts ∧ ctx ∉ row.uncovered)
 
 /-- Supplied setup evidence. An absent graph differs from a declared empty one. -/
 structure Evidence where
@@ -399,8 +500,11 @@ structure Evidence where
   sharedQM : Bool := false
   /-- Clock earlier than the advisory threshold. -/
   earlyClock : Bool := false
-  /-- Exact package revisions with a supplied compatibility record. -/
+  /-- Exact package revisions disclosed as having a compatibility record. A disclosure alone is
+  not the record (`req~ssr-strict-rule-package-compat-missing~1`). -/
   compatibility : List Source := []
+  /-- The supplied revision-bound compatibility statements. -/
+  compatRecords : List CompatRecord := []
   deriving DecidableEq
 
 /-- Every part the route uses: declared sources plus every setup-visible use. -/
@@ -421,6 +525,97 @@ def normalized (routes : List Route) : Bool := decide (routes.map Route.key).Nod
 def uniqueIssues (e : Evidence) : Bool :=
   decide (e.issues.map fun i => (i.source, i.failure, i.id)).Nodup
 
+/-- Three-way revision status of an acknowledgement against the active deviation it identifies
+(`req~ssr-strict-report-ack-freshness~3`). -/
+inductive AckStatus where
+  /-- Names the deviation's active revision. -/
+  | current
+  /-- Names an earlier, superseded revision. -/
+  | stale
+  /-- Names a future or unknown revision, or identifies no active deviation. -/
+  | unmatched
+  deriving DecidableEq
+
+/-- Five-way acknowledgement target-resolution outcome in record-level precedence order
+(`req~ssr-strict-report-ack-target-resolution~1`): `multiTarget` first whenever more than one
+deviation identifier is bundled, then `missing`, then the active-match count of the single
+identifier after source qualification (`0` `zeroTargets`, `1` `resolved`, `> 1`
+`sourceCollision`). -/
+inductive TargetResolution where
+  /-- Exactly one active deviation matches after any source qualification. -/
+  | resolved
+  /-- Omits the deviation identifier. -/
+  | missing
+  /-- Identifier matches no active deviation. -/
+  | zeroTargets
+  /-- Record bundles more than one supplied deviation identifier. -/
+  | multiTarget
+  /-- More than one active deviation matches the single identifier after any source
+  qualification, across part and package records or across several same-category part records. -/
+  | sourceCollision
+  deriving DecidableEq
+
+/-- Active deviations matching one supplied `(source?, id)` entry: an explicit source
+qualification is applied first; an unqualified identifier is matched across every applicable
+authoritative record (binding, wire, provider and element part records, and composition-package
+records), independently of revision. -/
+def ackMatches (e : Evidence) : Option Source × Nat → List Issue
+  | (none, id) => e.issues.filter fun i => !i.failure && i.id == id
+  | (some src, id) => e.issues.filter fun i => !i.failure && decide (i.source = src ∧ i.id = id)
+
+/-- Resolve an acknowledgement record's target in strict record-level precedence order
+(`req~ssr-strict-report-ack-target-resolution~1`):
+1. `multiTarget` whenever the record bundles more than one supplied deviation identifier (even if
+   one would collide or match zero targets);
+2. `missing` when the record supplies no identifier;
+3. otherwise count the active deviations matching its single identifier after any source
+   qualification: `zeroTargets` for none, `resolved` for exactly one, and `sourceCollision` for
+   more than one (across part and package records, or across several same-category part records
+   in any declaration order). -/
+def resolveAckTarget (e : Evidence) (a : Ack) : TargetResolution :=
+  match a.suppliedIds.getD [(some a.source, a.id)] with
+  | [] => .missing
+  | _ :: _ :: _ => .multiTarget
+  | [entry] =>
+    match ackMatches e entry with
+    | [] => .zeroTargets
+    | [_] => .resolved
+    | _ :: _ :: _ => .sourceCollision
+
+/-- The active deviation an acknowledgement uniquely identifies. Zero targets, multiple targets,
+missing IDs or a source collision resolve to none, so the record is unmatched
+(`req~ssr-strict-report-ack-freshness~3`, `req~ssr-strict-report-ack-target-resolution~1`). -/
+def activeDeviation (e : Evidence) (a : Ack) : Option Issue :=
+  match a.suppliedIds.getD [(some a.source, a.id)] with
+  | [entry] =>
+    match ackMatches e entry with
+    | [i] => some i
+    | _ => none
+  | _ => none
+
+/-- Revision status, computed independently of the acknowledgement's content validity. `current`
+requires equality with the uniquely resolved active deviation's revision; `stale` requires a
+strictly lower revision present in that exact deviation's superseded history; all other unknown,
+future, missing or ambiguous records are `unmatched` (`req~ssr-strict-report-ack-freshness~3`). -/
+def ackStatus (e : Evidence) (a : Ack) : AckStatus :=
+  match activeDeviation e a, a.singleRevision with
+  | some i, some rev =>
+    if rev = i.revision then .current
+    else if rev < i.revision && i.superseded.contains rev then .stale
+    else .unmatched
+  | _, _ => .unmatched
+
+/-- Records that pass the single-deviation cardinality check: exactly one supplied identifier
+resolving to exactly one active deviation (`req~ssr-strict-ack-revision~1`). -/
+def resolvedAcks (e : Evidence) : List Ack :=
+  e.acks.filter fun a => resolveAckTarget e a == .resolved
+
+/-- A valid current acknowledgement of this exact deviation: all seven validity checks hold and
+its revision status is `current` (`req~ssr-strict-deviation-refused~2`,
+`req~ssr-strict-report-reached-deviation-ack-state~2`). -/
+def covers (e : Evidence) (i : Issue) (a : Ack) : Bool :=
+  resolveAckTarget e a == .resolved && current i a
+
 /-- A refusal names the shared setting at fault. -/
 inductive Shared where
   /-- Delivery guarantee. -/
@@ -437,6 +632,34 @@ def disagreements (a b : Route) : List Shared :=
     (if a.requested.reliable ≠ b.requested.reliable then [.reliability] else []) ++
     (if a.requested.dropOldest ≠ b.requested.dropOldest then [.overflow] else []) ++
     (if a.requested.history ≠ b.requested.history then [.history] else [])
+
+/-- The element's one documented default for each shared setting (`req~ssr-qos-declared~1`,
+`req~ssr-qos-overflow-declared~1`, `req~ssr-qos-history-declared~2`). -/
+structure SharedDefaults where
+  /-- Documented reliability default. -/
+  reliable : Bool
+  /-- Documented overflow default (drop-oldest when true). -/
+  dropOldest : Bool
+  /-- Documented history default. -/
+  history : Nat
+  deriving DecidableEq
+
+/-- Shared settings as written in one declaration; `none` means omitted. -/
+structure SharedDecl where
+  /-- Declared reliability, if any. -/
+  reliable : Option Bool := none
+  /-- Declared overflow policy, if any. -/
+  dropOldest : Option Bool := none
+  /-- Declared history, if any. -/
+  history : Option Nat := none
+  deriving DecidableEq
+
+/-- Resolve every omitted shared setting to its documented default before comparison
+(`req~ssr-qos-consistent-declarations~2`, `req~ssr-qos-consistent-overflow~2`,
+`req~ssr-qos-consistent-history~2`). -/
+def SharedDecl.resolve (d : SharedDefaults) (x : SharedDecl) (q : QoS) : QoS :=
+  { q with reliable := x.reliable.getD d.reliable, dropOldest := x.dropOldest.getD d.dropOldest,
+           history := x.history.getD d.history }
 
 /-- Compare each pair once, retaining all distinct route and setting conflicts. -/
 def conflicts : List Route → List (Nat × Shared)
@@ -458,7 +681,7 @@ inductive Severity where
 /-- One failing deadline-declaring endpoint and its complete detection-bound measurement:
 `D`, `L`, `r` and `J` in ticks of the stated clock scale, and the established bound
 `D + 2L + r + J` or its explicit absence (
-`req~ssr-detection-bound-finding-names-endpoint~1`). -/
+`req~ssr-detection-bound-finding-names-endpoint~2`). -/
 structure EndpointBound where
   /-- Failing receive endpoint key. -/
   key : Nat
@@ -494,6 +717,9 @@ structure Finding where
   endpoints : List EndpointBound := []
   /-- The route reaction budget a detection-bound finding was compared against. -/
   budget : Option Nat := none
+  /-- Every offending receive endpoint key named by an endpoint-declaration finding
+  (`req~ssr-qos-neither-asil-finding-names-endpoint~1`). -/
+  keys : List Nat := []
   deriving DecidableEq
 
 /-- Expand one reached record. A current acknowledgement anywhere in the list suffices. -/
@@ -626,32 +852,79 @@ def transportTriggers (e : Evidence) : List Trigger :=
   warn (e.sharedQM && e.asil) "req~ssr-strict-report-warnings~1" "Justify QM coexistence" ++
   warn e.earlyClock "req~ssr-strict-report-warning-early-clock~2" "Check wall synchronization"
 
-/--  pinned to `req~ssr-strict-rule-package-unoffered~1`,
+/-- Order-independent resolution of disclosures for one exact composition-package revision
+`(id, rev)`: identical disclosures collapse, while conflicting disclosures are ambiguous
+(`req~ssr-strict-rule-package-unoffered~1`, `req~ssr-strict-rule-package-releaser-missing~1`). -/
+inductive PackageResolution where
+  /-- No disclosure supplied for this exact `(id, rev)`. -/
+  | missing
+  /-- All matching disclosures agree on this exact row. -/
+  | unique (row : PackageRow)
+  /-- Matching disclosures disagree. -/
+  | ambiguous
+  deriving DecidableEq
+
+/-- Resolve disclosures for exact package revision `(id, rev)` independently of list order. -/
+def resolvePackage (e : Evidence) (id rev : Nat) : PackageResolution :=
+  match e.packages.filter (fun p => p.id == id && p.revision == rev) with
+  | [] => .missing
+  | p :: rest => if rest.all (· == p) then .unique p else .ambiguous
+
+/-- Whether `e` supplies a uniquely resolved, releaser-valid disclosure and a revision-bound
+compatibility statement for `src` covering all `parts` and all `contexts`
+(`req~ssr-package-compatibility-evidence~1`, `req~ssr-package-compatibility-coverage~1`,
+`req~ssr-package-compatibility-contexts~1`). -/
+def packageCompatCovered (e : Evidence) (src : Source) (parts : List Source)
+    (contexts : List Nat) : Bool :=
+  match src with
+  | .part .. => false
+  | .package id rev =>
+    match resolvePackage e id rev with
+    | .unique row =>
+      row.authority.any Authority.valid &&
+      e.compatibility.contains src &&
+      e.compatRecords.any (·.witnesses row parts src contexts)
+    | _ => false
+
+/-- Deduplicated composition-package `(id, revision)` pairs cited in a route's sources. -/
+def citedPackages (r : Route) : List (Nat × Nat) :=
+  (r.sources.filterMap fun
+    | .package id rev => some (id, rev)
+    | .part .. => none).eraseDups
+
+/-- Pinned to `req~ssr-strict-rule-package-unoffered~1`,
 `req~ssr-strict-rule-package-releaser-missing~1` and `req~ssr-strict-rule-package-compat-missing~1`.
-Resolve each exact package revision of a route that claims assurance. The claimed support
-class is separate from the releaser authority and the compatibility record. -/
+An assured route must cite at least one composition package. Each cited `(id, rev)` is resolved
+once via `resolvePackage`, collapsing identical disclosures and rejecting conflicting authority as
+ambiguous, and its compatibility record must cover every used part and runnable context. -/
 def packageTriggers (r : Route) (e : Evidence) : List Trigger :=
   if r.assurance.isNone then [] else
-  r.sources.flatMap fun src => match src with
-    | .part .. => []
-    | .package id rev =>
-      match e.packages.find? (fun p => p.id == id && p.revision == rev) with
-      | none => [⟨"req~ssr-strict-rule-package-unoffered~1", "Supply this package revision",
+  if (citedPackages r).isEmpty then
+    [⟨"req~ssr-strict-rule-package-unoffered~1",
+      "Cite a supported composition package for this assured route", none, false⟩]
+  else
+    (citedPackages r).flatMap fun (id, rev) =>
+      let src := Source.package id rev
+      match resolvePackage e id rev with
+      | .missing =>
+        [⟨"req~ssr-strict-rule-package-unoffered~1", "Supply this package revision",
           none, false⟩]
-      | some row =>
-        (match row.authority with
-          | some .supported | some (.extension _) => []
-          | _ => [⟨"req~ssr-strict-rule-package-releaser-missing~1",
-              "Name the releasing authority",
-              none, false⟩]) ++
-        (if e.compatibility.contains src then [] else
+      | .ambiguous =>
+        [⟨"req~ssr-strict-rule-package-releaser-missing~1",
+          "Resolve conflicting package authority disclosures", none, false⟩]
+      | .unique row =>
+        (if row.authority.any Authority.valid then [] else
+          [⟨"req~ssr-strict-rule-package-releaser-missing~1",
+            "Name the releasing authority", none, false⟩]) ++
+        (if e.compatibility.contains src &&
+            e.compatRecords.any (·.witnesses row (routeParts r) src r.contexts) then [] else
           [⟨"req~ssr-strict-rule-package-compat-missing~1", "Supply the compatibility record",
             none, false⟩])
 
 /-- Route use, linked members and the declared sources must agree before issue checks.
 pinned to `req~ssr-strict-known-failure-scope-no-unproved-exclusion~1` (a missing or
 inconsistent setup fact never establishes exclusion) with the refusal following the actual
-dependency graph (`req~ssr-strict-graph-not-by-name~1`). -/
+dependency graph (`req~ssr-strict-graph-not-by-name~2`). -/
 def inventoryTriggers (r : Route) (e : Evidence) : List Trigger :=
   let unlisted := r.uses.any fun u => u.part ∉ r.sources
   let unlinked := e.members.any fun ms => (routeParts r).any (· ∉ ms)
@@ -674,10 +947,12 @@ def neitherTriggers (r : Route) (e : Evidence) : List Trigger :=
 check spans all endpoints of a route and runs separately in `budgetFindings`. -/
 def inspectRoute (m : Mode) (r : Route) (e : Evidence) : List Finding :=
   if m = .off then [] else
-  let issues := (e.issues.filter (reached r)).map (finding r.routeId e.acks)
+  let issues := (e.issues.filter (reached r)).map (finding r.routeId (resolvedAcks e))
   let checks := (r.uses.flatMap (siteTriggers e) ++ packageTriggers r e ++
-    inventoryTriggers r e ++ neitherTriggers r e).map (Trigger.place (.route r.routeId))
-  issues ++ checks
+    inventoryTriggers r e).map (Trigger.place (.route r.routeId))
+  let neither := (neitherTriggers r e).map fun t =>
+    { t.place (.route r.routeId) with keys := [r.key] }
+  issues ++ checks ++ neither
 
 /-- Remaining local checks run at transition in active modes. -/
 def transition (m : Mode) (e : Evidence) : List Finding :=
@@ -713,10 +988,62 @@ inductive Missing where
   | uninstalled (source : Source)
   deriving DecidableEq
 
+/-- The four closed resource guarantees reported per route scope. -/
+inductive ResourceGuarantee where
+  /-- No abnormal cleanup. -/
+  | cleanup
+  /-- No waiting acquisition. -/
+  | acquire
+  /-- No waiting release. -/
+  | release
+  /-- Recoverable exhaustion. -/
+  | recover
+  deriving DecidableEq
+
+/-- All four guarantees, in report order. -/
+def ResourceGuarantee.all : List ResourceGuarantee := [.cleanup, .acquire, .release, .recover]
+
+/-- A reported guarantee scope: a route or a covered assured helper scope. -/
+inductive GuaranteeScope where
+  /-- One shared route. -/
+  | route (id : Nat)
+  /-- One covered assured helper scope. -/
+  | helper (id : Nat)
+  deriving DecidableEq
+
+/-- Why a required guarantee scope is refused at setup (`def~sdk-guarantee-scope-status~3`,
+`req~ssr-guarantee-missing-scope-refusal-names-reason~2`). -/
+inductive GuaranteeGap where
+  /-- The required route or helper scope is not configured in setup. -/
+  | unconfigured
+  /-- No scope declaration was supplied for the required guarantee. -/
+  | omitted
+  /-- The declaration lacks a required scope field (blank or omitted). -/
+  | missingField
+  /-- Distinct declarations of the same scope and guarantee disagree. -/
+  | ambiguous
+  /-- The complete, unique declaration is not established against the installed build. -/
+  | unestablished
+  deriving DecidableEq
+
+/-- Conflicting endpoint settings named by a same-endpoint deadline-choice refusal
+(`req~ssr-qos-deadline-event-only-setting-named~1`). -/
+inductive ChoiceSetting where
+  /-- Arrival deadline setting. -/
+  | deadline
+  /-- Explicit `event_only()` setting. -/
+  | eventOnly
+  deriving DecidableEq
+
 /-- Ordinary failures identify the requested setting or claim and missing evidence. -/
 inductive Cause where
   /-- Invalid deadline parameter. -/
   | deadline (setting : DeadlineError)
+  /-- One endpoint declaration gives both a deadline and `event_only()`, naming the route,
+  conflicting settings and sorted offending endpoint keys
+  (`req~ssr-qos-deadline-and-event-only~2`, `req~ssr-qos-deadline-event-only-route-named~1`,
+  `req~ssr-qos-deadline-event-only-setting-named~1`). -/
+  | deadlineAndEventOnly (route : Nat) (settings : List ChoiceSetting) (keys : List Nat)
   /-- Settings differ from offered capability. -/
   | capability
   /-- No queue space declared. -/
@@ -749,6 +1076,13 @@ inductive Cause where
   | stopped
   /-- A required claim lacks established support, with the missing condition. -/
   | unestablished (claim : ClaimKind) (missing : Missing)
+  /-- An E2E detector route has receive endpoints without a deadline, named by key: those that
+  declare `event_only()` and all that declare no deadline (`req~ssr-qos-detector-deadline~2`,
+  `req~ssr-qos-detector-no-deadline-refused~2`). -/
+  | detectorDeadline (eventOnly noDeadline : List Nat)
+  /-- A required stronger guarantee on this scope is not established, with the reason
+  (`req~sdk-guarantee-setup-refusal-status~4`). -/
+  | guarantee (scope : GuaranteeScope) (kind : ResourceGuarantee) (gap : GuaranteeGap)
   deriving DecidableEq
 
 /-- Established support for the required claim. Timing claims also need their declared phases,
@@ -790,6 +1124,8 @@ def unestablished (r : Route) : Option Cause :=
 def ordinary (r : Route) : Option Cause :=
   let err := r.requested.timing.bind deadlineError
   if err.isSome then err.map Cause.deadline
+  else if r.requested.timing.isSome && r.requested.eventOnly then
+    some (.deadlineAndEventOnly r.routeId [.deadline, .eventOnly] [r.key])
   else if r.requested.depth = 0 then some .depth
   else if r.requested ≠ r.offered then some .capability
   else if r.recovery.isSome then r.recovery.map Cause.recovery
@@ -805,6 +1141,53 @@ def ordinary (r : Route) : Option Cause :=
       match r.assurance.filter fun level => r.assessed ≠ some level with
       | some level => some (.scope level)
       | none => unestablished r
+
+/-- Sorted receive endpoint keys, so a refusal does not depend on declaration order. -/
+def sortedKeys (rs : List Route) : List Nat :=
+  (rs.map Route.key).mergeSort fun a b => a ≤ b
+
+/-- Endpoints of route `id` that declare both a deadline and `event_only()` on the same
+endpoint (`req~ssr-qos-deadline-and-event-only~2`). -/
+def bothDeadlineAndEventOnly (peers : List Route) (id : Nat) : List Route :=
+  peers.filter fun p => p.routeId == id && p.requested.timing.isSome && p.requested.eventOnly
+
+/-- Mode-independent same-endpoint deadline-choice conflict refusal for route `id`, naming the
+route, both conflicting settings and all offending endpoint keys in sorted order
+(`req~ssr-qos-deadline-and-event-only~2`, `req~ssr-qos-deadline-event-only-route-named~1`,
+`req~ssr-qos-deadline-event-only-setting-named~1`). -/
+def deadlineChoiceRefusal (peers : List Route) (id : Nat) : Option (Subject × Cause) :=
+  let bad := bothDeadlineAndEventOnly peers id
+  if bad.isEmpty then none else
+    some (.route id, .deadlineAndEventOnly id [.deadline, .eventOnly] (sortedKeys bad))
+
+/-- Mode-independent same-endpoint deadline-choice conflict refusals, at most one per route. -/
+def deadlineChoiceRefusals (peers : List Route) : List (Subject × Cause) :=
+  (peers.map Route.routeId).eraseDups.filterMap (deadlineChoiceRefusal peers)
+
+/-- The receive endpoints of route `id` that declare no deadline. -/
+def deadlineless (peers : List Route) (id : Nat) : List Route :=
+  peers.filter fun p => p.routeId == id && p.requested.timing.isNone
+
+/-- The receive endpoints of route `id` that declare `event_only()`. -/
+def eventOnlyEndpoints (peers : List Route) (id : Nat) : List Route :=
+  peers.filter fun p => p.routeId == id && p.requested.eventOnly
+
+/-- A detector route of the E2E wire whose receive endpoints declare `event_only()` or omit a
+deadline is refused at setup in every strict-mode state and at every integrity level, collecting
+`event_only()` and missing-deadline endpoint keys independently and sorted whatever the
+declaration order (`req~ssr-qos-detector-deadline~2`,
+`req~ssr-qos-detector-no-deadline-refused~2`, `req~ssr-qos-detector-event-only-names-endpoint~1`,
+`req~ssr-qos-detector-no-deadline-names-endpoint~1`). -/
+def detectorRefusal (peers : List Route) (id : Nat) : Option (Subject × Cause) :=
+  let ev := eventOnlyEndpoints peers id
+  let nd := deadlineless peers id
+  if peers.any (fun p => p.routeId == id && p.detector) && (!ev.isEmpty || !nd.isEmpty) then
+    some (.route id, .detectorDeadline (sortedKeys ev) (sortedKeys nd))
+  else none
+
+/-- Mode-independent detector refusals, at most one per route. -/
+def detectorRefusals (peers : List Route) : List (Subject × Cause) :=
+  (peers.map Route.routeId).eraseDups.filterMap (detectorRefusal peers)
 
 /-- Warnings never block. This dispatcher also accepts synthetic non-route denials. -/
 def dispatch (m : Mode) (f : Finding) : Option Subject :=
@@ -829,89 +1212,15 @@ def buildRoute (m : Mode) (r : Route) (e : Evidence) : RouteResult :=
   { route := r, detection := r.requested.timing.bind Timing.detection, findings := fs,
     error := (ordinary r).orElse fun _ => strict.map Cause.policy }
 
-/-- Three-way revision status of an acknowledgement against the active deviation it identifies
-(`req~ssr-strict-report-ack-freshness~3`). -/
-inductive AckStatus where
-  /-- Names the deviation's active revision. -/
-  | current
-  /-- Names an earlier, superseded revision. -/
-  | stale
-  /-- Names a future or unknown revision, or identifies no active deviation. -/
-  | unmatched
-  deriving DecidableEq
-
-/-- Content validity of an acknowledgement, independent of its revision status. -/
-def Ack.complete (a : Ack) : Bool :=
-  !a.reference.isEmpty && !a.approver.isEmpty && !a.date.isEmpty
-
-/-- Five-way acknowledgement target-resolution outcome in record-level precedence order
-(`req~ssr-strict-report-ack-target-resolution~1`): `multiTarget` first whenever more than one
-deviation identifier is bundled, then `missing`, then the active-match count of the single
-identifier after source qualification (`0` `zeroTargets`, `1` `resolved`, `> 1`
-`sourceCollision`). -/
-inductive TargetResolution where
-  /-- Exactly one active deviation matches after any source qualification. -/
-  | resolved
-  /-- Omits the deviation identifier. -/
-  | missing
-  /-- Identifier matches no active deviation. -/
-  | zeroTargets
-  /-- Record bundles more than one supplied deviation identifier. -/
-  | multiTarget
-  /-- More than one active deviation matches the single identifier after any source
-  qualification, across part and package records or across several same-category part records. -/
-  | sourceCollision
-  deriving DecidableEq
-
-/-- Active deviations matching one supplied `(source?, id)` entry: an explicit source
-qualification is applied first; an unqualified identifier is matched across every applicable
-authoritative record (binding, wire, provider and element part records, and composition-package
-records), independently of revision. -/
-def ackMatches (e : Evidence) : Option Source × Nat → List Issue
-  | (none, id) => e.issues.filter fun i => !i.failure && i.id == id
-  | (some src, id) => e.issues.filter fun i => !i.failure && decide (i.source = src ∧ i.id = id)
-
-/-- Resolve an acknowledgement record's target in strict record-level precedence order
-(`req~ssr-strict-report-ack-target-resolution~1`):
-1. `multiTarget` whenever the record bundles more than one supplied deviation identifier (even if
-   one would collide or match zero targets);
-2. `missing` when the record supplies no identifier;
-3. otherwise count the active deviations matching its single identifier after any source
-   qualification: `zeroTargets` for none, `resolved` for exactly one, and `sourceCollision` for
-   more than one (across part and package records, or across several same-category part records
-   in any declaration order). -/
-def resolveAckTarget (e : Evidence) (a : Ack) : TargetResolution :=
-  match a.suppliedIds.getD [(some a.source, a.id)] with
-  | [] => .missing
-  | _ :: _ :: _ => .multiTarget
-  | [entry] =>
-    match ackMatches e entry with
-    | [] => .zeroTargets
-    | [_] => .resolved
-    | _ :: _ :: _ => .sourceCollision
-
-/-- The active deviation an acknowledgement uniquely identifies. Zero targets, multiple targets,
-missing IDs or a source collision resolve to none, so the record is unmatched
-(`req~ssr-strict-report-ack-freshness~3`, `req~ssr-strict-report-ack-target-resolution~1`). -/
-def activeDeviation (e : Evidence) (a : Ack) : Option Issue :=
-  match a.suppliedIds.getD [(some a.source, a.id)] with
-  | [entry] =>
-    match ackMatches e entry with
-    | [i] => some i
-    | _ => none
-  | _ => none
-
-/-- Revision status, computed independently of the acknowledgement's content validity. -/
-def ackStatus (e : Evidence) (a : Ack) : AckStatus :=
-  match activeDeviation e a with
-  | none => .unmatched
-  | some i =>
-    if a.revision = i.revision then .current
-    else if a.revision < i.revision then .stale
-    else .unmatched
+/-- The active deviation whose route reach a record reports: none (the explicit `unresolved`
+reach state) when the record omits its identifier or revision, or fails unique-target resolution,
+even where its identifier alone would resolve (`req~ssr-strict-report-ack-route-reach~2`). -/
+def reachTarget (e : Evidence) (a : Ack) : Option Issue :=
+  a.singleRevision.bind fun _ => activeDeviation e a
 
 /-- One supplied acknowledgement with its target-resolution outcome, revision status, separate
-validity and the routes whose reached deviation it identifies. -/
+validity and the routes whose reached deviation it uniquely identifies. The supplied identifiers
+and revisions stay verbatim in `ack` (`Ack.ids`, `Ack.revisions`). -/
 structure AckRow where
   /-- Supplied record. -/
   ack : Ack
@@ -919,25 +1228,35 @@ structure AckRow where
   resolution : TargetResolution
   /-- Current, stale or unmatched. -/
   status : AckStatus
-  /-- Content validity, independent of status. -/
+  /-- All seven validity checks: single resolved deviation, identifier and revision present,
+  reference, approver and date. Independent of revision status. -/
   valid : Bool
-  /-- Routes reaching the identified deviation. -/
+  /-- Routes reaching the uniquely identified deviation; empty when `unresolved`. -/
   routes : List Nat
+  /-- Explicit `unresolved` reach state, never invented route reach. -/
+  unresolved : Bool
   deriving DecidableEq
+
+/-- Seven-check validity of one record (`req~ssr-strict-ack-revision~1`,
+`req~ssr-strict-ack-names-identifier~1`): a single resolved target, a supplied revision and the
+three provenance values. -/
+def ackValid (e : Evidence) (a : Ack) : Bool :=
+  resolveAckTarget e a == .resolved && a.singleRevision.isSome && a.complete
 
 /-- Complete acknowledgement inventory, retaining stale records and actual affected keys. -/
 def ackRows (routes : List Route) (e : Evidence) : List AckRow :=
   e.acks.map fun a =>
-    let matchesId := e.issues.filter fun i =>
-      !i.failure && decide (i.source = a.source ∧ i.id = a.id)
-    ⟨a, resolveAckTarget e a, ackStatus e a, a.complete,
-      (routes.filter fun r => matchesId.any (reached r)).map Route.routeId |>.eraseDups⟩
+    ⟨a, resolveAckTarget e a, ackStatus e a, ackValid e a,
+      ((reachTarget e a).map fun i =>
+        (routes.filter fun r => reached r i).map Route.routeId |>.eraseDups).getD [],
+      (reachTarget e a).isNone⟩
 
-/-- Preserve reached deviations and acknowledgement state independently of failure rows. -/
+/-- Preserve reached deviations and acknowledgement state independently of failure rows. A
+deviation is covered only by a record that uniquely resolves to it at its current revision. -/
 def deviationRows (routes : List Route) (e : Evidence) : List (Issue × Bool × List Nat) :=
   e.issues.filterMap fun i =>
     let affected := (routes.filter fun r => reached r i).map Route.routeId |>.eraseDups
-    if i.failure || affected.isEmpty then none else some (i, e.acks.any (current i), affected)
+    if i.failure || affected.isEmpty then none else some (i, e.acks.any (covers e i), affected)
 
 /-- Expand every known failure even if no route is affected. -/
 def failureRows (routes : List Route) (e : Evidence) : List (Issue × List Nat) :=

@@ -5,95 +5,23 @@ export PATH="$HOME/.elan/bin:$PATH"
 export TMPDIR="${TMPDIR:-/var/tmp}"
 
 echo "[1/6] Checking line width (<= 100 cols), Spec computability, and forbidden constructs..."
-python3 -B - <<'PY'
-import glob, re, sys
+# One shared Lean lexer (scripts/check_layering.py) drives this scan and the layering/role/header
+# checks: comments become whitespace (never token glue), string and character-literal bodies are
+# blanked with escape/backslash parity, and any unterminated or malformed lexical state fails.
+python3 -B scripts/check_layering.py --source-scan
 
-lean_files = sorted(glob.glob("UPProtocol/**/*.lean", recursive=True) + ["UPProtocol.lean"])
-width_bad = []
-forbidden_re = re.compile(
-    r'\b(sorry|admit|native_decide|unsafe|implemented_by|extern|skipKernelTC|'
-    r'addDecl|addAndCompile|modifyEnv|csimp|partial|axiom|run_cmd|run_meta|'
-    r'run_elab|elab|macro|syntax|maxHeartbeats)\b'
-    r'|debug\.skipKernelTC'
-    r'|(?<!\| )(?<!\.)\bopaque\b'
-)
-import_lean_re = re.compile(r'^\s*import\s+Lean\b')
-IMPORT_LEAN_ALLOWLIST = {"UPProtocol/Examples/Safety.lean"}
-
-def strip_comments(src: str) -> list[tuple[int, str]]:
-    out = []
-    depth = 0
-    in_str = False
-    for lineno, raw in enumerate(src.splitlines(), 1):
-        buf = []
-        i = 0
-        n = len(raw)
-        while i < n:
-            ch = raw[i]
-            nxt = raw[i + 1] if i + 1 < n else ""
-            if depth == 0 and not in_str and ch == "-" and nxt == "-":
-                break
-            if not in_str and ch == "/" and nxt == "-":
-                depth += 1
-                i += 2
-                continue
-            if depth > 0 and ch == "-" and nxt == "/":
-                depth -= 1
-                i += 2
-                continue
-            if depth == 0:
-                if ch == '"' and (i == 0 or raw[i - 1] != "\\"):
-                    in_str = not in_str
-                    buf.append(" ")
-                elif not in_str:
-                    buf.append(ch)
-            i += 1
-        out.append((lineno, "".join(buf)))
-    return out
-
-real_forbidden = []
-real_spec_noncomp = []
-for path in lean_files:
-    src = open(path, encoding="utf-8").read()
-    for lineno, raw in enumerate(src.splitlines(), 1):
-        if len(raw.rstrip("\r\n")) > 100:
-            width_bad.append((path, lineno, len(raw.rstrip("\r\n"))))
-    for lineno, code in strip_comments(src):
-        if path.startswith("UPProtocol/Spec/") and re.search(r'\bnoncomputable\b', code):
-            real_spec_noncomp.append((path, lineno, code.strip()))
-        m = forbidden_re.search(code)
-        if m:
-            real_forbidden.append((path, lineno, m.group(0), code.strip()))
-        if path not in IMPORT_LEAN_ALLOWLIST and import_lean_re.search(code):
-            real_forbidden.append((path, lineno, "import Lean", code.strip()))
-
-lakefile = open("lakefile.toml", encoding="utf-8").read()
-for lineno, raw in enumerate(lakefile.splitlines(), 1):
-    line = raw.split("#", 1)[0]
-    m = re.search(r'skipKernelTC|maxHeartbeats|moreLeanArgs', line)
-    if m:
-        real_forbidden.append(("lakefile.toml", lineno, m.group(0), line.strip()))
-
-print(f"SOURCE_SCAN_FILES={len(lean_files)} WIDTH_GT_100={len(width_bad)} SPEC_NONCOMPUTABLE={len(real_spec_noncomp)} FORBIDDEN={len(real_forbidden)}")
-if width_bad:
-    for x in width_bad[:20]:
-        print("WIDTH_VIOLATION:", x, file=sys.stderr)
-if real_spec_noncomp:
-    for x in real_spec_noncomp[:20]:
-        print("SPEC_NONCOMPUTABLE:", x, file=sys.stderr)
-if real_forbidden:
-    for x in real_forbidden[:20]:
-        print("FORBIDDEN_CONSTRUCT:", x, file=sys.stderr)
-if width_bad or real_spec_noncomp or real_forbidden:
-    sys.exit(1)
-PY
-
-echo "[2/6] Checking Vertical Layering (L1) import DAG and neutral citation purity..."
-python3 -B scripts/check_layering.py
+echo "[2/6] Checking Vertical Layering (L1) import DAG, source-role policy, and neutral citation purity..."
+if [ -n "${UP_SPEC_TREE:-}" ]; then
+  python3 -B scripts/check_layering.py --spec-tree "$UP_SPEC_TREE"
+else
+  python3 -B scripts/check_layering.py
+  echo "SID_CHECK=SKIPPED (set UP_SPEC_TREE to validate oft-sid citations against pinned up-spec)"
+fi
 
 echo "[3/6] Running lake build (zero errors, zero warnings required)..."
 BUILD_LOG="$(mktemp "${TMPDIR}/up-spec-lean4-build.XXXXXX.log")"
-trap 'rm -f "$BUILD_LOG"' EXIT
+ELAB_EDGES="$(mktemp "${TMPDIR}/up-spec-lean4-elab-edges.XXXXXX.tsv")"
+trap 'rm -f "$BUILD_LOG" "$ELAB_EDGES"' EXIT
 
 lake build 2>&1 | tee "$BUILD_LOG"
 
@@ -106,9 +34,10 @@ echo "[4/6] Running independent full kernel replay (lake env leanchecker --fresh
 lake env leanchecker --fresh UPProtocol
 echo "LEANCHECKER_REPLAY=PASS"
 
-echo "[5/6] Kernel-level Lean.collectAxioms audit of EVERY declaration by defining module..."
+echo "[5/6] Kernel-level Lean.collectAxioms audit and elaborated import-graph parity check..."
 # The expected module set is every source file under UPProtocol/ plus the root module.
-# The audit fails unless the imported UPProtocol.* module set equals it exactly.
+# The audit fails unless the imported UPProtocol.* module set equals it exactly, AND unless
+# the Lean kernel's elaborated direct UPProtocol.* import edges match check_layering.py exactly.
 EXPECTED_MODULES="$(python3 -B - <<'PY2'
 import glob
 mods = sorted({"UPProtocol"} | {p[:-5].replace("/", ".")
@@ -127,6 +56,7 @@ open Lean
   let allowed : List Name := [\`propext, \`Classical.choice, \`Quot.sound]
   let expected : List Name := [${EXPECTED_MODULES}]
   let modNames := env.header.moduleNames
+  let modData := env.header.moduleData
   let imported := (modNames.toList.filter fun m => Name.getRoot m == \`UPProtocol)
   let missing := expected.filter fun m => !imported.contains m
   let extra := imported.filter fun m => !expected.contains m
@@ -135,6 +65,22 @@ open Lean
   IO.println s!"MODULE_COVERAGE_MISSING={missing.length} MODULE_COVERAGE_EXTRA={extra.length}"
   if !missing.isEmpty || !extra.isEmpty then
     throwError m!"Module coverage mismatch: missing {missing}, extra {extra}"
+  -- Dump EVERY direct import of every UPProtocol module, including external roots such as
+  -- \`Lean\` and \`Std\`. check_layering.py judges external imports against the source allowance
+  -- before it filters the UPProtocol-rooted edges for exact project-graph parity.
+  let mut elabLines : Array String := #[]
+  let mut elabProject := 0
+  for i in [:modNames.size] do
+    if h1 : i < modNames.size then
+      let m := modNames[i]'h1
+      if Name.getRoot m == \`UPProtocol then
+        if h2 : i < modData.size then
+          for imp in (modData[i]'h2).imports do
+            elabLines := elabLines.push s!"{m}\t{imp.module}"
+            if Name.getRoot imp.module == \`UPProtocol then
+              elabProject := elabProject + 1
+  IO.FS.writeFile "${ELAB_EDGES}" (String.intercalate "\n" elabLines.toList ++ "\n")
+  IO.println s!"ELAB_IMPORT_EDGES={elabProject} ELAB_DIRECT_IMPORTS_ALL={elabLines.size}"
   let mut counts : Std.HashMap String Nat := {}
   let mut total := 0
   let mut bad : List (Name × List Name) := []
@@ -184,7 +130,15 @@ open Lean
     throwError m!"Disallowed axioms found in {bad.length} declaration(s)"
 LEAN
 
+if [ -n "${UP_SPEC_TREE:-}" ]; then
+  python3 -B scripts/check_layering.py --compare-elab-edges "$ELAB_EDGES" --spec-tree "$UP_SPEC_TREE"
+else
+  python3 -B scripts/check_layering.py --compare-elab-edges "$ELAB_EDGES"
+fi
+echo "ELAB_IMPORT_PARITY=PASS"
+
 echo "[6/6] PASS: clean build (0 warnings, 0 errors), independent leanchecker kernel replay,"
-echo "      <= 100 cols, 0 Spec noncomputable, strict vertical layering DAG (0 import/citation"
-echo "      violations), exact UPProtocol module coverage, 0 opaque/local axioms, and 0 disallowed"
-echo "      axioms in every declaration."
+echo "      <= 100 cols, 0 Spec noncomputable, 0 lexical/header errors, strict vertical layering &"
+echo "      role DAG (0 import/role/citation/pin violations, exact elaborated import parity"
+echo "      including external imports), exact UPProtocol module"
+echo "      coverage, 0 opaque/local axioms, and 0 disallowed axioms in every declaration."

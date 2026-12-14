@@ -23,7 +23,7 @@ Addresses, identifiers, messages, invocation clocks, ownership, startup, permits
 See `UPProtocol.Thm.Basics` for round trips, transport validation, conservation and gap witnesses.
 
 ## up-spec References
-Sealed `up-spec` tree `1563402e7290b88b8e19908e86b6adb57441df1e`.
+Sealed `up-spec` tree `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`.
 basics/uri.adoc `dsn~uri-path-mapping~4`, basics/uuid.adoc `dsn~uuid-spec~2`,
 basics/uattributes.adoc `def~umessage-send-validation-set~2`,
 basics/ownership.adoc `req~sdk-owned-frame-held-not-reused~3`,

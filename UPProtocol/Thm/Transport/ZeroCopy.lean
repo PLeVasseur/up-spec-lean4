@@ -10,14 +10,21 @@ import UPProtocol.Spec.Transport.ZeroCopy
 ## Main theorems
 
 * `ticket_pins`, `history_consistent`, `never_publish`, `cooperative_schedule`.
+* `set_length_over_capacity_refused`, `set_length_after_consume_refused`,
+  `clear_after_consume_preserved`, `close_waits_outside`.
 
 ## up-spec References
 
 * `up-l1/utransport-zerocopy/overview-slots-and-send.adoc`
   * `req~utransport-zerocopy-loan-at-least-requested~1`
   * `req~utransport-zerocopy-loan-set-length-refusal-no-change~1`
+  * `req~utransport-zerocopy-loan-set-length-over-capacity-refused~1`
+  * `req~utransport-zerocopy-loan-set-length-after-consume-refused~1`
+  * `req~utransport-zerocopy-loan-clear-after-consume-preserved~1`
 * `up-l1/utransport-zerocopy/receive-and-teardown.adoc`
   * `req~utransport-zerocopy-teardown-held-loan-send-not-found~1`
+  * `req~utransport-zerocopy-teardown-waits-running~3`
+  * `req~utransport-zerocopy-teardown-repeat-noop~3`
 * `up-l1/bindings/zerocopy.adoc`
   * `req~binding-zerocopy-fixed-slot-present-length~1`
   * `def~p1-deferred-return~1`
@@ -474,5 +481,36 @@ theorem attempt_overflow (h : Handle) (p q : Pool) (m : Message) (n : Nat) (code
     (out : codec n = .ok bs) (long : n < bs.length) :
     encodeAttempt h p m n codec = (.outOfRange,(giveBack h q k).getD q) := by
   simp [encodeAttempt, known, serial, unfixed, Nat.not_lt.mpr fits, granted, out, long]
+
+/-- A payload length beyond the writable region is refused with InvalidArgument and leaves the
+slot unchanged (`req~utransport-zerocopy-loan-set-length-over-capacity-refused~1`). -/
+theorem set_length_over_capacity_refused (w : Slot) (n : Nat) (over : w.extent < n) :
+    record w (some n) = (.invalidArgument, w) := by
+  simp [record, over]
+
+/-- After the earliest consuming operation an in-range length update is refused with
+FailedPrecondition and leaves the slot unchanged
+(`req~utransport-zerocopy-loan-set-length-after-consume-refused~1`), including the case where a
+still-held writer could otherwise be submitted. -/
+theorem set_length_after_consume_refused (w : Slot) (n : Nat) (inRange : n ≤ w.extent)
+    (consumed : w.sample.consumed ≠ []) :
+    record w (some n) = (.failedPrecondition, w) := by
+  have hc : w.sample.consumed.isEmpty = false := by
+    cases h : w.sample.consumed <;> simp_all
+  simp [record, Nat.not_lt.mpr inRange, hc]
+
+/-- A clear after the earliest consuming operation preserves the frozen logical payload state
+(`req~utransport-zerocopy-loan-clear-after-consume-preserved~1`). -/
+theorem clear_after_consume_preserved (w : Slot) (consumed : w.sample.consumed ≠ []) :
+    (record w none).2 = w ∧ (record w none).2.length = w.length := by
+  have hc : w.sample.consumed.isEmpty = false := by
+    cases h : w.sample.consumed <;> simp_all
+  simp [record, hc]
+
+/-- An outside sweep waits while a callback other than the caller runs, even on a pool whose
+port is already closed (`req~utransport-zerocopy-teardown-repeat-noop~3`). -/
+theorem close_waits_outside (p : Pool) (c : Callback) (running : p.port.running = some c) :
+    close p none = none := by
+  simp [close, running]
 
 end UPProtocol.Transport.ZeroCopy

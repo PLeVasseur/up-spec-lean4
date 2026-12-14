@@ -9,6 +9,7 @@ import UPProtocol.Spec.Prelude
 ## Main theorems
 `exact_identity`, `configured_bounds` and `measured_refused` separate evidence from observation.
 `shared_member` and `shared_combined` bind shared permits to every participant.
+`Shared.reconciles` ties one shared record to the actual referencing participants of its route.
 
 ## up-spec References
 basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-class2-permit~2`,
@@ -231,6 +232,14 @@ def Shared.covers (expected : Scope) (sh : Shared) : Bool :=
   !sh.name.trimAscii.isEmpty && !c.build.trimAscii.isEmpty && !c.patch.trimAscii.isEmpty &&
   !c.config.trimAscii.isEmpty && !expected.paths.isEmpty &&
   decide (expected ∈ sh.members) && sh.justified
+
+/-- One immutable shared record reconciled against the actual participants of its route
+(`req~sdk-heap-class2-permit~2`): its member list is exactly a reordering of the scopes of every
+used part that references this name on the route, derived from the independent inventory, and the
+combined bounds are justified over those members. A record that is accurate only about the part
+citing it, or that pads or omits a co-participant, never reconciles. -/
+def Shared.reconciles (sh : Shared) (participants : List Scope) : Bool :=
+  decide (sh.members.Perm participants) && sh.justified
 
 /-- Worked peer configuration. Capacity covers eight connections and two reconnects. -/
 def peers : Configuration := ⟨"middleware", "1.0.2", "eight-peers", 8, 2, 128, some 2⟩
