@@ -4,16 +4,18 @@ import UPProtocol.Spec.Wires.Slots
 # Response admission, call tenure and server refusal classes
 
 ## Main definitions
-answer implements the Rust finality specialization. correlate and step model live calls.
+`answer` classifies wire refusals. `correlate`, `step` and `postOnce` model live calls and
+single-use frame accounting.
 
 ## Main theorems
-final_excludes_delivery and advisory_precedes separate server and client decisions.
+`final_excludes_delivery` and `advisory_precedes` separate server and client decisions.
 
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc
   (req~wire-e2e-data-id-undeclared-source-response-membership-after-tenure-tie~1)
-* safety/requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc
-  (req~ssr-e2e-final-advisory-class~1)
+* up-l1/wires/native/bounded-execution-and-deadlines.adoc
+  (req~wire-native-deadline-acceptance-events~3, req~wire-native-rpc-ttl-wall-clock~2,
+  req~wire-native-clock-failure-fail-closed~1)
 -/
 
 namespace UPProtocol.Wires.Rpc
@@ -30,8 +32,16 @@ inductive Failure where
   | membership
   /-- Invalid source or route. -/
   | invalidMetadata
-  /-- Expired response. -/
+  /-- The call's own deadline `D` passed before acceptance (call expiry). -/
   | ttl
+  /-- A required wall-clock read failed; the affected call deadline counts as expired
+  (`req~wire-native-clock-failure-fail-closed~1`), charged separately from `ttl`. -/
+  | clockFailure
+  /-- The response itself is older than its matched TTL at the observed wall time. Frame-only:
+  the call stays pending for a later reply. -/
+  | responseAge
+  /-- A bounded native operation missed its own monotonic deadline. Frame-only. -/
+  | operation
   /-- Missing payload or another encoding on a protected route. -/
   | unprotected
   /-- Serialized extent or carrier admission. -/
@@ -60,41 +70,88 @@ inductive Failure where
   | allocationFailed
   deriving Repr, DecidableEq
 
+/-- A failed read of the call's own deadline clock is call-clock expiry, not a refusal of the
+arriving message: it ends the call but posts no frame debit. Every other failure is a
+message refusal charged once to the frame. -/
+def Failure.chargesFrame : Failure → Bool
+  | .clockFailure => false
+  | _ => true
+
 /-- An admitted frame has a present outer payload, even when the inner extent is zero. -/
 structure Packet where
   /-- Complete physical extent. -/
   bytes : Bytes
   /-- Admitted raw source. -/
   sender : RawSource
-  /-- Outer communication status. -/
-  status : UCode
+  /-- Raw outer `commstatus` exactly as received: `none` when absent, otherwise the signed
+  32-bit value, including unrecognized values such as `17`, `65536` or negatives. -/
+  status : Option Int32
   /-- Outer payload identifier. -/
   encoding : Nat
   /-- Distinguish missing and zero-length payloads. -/
   present : Bool := true
   deriving Repr, DecidableEq
 
-/-- Check request counter, incarnation and client ID independently of the outer status. -/
+/-- Effective outer status: only absence defaults to `0`; a present value keeps its number
+without narrowing into the closed protected domain. -/
+def Packet.outer (p : Packet) : Int := (p.status.map Int32.toInt).getD 0
+
+/-- Check request counter, incarnation and client ID independently of the outer status, then
+compare the protected status with the effective outer status without narrowing. -/
 def checkEcho (call : Call) (bs : Bytes) : Option Failure :=
   if field bs 24 4 ≠ call.clientID then some .misaddressed
   else if (stamp bs).incarnation ≠ call.sent.incarnation then some .stale
   else if (stamp bs).counter ≠ call.sent.counter then some .wrongCall
-  else if field bs 30 2 ≠ call.commstatus.toNat then some .outerStatus
+  else if (field bs 30 2 : Int) ≠ call.commstatus then some .outerStatus
   else none
 
-/-- A deployment lists one identifier per distinct selected serialized composition.
-See req~wire-e2e-serialized-distinct-encoding-id~1. -/
+/-- Identity of one detail body grammar carried by error or refusal answers: its payload
+identifier, grammar and version. Local resource policy (allocation sites) is not part of it. -/
+structure Grammar where
+  /-- Detail body payload encoding identifier. -/
+  encoding : Nat
+  /-- Detail grammar identity. -/
+  grammar : Nat
+  /-- Detail grammar version. -/
+  version : Nat
+  deriving DecidableEq, Repr
+
+/-- Description of the whole on-wire format of one serialized composition: the inner success
+grammar and, separately, the presence and grammar of ordinary error detail and of refusal
+(advisory and final) detail. Two compositions with different descriptions are different formats,
+so one identifier fixes the structural interpretation of every response row. -/
+structure Described where
+  /-- Inner serialized wire's payload encoding identifier. -/
+  inner : Nat
+  /-- Inner grammar identity. -/
+  grammar : Nat
+  /-- Inner grammar version. -/
+  version : Nat
+  /-- Ordinary error detail grammar, or `none` for header-only error answers. -/
+  errorDetail : Option Grammar
+  /-- Advisory and final refusal detail grammar, or `none` for header-only refusals. -/
+  controlDetail : Option Grammar
+  deriving DecidableEq, Repr
+
+/-- A deployment assigns each identifier to exactly one serialized composition description
+(`req~wire-e2e-serialized-distinct-encoding-id~1`). -/
 structure Deployment where
   /-- Agreed native protection identifier if selected. -/
   native : Option Nat
-  /-- One entry per distinct serialized composition in this agreement. -/
-  serialized : List Nat
+  /-- One identifier per distinct serialized composition, with that composition's description. -/
+  serialized : List (Nat × Described)
   deriving DecidableEq, Repr
 
-/-- Private-use scope. A colliding registry cannot enable either composition. -/
+/-- Private-use scope. A colliding registry cannot enable either composition. Identifiers are
+unique, and no description is listed under two identifiers, so the assignment is a bijection. -/
 def Deployment.valid (d : Deployment) : Bool :=
-  let ids := d.native.toList ++ d.serialized
-  decide ids.Nodup && ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe))
+  let ids := d.native.toList ++ d.serialized.map (·.1)
+  decide ids.Nodup && decide (d.serialized.map (·.2)).Nodup &&
+    ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe))
+
+/-- Whether the deployment assigns this identifier to exactly this description. -/
+def Deployment.assigns (d : Deployment) (id : Nat) (c : Described) : Bool :=
+  d.serialized.contains (id, c)
 
 /-- Trace of the common gates following metadata and, for replies, tenure admission. -/
 inductive Gate where
@@ -126,7 +183,59 @@ def Screen.trace {α : Type} : Screen α → List Gate
   | .unprotected => [.membership,.time,.protection]
   | .checked _ => [.membership,.time,.protection,.composition]
 
-/-- Use delayed computations even in strict execution (req~ssr-e2e-membership-check-order~1). -/
+/-- Separately bound time inputs of one reply arrival: the wall reading (`none` when
+the read failed), the validated response creation time and matched TTL, and whether a bounded
+native operation committed success by its own monotonic deadline. -/
+structure Clocks where
+  /-- Wall-clock reading at the acceptance instant, or a failed read. -/
+  wall : Option Nat
+  /-- Validated response creation time (message ID timestamp), if checked. -/
+  created : Option Nat := none
+  /-- TTL copied from the matched request, if checked. -/
+  ttl : Option Nat := none
+  /-- Native operation outcome; `true` when no separate operation bound applies. -/
+  operation : Bool := true
+  deriving DecidableEq, Repr
+
+/-- Distinct time judgements that were previously collapsed into one. -/
+inductive Verdict where
+  /-- Every applicable bound holds. -/
+  | onTime
+  /-- The call deadline passed (`now > D`). -/
+  | callExpired
+  /-- The wall clock could not be read. -/
+  | clockFailed
+  /-- The response is older than its own TTL (`now > created + ttl`, positive TTL). -/
+  | responseAged
+  /-- The native operation missed its monotonic deadline. -/
+  | operationExpired
+  deriving DecidableEq, Repr
+
+/-- Judge one arrival. Clock failure and call expiry concern the call; response age and the
+operation bound concern only this frame. -/
+def timeVerdict (deadline : Nat) (k : Clocks) : Verdict :=
+  match k.wall with
+  | none => .clockFailed
+  | some now =>
+    if !isWithinDeadline now deadline then .callExpired
+    else if k.created.any (fun t => k.ttl.any (fun ttl => 0 < ttl && t + ttl < now)) then
+      .responseAged
+    else if !k.operation then .operationExpired
+    else .onTime
+
+/-- Refusal named by a time verdict. -/
+def Verdict.failure : Verdict → Failure
+  | .onTime | .callExpired => .ttl
+  | .clockFailed => .clockFailure
+  | .responseAged => .responseAge
+  | .operationExpired => .operation
+
+/-- Only call expiry and a failed clock read end the call; the other refusals are frame-only. -/
+def Failure.endsCall : Failure → Bool
+  | .ttl | .clockFailure => true
+  | _ => false
+
+/-- Use delayed computations even in strict execution. -/
 def screen {α : Type} (plan : Plan) (sender : RawSource) (timed protectedID : Unit → Bool)
     (check : Unit → α) : Screen α :=
   if !member plan sender then .missing
@@ -233,7 +342,7 @@ structure Charge where
   owner : Owner
   deriving Repr, DecidableEq
 
-/-- Preflight is separate from wire refusal accounting (req~ssr-e2e-e2e-counter-once~1). -/
+/-- Preflight is separate from wire refusal accounting. -/
 def counterFor : Failure → Counter
   | .membership => .membership
   | .unprotected => .unprotected
@@ -253,6 +362,29 @@ def post (counts : Counters) (d : Charge) : Counters :=
     if k = d.route ∧ bin = d.counter then sat (counts k bin + d.count)
     else counts k bin
 
+/-- Disjoint per-route stores. Each actual receiving route, identified by its tied
+plan (declaration, sender relations and configured authority), owns its own counters. Two
+services sharing a response resource number therefore never merge their totals. -/
+abbrev Ledger := Plan → Counters
+
+/-- Post a charge only into the store of the tied plan whose key it names. A charge naming a
+different key is refused and changes no store. -/
+def postTo (l : Ledger) (p : Plan) (d : Charge) : Ledger :=
+  if d.route = p.key then fun q => if q = p then post (l q) d else l q else l
+
+/-- Single-use frame accounting history tracking charged frame identities so a refused
+frame can be posted at most once. -/
+structure ChargeHistory where
+  /-- Current per-plan refusal ledger. -/
+  ledger : Ledger := fun _ _ _ => 0
+  /-- Frame identities already debited. -/
+  chargedFrames : List Nat := []
+
+/-- Debit a refused frame identity at most once into the tied plan's store. -/
+def postOnce (h : ChargeHistory) (frameId : Nat) (p : Plan) (d : Charge) : ChargeHistory :=
+  if frameId ∈ h.chargedFrames || d.route != p.key then h
+  else { ledger := postTo h.ledger p d, chargedFrames := frameId :: h.chargedFrames }
+
 /-- Release the arrival claim in the same tenure and retain separate refusal records. -/
 def refuse {c : Client} (token : Claim c) (why : Failure) : Client :=
   {claimed token with claimed := false, last := some why}
@@ -267,8 +399,7 @@ inductive Timeout where
   | deadline
   deriving Repr, DecidableEq
 
-/-- Only ordinary success carries an application value. Final refusal implies Aborted.
-See req~ssr-e2e-final-completes-kind-named~1 and req~ssr-e2e-advisory-call-open~1. -/
+/-- Only ordinary success carries an application value. Final refusal implies Aborted. -/
 inductive Outcome (α : Type) where
   /-- Application value, or a verified Value label on native routes. -/
   | value (result : α)
@@ -292,11 +423,12 @@ def Outcome.completionStatus {α : Type} : Outcome α → Option UCode
   | .finalRejection _ => some .aborted
   | .advisory _ => none
 
-/-- Classify a verified row without asking a consumer to reinterpret the packet. -/
+/-- Classify a verified row without asking a consumer to reinterpret the packet. An ordinary
+error reports the protected status, which status agreement has already tied to the outer value. -/
 def outcome {α : Type} (p : Packet) (value : α) (detail : Option Bytes) : Outcome α :=
   match field p.bytes 29 1 with
   | 0 => .value value
-  | 1 => .ordinary p.status detail
+  | 1 => .ordinary ((UCode.ofNat? (field p.bytes 30 2)).getD .unknown) detail
   | 2 => .finalRejection (field p.bytes 32 1)
   | _ => .advisory (field p.bytes 32 1)
 
@@ -327,14 +459,17 @@ structure Update where
   timeout : Option Timeout := none
 
 /-- Acceptance at equality precedes expiry. A refused arrival releases its claim.
-Only an idle timer or the time gate can expire a call. Earlier refusals never run the clock. -/
+Only an idle timer or the time gate can expire a call. Earlier refusals never run the clock.
+An idle observation at exactly `t = D` commits nothing: the timer ends a still-pending call only
+on the first decision strictly after `D`, or on a failed wall-clock read. -/
 def step {α : Type} (c : Client) (now : Option Nat) (event : Event c α) : Update :=
   let stop := fun x : Client => Update.mk {x with openCall := false} (some (timeoutName x))
   match event with
   | .timer =>
-    if c.openCall && !c.claimed && now.all (fun t => c.deadline ≤ t) then stop c
+    if c.openCall && !c.claimed && now.all (fun t => c.deadline < t) then stop c
     else {call := c}
   | .arrival _ (.error .ttl) => stop {c with claimed := false}
+  | .arrival _ (.error .clockFailure) => stop {c with claimed := false}
   | .arrival token (.error why) => {call := refuse token why}
   | .arrival token (.ok result) =>
     if now.any (fun t => t ≤ c.deadline) then {call := accept token result}
@@ -353,8 +488,10 @@ inductive Answer where
   | control (isFinal : Bool) (kind : Nat)
   deriving Repr, DecidableEq
 
-/-- Rust-specific final cases use the history just before judgment. -/
-def finalCase (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Bool :=
+/-- Shared replay fact, evaluated on the history just before judgment: the refused tag was never
+delivered by this slot and never will be. Which of these facts make an answer final is a
+profile decision supplied to `answer` as a `FinalityRule`. -/
+def undeliverable (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Bool :=
   match reference x.state with
   | none => false
   | some r =>
@@ -370,13 +507,21 @@ def finalCase (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Bool :=
         r.retired.all (fun i => i < s.incarnation)
     | _ => false
 
-/-- Corruption and mismatch cannot be echoed. Undeclared numbers get ordinary error status. -/
-def answer (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Answer :=
+/-- A finality classifier over shared replay facts, supplied by the deploying profile. -/
+abbrev FinalityRule := Policy → Slot → Stamp → Cause → Bool
+
+/-- The neutral rule classes no refusal as final: every answer is advisory unless a profile
+supplies a stronger rule over `undeliverable`. -/
+def advisoryOnly : FinalityRule := fun _ _ _ _ => false
+
+/-- Corruption and mismatch cannot be echoed. Undeclared numbers get ordinary error status.
+Finality is the supplied rule's decision. -/
+def answer (final : FinalityRule) (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Answer :=
   if p.route ≠ .request then .silent
   else match refusalKind why with
     | none => .silent
     | some 0 => .invalidArgument
-    | some k => .control (finalCase p x s why) k
+    | some k => .control (final p x s why) k
 
 /-- Map a server decision to its exact protected response fields. -/
 def toReply (server client : Nat) (sent : Stamp) : Answer → Option Reply

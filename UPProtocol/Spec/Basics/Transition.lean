@@ -8,6 +8,7 @@ import UPProtocol.Spec.Basics.Startup
 
 ## Main theorems
 `cut_progress`, `earlier_survive`, `untouched_memory`, `stale_alias` and `return_order`.
+`failed_retired` and `register_fresh` establish permanent identity uniqueness.
 
 ## up-spec References
 basics/resources/modes-and-lifetimes.adoc:444–472, `req~sdk-mode-no-setup-at-runtime~1`,
@@ -54,6 +55,8 @@ structure Fleet where
   memory : Nat → Memory
   /-- Prepared route identifiers indexed by setup. -/
   prepared : List (Nat × Nat) := []
+  /-- Consumed, refused setups. Their identities are retired, never recycled. -/
+  consumed : List Input := []
 
 /-- Named setup outcomes. A failed call leaves the fleet unchanged. -/
 inductive SetupResult where
@@ -67,10 +70,14 @@ inductive SetupResult where
   | sealed
   deriving DecidableEq
 
-/-- Check the memory before attempting to register either identity. -/
+/-- Every identity ever registered: live, entered or consumed by a failed transition. -/
+def known (f : Fleet) : List Input := f.live ++ f.entered ++ f.consumed
+
+/-- Check the memory before attempting to register either identity. Registration owns
+permanent uniqueness, so a consumed failed setup number is never reissued. -/
 def register (f : Fleet) (x : Input) : Fleet × SetupResult :=
   if (f.memory x.memory).phase ≠ .openMemory then (f, .sealed)
-  else if (f.live ++ f.entered).any (fun y => y.transport == x.transport || y.setup == x.setup)
+  else if (known f).any (fun y => y.transport == x.transport || y.setup == x.setup)
     then (f, .duplicate)
   else ({ f with live := x :: f.live }, .recorded)
 
@@ -109,13 +116,14 @@ structure Call where
   /-- Inputs and outcomes of this call. -/
   plan : Plan
 
-/-- Consume the prefix, commit successes and begin every required seal. -/
+/-- Consume the prefix, commit successes, retire the failed identity and begin every seal. -/
 def start (f : Fleet) (p : Plan) : Call :=
   let ms := targets f p
   let memory := fun m => if m ∈ ms then advance (f.memory m) .startSeal else f.memory m
   ⟨{ f with
      live := f.live.filter (fun x => !(taken p).contains x),
-     entered := p.succeeded ++ f.entered, memory }, ms, p⟩
+     entered := p.succeeded ++ f.entered, consumed := p.failed.toList ++ f.consumed,
+     memory }, ms, p⟩
 
 /-- Single successful transition or a multi-call with a nonempty, distinct consumed prefix. -/
 def start? (f : Fleet) (p : Plan) : Option Call :=

@@ -13,9 +13,22 @@ import UPProtocol.Spec.Safety.PendingCleanup
 * safety/requirements/up-rust/up-l1/runtime/ownership-passing-and-no-replay.adoc
   `req~ssr-charge-restored-on-completion~1`, `req~ssr-charge-restored-at-most-once-element~1`
 * safety/requirements/up-rust/up-l1/runtime/destruction-outcomes-and-external-code.adoc
-  `req~ssr-no-early-reuse-on-stall~1`, `req~ssr-forgotten-value-charged~1`
+  `req~ssr-no-early-reuse-on-stall~1`, `req~ssr-forgotten-value-charged~1`,
+  `req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+  `req~ssr-destruction-inline-permitted~2`
+* safety/requirements/up-rust/up-l1/runtime/lease-drops.adoc
+  `req~ssr-allocating-drop-ends-value~3`, `req~ssr-allocating-drop-route-path~2`
+* safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc
+  `req~ssr-peer-failure-no-shared-work-release~1`,
+  `req~ssr-peer-restart-no-shared-work-release~1`
 * safety/requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc
   `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~1`
+* safety/requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc
+  `req~ssr-nonwaiting-release-service-starts-autonomously~1`,
+  `req~ssr-nonwaiting-release-service-destroys~3`,
+  `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`
+* safety/requirements/up-rust/up-l2/execution/pending-cleanup-isolation.adoc
+  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`
 -/
 
 namespace UPProtocol.Safety
@@ -28,7 +41,9 @@ theorem step_balanced (id : PoolId) (idx : Nat) (c : Cell) (cmd : Command)
   | confirm t outcome =>
     simp only [stepCell]
     split
-    · cases outcome <;> simp [finish] <;> grind
+    · split
+      · simp; grind
+      · cases outcome <;> simp [finish] <;> grind
     · exact ok
   | _ =>
     simp only [stepCell]
@@ -71,7 +86,9 @@ theorem restored_match (id : PoolId) (j : Nat) (c : Cell) (t : Token) (o : Outco
     token id j c = t ∧ c.stage = .executing ∧ o = .returned := by
   simp only [stepCell] at ok
   split at ok
-  · cases o <;> simp_all [finish]
+  · split at ok
+    · simp at ok
+    · cases o <;> simp_all [finish]
   · contradiction
 
 /-- A physical event cannot be retargeted to any other slot, pool, owner or generation. -/
@@ -93,19 +110,42 @@ theorem no_replay (id : PoolId) (j : Nat) (c : Cell) (t : Token)
     grind
   · rfl
 
--- SPEC-GAP [A10-S03]: A non-returning destructor need never issue physical confirmation.
-/-- Every finite prefix of an indefinitely blocked execution keeps the submitted charge. -/
-theorem stalled_forever (id : PoolId) (j k : Nat) (c : Cell) (pending : c.stage = .pending) :
+/-- `req~ssr-nonwaiting-release-service-destroys~3`: completion is conditional on the
+progress of each policy-named dependency. Every finite prefix of an execution blocked on an
+approved, labelled wait keeps the submitted charge. -/
+theorem stalled_forever (id : PoolId) (j k : Nat) (c : Cell) (l : WaitLabel)
+    (pending : c.stage = .pending) (ok : approvedWait id j c (.waits l) = true) :
     let running := (stepCell id j c .dispatch).1
-    Nat.repeat (fun x => (stepCell id j x (.confirm (token id j c) .blocked)).1)
+    Nat.repeat (fun x => (stepCell id j x (.confirm (token id j c) (.waits l))).1)
       k running = { c with stage := .executing } := by
+  simp only [approvedWait, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨ho, hi⟩, hm⟩ := ok
+  have mem : (c.owner, j, l.dependency) ∈ id.approved := by
+    rw [← ho, ← hi]; simpa using hm
   induction k with
   | zero => simp [stepCell, pending, Nat.repeat]
   | succ k ih =>
     simp only [Nat.repeat, ih]
-    simp [stepCell, token, finish]
+    simp [stepCell, token, finish, unapprovedWait, approvedWait, ho, hi, mem]
 
-/-- A fair dispatch opportunity followed by normal return updates the actual receiver pool. -/
+/-- A wait that no setup policy approves, including an unlabelled one, is recorded as an
+explicit contract failure while the charge is kept. -/
+theorem unapproved_recorded (id : PoolId) (j : Nat) (c : Cell) (o : Outcome)
+    (running : c.stage = .executing) (bad : unapprovedWait id j c o = true) :
+    let r := stepCell id j c (.confirm (token id j c) o)
+    r.2 = .failed ∧ r.1.stage = .executing ∧ r.1.contractFailures = c.contractFailures + 1 ∧
+      r.1.issued = c.issued ∧ r.1.physical = c.physical := by
+  simp [stepCell, running, bad]
+
+/-- After all wait targets and names are removed from the setup policy, no labelled
+wait is approved: each observed wait is a contract failure, never a silent indefinite wait. -/
+theorem nothing_approved (id : PoolId) (j : Nat) (c : Cell) (l : WaitLabel)
+    (cleared : id.approved = []) : unapprovedWait id j c (.waits l) = true := by
+  simp [unapprovedWait, approvedWait, cleared]
+
+/-- A fair dispatch opportunity followed by normal return updates the actual receiver pool,
+completing destruction once and restoring exactly one credit to each ledger (
+`req~ssr-nonwaiting-release-service-destroys~3`; replay is rejected by `no_replay`). -/
 theorem normal_completion (id : PoolId) (n j : Nat) (p : Pool)
     (inRange : j < n) (pending : (p j).stage = .pending) :
     let run := service id n p j
@@ -114,7 +154,7 @@ theorem normal_completion (id : PoolId) (n j : Nat) (p : Pool)
       (done.1 j).physical = (p j).physical + 1 ∧
       (done.1 j).bindingCredits = (p j).bindingCredits + 1 ∧
       (done.1 j).elementCredits = (p j).elementCredits + 1 := by
-  simp [service, updatePool, stepCell, pending, inRange, token, finish]
+  simp [service, updatePool, stepCell, pending, inRange, token, finish, unapprovedWait]
 
 /-- Only the named slot can change even on a failed or reentrant completion. -/
 theorem unrelated_slot (id : PoolId) (n j k : Nat) (p : Pool) (cmd : Command)
@@ -131,7 +171,10 @@ theorem unrelated_trace (id : PoolId) (n j : Nat) (p : Pool) (xs : List (Nat × 
     have keep := unrelated_slot id n x.1 j p x.2 (others x (by simp))
     exact (ih _ (fun y hy => others y (by simp [hy]))).trans keep
 
-/-- Weak fairness gives a finite prefix before selection. No further application call is used. -/
+/-- Weak fairness gives a finite prefix before selection. No further application call is used:
+the service itself starts the submitted value's destruction (`.pending` to `.executing`), and a
+second dispatch is rejected ( `req~ssr-nonwaiting-release-service-starts-autonomously~1`,
+distinct from arranging dispatch under `req~ssr-release-service-dispatch-per-value~1`). -/
 theorem autonomous_dispatch (id : PoolId) (n j : Nat) (p : Pool)
     (xs : List (Nat × Command)) (others : ∀ x ∈ xs, j ≠ x.1) (inside : j < n)
     (submitted : (p j).stage = .pending) :
@@ -140,16 +183,86 @@ theorem autonomous_dispatch (id : PoolId) (n j : Nat) (p : Pool)
       (updatePool id n selected j .dispatch).2 = .rejected := by
   simp [service, updatePool, inside, stepCell, unrelated_trace id n j p xs others, submitted]
 
-/-- S03. The infinite all-blocked execution has no finite time at which credit returns. -/
-theorem no_eventual_return (id : PoolId) (j : Nat) (c : Cell) (submitted : c.stage = .pending) :
+/-- The infinite execution blocked on an approved wait has no finite time at which credit
+returns; this is conditional completion, not a defect
+(`req~ssr-nonwaiting-release-service-destroys~3`). -/
+theorem no_eventual_return (id : PoolId) (j : Nat) (c : Cell) (l : WaitLabel)
+    (submitted : c.stage = .pending) (ok : approvedWait id j c (.waits l) = true) :
     let running := (stepCell id j c .dispatch).1
-    let wait := fun x => (stepCell id j x (.confirm (token id j c) .blocked)).1
+    let wait := fun x => (stepCell id j x (.confirm (token id j c) (.waits l))).1
     ¬∃ k, (Nat.repeat wait k running).stage = .free := by
   dsimp only
   rintro ⟨k, released⟩
-  have stuck := stalled_forever id j k c submitted
+  have stuck := stalled_forever id j k c l submitted ok
   dsimp only at released stuck
   rw [stuck] at released
   contradiction
+
+/-- Non-waiting release in shared peer-failure work (`req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`,
+`req~ssr-peer-failure-no-shared-work-release~1`,
+`req~ssr-peer-restart-no-shared-work-release~1`): for both peer death and peer restart shared
+with a heap-class-`none` route, inline destruction is forbidden whenever it would release heap
+storage (`releasesHeap = true`), even if immediately proven non-waiting, and a non-waiting
+release route MUST hand the still-live value off to its autonomous release service. -/
+theorem peer_heap_none_forbids_inline_requires_handoff (proven : Bool)
+    (kind : PeerFailureKind) :
+    inlinePermitted true proven true (.peerFailureSharedHeapNone kind) = false ∧
+    mustHandoffToReleaseService true true (.peerFailureSharedHeapNone kind) = true := by
+  simp [inlinePermitted, mustHandoffToReleaseService, excludedContext, excludedForMode]
+
+/-- Inline destruction and mandatory release-service handoff are mutually exclusive on every
+non-waiting release route (`req~ssr-destruction-inline-permitted~2`). -/
+theorem inline_and_handoff_disjoint (proven releasesHeap : Bool) (ctx : ExecContext) :
+    !(inlinePermitted true proven releasesHeap ctx &&
+      mustHandoffToReleaseService true releasesHeap ctx) := by
+  cases proven <;> cases releasesHeap <;> cases ctx <;>
+    simp [inlinePermitted, mustHandoffToReleaseService, excludedContext, excludedForMode]
+
+/-- Waiting-tolerant route drops during shared peer-failure work
+(`req~ssr-allocating-drop-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+`req~ssr-peer-failure-no-shared-work-release~1`,
+`req~ssr-peer-restart-no-shared-work-release~1`): on an allocating serialized route that does
+not require non-waiting release, peer-death and peer-restart work shared with a heap-class-`none`
+route is ALWAYS excluded regardless of whether destruction frees heap storage (`releasesHeap`
+either `true` or `false`), and destruction runs on an independent later eligible operation of
+the same route rather than inline or via a release service. -/
+theorem waiting_route_peer_failure_always_later_op (proven releasesHeap : Bool)
+    (kind : PeerFailureKind) :
+    excludedForMode false releasesHeap (.peerFailureSharedHeapNone kind) = true ∧
+    selectEndingPath false proven releasesHeap (.peerFailureSharedHeapNone kind) =
+      .laterSameRouteOp := by
+  simp [excludedForMode, selectEndingPath]
+
+/-- Non-waiting route heap-release split during shared peer-failure work
+(`req~ssr-allocating-drop-ends-value~3`, `req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`): on a route requiring non-waiting
+release during shared peer-death or peer-restart work with a heap-class-`none` route, a
+heap-releasing ending always goes to the release service regardless of non-waiting proof,
+whereas a proven zero-heap ending stays eligible inline. -/
+theorem nonwaiting_route_peer_failure_heap_split (proven : Bool) (kind : PeerFailureKind) :
+    selectEndingPath true proven true (.peerFailureSharedHeapNone kind) = .releaseService ∧
+    selectEndingPath true true false (.peerFailureSharedHeapNone kind) = .inlinePath ∧
+    inlinePermitted true true false (.peerFailureSharedHeapNone kind) = true := by
+  simp [selectEndingPath, inlinePermitted, excludedContext, excludedForMode]
+
+/-- Waiting-tolerant route eligible-context path (`req~ssr-allocating-drop-route-path~2`,
+`req~ssr-destruction-on-route-path~2`): in an eligible context a waiting-tolerant route destroys
+on its own path, and across every context a waiting-tolerant route never requires an autonomous
+release service. -/
+theorem waiting_route_eligible_and_no_service (proven releasesHeap : Bool) (ctx : ExecContext) :
+    selectEndingPath false proven releasesHeap .eligible = .inlinePath ∧
+    selectEndingPath false proven releasesHeap ctx ≠ .releaseService := by
+  cases ctx <;> simp [selectEndingPath, excludedForMode]
+
+/-- Asynchronous pending-cleanup isolation (`req~ssr-async-unisolatable-refused~3`,
+`req~ssr-async-unisolatable-refused-layer~3`): Trigger (4) — in BOTH sub-run 4a (native-related
+work) and sub-run 4b (peer-death/restart shared solely with a heap-class-`none` route, with no
+native route) and for both lease drops and non-drop transitions — MUST be refused when the
+scheduler cannot isolate pending cleanup, and admitted when it can. -/
+theorem trigger4_both_subruns_require_isolation (cause : DestructionCause) (subrun4b : Bool) :
+    asyncCompositionAdmitted [.mandatoryReleaseService cause subrun4b] false = false ∧
+    asyncCompositionAdmitted [.mandatoryReleaseService cause subrun4b] true = true := by
+  simp [asyncCompositionAdmitted]
 
 end UPProtocol.Safety

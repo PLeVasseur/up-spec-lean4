@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:85–122,188–213,266–283,393–527,692–756, `dsn~uri-path-mapping~4`,
+basics/uri.adoc:86–123,189–214,267–284,394–528,693–757, `dsn~uri-path-mapping~4`,
 `dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
 basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
-basics/versioning.adoc:34–40,85–91, up-core-api/uprotocol/uoptions.proto:55–64,90–92,222–224.
+basics/versioning.adoc:34–56,158–167, `dsn~versioning-successor-identity~1`,
+up-core-api/uprotocol/uoptions.proto:55–78,104–110,240–244.
 -/
 
 namespace UPProtocol.Basics
@@ -163,7 +164,7 @@ def fields? : List (List Char) → Option UUri
 /-- Checked-use invariants apply after syntactic decoding. -/
 def parse? (s : String) : Option UUri := (fields? (s.toList.splitOn '/')).filter wellFormed
 
-/-- Service author categories for the W637 registry partition. -/
+/-- Service author categories for the registry partition. -/
 inductive Assignment where
   /-- Eclipse uProtocol core. -/
   | core
@@ -181,20 +182,40 @@ def eligible (n : Id16) : Option Assignment :=
   else if n.val < 0x8000 ∨ n.val = 0xFFFF then none
   else some .vendor
 
--- SPEC-GAP [A06-S03] Option comments include wildcard service/topic and method zero.
-/-- Literal numeric guidance from service, method and topic option comments. -/
-def described (service methodId topicId : Nat) : Prop :=
-  service ≤ 65535 ∧ methodId ≤ 32767 ∧ 32768 ≤ topicId ∧ topicId ≤ 65535
+/-- Assignable option values (up-core-api/uprotocol/uoptions.proto:55–62,104–110,
+240–244): the service ID is registry-eligible (`req~uri-entity-type-id-registry-assignment~1`,
+so neither reserved `0x1000..= 0x7FFF` nor wildcard `0xFFFF`), the method ID lies in
+`0x0001..= 0x7FFF` and the topic ID in `0x8000..= 0xFFFE`. -/
+def described (service methodId topicId : Nat) : Bool :=
+  (if h : service < 65536 then (eligible ⟨service, h⟩).isSome else false) &&
+    decide (1 ≤ methodId ∧ methodId ≤ 0x7FFF ∧ 0x8000 ≤ topicId ∧ topicId ≤ 0xFFFE)
 
 /-- Category separator check for the service-name example, assuming a uEntity name. -/
 def hasCategory (name : String) : Bool :=
   let segments := name.toList.splitOn '.'
   segments.length ≥ 2 && segments.all fun s => !s.isEmpty
 
--- SPEC-GAP [A06-S04] A uint32 option and a concrete endpoint have different domains.
-/-- Concrete service version, excluding the pattern sentinel. -/
+/-- Addressable concrete major `0..= 254` of the 8-bit field, excluding the pattern sentinel
+`255`. The `uint32` option is wider; values above `255` have no UUri form. -/
 def version? (v : Nat) : Option (Fin 256) :=
   if h : v < 255 then some ⟨v, Nat.lt_trans h (Nat.lt_succ_self 255)⟩ else none
+
+/-- A released service major is `1..= 254` (`dsn~versioning-major-initial~1`,
+`dsn~versioning-addressable-major~1`); major `0` is never released. -/
+def releasedMajor (v : Nat) : Bool := decide (1 ≤ v ∧ v ≤ 254)
+
+/-- Where a backwards-incompatible change to a released interface is released. -/
+inductive Successor where
+  /-- Same service identity with the incremented major. -/
+  | bump (major : Nat)
+  /-- A distinct service identity with its own type ID and name, whose major starts at `1`. -/
+  | newIdentity
+  deriving DecidableEq
+
+/-- `dsn~versioning-major-incompatible~1` and `dsn~versioning-successor-identity~1`: a breaking
+change increments the major below `254` and moves to a new identity starting at `1` at `254`. -/
+def breakingSuccessor (major : Nat) : Successor :=
+  if major < 254 then .bump (major + 1) else .newIdentity
 
 end UUri
 end UPProtocol.Basics

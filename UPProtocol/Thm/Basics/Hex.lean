@@ -10,7 +10,7 @@ import UPProtocol.Spec.Basics.Hex
 `read_digits` and `short_minimal` establish the inverse and width bounds.
 
 ## up-spec References
-basics/uri.adoc:479–527, `dsn~uri-path-leading-zeros~1`.
+basics/uri.adoc:480–528, `dsn~uri-path-leading-zeros~1`.
 basics/uuid.adoc:128–136, `req~uuid-hex-and-dash-read~1`.
 -/
 

@@ -1,22 +1,32 @@
-import UPProtocol.Spec.Transport.Iceoryx2
+import UPProtocol.Spec.Profile.Transport.Iceoryx2
 
 /-!
-# iceoryx2 deferred return, endpoint pins and producer arbitration
+# Profile iceoryx2 deferred return bank, endpoint provisioning and occupancy
+
+Moved from Neutral Transport into the Profile Layer (`L1`) and extended with:
+* separate checked endpoint provisioning (`A`, `E`, `E ≥ 2 * H`, per-route
+  budgets summing within shared `H`).
+* per-incarnation occupancy invariant (`occupied ≤ publisher`) deriving room
+  for the pinned producing worker from `completion ≥ publisher`.
+* coherent commit disposition per tenure rejecting contradictory fault evidence.
 
 ## Main definitions
 
-`Bank`, `winner`, `lifecycle`, `localStep`, `workerStep`, `propose`, `valid`, `step`.
+`Bank`, `EndpointProvision`, `EnvelopeFailure`, `ProvisionError`, `firstDuplicate`,
+`diagnoseEnvelope`, `provisionWith`, `provisionEndpoints`, `activeCount`, `routeUsed`,
+`routeBudgetOk`, `winner`, `lifecycle`, `localStep`, `workerStep`, `propose`, `valid`,
+`occupancyBound`, `step`, `receiveHead`.
 
 ## Main theorems
 
-See `UPProtocol.Thm.Transport.Iceoryx2` for proofs of the following results.
-`reserve_requires_debit`, `arrivals_accounted`, `repayment_unique`, `stale_worker`.
+See `UPProtocol.Thm.Profile.Transport.ReturnBank`.
 
 ## up-spec References
 
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/setup-envelope.adoc`
   * `req~ssr-binding-iceoryx2-completion-queue-reserved~1`
   * `req~ssr-binding-iceoryx2-completion-queue-bound~1`
+* `safety/requirements/up-rust/up-l1/bindings/iceoryx2/receive-budgets-and-reclamation.adoc`
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/cell-reuse-and-teardown.adoc`
   * `req~ssr-binding-iceoryx2-t-reserves-h-before-reserved~1`
   * `req~ssr-binding-iceoryx2-done-ends-h-once~1`
@@ -28,10 +38,19 @@ See `UPProtocol.Thm.Transport.Iceoryx2` for proofs of the following results.
   * `req~ssr-binding-iceoryx2-arbitrator-selects-first-true~1`
 -/
 
-namespace UPProtocol.Transport.Iceoryx2
+namespace UPProtocol.Profile.Transport.ReturnBank
 
-/-- Endpoint slots keep their S charge through destruction and failed cleanup. -/
+open UPProtocol.Transport
+open UPProtocol.Transport.Iceoryx2
+open UPProtocol.Profile.Transport.Metadata
+open UPProtocol.Profile.Transport.Iceoryx2
+
+/-- Endpoint slots keep their S charge through destruction and failed cleanup. Reserve
+slots start `vacant` and cannot accept arrivals until activated within ceiling `A`
+-/
 inductive Membership where
+  /-- Vacant reserve slot outside the active ceiling `A`. -/
+  | vacant
   /-- Active registry slot. -/
   | active
   /-- Retired but queued data may still drain. -/
@@ -128,7 +147,8 @@ inductive Fault where
   | uncertain
   deriving DecidableEq
 
-/-- Per-cell terminal word models a lifetime wrapping tally alongside the phase. -/
+/-- Per-cell terminal word models a lifetime wrapping tally alongside the phase and any
+bound route debit. -/
 structure Owner where
   /-- Fresh identity assigned on debit. -/
   tenure : Nat := 0
@@ -138,7 +158,9 @@ structure Owner where
   lease : Option Lease := none
   /-- Armed sample before physical commit. -/
   sample : Option Nat := none
-  /-- Distinct fault observations for the tenure. -/
+  /-- Bound route identifier charged against its per-route owner budget until repayment. -/
+  route : Option Nat := none
+  /-- Coherent fault disposition for this tenure. -/
   faults : List Fault := []
   /-- Lifetime completion count modulo 2^32. -/
   tally : UInt32 := 0
@@ -154,12 +176,19 @@ structure Bounds where
   completion : Nat
   deriving DecidableEq
 
-/-- Aggregate H and S budgets, physical slots, and an unbounded proof log of repayments. -/
+/-- Aggregate H and S budgets, active ceiling A, reserve E, per-route owner budgets,
+physical slots, and an unbounded proof log of repayments. -/
 structure Bank where
   /-- Aggregate H budget. -/
   capacity : Nat
-  /-- Endpoint S budget. -/
+  /-- Endpoint S budget (`activeLimit + extraLimit`). -/
   slots : Nat
+  /-- Active endpoint ceiling `A`. -/
+  activeLimit : Nat := slots
+  /-- Reserve/reclamation endpoint count `E`. -/
+  extraLimit : Nat := 0
+  /-- Retained per-route owner budgets `(routeId, limit)` within aggregate `H`. -/
+  routeBudgets : List (Nat × Nat) := []
   /-- Uniform per-endpoint queue capacities for this instance. -/
   bounds : Bounds
   /-- Reserved storage, distinct from both operating queues and history. -/
@@ -182,30 +211,148 @@ structure Bank where
   repayments : List Nat := []
   deriving DecidableEq
 
-/-- Provision a uniform queue envelope. Arithmetic is unbounded in the logical model. -/
+/-- Provision a bank with separate active ceiling `A`, vacant reserve `E`, and retained
+per-route owner budgets. -/
+def provisionWith (h active extra : Nat) (q : Bounds)
+    (routeBudgets : List (Nat × Nat) := []) : Bank :=
+  let s := active + extra
+  { capacity := h
+    slots := s
+    activeLimit := active
+    extraLimit := extra
+    routeBudgets := routeBudgets
+    cells := List.replicate h {}
+    endpoints := List.replicate active {} ++ List.replicate extra { membership := .vacant }
+    bounds := q
+    reserved := (s * q.submission, s * q.completion) }
+
+/-- Provision a uniform queue envelope where all `s` slots start active (`A = s, E = 0`). -/
 def provision (h s : Nat) (q : Bounds) : Bank :=
-  { capacity := h, slots := s, cells := List.replicate h {}, endpoints := List.replicate s {}
-    bounds := q, reserved := (s * q.submission,s * q.completion) }
+  provisionWith h s 0 q []
 
 /-- Check the uniform queue, context, flag and producer bounds at 64-bit width. -/
 def fitsBank (h s : Nat) (q : Bounds) : Bool :=
-  [q.submission,q.publisher,q.completion,h+s,s*h,2*h+1,s*q.submission,s*q.completion].all
-    (· < 2^64)
+  [q.submission, q.publisher, q.completion, h + s, s * h, 2 * h + 1,
+    s * q.submission, s * q.completion].all (· < 2^64)
+
+/-- Specific failed guarantee or resource for queue envelope setup. -/
+inductive EnvelopeFailure where
+  /-- Modeled 64-bit arithmetic bound exceeded. -/
+  | widthOverflow
+  /-- Submission queue capacity `Q` must be positive. -/
+  | zeroSubmission
+  /-- Publisher slot count `N` must be positive. -/
+  | zeroPublisher
+  /-- Completion capacity `Kc` below publisher count `N`. -/
+  | completionBelowPublisher (completion publisher : Nat)
+  /-- Provisioned submission storage below `S * Q`. -/
+  | insufficientSubmissionStorage (provided required : Nat)
+  /-- Provisioned completion storage below `S * Kc`. -/
+  | insufficientCompletionStorage (provided required : Nat)
+  deriving DecidableEq, Repr
+
+/-- Diagnose the first failed queue envelope resource or guarantee. -/
+def diagnoseEnvelope (h s : Nat) (q : Bounds) (sub ret : Nat) : Option EnvelopeFailure :=
+  if !fitsBank h s q then some .widthOverflow
+  else if q.submission == 0 then some .zeroSubmission
+  else if q.publisher == 0 then some .zeroPublisher
+  else if q.completion < q.publisher then
+    some (.completionBelowPublisher q.completion q.publisher)
+  else if sub < s * q.submission then
+    some (.insufficientSubmissionStorage sub (s * q.submission))
+  else if ret < s * q.completion then
+    some (.insufficientCompletionStorage ret (s * q.completion))
+  else none
 
 /-- Refuse insufficient completion capacity or storage for any endpoint. -/
 def configure (h s : Nat) (q : Bounds) (sub ret : Nat) : Option Bank :=
-  if !fitsBank h s q || q.submission == 0 || q.publisher == 0 || q.completion < q.publisher ||
-      sub < s * q.submission || ret < s * q.completion then none
+  if (diagnoseEnvelope h s q sub ret).isSome then none
   else some (provision h s q)
 
+/-- Return the first actually repeated route identifier in a list. -/
+def firstDuplicate : List Nat → Option Nat
+  | [] => none
+  | r :: rs => if rs.contains r then some r else firstDuplicate rs
+
+/-- Separate deployment endpoint provisioning parameters. -/
+structure EndpointProvision where
+  /-- Active endpoints `A`. -/
+  activeEndpoints : Nat
+  /-- Extra replacement/reclamation endpoints `E` (must satisfy `E ≥ 2 * H`). -/
+  extraEndpoints : Nat
+  /-- Individual route owner budgets within shared `H` (paired as `(routeId, limit)`). -/
+  routeBudgets : List (Nat × Nat)
+  /-- Aggregate shared owner budget `H`. -/
+  aggregateH : Nat
+  /-- Uniform per-endpoint queue bounds. -/
+  bounds : Bounds
+  /-- Provisioned submission storage. -/
+  subStorage : Nat
+  /-- Provisioned completion storage. -/
+  retStorage : Nat
+  deriving DecidableEq
+
+/-- Typed failure causes for deployment endpoint provisioning. -/
+inductive ProvisionError where
+  /-- Zero active endpoints or zero aggregate H. -/
+  | zeroCapacity
+  /-- Extra endpoints `E` below `2 * H`. -/
+  | insufficientExtraEndpoints (extra required : Nat)
+  /-- Duplicate route identity in shared receiver provisioning (names actual duplicate). -/
+  | duplicateRoute (route : Nat)
+  /-- A route declared a zero owner budget. -/
+  | zeroRouteBudget (route : Nat)
+  /-- Sum of individual route budgets exceeds aggregate `H`. -/
+  | routeBudgetsExceedH (total available : Nat)
+  /-- Underlying queue envelope check failed, preserving the exact failed resource/guarantee. -/
+  | queueEnvelopeInvalid (reason : EnvelopeFailure)
+  deriving DecidableEq, Repr
+
+/-- Checked deployment provisioning establishing `S = A + E`, `E ≥ 2 * H`, `A` active and
+`E` vacant reserve endpoints, retained per-route owner budgets within shared `H`, and the
+queue envelope. -/
+def provisionEndpoints (ep : EndpointProvision) : Except ProvisionError Bank := do
+  if ep.activeEndpoints == 0 || ep.aggregateH == 0 then
+    throw .zeroCapacity
+  if ep.extraEndpoints < 2 * ep.aggregateH then
+    throw (.insufficientExtraEndpoints ep.extraEndpoints (2 * ep.aggregateH))
+  if let some dup := firstDuplicate (ep.routeBudgets.map Prod.fst) then
+    throw (.duplicateRoute dup)
+  match ep.routeBudgets.find? (fun p => p.2 == 0) with
+  | some (r, _) => throw (.zeroRouteBudget r)
+  | none => pure ()
+  let total := ep.routeBudgets.foldl (fun acc p => acc + p.2) 0
+  if total > ep.aggregateH then
+    throw (.routeBudgetsExceedH total ep.aggregateH)
+  let s := ep.activeEndpoints + ep.extraEndpoints
+  if let some why := diagnoseEnvelope ep.aggregateH s ep.bounds ep.subStorage ep.retStorage then
+    throw (.queueEnvelopeInvalid why)
+  return provisionWith ep.aggregateH ep.activeEndpoints ep.extraEndpoints ep.bounds
+    ep.routeBudgets
+
 /-- A finite default envelope, with one incoming position and H further publisher slots. -/
-def initial (h s : Nat) : Bank := provision h s ⟨1,h+1,h+1⟩
+def initial (h s : Nat) : Bank := provision h s ⟨1, h + 1, h + 1⟩
 
 /-- The tally is not an incarnation token. Tenures are minted at the external debit. -/
 def charged (c : Owner) : Bool := c.phase != .free && c.phase != .done
 
 /-- Aggregate H includes pending reservations, faulted cells and outstanding leases. -/
 def used (b : Bank) : Nat := (b.cells.filter charged).length
+
+/-- Count of currently active endpoints in the bank. -/
+def activeCount (b : Bank) : Nat :=
+  (b.endpoints.filter (·.membership == .active)).length
+
+/-- Count of currently charged owners attributed to a given route. -/
+def routeUsed (b : Bank) (routeId : Nat) : Nat :=
+  (b.cells.filter fun c => charged c && c.route == some routeId).length
+
+/-- Check retained per-route owner budgets: distinct route IDs, sum ≤ H, and every
+configured route's live usage within its individual limit. -/
+def routeBudgetOk (b : Bank) : Bool :=
+  decide (b.routeBudgets.map Prod.fst).Nodup &&
+    b.routeBudgets.foldl (fun acc p => acc + p.2) 0 ≤ b.capacity &&
+    b.routeBudgets.all fun (r, lim) => routeUsed b r ≤ lim
 
 /-- Aggregate n is the ledger of all exact endpoint leases, including pre-pop pins. -/
 def pins (b : Bank) (l : Lease) : Nat := (b.cells.filter (·.lease == some l)).length
@@ -278,11 +425,13 @@ inductive Action where
   | acknowledge
   /-- Acquire acknowledgement and reset. -/
   | replace
-  /-- Record distinct fault evidence. -/
+  /-- Activate a vacant reserve endpoint within active ceiling `A`. -/
+  | activate
+  /-- Record coherent fault evidence. -/
   | fault (reason : Fault)
   deriving DecidableEq
 
-/-- One event selects a cell and an exact endpoint. -/
+/-- One event selects a cell, an exact endpoint, and an optional bound route for debit. -/
 structure Event where
   /-- Authority acting at this step. -/
   actor : Actor
@@ -291,18 +440,24 @@ structure Event where
   /-- Owner cell index. -/
   cell : Nat := 0
   /-- Endpoint and incarnation for endpoint-dependent steps. -/
-  endpoint : Lease := ⟨0,0⟩
+  endpoint : Lease := ⟨0, 0⟩
+  /-- Optional route identity charged at `.debit`. -/
+  route : Option Nat := none
   deriving DecidableEq
 
 /-- Select one request in a single cyclic pass without reading any other owner's body. -/
 def winner (h : Nat) (e : Endpoint) : Option Nat :=
   ((List.range h).map (fun i => (e.cursor + i) % h)).find? e.requests.contains
 
-/-- T and D coordinate retirement, Acquire sealing, destruction and fresh replacement. -/
+/-- T and D coordinate activation within `A`, retirement, Acquire sealing, destruction and
+fresh replacement. -/
 def lifecycle (b : Bank) (v : Event) (e : Endpoint) : Option Endpoint := do
   let t := v.actor == .transport
   let manager := v.actor == .manager v.endpoint
   match v.action, e.membership with
+  | .activate, .vacant =>
+    guard (t && activeCount b < b.activeLimit)
+    return { e with membership := .active }
   | .retire, .active => guard t; return { e with membership := .retiredOpen }
   | .seal, .retiredOpen =>
     guard (t && e.incoming.isEmpty && pins b v.endpoint == 0 && e.producer == .free)
@@ -311,7 +466,10 @@ def lifecycle (b : Bank) (v : Event) (e : Endpoint) : Option Endpoint := do
   | .destroy, .detached => guard manager; return { e with membership := .destroying }
   | .failed, .destroying => guard manager; return { e with membership := .failed }
   | .acknowledge, .destroying => guard manager; return { e with membership := .acknowledged }
-  | .replace, .acknowledged => guard t; return { incarnation := e.incarnation + 1 }
+  | .replace, .acknowledged =>
+    guard t
+    let mem := if activeCount b < b.activeLimit then Membership.active else .vacant
+    return { incarnation := e.incarnation + 1, membership := mem }
   | _, _ => none
 
 /-- Replace only the selected cell. -/
@@ -330,7 +488,13 @@ def localStep (b : Bank) (v : Event) (c : Owner) : Option Bank := do
   match v.action, c.phase with
   | .debit, .free =>
     guard (t && b.debits < b.capacity && used b < b.capacity)
-    let booked := put { c with phase := .debited, tenure := b.next }
+    match v.route with
+    | some r =>
+      if !b.routeBudgets.isEmpty then
+        let some lim := b.routeBudgets.lookup r | none
+        guard (routeUsed b r < lim)
+    | none => pure ()
+    let booked := put { c with phase := .debited, tenure := b.next, route := v.route }
     return { booked with next := b.next + 1, debits := b.debits + 1 }
   | .reserve, .debited => guard t; return phase .reserved
   | .cancel, .debited | .cancel, .reserved =>
@@ -369,7 +533,13 @@ def commit (b : Bank) (i j id : Nat) (c : Owner) (e : Endpoint) : Bank :=
   setEndpoint (setOwner b i { c with phase := .committed, sample := none }) j
     { e with returned := e.returned ++ [id] }
 
-/-- SeqCst request operations and Acquire/Release producer-word handoff are atomic here. -/
+/-- Whether a new fault observation is coherent with a tenure's existing fault evidence
+Mixing `.uncommittedQuiescent` and `.uncertain` on one tenure is contradictory. -/
+def faultCoherent (existing : List Fault) (_why : Fault) : Bool :=
+  existing.isEmpty
+
+/-- SeqCst request operations and Acquire/Release producer-word handoff are atomic here.
+Contradictory fault evidence on an already faulted tenure is rejected. -/
 def workerStep (b : Bank) (v : Event) (c : Owner) (e : Endpoint) : Option Bank := do
   let i := v.cell
   guard (v.actor == .worker i c.tenure && c.lease == some v.endpoint)
@@ -404,17 +574,23 @@ def workerStep (b : Bank) (v : Event) (c : Owner) (e : Endpoint) : Option Bank :
   | .decrement, .inert =>
     return setOwner b i { c with phase := .decremented, lease := none }
   | .fault why, .producing =>
+    guard (e.producer == .granted i && faultCoherent c.faults why)
     let p := if why == .uncommittedQuiescent then Producer.free else e.producer
     return put { c with phase := .fault, faults := [why] } { e with producer := p }
-  | .fault why, .fault =>
-    guard (!c.faults.contains why)
-    return setOwner b i { c with faults := why :: c.faults }
+  | .fault _, .fault =>
+    -- Once a tenure has recorded a commit disposition, contradictory or
+    -- duplicate fault evidence is rejected.
+    none
   | _, _ => none
 
 /-- Publisher slots remain occupied through physical return until collection. -/
 def occupied (b : Bank) (l : Lease) (e : Endpoint) : Nat :=
   let armed := b.cells.filter fun c => c.lease == some l && c.sample.isSome
   e.incoming.length + armed.length + e.returned.length
+
+/-- Per-incarnation occupancy bound across every endpoint. -/
+def occupancyBound (b : Bank) : Bool :=
+  b.endpoints.zipIdx.all fun (e, j) => occupied b ⟨j, e.incarnation⟩ e ≤ b.bounds.publisher
 
 /-- A stale incarnation cannot touch a replacement. Arrivals mint distinct sample identities. -/
 def propose (b : Bank) (v : Event) : Option Bank :=
@@ -467,11 +643,12 @@ def endpointView (e : Endpoint) : Endpoint := { e with returned := [] }
 def workerAt (cs : List Owner) (l : Lease) (i : Nat) (phases : List Phase) : Bool :=
   cs[i]?.any fun c => c.lease == some l && phases.contains c.phase
 
-/-- Bidirectional producer and request ownership with distinct active tenures. -/
+/-- Bidirectional producer and request ownership with distinct active tenures and coherent
+fault disposition. -/
 def controls (cs : List Owner) (es : List Endpoint) (next : Nat) : Bool :=
   let active := cs.filter charged
   decide (active.map Owner.tenure).Nodup && active.all (·.tenure < next) &&
-    (cs.zipIdx.all fun (c,i) =>
+    (cs.zipIdx.all fun (c, i) =>
       let check := fun (l : Lease) => es[l.endpoint]?.any fun e =>
         e.incarnation == l.incarnation && (e.membership == .active ||
           e.membership == .retiredOpen) && match c.phase with
@@ -479,16 +656,17 @@ def controls (cs : List Owner) (es : List Endpoint) (next : Nat) : Bool :=
           | .producing => false
           | .committed | .finished => e.producer == .granted i
           | _ => true
-      let pinned := ![Phase.free,.debited,.reserved,.decremented,.done].contains c.phase
-      let armed := [Phase.live,.ready,.claimed,.requested,.fault].contains c.phase
-      c.lease.isSome == pinned && c.sample.isSome == armed && c.lease.all check) &&
-    es.zipIdx.all fun (e,j) =>
-      let atSlot := workerAt cs ⟨j,e.incarnation⟩
+      let pinned := ![Phase.free, .debited, .reserved, .decremented, .done].contains c.phase
+      let armed := [Phase.live, .ready, .claimed, .requested, .fault].contains c.phase
+      let faultOK := if c.phase == .fault then c.faults.length == 1 else c.faults.isEmpty
+      c.lease.isSome == pinned && c.sample.isSome == armed && faultOK && c.lease.all check) &&
+    es.zipIdx.all fun (e, j) =>
+      let atSlot := workerAt cs ⟨j, e.incarnation⟩
       decide e.requests.Nodup && e.requests.all (atSlot · [.requested]) &&
         match e.producer with
         | .free => true
         | .arbitrating i => atSlot i [.requested]
-        | .granted i => atSlot i [.requested,.committed,.finished,.fault]
+        | .granted i => atSlot i [.requested, .committed, .finished, .fault]
 
 /-- These control checks are independent of which side holds a committed sample. -/
 def disciplined (b : Bank) : Bool :=
@@ -497,17 +675,20 @@ def disciplined (b : Bank) : Bool :=
   controls cs es b.next && cs.all (fun c => !charged c || !b.repayments.contains c.tenure) &&
     decide (b.refusals.map Prod.fst).Nodup &&
     b.bounds.publisher ≤ b.bounds.completion &&
-    b.reserved == (b.slots * b.bounds.submission,b.slots * b.bounds.completion)
+    b.reserved == (b.slots * b.bounds.submission, b.slots * b.bounds.completion)
 
 /-- Separate operational queue caps. History never consumes either quota. -/
 def within (q : Bounds) (e : Endpoint) : Bool :=
   e.incoming.length ≤ q.submission && e.returned.length ≤ q.completion
 
-/-- Global checks at the commit point, including disjoint ownership, S, H, n and payments. -/
+/-- Global checks at the commit point, including active ceiling `A`, per-route budgets,
+and per-incarnation occupancy ≤ N. -/
 def valid (b : Bank) : Bool :=
   conserved b && b.cells.length == b.capacity && b.endpoints.length == b.slots &&
+    b.activeLimit + b.extraLimit == b.slots && activeCount b ≤ b.activeLimit &&
+    routeBudgetOk b &&
     used b ≤ b.capacity && decide (owners b).Nodup && decide b.repayments.Nodup &&
-    (disciplined b && b.endpoints.all (within b.bounds))
+    (disciplined b && b.endpoints.all (within b.bounds) && occupancyBound b)
 
 /-- A refused step cannot affect an unrelated endpoint or fabricate a completion. -/
 def step (b : Bank) (v : Event) : Bank :=
@@ -532,27 +713,36 @@ def outcome (b : Bank) (v : Event) : Outcome :=
   | some q => if valid q then .applied else .rejected
 
 /-- Process a pinned pop using the actual frame provided by the queue at its head ID.
-A failed check publishes READY directly, with the original lease and only one count. -/
+Checks both aggregate `H` and the route's retained owner budget BEFORE the pop, binds the
+route debit to cell `i` until repayment, and on refusal publishes READY directly with the
+original lease, bound route debit, and a single refusal count. -/
 def receiveHead (b : Bank) (i : Nat) (l : Lease) (h : Handle) (r : Limits)
     (fetch : Nat → Frame) (decode : Bytes → Option Metadata.Decoded) :
     Option (Option Message × Bank) := do
   guard (r.alignment == h.route.alignment && r.payload == h.route.maxBytes)
-  let v := Event.mk .transport .pop i l
   let c ← b.cells[i]?
   guard (c.phase == .pinned && c.lease == some l)
+  if !b.routeBudgets.isEmpty then
+    let some lim := b.routeBudgets.lookup h.route.number | none
+    guard (c.route.isNone || c.route == some h.route.number)
+    if c.route != some h.route.number then
+      guard (routeUsed b h.route.number < lim)
+  let v : Event := { actor := .transport, action := .pop, cell := i, endpoint := l }
   let a ← propose b v
   let cell ← a.cells[i]?
   let some id := cell.sample | do
     guard (valid a)
-    return (none,a)
+    return (none, a)
+  let boundCell := { cell with route := some h.route.number }
+  let aBound := setOwner a i boundCell
   match receive r h decode (fetch id) with
   | .ok m =>
-    guard (valid a)
-    return (some m,a)
+    guard (valid aBound)
+    return (some m, aBound)
   | .error why =>
-    let q := setOwner a i { cell with phase := .ready }
-    let refused := { q with refusals := (id,h.route.number,why) :: q.refusals }
+    let q := setOwner aBound i { boundCell with phase := .ready }
+    let refused := { q with refusals := (id, h.route.number, why) :: q.refusals }
     guard (valid refused)
-    return (none,refused)
+    return (none, refused)
 
-end UPProtocol.Transport.Iceoryx2
+end UPProtocol.Profile.Transport.ReturnBank

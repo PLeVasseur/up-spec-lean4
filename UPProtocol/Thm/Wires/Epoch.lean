@@ -223,13 +223,13 @@ private def known : Reference := ⟨8,start 100,8,none⟩
 private def observe (i : Nat) (cs : List Nat) :=
   (wireTrace requests i (.synced known) cs).map Prod.fst
 
--- SPEC-GAP [A08-S02]: W637 requires arrivals but leaves "qualifying" undefined for duplicates.
+-- SPEC-GAP []: requires arrivals but leaves "qualifying" undefined for duplicates.
 /-- An ordered duplicate adds a stale refusal even with three distinct qualifying arrivals. -/
 theorem restart_cost_counterexample :
     observe 9 [0,1,2] = some [some .stale,some .stale,none] ∧
     observe 9 [0,0,1,2] = some [some .stale,some .stale,some .stale,none] := by decide
 
--- SPEC-GAP [A08-S02]: the last old-reference arrival need not reset an already active run.
+-- SPEC-GAP []: the last old-reference arrival need not reset an already active run.
 /-- The old reference's duplicate at 100 does not reset the candidate. Even three strictly
 increasing new counters after that copy then cost only one further stale refusal. -/
 theorem active_restart_counterexample :

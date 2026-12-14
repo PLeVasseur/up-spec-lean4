@@ -10,7 +10,7 @@ setup validates the released layout. assess gates storage, selection, identity a
 span_correspondence and selected_value connect meaningful bytes to protected shapes.
 
 ## up-spec References
-* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~1)
+* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~2)
 * up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-span-exact~1)
 -/
 
@@ -188,6 +188,9 @@ inductive SetupCause where
   | extent
   /-- Missing or inconsistent release. -/
   | spans
+  /-- The access path (direct trust or private copy reservation) is not eligible. A deploying
+  profile reports the exact path cause alongside this label. -/
+  | path
   deriving DecidableEq, Repr
 
 /-- A named binding failure. -/
@@ -336,6 +339,12 @@ inductive Refusal where
   | metadata
   /-- Missed acceptance event. -/
   | deadline
+  /-- A failed wall-clock read; the affected call deadline counts as expired. -/
+  | clock
+  /-- Response older than its matched TTL; frame-only. -/
+  | responseAge
+  /-- Native operation missed its monotonic deadline; frame-only. -/
+  | operation
   /-- Missing payload or wrong identifier on a protected route. -/
   | unprotected
   /-- Incorrect payload identifier. -/
@@ -383,21 +392,25 @@ def matchesWriter (a : Agreement) (w : Writer) : Bool :=
   decide (w.identity = a.expected ∧ w.generation = a.peerGeneration) &&
     a.requiredHash.all (fun n => decide (w.hash = some n))
 
-/-- The original or copied storage is aligned. A zero-sized plain value needs no base address. -/
+/-- The original or copied storage has a non-null, aligned address, even for a present
+zero-byte value: arithmetic alignment alone cannot exclude address zero (
+`req~wire-native-zero-size-present-payload~1`, `req~binding-lending-empty-frame-non-null~1`). -/
 def storageOK (a : Agreement) (f : Frame) : Bool :=
   let n := f.packet.bytes.length
   f.packet.present && f.exclusive &&
-    decide (n ≤ f.capacity ∧ n ≤ f.initialized ∧ f.base % a.expected.alignment = 0)
+    decide (f.base ≠ 0 ∧ n ≤ f.capacity ∧ n ≤ f.initialized ∧ f.base % a.expected.alignment = 0)
 
 /-- Direct loans check writer level and bilateral equality. The entire reserved copy area
-must be aligned, disjoint from the source allocation and large enough for this frame. -/
+must be non-null, aligned, disjoint from the source allocation and large enough for this frame:
+divisibility alone cannot exclude a copy backed at address zero. -/
 def permitted (path : Path) (a : Agreement) (f : Frame) : Bool :=
   match path with
   | .direct t =>
     t.writerLevel.any (fun w => t.readerLevel ≤ w &&
       (!t.bilateral || (w == t.readerLevel && t.readerLevel == t.serviceLevel)))
   | .copy address n reserved stable =>
-    reserved && stable && decide (address ≠ f.base ∧ address % a.expected.alignment = 0 ∧
+    reserved && stable && decide (address ≠ 0 ∧ address ≠ f.base ∧
+      address % a.expected.alignment = 0 ∧
       f.packet.bytes.length ≤ n ∧ (address + n ≤ f.base ∨ f.base + f.capacity ≤ address))
 
 /-- Concatenate spans from the physical value, excluding internal and external padding. -/
@@ -405,7 +418,8 @@ def meaningful (a : Agreement) (h : Nat) (bs : Bytes) : Bytes :=
   let spans := (a.release.map Release.spans).getD []
   spans.flatMap fun s => (bs.drop (offset a h + s.offset)).take s.size
 
-private def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Report := Id.run do
+/-- Protected non-response ingress wire checks on an already admitted packet. -/
+def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Report := Id.run do
   let .bound n := bindSource t.plan pkt.sender | return reject .metadata
   let k := Replay.incoming t.plan.key
   let bs := pkt.bytes
@@ -422,16 +436,18 @@ private def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Repo
     | _ => .error (.replay .contended)
   return {outcome, update := some receipt}
 
-private def reply (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) (br : Branch) :
-    Report := Id.run do
+/-- Independently evaluate the wire response branch from acquired bytes and route constants
+inside the wire rather than trusting a pre-CRC branch argument. -/
+def verifyReplyWire (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) : Report := Id.run do
   let .bound n := bindSource c.plan pkt.sender | return reject .metadata
   let bs := pkt.bytes
+  let some br := selectResponse (extent a 48) bs | return reject .length
   let result := field bs 29 1
   let inner := if br = .value then meaningful a 48 bs else []
   let row := decide (br = .value ↔ result = 0)
   if !integrity .response bs inner row then return reject (.wire .corrupt)
   if let some why := classifyID n (field bs 0 4) then return reject (.wire why)
-  match Rpc.checkEcho ⟨c.clientID,c.sent,pkt.status⟩ bs with
+  match Rpc.checkEcho ⟨c.clientID,c.sent,pkt.outer⟩ bs with
   | some .misaddressed => return reject .misaddressed
   | some .stale => return reject .stale
   | some .wrongCall => return reject .wrongCall
@@ -456,7 +472,7 @@ private def inspect (m : Mode) (a : Agreement) (f : Frame) : Report := Id.run do
   match m with
   | .plain => return {outcome := .ok .plainValue}
   | .ingress t => return ingress t a pkt
-  | .reply c _ => return reply c a pkt br
+  | .reply c _ => return verifyReplyWire c a pkt
 
 /-- Produce exactly the checked native reply shape. Empty Value and header only are distinct. -/
 def emitReply (a : Agreement) (r : Reply) (body : Option Bytes) : Except SendError Bytes := do
@@ -489,6 +505,9 @@ def callCause : Refusal → Rpc.Failure
   | .setup _ => .setup
   | .membership => .membership
   | .deadline => .ttl
+  | .clock => .clockFailure
+  | .responseAge => .responseAge
+  | .operation => .operation
   | .wire why => .wire why
   | .misaddressed => .misaddressed
   | .stale => .stale
@@ -502,31 +521,43 @@ def callCause : Refusal → Rpc.Failure
   | .replay why => .replay why
   | .metadata | .tie => .invalidMetadata
 
-/-- Move through the common gates before inspecting any native geometry or writer. -/
-def screened (m : Mode) (a : Agreement) (f : Frame) (p : Plan) (time : Unit → Bool) :
-    Report :=
+/-- Move through the common gates before inspecting any native geometry or writer. A failed
+call-clock read ends the call but is not a refusal of this frame, so it posts no debit
+-/
+def screened (m : Mode) (a : Agreement) (f : Frame) (p : Plan) (time : Unit → Bool)
+    (late : Refusal := .deadline) : Report :=
   let q := Rpc.screen p f.packet.sender time
     (fun _ => f.packet.present && f.packet.encoding == a.encoding)
     (fun _ => inspect m a f)
   let r := match q with
     | .missing => reject .membership
-    | .expired => reject .deadline
+    | .expired => reject late
     | .unprotected => reject .unprotected
     | .checked r => r
   let charge := match r.outcome with
-    | .error why => some (Rpc.debit p.key (callCause why))
+    | .error why =>
+      if (callCause why).chargesFrame then some (Rpc.debit p.key (callCause why)) else none
     | .ok _ => none
   {r with gates := q.trace, charge}
 
+/-- Refusal for each time verdict. -/
+def lateRefusal : Rpc.Verdict → Refusal
+  | .onTime | .callExpired => .deadline
+  | .clockFailed => .clock
+  | .responseAged => .responseAge
+  | .operationExpired => .operation
+
 /-- One timed, tied transition returns the updated tenure and the verified response label.
-The actual wall reading is compared with the call's own deadline inside the time gate. -/
+The wall reading, call deadline, response age and operation bound are judged separately
+a missed operation bound or an aged response is a frame-only refusal that leaves the
+call pending, while call expiry and a failed clock read end it. -/
 def timedReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
-    (now : Option Nat) (operation : Unit → Bool) : Report :=
+    (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none) : Report :=
   match Rpc.correlate c tie with
   | none => {reject .tie with client := some {call := c}}
   | some token =>
-    let r := screened (.reply c tie) a f c.plan
-      (fun _ => now.any (fun t => isWithinDeadline t c.deadline) && operation ())
+    let v := Rpc.timeVerdict c.deadline ⟨now, created, ttl, operation ()⟩
+    let r := screened (.reply c tie) a f c.plan (fun _ => v == .onTime) (lateRefusal v)
     let decision : Except Rpc.Failure (Rpc.Outcome Shape) := match r.outcome with
       | .error why => .error (callCause why)
       | .ok shape => .ok (Rpc.outcome f.packet shape none)

@@ -1,11 +1,11 @@
-import UPProtocol.Spec.Transport.Metadata
+import UPProtocol.Spec.Transport.Routes
 
 /-!
-# iceoryx2 native header and ordered frame checks
+# iceoryx2 neutral native header and ordered layout checks
 
 ## Main definitions
 
-`Layout`, `header`, `checkLayout`, `check`, `physical`, `library`, `write`.
+`Endian`, `Layout`, `header`, `checkLayout`, `check`, `extract`, `write`.
 
 ## Main theorems
 
@@ -16,8 +16,6 @@ See `UPProtocol.Thm.Transport.Iceoryx2` for proofs of the following results.
 
 * `up-l1/bindings/iceoryx2.adoc`
   * `dsn~up-transport-iceoryx2-header-version~1`
-* `safety/requirements/up-rust/up-l1/bindings/iceoryx2/sample-layout-checks.adoc`
-  * `req~ssr-binding-iceoryx2-frame-checks~1`
 -/
 
 namespace UPProtocol.Transport.Iceoryx2
@@ -62,7 +60,9 @@ def field (order : Endian) (bs : Bytes) (offset : Nat) : UInt64 :=
 def layout (order : Endian) (bs : Bytes) : Layout :=
   ⟨field order bs 8, field order bs 16, field order bs 24, field order bs 32⟩
 
-/-- Limits belong to the receiver and are independent of the claimed frame size. -/
+/-- Limits belong to the receiver and are independent of the claimed frame size. Neutral
+policies make any enclosing byte-region ceiling and nonzero-metadata requirement explicit
+-/
 structure Limits where
   /-- Maximum metadata length. -/
   metadata : Nat
@@ -74,6 +74,10 @@ structure Limits where
   addressMax : Nat := 2^64 - 1
   /-- Native processor order. -/
   order : Endian := .littleEndian
+  /-- Optional enclosing byte-region ceiling (`none` allows arbitrarily long aligned gaps). -/
+  enclosingMax : Option Nat := none
+  /-- Whether the route's contract requires nonzero metadata (`m > 0`). -/
+  metadataRequired : Bool := false
   deriving DecidableEq
 
 /-- An aligned user header is separate from the byte region. -/
@@ -108,12 +112,18 @@ inductive Failure where
   | mappedAddress
   deriving DecidableEq
 
-/-- Mathematical addition guards both target-size and actual extent before any slicing. -/
+/-- Mathematical addition guards target-size, explicit enclosing ceiling, optional nonzero
+metadata policy, and actual extent before any slicing. -/
 def bounded (r : Limits) (base size : Nat) (h : Layout) : Bool :=
   let last := h.offset.toNat + h.payload.toNat
-  decide (h.metadata.toNat ≤ r.metadata ∧ h.payload.toNat ≤ r.payload ∧
-    last < 2^64 ∧ size ≤ r.metadata + r.payload + r.alignment - 1 ∧ last ≤ r.addressMax ∧
-    last ≤ size ∧ base + last ≤ r.addressMax)
+  decide (h.metadata.toNat ≤ r.metadata ∧
+    (!r.metadataRequired || 0 < h.metadata.toNat) ∧
+    h.payload.toNat ≤ r.payload ∧
+    last < 2^64 ∧
+    r.enclosingMax.all (size ≤ ·) ∧
+    last ≤ r.addressMax ∧
+    last ≤ size ∧
+    base + last ≤ r.addressMax)
 
 /-- Checks three through seven, independent of any padding contents. -/
 def checkLayout (r : Limits) (base size : Nat) (h : Layout) : Option Failure :=
@@ -135,35 +145,13 @@ def check (r : Limits) (f : Frame) : Option Failure :=
   else if (bs.drop 1 |>.take 7).any (· != 0) then some .reserved
   else checkLayout r f.base f.region.length (layout r.order bs)
 
-/-- Physical admission exports only metadata and a length. -/
-def physical (r : Limits) (f : Frame) : Except Failure Metadata.Transfer :=
+/-- Neutral physical extraction returns the metadata bytes and declared payload length. -/
+def extract (r : Limits) (f : Frame) : Except Failure (Bytes × Nat) :=
   match check r f with
   | some reason => .error reason
   | none =>
     let h := layout r.order f.headerBytes
-    .ok ⟨f.region.take h.metadata.toNat,h.payload.toNat⟩
-
-/-- The Library returns the first cause or admitted facts without seeing the payload. -/
-def library (h : Handle) (decode : Bytes → Option Metadata.Decoded) (t : Metadata.Transfer) :=
-  Metadata.admission h.route decode t
-
-/-- Exactly one actor owns the first refusal. -/
-inductive Refusal where
-  /-- Binding's physical check. -/
-  | binding (why : Failure)
-  /-- Element's metadata check. -/
-  | element (why : Metadata.Failure)
-  deriving DecidableEq
-
-/-- The same checked frame supplies both transfer facts and the later bounded view. -/
-def receive (r : Limits) (h : Handle) (decode : Bytes → Option Metadata.Decoded)
-    (f : Frame) : Except Refusal Message :=
-  match physical r f with
-  | .error why => .error (.binding why)
-  | .ok t =>
-    let slice := fun _ : Unit => (f.region.drop (layout r.order f.headerBytes).offset.toNat).take
-      t.length
-    (Metadata.view (library h decode t) slice).mapError Refusal.element
+    .ok (f.region.take h.metadata.toNat, h.payload.toNat)
 
 /-- Writer chooses a short gap, emits zero padding and checks width before narrowing. -/
 def write (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)

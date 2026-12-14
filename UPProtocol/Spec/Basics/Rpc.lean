@@ -4,15 +4,21 @@ import UPProtocol.Spec.Basics.UAttributes
 # Request context, provider bytes and deadline provenance
 
 ## Main definitions
-`reply` constructs a service result. `consume` and `advance` model distinct client duties.
+`reply` constructs a service result. `providerCopies` and `providerReply` state the provider copy
+duties. `clientKey` is the separate client correlation key. `consume` and `advance` model the
+client's terminal-outcome duties, including non-terminal arrivals and failed clock reads.
 
 ## Main theorems
-`reply_passes`, `production_fresh`, `expired_not_delivered` and `commit_survives`.
+`reply_passes`, `production_fresh`, `expired_not_delivered`, `commit_survives`, `clientKey_iff`
+and `nonterminal_pending`.
 
 ## up-spec References
-basics/error_model.adoc:125–183, `dsn~service-error-model-error-status-code~1`,
-basics/uattributes.adoc:232–273,754–790, `dsn~up-attributes-response-correlation-id~2`,
-basics/payload_encoding_registry.adoc, up-l2/api.adoc:370–478,
+basics/error_model.adoc:125–217, `dsn~service-error-model-failed-rpc~3`,
+basics/uattributes.adoc:721–766, `dsn~up-attributes-response-correlation-id~2`,
+`dsn~up-attributes-client-response-match~1`, basics/payload_encoding_registry.adoc,
+up-l2/api.adoc:410–532, `dsn~communication-layer-rpc-client-terminal-event~1`,
+`dsn~communication-layer-rpc-client-advisory-keeps-pending~1`,
+`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`,
 `dsn~communication-layer-rpc-client-deadline-clock~1`,
 up-l2/execution/operation-kinds-and-waits.adoc (wait outcomes).
 -/
@@ -42,17 +48,33 @@ def Outcome.status : Outcome → UCode
 def Outcome.bytes : Outcome → Option Bytes
   | .empty => some []
   | .reading n => some (scalar 8 n.val)
-  | .offline (some (msg, details)) => some (Proto.status ⟨.unavailable, msg, details⟩)
+  | .offline (some (msg, details)) => some (Proto.status ⟨ofUCode .unavailable, msg, details⟩)
   | .offline none | .invalidInput => none
 
-/-- Contextual correlation and copied fields, without claiming freshness. -/
-def correlated (q r : UAttributes) : Bool :=
+/-- Checked serialized-Any input: every supplied detail is a decodable Any envelope. Application
+contents stay opaque. -/
+def Outcome.wellFormed : Outcome → Bool
+  | .offline (some (_, details)) => details.all anyValid
+  | _ => true
+
+/-- Provider copy duties (`dsn~up-attributes-response-correlation-id~2`, `-priority~2`, `-ttl~2`):
+the provider's own response carries its own ID and copies `requestId`, `sink`, `priority` and
+`ttl` from the request. These are provider obligations, not the client correlation key. -/
+def providerCopies (q r : UAttributes) : Bool :=
   q.kind == .request && r.kind == .response && q.id.isSome && r.id.isSome &&
   decide (r.requestId = q.id ∧ r.sink = q.source ∧ r.priority = q.priority ∧ r.ttl = q.ttl)
 
--- SPEC-GAP [A06-S08] Client correlation beyond the echoed request ID is underspecified.
 /-- Provider policy uses exact endpoint equality, with no implicit authority normalization. -/
-def sameInvocation (q r : UAttributes) : Bool := correlated q r && decide (r.source = q.sink)
+def providerReply (q r : UAttributes) : Bool := providerCopies q r && decide (r.source = q.sink)
+
+/-- Client correlation key (`dsn~up-attributes-client-response-match~1`): response type, a present
+`requestId` equal to the sent request's `id`, and exactly reversed endpoints. The response's own
+`id`, `commstatus`, payload, `priority` and `ttl` are not part of the key. Endpoints are compared
+as supplied, that is after any explicitly specified binding translation and configured
+local-authority resolution performed by the caller. -/
+def clientKey (q r : UAttributes) : Bool :=
+  decide (r.kind = .response ∧ r.requestId.isSome ∧ r.requestId = q.id ∧ r.source = q.sink ∧
+    r.sink = q.source)
 
 /-- Independent response builder with a supplied newly issued UUID. -/
 def reply (q : UAttributes) (id : UUID) (result : Outcome) : UMessage :=
@@ -64,20 +86,21 @@ def reply (q : UAttributes) (id : UUID) (result : Outcome) : UMessage :=
 
 /-- Compare actual bytes and encoding against the handler contract, separately from transport. -/
 def conforms (q : UAttributes) (result : Outcome) (m : UMessage) : Bool :=
-  canSend m && decide (m.payload = result.bytes) && m.attributes.any fun r =>
-    sameInvocation q r && decide (r.commstatus = some (Int32.ofNat result.status.toNat) ∧
+  result.wellFormed && canSend m && decide (m.payload = result.bytes) && m.attributes.any fun r =>
+    providerReply q r && decide (r.commstatus = some (Int32.ofNat result.status.toNat) ∧
       r.encoding = m.payload.map (fun _ => 2))
 
 /-- Production checks a valid request and excludes collisions with the request and prior issues. -/
 def produce? (request : UMessage) (result : Outcome) (log : History) (rev now bits : Nat) :
     Option (UMessage × History) := do
   let q ← request.attributes
-  guard (canSend request && q.kind == .request)
+  guard (canSend request && q.kind == .request && result.wellFormed)
   let x ← issue? log rev now bits
   guard (decide (some x.pack ≠ q.id ∧ x.pack ∉ log.map V7.pack))
   return (reply q x.pack result, x :: log)
 
--- SPEC-GAP [A06-S09] A present unknown status is preserved, never treated as omitted.
+--  settled by `dsn~up-attributes-response-commstatus-unrecognized~1` and
+-- `dsn~service-error-model-failed-rpc~3`: a present unknown status is never treated as omitted.
 /-- Observable success payload or failure, retaining the raw number and optional decoded status. -/
 inductive Result where
   /-- Correlated reply with successful status. -/
@@ -97,10 +120,11 @@ def interpret (raw : Option Int32) (encoding : Option Id16) (payload : Option By
   else .failed (raw.getD 0)
     (if extract && encoding == some 2 then payload.bind status? else none)
 
-/-- Restrict the status default to responses to this request. -/
+/-- Restrict the status default to responses correlated by the client key. Provider copy duties
+and transport expiry are checked independently and do not affect correlation. -/
 def consume (q : UAttributes) (m : UMessage) (extract : Bool) : Option Result := do
   let r ← m.attributes
-  guard (canSend m && sameInvocation q r)
+  guard (canSend m && clientKey q r)
   return interpret r.commstatus r.encoding m.payload extract
 
 /-- A receiver or retry path rechecks the message's own wall-clock expiry. -/
@@ -133,30 +157,62 @@ def start? (m : UMessage) (clock : Clock) : Option Call := do
     | .wall => i.timestamp
   return .active q clock (t + q.ttl.val)
 
-/-- Timer, delivery, failure or observation at a particular pair of clock readings. -/
+/-- Why a correlated arrival commits nothing
+(`dsn~communication-layer-rpc-client-advisory-keeps-pending~1`). -/
+inductive Pending where
+  /-- An admitted non-terminal wire advisory refusal, such as `Result = 3`, `Status = 10`. -/
+  | advisory
+  /-- A provisional arrival claim alone. -/
+  | provisional
+  /-- Refused by an applicable admission or wire check. -/
+  | refused
+  deriving DecidableEq, BEq
+
+/-- Terminating causes other than an accepted response. Success is unrepresentable. -/
+inductive Stop where
+  /-- Explicit cancellation effective while pending. -/
+  | cancel
+  /-- A send failure ending the tenure, with its refusal status. -/
+  | sendFailed (code : RefusalCode)
+  /-- A peer failure ending the tenure, with its refusal status. -/
+  | peerFailed (code : RefusalCode)
+  deriving DecidableEq
+
+/-- Failure status reported for a stop. -/
+def Stop.code : Stop → UCode
+  | .cancel => .cancelled
+  | .sendFailed c | .peerFailed c => c.val
+
+/-- Timer, arrival, failure or observation at a particular pair of clock readings. -/
 inductive Event where
   /-- Poll for expiry or observe an existing result. -/
   | observe
-  /-- Offer a queued response. -/
+  /-- Caller acceptance of a queued terminal response that passed admission and wire checks. -/
   | received (message : UMessage)
-  /-- Terminate before another completion. -/
-  | stop (reason : UCode)
+  /-- A correlated arrival that commits nothing and keeps the call pending. -/
+  | held (message : UMessage) (why : Pending)
+  /-- A required read of the selected deadline clock failed. -/
+  | clockFailed
+  /-- Terminate before another completion, never with success. -/
+  | stop (reason : Stop)
 
-/-- Expiry wins strictly past the invocation deadline. An earlier commit survives every event. -/
+/-- Expiry wins strictly past the invocation deadline, or on a failed required clock read while
+pending. An earlier commit survives every event. Non-terminal arrivals keep the call pending. -/
 def advance (wall mono : Nat) (e : Event) : Call → Call
   | .done r => .done r
   | .active q clk deadline =>
     let now := match clk with
       | .wall => wall
       | .monotonic _ => mono
-    let active := Call.active q clk deadline
-    if !isWithinDeadline now deadline then .done .timeout
-    else match e with
-      | .observe => active
-      | .stop c => .done (.stopped c)
-      | .received m =>
-        let accepted := (deliver? m wall).bind fun msg => consume q msg true
-        (accepted.map Call.done).getD active
+    let gate (next : Call) : Call :=
+      if !isWithinDeadline now deadline then .done .timeout else next
+    match e with
+    | .clockFailed => .done .timeout
+    | .observe | .held _ _ => gate (.active q clk deadline)
+    | .stop c => gate (.done (.stopped c.code))
+    | .received m =>
+      let accepted := (deliver? m wall).bind fun msg => consume q msg true
+      gate ((accepted.map Call.done).getD (.active q clk deadline))
 
 /-- Generic waits use their own documented outcome and keep results already committed. -/
 def waitResult {α : Type} (deadline now : Nat) (passed : α) (committed offered : Option α) :

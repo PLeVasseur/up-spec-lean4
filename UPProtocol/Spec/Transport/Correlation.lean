@@ -16,6 +16,10 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
 
 * `up-l1/bindings/someip/uuids.adoc`
   * `dsn~up-transport-someip-boundary-missing-refused~1`
+  * `dsn~up-transport-someip-restart-open-entries-lost~2`
+  * `dsn~up-transport-someip-restart-bound-d-released-at-restart~2`
+  * `dsn~up-transport-someip-restart-bound-d-key-exclusion~2`
+  * `dsn~up-transport-someip-exclusion-after-release~2`
   * `dsn~up-transport-someip-session-candidate-order~1`
   * `dsn~up-transport-someip-live-uniqueness~1`
   * `dsn~up-transport-someip-restart-cycle-reset~1`
@@ -23,7 +27,7 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
   * `req~up-transport-someip-rpc-scope-delivery-required~1`
   * `req~up-transport-someip-rpc-scope-delivery-refusal-named~1`
 * `up-l1/bindings/someip/entry-lifecycle-rules.adoc`
-  * `dsn~up-transport-someip-entry-lifecycles~1`
+  * `dsn~up-transport-someip-entry-lifecycles~2`
 * `up-l1/bindings/someip/forward-entry-lifecycle.adoc`
   * `dsn~up-transport-someip-fw4-caller-retry-permitted~1`
 * `up-l1/bindings/someip/reverse-entry-lifecycle.adoc`
@@ -93,6 +97,9 @@ structure Draft where
   wire : Wire
   /-- Original connection, even if it does not participate in key equality. -/
   connection : Option Nat
+  /-- Contract under which this attempt was prepared. Its answer slots and status
+  policy govern every later claim; an alternate contract cannot claim this tenure. -/
+  contract : Contract
   deriving DecidableEq
 
 /-- Reopened reverse entries remember that an earlier answer already claimed them. -/
@@ -215,6 +222,10 @@ structure Cache where
   blockedUntil : Option Nat := none
   /-- Ended associations. -/
   lost : List Nat := []
+  /-- Live-association registry, kept independently of request success: every
+  association that carried an attempt, including one later refused before exposure, and every
+  idle association registered through `connect`. -/
+  associations : List Nat := []
   /-- Next attempt or UUID nonce index. -/
   next : Nat := 0
   /-- Classified events in reverse order. -/
@@ -263,20 +274,51 @@ def setupError (c : Contract) (s : Service) : Option SetupError :=
       | .leg _ => cfg.push || cfg.pull
     if usable then none else some (.delivery c.address)
 
+/-- Deployment declarations carried into setup: explicit promises, the forwarding
+route inventory and the admitted encoding set. No field has a default. -/
+structure Declared where
+  /-- Unrestricted opaque forwarding is promised. -/
+  opaqueForward : Bool
+  /-- End-to-end preservation is promised. -/
+  endToEnd : Bool
+  /-- Declared forwarding routes, by scope. -/
+  routes : List Uri
+  /-- Admitted payload encodings. -/
+  encodings : List Nat
+  deriving DecidableEq
+
+/-- Every fixed encoding declared by a slot of the contract. -/
+def slotEncodings (c : Contract) : List Nat :=
+  (c.input :: c.success :: c.failure.toList).filterMap (·.encoding)
+
+/-- Check the contract with the declared promises, route evidence and encoding set. -/
+def declarationError (c : Contract) (d : Declared) : Option SetupError :=
+  (checkContract c d.opaqueForward d.endToEnd).orElse fun _ =>
+    if !d.routes.contains c.address then some (.route c.address)
+    else ((slotEncodings c).find? (fun n => !d.encodings.contains n)).map (.encoding c.address)
+
 /-- Bind the exact service to the checked deployment before any request is assigned. -/
 structure Deployment where
   /-- Declared agreement. -/
   contract : Contract
   /-- Actual delivery configuration and state. -/
   service : Service
+  /-- Declared promises, routes and encodings. -/
+  declared : Declared
   /-- No missing scope, method, boundary or mapping. -/
   checked : setupError contract service = none
+  /-- Promises, route inventory and encodings are consistent with the contract. -/
+  admitted : declarationError contract declared = none
 
-/-- Setup failures name the affected scope independently of invocation statuses. -/
-def deploy (c : Contract) (s : Service) : Except SetupError Deployment :=
-  match e : setupError c s with
+/-- Setup failures name the affected scope independently of invocation statuses. Declaration
+errors, including explicit promises, are checked first. -/
+def deploy (c : Contract) (s : Service) (d : Declared) : Except SetupError Deployment :=
+  match a : declarationError c d with
   | some why => .error why
-  | none => .ok ⟨c,s,e⟩
+  | none =>
+    match e : setupError c s with
+    | some why => .error why
+    | none => .ok ⟨c,s,d,e,a⟩
 
 /-- Increment one classified event without changing any attempt. -/
 def count (s : Cache) (why : Count) : Cache := { s with counts := why :: s.counts }
@@ -322,11 +364,20 @@ def excluded (boundary : Boundary) (now released : Nat) : Bool :=
   | .missing | .association => true
   | .bound delay => now ≤ released + delay
 
+/-- Row-6 holds and exclusions: deployment-wide holds, live/prepared entries, restart
+quarantine, and active reuse exclusions. Assignment-only serialization is tracked
+separately so it cannot mask row 7 `Unavailable`. -/
+def row6Blocked (c : Contract) (s : Cache) (k : Key) (now : Nat) : Bool :=
+  s.wider.contains k || (find s k).isSome || s.pending.any (·.key == k) ||
+    s.blockedUntil.any (now ≤ ·) || (s.releases.lookup k).any (excluded c.reuse now)
+
+/-- Candidate still assigned to an unsettled transfer (session rule 6). -/
+def assignedUnsettled (s : Cache) (k : Key) : Bool :=
+  s.assignments.any (·.key == k)
+
 /-- Live, prepared, unsettled and deployment-wide holds all prevent assignment. -/
 def blocked (c : Contract) (s : Cache) (k : Key) (now : Nat) : Bool :=
-  s.wider.contains k || s.assignments.any (·.key == k) || (find s k).isSome ||
-    s.pending.any (·.key == k) || s.blockedUntil.any (now ≤ ·) ||
-    (s.releases.lookup k).any (excluded c.reuse now)
+  row6Blocked c s k now || assignedUnsettled s k
 
 /-- The stock translator's row 2 uses an authenticated allowlist when available. -/
 structure Runtime where
@@ -338,6 +389,10 @@ structure Runtime where
   authorities : Option (List String) := none
   /-- Required peer is available. -/
   offered : Bool := true
+  /-- Client connections or associations known closed, disconnected or unreachable before a
+  transfer. Only this state establishes an RpcResponse peer's absence
+  (`dsn~up-transport-someip-result-row7-unavailable~3`). -/
+  closedClients : List Nat := []
   deriving DecidableEq
 
 /-- Determinable authority violations precede lookup and mapping. -/
@@ -347,21 +402,25 @@ def forbidden (r : Runtime) (m : Message) : Bool :=
 /-- Cache pressure includes private preparations. -/
 def full (s : Cache) : Bool := s.capacity ≤ s.pending.length + (live s.journal).length
 
-/-- Session assignment after validating mapping, authority and TTL. -/
+/-- Session assignment after validating mapping, authority and TTL. Row 6 covers cache full
+and held/excluded candidates; row 7 checks peer availability before assignment-only
+serialization prevents double assignment. -/
 def assign (c : Contract) (s : Cache) (r : Runtime) (m : Message)
     (client : Client) (ids : Image) : Except UCode (Draft × Cache) := do
   let sc := scope c r.ctx client.id
   let session := candidate s sc
   let k := Key.outgoing sc session
-  if full s || blocked c s k r.now then throw .resourceExhausted
+  if full s || row6Blocked c s k r.now then throw .resourceExhausted
   if !r.offered || (c.reuse == .association && sc.connection.isNone) ||
       r.ctx.association.any s.lost.contains then throw .unavailable
+  if assignedUnsettled s k then throw .resourceExhausted
   let w : Wire := { service := ids.service, resource := ids.resource, major := ids.major
                     kind := 0, client := client.id, session, body := m.bytes
                     length := UInt32.ofNat (8 + m.bytes.length) }
-  let d : Draft := ⟨k,s.next,m,w,r.ctx.association⟩
+  let d : Draft := ⟨k,s.next,m,w,r.ctx.association,c⟩
   return (d,{ s with pending := d :: s.pending, assignments := d :: s.assignments
-                     next := s.next + 1 })
+                     next := s.next + 1
+                     associations := r.ctx.association.toList ++ s.associations })
 
 /-- Caller rows 1–7 for a new request. No row can skip a held candidate. -/
 def prepare (d : Deployment) (r : Runtime) (m : Message) :
@@ -396,7 +455,7 @@ def offerGenerated (s : Cache) (w : Wire) (result : Transfer) : Cache :=
 
 /-- Reconstructed and timeout responses swap addresses and preserve priority and TTL. -/
 def reply (q : Message) (id : Id) (status : UCode) : Message :=
-  { id, status := some status, kind := .response, requestId := some q.id
+  { id, status := some (statusOfCode status), kind := .response, requestId := some q.id
     source := q.sink.getD q.source, sink := some q.source, priority := q.priority, ttl := q.ttl }
 
 /-- Mint only representable, distinct response IDs. The nonce source is monotonic. -/
@@ -404,13 +463,14 @@ def freshId (s : Cache) (now : Nat) (avoid : Id) : Option Id := do
   let id ← makeId now (2 * s.next)
   if id == avoid then makeId now (2 * s.next + 1) else some id
 
-/-- Open expiry performs FW11 or RV10 exactly once, with independent offer accounting. -/
-def timeout (c : Contract) (s : Cache) (e : Entry) (now : Nat) (result : Transfer) : Cache :=
+/-- Open expiry performs FW11 or RV10 exactly once, using the contract captured on the
+entry (`e.draft.contract`) rather than an external argument. -/
+def timeout (_c : Contract) (s : Cache) (e : Entry) (now : Nat) (result : Transfer) : Cache :=
   let a := release s e.draft.tenure now
   match e.draft.key with
   | .incoming _ =>
     let b := count a .expired
-    match c.expiry with
+    match e.draft.contract.expiry with
     | none => b
     | some code => offerGenerated b (generated e.draft.wire code) result
   | .outgoing .. =>
@@ -442,8 +502,11 @@ def settleCursor (s : Cache) (n : Nat) (result : Transfer) : Cache :=
       if result == .refused then a else { a with cursor := (sc,k) :: a.cursor }
     | _ => a
 
-/-- A synchronous or reentrant outcome settles the correct tenure in either direction. -/
-def settle (c : Contract) (s : Cache) (n now : Nat) (result : Transfer) : UCode × Cache :=
+/-- A synchronous or reentrant outcome settles the correct tenure in either direction. A late
+accepted settlement may expire immediately. The generated RV10 offer then has its own,
+separately supplied outcome `generated`, never assumed accepted. -/
+def settle (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
+    UCode × Cache :=
   let a := settleCursor (activate s n) n result
   let next := match byTenure a n with
     | some e => match e.phase with
@@ -453,15 +516,21 @@ def settle (c : Contract) (s : Cache) (n now : Nat) (result : Transfer) : UCode 
           match e.draft.key with
           | .incoming _ => count b .requestNotDelivered
           | _ => b
-        else expire c (store a { e with phase := .openCall }) n now
+        else expire c (store a { e with phase := .openCall }) n now generated
       | _ => a
     | none => a
   (result.code,next)
 
+/-- Register a live association, including one that never carries a successful request. -/
+def connect (s : Cache) (connection : Nat) : Cache :=
+  { s with associations := connection :: s.associations }
+
 /-- A surviving association cannot be reused after a loss of state. -/
 def lose (s : Cache) (connection : Nat) : Cache := { s with lost := connection :: s.lost }
 
-/-- Restart loses entries, fences old outcomes, and never shortens bound-D protection. -/
+/-- Restart loses entries, fences old outcomes, and never shortens bound-D protection. Every
+registered pre-restart association is fenced, whether or not any request on it succeeded, so a
+refused attempt or an idle connection cannot be reused after the loss of state. -/
 def restart (c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cache :=
   let scopes := s.assignments.map Draft.key ++ (live s.journal).map Prod.fst ++
     s.releases.map Prod.fst ++ s.cursor.map (fun x => Key.outgoing x.1 x.2)
@@ -473,12 +542,13 @@ def restart (c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cache
     | _ => none
   { s with cursor := if keepSequence then s.cursor else []
            journal := [], assignments := [], pending := [], blockedUntil := quarantine
-           lost := closed ++ s.lost }
+           lost := closed ++ s.associations ++ s.lost }
 
-/-- W637 keeps the original inclusive deadline across loss of a TCP connection. -/
+/--  keeps the original inclusive deadline across loss of a TCP connection. -/
 def eligibleAt (now deadline : Nat) : Bool := now ≤ deadline
 
-/-- Parse and claim a complete answer against its activated scoped key. -/
+/-- Parse and claim a complete answer against its activated scoped key. Matchability and
+connection eligibility are checked before contract or identity mismatch (FW12). -/
 def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire) : Cache :=
   let sc := scope c r.ctx w.client
   let k := Key.outgoing sc w.session
@@ -491,17 +561,21 @@ def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire) : Cache :=
     if !matchable e r.now || r.ctx.association.any s.lost.contains ||
         (reconnect && (r.ctx.association.isNone || !eligibleAt r.now e.deadline)) then
       count s .unmatched
-    else if w.service != original.service || w.resource != original.resource ||
-        w.major != original.major then count s .mismatched
-    else match answerSlot c w, freshId s r.now q.id with
+    else if e.draft.contract != c || w.service != original.service ||
+        w.resource != original.resource || w.major != original.major then
+      count s .mismatched
+    else match answerSlot e.draft.contract w, freshId s r.now q.id with
       | some (encoding,payload), some id =>
-        let m := { reply q id (decodeCode c w.code) with encoding, payload }
+        let m := { reply q id (decodeCode e.draft.contract w.code) with encoding, payload }
         let a := store { s with next := s.next + 1 } { e with phase := .forwardOffer m }
         if unlisted w.code then count a .unlisted else a
       | _, _ => count s .answerRefused
 
-/-- FW7–10 and RV7–10. A failed, still-retryable forward offer retains the exact answer. -/
-def endOffer (c : Contract) (s : Cache) (n now : Nat) (result : Transfer) : UCode × Cache :=
+/-- FW7–10 and RV7–10. A failed, still-retryable forward offer retains the exact answer. A
+refused reverse offer past its deadline reopens and expires immediately; the generated RV10
+offer then records its own outcome `generated` exactly once. -/
+def endOffer (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
+    UCode × Cache :=
   let next := match byTenure s n with
     | none => s
     | some e => match e.phase with
@@ -512,7 +586,8 @@ def endOffer (c : Contract) (s : Cache) (n now : Nat) (result : Transfer) : UCod
           | .refused => s
           | .indeterminate => count (release s n now) .uncertain
       | .reverseOffer _ =>
-        if result == .refused then expire c (store s { e with phase := .reopened }) n now
+        if result == .refused then
+          expire c (store s { e with phase := .reopened }) n now generated
         else release s n now
       | _ => s
   (result.code,next)

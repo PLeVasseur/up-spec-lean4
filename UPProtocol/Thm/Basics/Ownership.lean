@@ -10,10 +10,10 @@ import UPProtocol.Spec.Basics.Ownership
 `run_safe`, `lease_protects`, `release_revokes`, `other_slot` and `owned_failure`.
 
 ## up-spec References
-basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~1`,
-`req~sdk-owned-frame-held-not-ended~1`, up-l1/bindings/zerocopy.adoc,
+basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~3`,
+`req~sdk-owned-frame-held-not-ended~3`, up-l1/bindings/zerocopy.adoc,
 up-l1/utransport-zerocopy/overview-slots-and-send.adoc:815–826,
-`req~utransport-zerocopy-send-failure-slot-back~1`,
+`req~utransport-zerocopy-send-failure-slot-back~2`,
 up-l1/utransport-owned/overview-and-send.adoc, `req~utransport-owned-send-no-access-after~1`.
 -/
 
@@ -147,13 +147,14 @@ theorem reuse_after_return (k : Key) (s : Slot) (a : Nat) (idle : s.phase = .idl
       u.phase = .writing a ∧ u.decoded = s.decoded := by
   simp [apply?, reusable, idle, empty, returned, queue]
 
-/-- With queues drained, W637 permits the next grant exactly after leases and returns end. -/
+/-- With queues drained, permits the next grant exactly after leases and returns end. -/
 theorem failed_reuse (k : Key) (s : Slot) (c : RefusalCode) (a : Nat)
     (pub : s.phase = .publishing) (drained : s.queued = 0) :
     (run k s [.finish s.generation c.val, .grant a]).isSome ↔ s.live = [] ∧ s.pending = [] := by
   simp [run, List.foldlM_cons, apply?, pub, reusable, drained, apply_ite Option.isSome]
 
-/-- A06-S07. After failure no lease or return exists yet, but delivery is still possible. -/
+/-- After failure no lease or return exists yet, but a queued frame still blocks reuse
+(`req~utransport-zerocopy-send-failure-no-early-regrant~1`). -/
 theorem queued_after_failure :
     let key : Key := ⟨1, 2⟩
     let msg : UMessage := ⟨some {

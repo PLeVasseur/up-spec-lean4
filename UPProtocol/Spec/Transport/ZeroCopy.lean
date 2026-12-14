@@ -25,12 +25,20 @@ See `UPProtocol.Thm.Transport.ZeroCopy` for proofs of the following results.
   * `req~binding-lending-loan-surrendered-zeroed~1`
 * `up-l1/utransport-zerocopy/wire-formats-and-library-duties.adoc`
   * `req~sdk-lending-wire-encodes-in-loan~1`
+  * `req~sdk-lending-loan-requested-size~2`
+  * `req~sdk-lending-encoder-region-bound~1`
 -/
 
 namespace UPProtocol.Transport.ZeroCopy
 
-/-- Relative offset within the arena of one prepared route. -/
+/-- Relative logical offset within the arena of one prepared route. Logical offsets start one
+stride in, so that no slot has logical offset zero. They are not zero-based byte offsets. -/
 def offset (r : Route) (i : Nat) : Nat := (i + 1) * r.stride
+
+/-- Logical-to-physical translation: subtract the leading stride and add the backing
+base. Byte `byte` of slot `i` lives at `base + i * stride + byte` in the admitted backing. -/
+def physicalByte (base : Nat) (r : Route) (i byte : Nat) : Nat :=
+  base + (offset r i - r.stride) + byte
 
 /-- Logical addresses include an arena identity. Embeddings must allocate distinct arenas. -/
 def address (r : Route) (i : Nat) : Nat × Nat := (r.number,offset r i)
@@ -250,24 +258,58 @@ def close (p : Pool) (caller : Option Callback := none) : Option Pool :=
   if p.port.running.isSome && p.port.running != caller then none
   else some (reconcile p p.port.close)
 
-/-- Typed operations request the known exact size before touching the pool. -/
-def encode (h : Handle) (p : Pool) (m : Message) (size : Nat)
-    (codec : Nat → Option Bytes) : UCode × Pool :=
-  if p.port.closed then (.notFound,p)
+/-- Pool lookup precedes any size precheck or codec call. -/
+def routeKnown (h : Handle) (p : Pool) : Bool :=
+  !p.port.closed && h.route.storage == .zeroCopy && p.bound == (h.route,h.capability)
+
+/-- Typed operations resolve the pool, then request the known exact size. A codec failure
+returns the unsent slot and reports its typed reason. -/
+def encode (h : Handle) (p : Pool) (m : Message) (size : Nat) (codec : Encoder) : UCode × Pool :=
+  if !routeKnown h p then (.notFound,p)
   else if size > h.route.maxBytes then (.outOfRange,p)
   else match grant h p size { m with encoding := some h.route.encoding } with
     | .error e => (e,p)
     | .ok (k,q) =>
-      let written := do
-        let bs ← codec size
-        guard (bs.length == size)
-        let a ← edit h q k (.write bs)
-        let full ← edit h a k .initializeTail
-        let b ← edit h full k (.length (some size))
-        edit h b k (.fill h.capability.complement)
-      match written with
-      | none => (.invalidArgument,(giveBack h q k).getD q)
-      | some full => submit h full k h.route.number .normal
+      match codec size with
+      | .error f => (f.status,(giveBack h q k).getD q)
+      | .ok bs =>
+        let written := do
+          guard (bs.length == size)
+          let a ← edit h q k (.write bs)
+          let full ← edit h a k .initializeTail
+          let b ← edit h full k (.length (some size))
+          edit h b k (.fill h.capability.complement)
+        match written with
+        | none => (.invalidArgument,(giveBack h q k).getD q)
+        | some full => submit h full k h.route.number .normal
+
+/-- Bounded attempt on a serialized route whose wire reports no size before it encodes, outside
+fixed-size exact-target sizing (`req~sdk-lending-loan-requested-size~2`). The encoder sees a span
+of exactly `requested` bytes, never the larger physical grant
+(`req~sdk-lending-encoder-region-bound~1`).
+An encoding that does not fit is refused with OutOfRange, the unsent slot is returned once and
+nothing is published. The binding's raw setter keeps its whole-grant semantics. -/
+def encodeAttempt (h : Handle) (p : Pool) (m : Message) (requested : Nat) (codec : Encoder) :
+    UCode × Pool :=
+  if !routeKnown h p then (.notFound,p)
+  else if h.route.wire != .serialized || h.route.fixed then (.invalidArgument,p)
+  else if requested > h.route.maxBytes then (.outOfRange,p)
+  else match grant h p requested { m with encoding := some h.route.encoding } with
+    | .error e => (e,p)
+    | .ok (k,q) =>
+      match codec requested with
+      | .error f => (f.status,(giveBack h q k).getD q)
+      | .ok bs =>
+        if bs.length > requested then (.outOfRange,(giveBack h q k).getD q)
+        else
+          let written := do
+            let a ← edit h q k (.write bs)
+            let full ← edit h a k .initializeTail
+            let b ← edit h full k (.length (some bs.length))
+            edit h b k (.fill h.capability.complement)
+          match written with
+          | none => (.invalidArgument,(giveBack h q k).getD q)
+          | some full => submit h full k h.route.number .normal
 
 /-- Each external event has a single checked custody transition. -/
 inductive Event where
@@ -368,8 +410,7 @@ def stop (xs : List Pool) (caller : Option Callback) : Option UCode × List Pool
   else (code,xs)
 
 /-- Resolve the receiver ticket before checking the type or touching its codec. -/
-def readHeld (h : Handle) (p : Pool) (t : Ticket) (typed : Bool)
-    (decode : Bytes → Option Bytes) : Read :=
+def readHeld (h : Handle) (p : Pool) (t : Ticket) (typed : Bool) (decode : Decoder) : Read :=
   match read h p t with
   | some m => readFrame h m typed decode
   | none => ⟨.failedPrecondition,0,none⟩

@@ -15,12 +15,13 @@ See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
 ## up-spec References
 
 * `up-l1/bindings/common.adoc`
-  * `req~binding-lending-initialized-extent~1`
-  * `req~binding-lending-handoff-waits-binding-fact~1`
+  * `req~binding-lending-initialized-extent~2`
+  * `req~binding-lending-complement-route-refused~2`
+  * `req~binding-lending-complement-route-refusal-property-named~1`
+  * `req~binding-common-complement-route-refusal-code~2`
+  * `req~binding-lending-handoff-waits-binding-fact~2`
 * `up-l1/utransport-owned/wire-formats-and-library-duties.adoc`
   * `req~sdk-owned-frame-wire-forward-no-decode~1`
-* `safety/requirements/up-rust/up-l1/bindings/interface/binding-scope-and-qos.adoc`
-  * `req~ssr-binding-setting-refused-in-preparation~1`
 -/
 
 namespace UPProtocol.Transport
@@ -203,6 +204,9 @@ inductive Setting where
   | layout (id : Nat)
   /-- Unestablishable complement on the named path. -/
   | complement (path : Path)
+  /-- The named path requires initialization of a Library index outside every Library-owned
+  extent the route can produce, so it could never run. -/
+  | requiredExtent (path : Path)
   deriving DecidableEq
 
 /-- Error contains the route identity even when the unsupported setting is shared. -/
@@ -245,6 +249,14 @@ def unsupported (r : Route) (c : Capability) : Option Setting :=
       (r.policy == .wait || r.policy == .atomic) && !c.atomicFanout) then some .overflow
   else none
 
+/-- Maximum Library-owned byte extent that an accepted sample on this route can produce
+An Owned native route allocates only the fixed native type size, whereas
+Zero-Copy and serialized routes can initialize up to `maxBytes`. -/
+def Route.producibleExtent (r : Route) : Nat :=
+  match r.storage, r.wire with
+  | .owned, .native _ size _ => size
+  | _, _ => r.maxBytes
+
 /-- A settings refusal has priority over a missing backing property. -/
 def prepare (r : Route) (c : Capability) : Option Diagnosis :=
   match unsupported r c with
@@ -253,7 +265,10 @@ def prepare (r : Route) (c : Capability) : Option Diagnosis :=
     if r.stride * r.slots > c.backingBytes then some ⟨r.number, .failedPrecondition, .backing⟩
     else
       let missing := r.paths.find? fun p => !p.complement.all c.complement.contains
-      missing.map fun p => ⟨r.number, .failedPrecondition, .complement p.path⟩
+      let unproducible := r.paths.find? fun p =>
+        !(p.library.getD []).all (· < r.producibleExtent)
+      (missing.map fun p => ⟨r.number, .failedPrecondition, .complement p.path⟩).orElse fun _ =>
+        unproducible.map fun p => ⟨r.number, .failedPrecondition, .requiredExtent p.path⟩
 
 /-- Library-only checks follow successful binding preparation. -/
 def setup (r : Route) (c : Capability) : Option Diagnosis :=
@@ -266,7 +281,8 @@ def setup (r : Route) (c : Capability) : Option Diagnosis :=
       | .serialized => none
       | .native id size align =>
         if !c.layouts.contains id || size > r.maxBytes || !alignmentOk align ||
-            r.alignment % align != 0 || c.wireAllocates then reject (.layout id)
+            r.alignment % align != 0 || c.wireAllocates ||
+            (size == 0 && !r.zeroLength) then reject (.layout id)
         else none
 
 /-- A route handle carries the result of both checks. No failed setup yields a handle. -/
@@ -352,14 +368,38 @@ structure Read where
   value : Option Message
   deriving DecidableEq
 
+/-- Typed codec failure reasons, carried through every wrapper. These are the four
+portable serialized-wire refusal causes (decoding-refusals-and-examples.adoc:360–423). -/
+inductive CodecFailure where
+  /-- Value outside the format. -/
+  | unrepresentable
+  /-- Codec-reported size overflow or insufficient storage. -/
+  | tooLarge
+  /-- Not a complete encoding. -/
+  | invalidInput
+  /-- Declared allocation failed. -/
+  | allocationFailed
+  deriving DecidableEq, Repr
+
+/-- Library-boundary status per failure. It agrees with the serialized wire status map. -/
+def CodecFailure.status : CodecFailure → UCode
+  | .unrepresentable | .invalidInput => .invalidArgument
+  | .tooLarge => .outOfRange
+  | .allocationFailed => .resourceExhausted
+
+/-- An encoder for a requested size, reporting a typed failure. -/
+abbrev Encoder := Nat → Except CodecFailure Bytes
+
+/-- A decoder for a received body, reporting a typed failure. -/
+abbrev Decoder := Bytes → Except CodecFailure Bytes
+
 /-- An opaque forward preserves bytes and encoding. A typed read invokes only its route codec. -/
-def readFrame (h : Handle) (m : Message) (typed : Bool)
-    (decode : Bytes → Option Bytes) : Read :=
+def readFrame (h : Handle) (m : Message) (typed : Bool) (decode : Decoder) : Read :=
   if !h.route.accepts m then ⟨.invalidArgument, 0, none⟩
   else if !typed then ⟨.ok, 0, some m⟩
   else if m.encoding != some h.route.encoding || m.payload.isNone then ⟨.invalidArgument, 0, none⟩
   else match decode m.bytes with
-    | none => ⟨.invalidArgument, 1, none⟩
-    | some b => ⟨.ok, 1, some { m with payload := some b }⟩
+    | .error f => ⟨f.status, 1, none⟩
+    | .ok b => ⟨.ok, 1, some { m with payload := some b }⟩
 
 end UPProtocol.Transport

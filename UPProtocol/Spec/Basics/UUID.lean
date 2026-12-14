@@ -11,7 +11,7 @@ import UPProtocol.Spec.Basics.Hex
 
 ## up-spec References
 basics/uuid.adoc:26–28,112–136, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
-basics/uattributes.adoc:232–273, `dsn~up-attributes-id~2`, `dsn~up-attributes-ttl-timeout~2`.
+basics/uattributes.adoc:232–273, `dsn~up-attributes-id~3`, `dsn~up-attributes-ttl-timeout~3`.
 -/
 
 namespace UPProtocol.Basics
@@ -51,10 +51,13 @@ def isV7 (id : UUID) : Bool := id.version == 7 && id.variant == 0b10
 /-- Unsigned big-endian 128-bit comparison key. -/
 def key (id : UUID) : Nat := id.msb.val * 2^64 + id.lsb.val
 
-/-- Expiry is measured on the receiving clock from this message's own ID. -/
+/-- Ineligibility for delivery under a positive TTL, measured on the receiving clock from this
+message's own ID. An ID that is not a timestamp-bearing UUIDv7 has no creation time, so a
+positive TTL makes the message ineligible without fabricating a timestamp from non-v7 bits
+(`dsn~up-attributes-ttl-timeout~3`). A zero or absent TTL never expires. -/
 def expired (id : UUID) (ttl : Option (Fin (2^32))) (now : Nat) : Bool :=
   let duration := (ttl.getD 0).val
-  decide (0 < duration ∧ id.timestamp + duration < now)
+  decide (0 < duration) && (!id.isV7 || decide (id.timestamp + duration < now))
 
 /-- RFC 9562 grouping, with lowercase letters on output. -/
 def groups (id : UUID) : List (List Char) :=
@@ -91,8 +94,10 @@ def next? (previous : V7) (now : Fin (2^48)) (entropy : Fin (2^62)) : Option V7 
 
 end V7
 
--- SPEC-GAP [A06-S10] Freshness scope across issuers and restart horizons is unspecified.
-/-- Persist the complete newest-first log here. A successful commit is atomic. -/
+/-- One issuer's preserved, newest-first history. `dsn~up-attributes-id~3`
+(basics/uattributes.adoc:284–289) scopes freshness to each issuer's own messages across restarts,
+with no cross-issuer ledger: this log is the preserved state that lets an issuer resume without
+replaying generator state. A successful commit is atomic. -/
 abbrev History := List V7
 
 /-- A stale snapshot, clock rollback, out-of-range sample or exhausted counter issues no ID. -/

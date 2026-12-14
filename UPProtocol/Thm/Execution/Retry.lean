@@ -8,7 +8,7 @@ import UPProtocol.Spec.Execution.Streamer
 work even when the other route has exhausted its allowance.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
 * up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
 * up-l2/streamer/workers-and-route-gates.adoc:431-455,628
 * up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
@@ -56,7 +56,7 @@ theorem right_turn (r q : Route) (l k : Nat) (p : Pool) (x : Input)
 
 /-- One retry opportunity corresponds to one worker pass of two nonwaiting actions. -/
 theorem pass_cost (r : Route) (s : State) (i : Nat) (w : Option Nat) (a : Return) :
-    worker r s 2 [⟨.start i, w, {}⟩, ⟨.finish i a true, w, {}⟩] =
+    worker r s 2 [⟨.start i, w, {}⟩, ⟨.finish i a, w, {}⟩] =
       opportunity r s i w a := by rfl
 
 /-- A new loss removes the open ticket. -/
@@ -88,19 +88,25 @@ private theorem failure_cheaper (r : Route) (s : State) (i n : Nat) (f : Frame)
     (w : Option Nat) (c : UCode) (free : s.journal i = none) :
     cheaper (onFailure r s i ⟨f, n - 1, .invoked⟩ w c {}) i n := by
   unfold onFailure
-  split
-  · exact refused _ _ _ _ _ _ free
-  · split
-    · exact refused _ _ _ _ _ _ free
-    · rename_i h
-      obtain ⟨_, room, _, positive⟩ := (retain_iff ..).mp h
-      simp only [decide_eq_true_eq] at room
-      right
-      refine ⟨f, n - 1, ?_, ?_, ?_⟩
-      · simp [park, room, hold]
-      · dsimp at positive
-        omega
-      · simp [park, room, hold, free]
+  cases hp : postFailure r s.gate.isSome ⟨f, n - 1, .invoked⟩ w c (s.parked.length < r.slots) with
+  | refuse why => exact refused _ _ _ _ _ _ free
+  | retain =>
+    unfold postFailure at hp
+    cases he : expiry f w with
+    | some _ => simp [he] at hp
+    | none =>
+      simp only [he] at hp
+      cases hg : s.gate.isSome with
+      | true => simp [hg] at hp
+      | false =>
+        simp only [hg, Bool.false_eq_true, ↓reduceIte] at hp
+        obtain ⟨_, room, _, positive⟩ := (retain_iff ..).mp hp
+        simp only [decide_eq_true_eq] at room
+        right
+        refine ⟨f, n - 1, ?_, ?_, ?_⟩
+        · simp [park, room, hold]
+        · omega
+        · simp [park, room, hold, free]
 
 /-- A retained ticket advances on the deployed two-action schedule even if the leg fails. -/
 theorem retry_decreases (r : Route) (s : State) (i n : Nat) (f : Frame)
@@ -116,24 +122,18 @@ theorem retry_decreases (r : Route) (s : State) (i n : Nat) (f : Frame)
     let u := hold { s with parked := s.parked.erase i } i ⟨f, n - 1, .invoked⟩
     have current : u.pending i = some ⟨f, n - 1, .invoked⟩ := by simp [u, hold]
     have hj : u.journal i = none := free
-    change cheaper ((u.pending i).elim u (fun t => returned r u i t w a true {})) i n
+    change cheaper ((u.pending i).elim u (fun t => returned r u i t w a {})) i n
     rw [current]
     simp only [Option.elim, returned]
     simp only [bne_self_eq_false, Bool.false_eq_true, ite_false]
-    split
-    · exact refused _ _ _ _ _ _ hj
-    · cases a with
-      | success => left; simp [settle, hj]
-      | failure c =>
-        dsimp only
-        split
-        · exact refused _ _ _ _ _ _ hj
-        · exact failure_cheaper _ _ _ _ _ _ _ hj
-      | ackLost =>
-        dsimp only
-        split
-        · exact refused _ _ _ _ _ _ hj
-        · exact failure_cheaper _ _ _ _ _ _ _ hj
+    cases a with
+    | success =>
+      dsimp only
+      split
+      · left; simp [settle, hj]
+      · exact refused _ _ _ _ _ _ hj
+    | failure c => exact failure_cheaper _ _ _ _ _ _ _ hj
+    | ackLost => exact failure_cheaper _ _ _ _ _ _ _ hj
 
 /-- Finished tickets stay absent under any further dedicated retry opportunities. -/
 theorem service_empty (r : Route) (i : Nat) (s : State) (xs : List (Option Nat × Return))

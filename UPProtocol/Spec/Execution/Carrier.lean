@@ -8,7 +8,9 @@ An ingress either contains a message or is malformed. Header and payload data
 determine representation checks and carrier transfer.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
+  (`dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
+  `dsn~dispatcher-rpc-error-commstatus-internal~3`)
 * up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
 * up-l2/streamer/workers-and-route-gates.adoc:431-455,628
 * up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
@@ -61,7 +63,7 @@ structure Metadata where
   changed : Bool := false
   deriving DecidableEq, Repr
 
-/-- Exact conjunction for metadata byte reuse in the W637 decision matrix. -/
+/-- Exact conjunction for metadata byte reuse in the decision matrix. -/
 def Metadata.reusable (m : Metadata) : Bool :=
   m.parses && m.sameMeaning && m.fits && !m.update
 
@@ -93,8 +95,8 @@ structure Frame where
   token : Option Bytes := none
   /-- Request correlation. -/
   reqid : Option Id := none
-  /-- Response status. -/
-  status : Option UCode := none
+  /-- Response status (retaining signed 32-bit unrecognized wire codes). -/
+  status : Option RawCode := none
   /-- Consumer permission. -/
   permission : Option UInt32 := none
   /-- Trace parent. -/
@@ -199,6 +201,9 @@ structure Route where
   overflow : Overflow := .newest
   /-- Total forward slots including active, parked and awaiting release. -/
   capacity : Nat := 8
+  /-- Route-level send authorization for this client/route (
+  `dsn~dispatcher-rpc-error-commstatus-permission-denied~3`). -/
+  routeAuthorized : Bool := true
   deriving Repr
 
 /-- Distinct counters including the full filter identity. -/
@@ -225,6 +230,9 @@ inductive Cause where
   | token
   /-- Unrepresentable header. -/
   | envelope
+  /-- Client verified and permitted to invoke, but unauthorized to send on this route
+  (`dsn~dispatcher-rpc-error-commstatus-permission-denied~3`). -/
+  | routeUnauthorized
   /-- Capacity or eviction. -/
   | full
   /-- Unparked failure with reason preserved for the reverse response. -/
@@ -256,7 +264,9 @@ def limits (r : Route) (f : Frame) : Option Cause :=
   else if !f.metadata.reusable && f.metadata.conversion.isNone then some .metadata
   else checkPayload r f.payload <|>
     if f.payload.size > r.maxPayload then some .payload
-    else if (f.token.getD []).length > r.maxToken then some .token else none
+    else if (f.token.getD []).length > r.maxToken then some .token
+    else if !r.routeAuthorized then some .routeUnauthorized
+    else none
 
 /-- Wall time comes from the sampling event. Creation comes only from the identifier. -/
 def expiry (f : Frame) (wall : Option Nat) : Option Cause :=
@@ -265,12 +275,12 @@ def expiry (f : Frame) (wall : Option Nat) : Option Cause :=
     | none => some .clock
     | some now => if now > f.id.created + f.ttl.toNat then some .expired else none
 
-/-- W637 PF2. Refuse at the optional +1 boundary too. Then gate, limits, clock. -/
+/-- Precedence (`req~up-streamer-refusal-cause-precedence~1`):
+expiry first, then unreadable clock, then closed gate, then static limits. -/
 def refusal (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) : Option Cause :=
-  let time := expiry f wall
-  if time == some .expired then some .expired
-  else if closed then some .gated
-  else limits r f <|> time
+  match expiry f wall with
+  | some why => some why
+  | none => if closed then some .gated else limits r f
 
 /-- Carried data plus observable conversion, placement and copy effects. -/
 structure Transfer where
@@ -305,27 +315,35 @@ def transfer (r : Route) (f : Frame) : Transfer :=
   ⟨f, r.outputLayout, !m.reusable, f.layout != r.outputLayout, data,
     f.claimed && (m.reusable || !m.changed), path, r.egress, copy, false⟩
 
+/-- Admissible egress metadata: the original bytes are reused when eligible, and
+otherwise the output carries an actual specified conversion. An absent conversion has no
+default; such an input admits no transfer. -/
+def witnessed (x : Transfer) : Bool :=
+  if x.frame.metadata.reusable then x.metadata == x.frame.metadata.raw
+  else x.frame.metadata.conversion == some x.metadata
+
 /-- Check a separately observed egress against the binding and opaque identity contract. -/
 def faithful (r : Route) (f : Frame) (out : Transfer) : Bool :=
   out.frame == f && out.layout == r.outputLayout && out.destination == r.egress &&
     out.rebuilt == (f.layout != r.outputLayout) && !out.decoded &&
-    out.converted == !f.metadata.reusable &&
-    out.metadata == (if f.metadata.reusable then f.metadata.raw else
-      f.metadata.conversion.getD []) &&
+    out.converted == !f.metadata.reusable && witnessed out &&
     out.claimed == (f.claimed && (f.metadata.reusable || !f.metadata.changed)) &&
     out.readPath == (match f.payload with | .native .. => some r.nativePath | _ => none) &&
     out.copies == (if r.egress == .slot && f.payload != .absent then 1 else 0)
 
-/-- Selected disposition's code for a recognizable request. -/
+/-- Selected disposition's code for a recognizable request (route-only authorization
+denial maps to `PermissionDenied` under `dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
+and otherwise unmapped send failures such as `OutOfRange` map to `Internal` under
+`dsn~dispatcher-rpc-error-commstatus-internal~3`). -/
 def code : Cause → UCode
   | .expired => .deadlineExceeded
   | .clock => .internal
   | .gated => .unavailable
   | .failed reason => match reason with
     | .unavailable | .invalidArgument | .permissionDenied | .unauthenticated
-    | .resourceExhausted | .internal | .deadlineExceeded => reason
-    | _ => .unknown
-  | .encoding _ => .permissionDenied
+    | .resourceExhausted | .internal | .deadlineExceeded | .unknown => reason
+    | _ => .internal
+  | .encoding _ | .routeUnauthorized => .permissionDenied
   | .full => .resourceExhausted
   | _ => .invalidArgument
 

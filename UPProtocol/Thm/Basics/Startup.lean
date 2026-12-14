@@ -8,6 +8,7 @@ import UPProtocol.Spec.Basics.Startup
 
 ## Main theorems
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
+From `Memory.initial`: `initial_reachable_separate` and `initial_budget`.
 
 ## up-spec References
 basics/resources/startup-memory.adoc:105–211,294–307,479–492,559–582,
@@ -286,5 +287,114 @@ theorem budget_trace (s : Memory) (es : List Event) (h : reservedBytes s.linked 
         all_goals repeat' first | exact ⟨rfl, h⟩ | split
     have tail := ih (advance s e) (ok.1.symm ▸ ok.2)
     exact ⟨tail.1.trans ok.1, Nat.le_trans tail.2 (Nat.le_of_eq ok.1)⟩
+
+/-- Separation is symmetric in its two objects. -/
+theorem separate_symm {o p : Object} (h : separate o p) : separate p o :=
+  ⟨Ne.symm h.1, h.2.symm⟩
+
+/-- Two distinct members of a pairwise separate list are separate. -/
+private theorem pairwise_members {xs : List Object} (h : xs.Pairwise separate) {o o' : Object}
+    (mo : o ∈ xs) (mo' : o' ∈ xs) (diff : o ≠ o') : separate o o' := by
+  induction xs with
+  | nil => cases mo
+  | cons x xs ih =>
+    obtain ⟨head, tail⟩ := List.pairwise_cons.mp h
+    rcases List.mem_cons.mp mo with eo | ro <;> rcases List.mem_cons.mp mo' with eo' | ro'
+    · exact absurd (eo.trans eo'.symm) diff
+    · rw [eo]; exact head _ ro'
+    · rw [eo']; exact separate_symm (head _ ro)
+    · exact ih tail ro ro'
+
+/-- Pairwise disjoint reservations with unique identities. -/
+def Disjoint (f : Figures) : Prop := f.objects.Pairwise separate
+
+/-- Handling a provider result never changes the recorded reservations. -/
+private theorem resolve_objects (s : Memory) (i : Nat) (q : Request) (abort : Bool) :
+    (resolve s i q abort).linked.objects = s.linked.objects := by
+  unfold resolve
+  dsimp only
+  split
+  · split <;> rfl
+  · rfl
+  · split <;> rfl
+
+private theorem decide_disjoint (s : Memory) (o : Object) (h : Disjoint s.linked) :
+    Disjoint (decidePlacement s o).linked := by
+  unfold decidePlacement
+  split
+  · exact h
+  split
+  · exact h
+  split
+  · exact h
+  · rename_i f ok
+    have free := (placement_fits _ _ _ ok).2.1
+    unfold reserve? at ok
+    split at ok <;> cases ok
+    exact List.pairwise_cons.mpr ⟨free, h⟩
+
+/-- Every event preserves pairwise separation of recorded reservations. -/
+theorem disjoint_step (s : Memory) (e : Event) (h : Disjoint s.linked) :
+    Disjoint (advance s e).linked := by
+  cases e with
+  | place o => exact decide_disjoint s o h
+  | finish i abort =>
+    change Disjoint (handle s i abort).linked
+    unfold handle
+    split
+    · exact h
+    · split
+      · unfold Disjoint; rw [resolve_objects]; exact h
+      · exact h
+  | _ =>
+    simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
+    all_goals repeat' first | exact h | split
+
+/-- The checked initializer satisfies backing, separation and the computed ceiling. -/
+theorem initial_well_formed (load : Load) :
+    Backed (Memory.initial load).linked ∧ Disjoint (Memory.initial load).linked ∧
+      reservedBytes (Memory.initial load).linked ≤ (Memory.initial load).linked.budget := by
+  refine ⟨fun _ mem => by simp [Memory.initial] at mem, by simp [Disjoint, Memory.initial], ?_⟩
+  simp [reservedBytes, Memory.initial]
+
+/-- Separation holds along every trace from a disjoint start. -/
+theorem disjoint_trace (s : Memory) (es : List Event) (h : Disjoint s.linked) :
+    Disjoint (run s es).1.linked := by
+  rw [run_state]
+  induction es generalizing s with
+  | nil => exact h
+  | cons e _ ih => exact ih _ (disjoint_step _ _ h)
+
+/-- From the well-formed initializer, two distinct reachable objects occupy
+separate extents with distinct identities, whatever the interleaving. -/
+theorem initial_reachable_separate (load : Load) (es : List Event) (p q : Nat) (ne : p ≠ q)
+    (hp : reachable (run (Memory.initial load) es).1 p)
+    (hq : reachable (run (Memory.initial load) es).1 q) :
+    ∃ o ∈ (run (Memory.initial load) es).1.linked.objects,
+      ∃ o' ∈ (run (Memory.initial load) es).1.linked.objects,
+        o.id = p ∧ o'.id = q ∧ separate o o' := by
+  have dis := disjoint_trace _ es (initial_well_formed load).2.1
+  simp [reachable] at hp hq
+  obtain ⟨o, mo, io⟩ := hp.2
+  obtain ⟨o', mo', io'⟩ := hq.2
+  have diff : o ≠ o' := by
+    intro eq
+    subst eq
+    exact ne (io.symm.trans io')
+  exact ⟨o, mo, o', mo', io, io', pairwise_members dis mo mo' diff⟩
+
+/-- Along every trace from the initializer, reserved bytes stay within the computed
+deployment budget `placedBudget load`, never a caller-chosen ceiling. -/
+theorem initial_budget (load : Load) (es : List Event) :
+    reservedBytes (run (Memory.initial load) es).1.linked ≤ placedBudget load := by
+  have h := budget_trace (Memory.initial load) es (initial_well_formed load).2.2
+  simpa [Memory.initial] using h.2
+
+/-- Every reachable object from the initializer fits an admitted region. -/
+theorem initial_reachable_intake (load : Load) (es : List Event) (p : Nat)
+    (ready : reachable (run (Memory.initial load) es).1 p) :
+    ∃ o ∈ (run (Memory.initial load) es).1.linked.objects, o.id = p ∧
+      ∃ r ∈ (run (Memory.initial load) es).1.linked.regions, admitted r ∧ fits o r :=
+  reachable_intake _ es p (initial_well_formed load).1 ready
 
 end UPProtocol.Basics.Startup

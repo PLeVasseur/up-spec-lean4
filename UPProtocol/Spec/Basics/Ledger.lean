@@ -9,6 +9,8 @@ import UPProtocol.Spec.Basics.Status
 
 ## Main theorems
 `conserved`, `grant_iff`, `pending_persists`, `no_fallback` and `peer_overlap`.
+`run_issued`, `hold_provenance`, `operate_in_unissued`, `operate_in_release` and
+`stale_refused`.
 
 ## up-spec References
 basics/resources/heap-allocators-and-cleanup.adoc, `req~sdk-heap-pending-cleanup-charged~1`,
@@ -97,6 +99,23 @@ def Operations.closed (ops : Operations) (r : Request) : Bool :=
   ops.refused.any (fun row => row.1.operation == r.operation) ||
     ops.granted.any (fun q => q.operation == r.operation && q.request == r.request)
 
+/-- One provider hold in the fixed-unit model. A move invalidates the old revision.
+The charge ticket identifies the hold through every resize (memory-provider-usage.adoc:699). -/
+structure Hold where
+  /-- Original owner, authenticated by the caller. -/
+  owner : Nat
+  /-- Stable issuing scope, original allocator and domain. -/
+  ticket : Ticket
+  /-- Current handle generation within this hold. -/
+  revision : Nat := 0
+  /-- Logical size within the charged unit. -/
+  size : Nat
+  /-- Provider attempts already resolved, including unsuccessful ones. -/
+  spent : List Nat := []
+  /-- A completed release ends all access. -/
+  released : Bool := false
+  deriving DecidableEq
+
 /-- Scope fixes route and policy. The permit fixes the envelope. Construction is checked. -/
 structure Book (s : Scope) (p : Permit) where
   private mk ::
@@ -110,10 +129,13 @@ structure Book (s : Scope) (p : Permit) where
   pending : List Ticket
   /-- Persist operation outcomes without altering the charge book on denial. -/
   operations : Operations
+  /-- Current owner, size, revision, spent attempts and release state of every hold that has
+  been acted on, keyed by its ticket. Stale handles are compared against it. -/
+  holds : List Hold
 
 /-- Initialize only under a matching named permit. -/
 def initial? (s : Scope) (p : Permit) : Option (Book s p) :=
-  if h : matchesScope s p then some ⟨h, 0, [], [], {}⟩ else none
+  if h : matchesScope s p then some ⟨h, 0, [], [], {}, []⟩ else none
 
 /-- Distinguish local failures from actual provider results. -/
 inductive Failure where
@@ -233,23 +255,6 @@ def dispatch (scopes : Nat → Scope) (permits : Nat → Permit)
     (i : Nat) : Book (scopes i) (permits i) :=
   if i = route then (step (books i) event).1 else books i
 
-/-- One provider hold in the fixed-unit model. A move invalidates the old revision.
-The charge ticket identifies the hold through every resize (memory-provider-usage.adoc:699). -/
-structure Hold where
-  /-- Original owner, authenticated by the caller. -/
-  owner : Nat
-  /-- Stable issuing scope, original allocator and domain. -/
-  ticket : Ticket
-  /-- Current handle generation within this hold. -/
-  revision : Nat := 0
-  /-- Logical size within the charged unit. -/
-  size : Nat
-  /-- Provider attempts already resolved, including unsuccessful ones. -/
-  spent : List Nat := []
-  /-- A completed release ends all access. -/
-  released : Bool := false
-  deriving DecidableEq
-
 /-- Provider action on a previously granted hold. -/
 inductive Action where
   /-- Resize in place or by moving to a fresh revision. -/
@@ -284,7 +289,9 @@ def mayCall (h : Hold) (a : Attempt) : Bool :=
     | .release => true
     | .resize n _ => decide (0 < n ∧ n ≤ h.ticket.scope.config.unitBytes)
 
-/-- Refusal consumes the attempt only. A moved replacement continues the same hold. -/
+/-- Refusal consumes the attempt only. A moved replacement continues the same hold.
+This one-hold step assumes provenance: the caller presents a hold issued by a live book
+grant. Use `Book.hold?` and `operateIn` to check that provenance. -/
 def operate (h : Hold) (a : Attempt) (denial : Option RefusalCode) :
     Hold × Option Failure :=
   if !mayCall h a then (h, some .precheck)
@@ -299,5 +306,39 @@ def operate (h : Hold) (a : Attempt) (denial : Option RefusalCode) :
       | .resize n moved =>
         ({ next with revision := if moved then h.revision + 1 else h.revision, size := n }, none)
       | .release => ({ next with released := true }, none)
+
+/-- The book's current record for a ticket's hold, if any action has been recorded. -/
+def Book.record? (b : Book s p) (t : Ticket) : Option Hold :=
+  b.holds.find? fun h => decide (h.ticket = t)
+
+/-- Construct a hold only from a ticket this book currently charges and has not deferred. Once
+an action is recorded, the book's current record is returned: the same owner gets the
+current size, revision and spent attempts, and any other caller gets nothing. -/
+def Book.hold? (b : Book s p) (owner : Nat) (t : Ticket) : Option Hold :=
+  if t ∈ b.held ∧ t ∉ b.pending then
+    match b.record? t with
+    | some h => if h.owner = owner then some h else none
+    | none => some { owner, ticket := t, size := t.request.bytes.length }
+  else none
+
+/-- Replace the record for one hold. -/
+def Book.store (b : Book s p) (h : Hold) : Book s p :=
+  { b with holds := h :: b.holds.filter fun x => decide (x.ticket ≠ h.ticket) }
+
+/-- Book-checked hold action. The presented hold must be exactly the book's
+current hold for its live charge, so a stale revision, forgotten spent attempt or other owner is
+refused. Every resolved attempt is recorded. A completed release removes that charge in the same
+transition. A refusal changes no charge. -/
+def operateIn (b : Book s p) (h : Hold) (a : Attempt) (denial : Option RefusalCode) :
+    Book s p × Hold × Option Failure :=
+  if b.hold? h.owner h.ticket = some h then
+    let next := operate h a denial
+    if next.1 = h then (b, h, next.2)
+    else
+      let b' := b.store next.1
+      if next.2.isNone && next.1.released then
+        ({ b' with held := without h.ticket b'.held }, next.1, none)
+      else (b', next.1, next.2)
+  else (b, h, some .invalidTicket)
 
 end UPProtocol.Basics.Heap

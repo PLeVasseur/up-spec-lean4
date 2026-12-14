@@ -132,10 +132,12 @@ def get (a : Access) (c : Cache) (k : Uri) : Response :=
     | some p => ⟨k, { code := .ok }, some p⟩
     | none => ⟨k, { code := .notFound }, none⟩
 
-/-- W637 permits deduplication or one result per occurrence, independently of empty input. -/
+/-- Validate EVERY requested key with `Uri.topic` BEFORE deduplication, permissions or lookups
+(`up-l3/utwin/v2/README.adoc:214-261`). Any invalid key (method URI, wildcard, zero
+instance) fails the entire call with `InvalidArgument`. -/
 def batch (dedup : Bool) (a : Access) (c : Cache) (ks : List Uri)
     (rejectEmpty : Bool := true) : Except UCode (List Response) :=
-  if rejectEmpty && ks.isEmpty then .error .invalidArgument
+  if (rejectEmpty && ks.isEmpty) || !ks.all Uri.topic then .error .invalidArgument
   else .ok ((if dedup then ks.eraseDups else ks).map (get a c))
 
 /-- A response contract fault is distinct from a per-topic service failure. -/

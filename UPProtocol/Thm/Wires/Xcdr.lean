@@ -19,7 +19,7 @@ import UPProtocol.Thm.Wires.Profile
 * up-l1/wires/xcdrv2/decoding-and-validation.adoc (req~wire-xcdr2-decode-checks-first~1,
   req~wire-xcdr2-decode-boolean-byte~1, req~wire-xcdr2-value-after-checks~1).
 * up-l1/wires/xcdrv2/type-evolution.adoc (req~wire-xcdr2-evolution~1,
-  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~1).
+  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~2).
 * up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc (req~wire-xcdr2-identity~1).
 -/
 
@@ -173,7 +173,7 @@ theorem writer_selected (e : Endpoint) (s : Schema) (body : Bytes)
 theorem field_limit {s : Schema} {n : Nat} (valid : validSchema n s = true) :
     s.length ≤ 268402688 := of_decide_eq_true ((Bool.and_eq_true _ _).mp valid).1
 
-/-- Regression for the auditor's distinct one-byte member witness, at any local bound. -/
+/-- Boundary proof for the distinct one-byte member case, at any local bound. -/
 theorem reject_extra_member (s : Schema) (n : Nat) (sizeEq : s.length = 268402689) :
     validSchema n s = false := by
   unfold validSchema
@@ -541,7 +541,7 @@ theorem member_mapping (xs : List Member) (i : Nat) (h : i < xs.length) :
 private def byteField (i : Nat) : Field :=
   {name := String.ofList (List.replicate (i+1) 'x'), kind := .u8}
 
-/-- The auditor's 268402689 distinct byte fields fit in the byte budget yet fail admission. -/
+/-- A 268402689 distinct byte fields fit in the byte budget yet fail admission. -/
 theorem oversized_witness :
     ∃ s, (s.map Field.name).Nodup ∧ s.length = 268402689 ∧ extent s ≤ 268402700 ∧
       validSchema 268402700 s = false := by

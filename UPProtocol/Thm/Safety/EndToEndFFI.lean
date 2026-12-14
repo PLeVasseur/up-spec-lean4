@@ -17,7 +17,7 @@ import UPProtocol.Thm.Safety.Timing
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~1`
+  `req~ssr-element-configurations~2`
 * safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc `req~ssr-peer-fault-model~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
@@ -27,55 +27,138 @@ import UPProtocol.Thm.Safety.Timing
 
 namespace UPProtocol.Safety
 
-/-- Admitted input always fits the configured outer extent. -/
+/-- Admitted input always fits both configured outer payload and raw metadata bounds
+-/
 theorem preflight_fits (c : Channel) (e : Envelope) (h : preflight c e = none) :
-    e.outer.size ≤ 32 + c.maxInner := by
+    e.outer.size ≤ 32 + c.maxInner ∧ e.metadataWorkBytes ≤ c.maxMetadataBytes := by
   unfold preflight at h
-  split at h <;> first | contradiction | omega
+  split at h
+  · contradiction
+  · rename_i hNotOver
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hNotOver
+    exact hNotOver
 
-/-- An admitted offer on either binding fits the configured private sample. -/
+/-- An admitted offer on either binding fits both outer payload and raw metadata bounds
+-/
 theorem arrival_fits (p : Package) (e : Envelope) (wall : Option Nat)
-    (h : arrivalCheck p e wall = none) : e.outer.size ≤ 32 + p.channel.maxInner := by
+    (h : arrivalCheck p e wall = none) :
+    e.outer.size ≤ 32 + p.channel.maxInner ∧
+    e.metadataWorkBytes ≤ p.channel.maxMetadataBytes := by
   unfold arrivalCheck at h
   split at h
   · unfold pushCheck at h
     cases pre : preflight p.channel e with
     | none => exact preflight_fits _ _ pre
     | some why => simp [pre] at h
-  · split at h <;> first | contradiction | omega
+  · split at h
+    · contradiction
+    · rename_i hNotOver
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hNotOver
+      exact hNotOver
 
-/-- At most two logical probes and a single bounded sample per dispatch. -/
+/-- Offer metadata work is always bounded by `p.channel.maxMetadataBytes`. -/
+theorem offer_meta_bounded (p : Package) (e : Envelope) :
+    offerMetaBytes p e ≤ p.channel.maxMetadataBytes := by
+  unfold offerMetaBytes
+  split
+  · split
+    · exact Nat.zero_le _
+    · rename_i hNotOver
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hNotOver
+      exact hNotOver.2
+  · exact Nat.zero_le _
+
+/-- A completed receive does the same work as the take it completes. -/
+theorem received_work (p : Package) (s : Receiver p) (i t : Nat) (wall : Option Nat)
+    (busy : Bool) :
+    (planStep p s (.received i t wall busy)).work = (planStep p s (.take i wall busy)).work := rfl
+
+/-- The observable billing of a completed receive is that of its take: the service point moves
+no queue entry and charges no slot. -/
+theorem received_observed (p : Package) (s : Receiver p) (i t : Nat) (wall : Option Nat)
+    (busy : Bool) :
+    observedWork p s (.received i t wall busy) (step p s (.received i t wall busy)) =
+      observedWork p s (.take i wall busy) (step p s (.take i wall busy)) := rfl
+
+/-- At most two logical probes, one bounded outer sample and bounded raw metadata
+validation per dispatch. -/
 theorem bounded_plan (p : Package) (s : Receiver p) (x : Input) :
     let w := (planStep p s x).work
-    w.slots ≤ 2 ∧ w.bytes ≤ 32 + p.channel.maxInner := by
+    w.slots ≤ 2 ∧ w.bytes ≤ 32 + p.channel.maxInner ∧
+      w.metaBytes ≤ p.channel.maxMetadataBytes := by
   cases x with
   | offer writer e wall a =>
     dsimp only [planStep, offerPlan]
     split
     · simp [Plan.work]
+    have hMeta := offer_meta_bounded p e
     split
-    · simp [Plan.work]
+    · simp [Plan.work, hMeta]
     next ok =>
-      have bound := arrival_fits _ _ _ ok
+      have bound := (arrival_fits _ _ _ ok).1
       split
-      · simp [Plan.work]
-      split <;> simp [Plan.work, bound]
+      · simp [Plan.work, hMeta]
+      split
+      · simp [Plan.work, hMeta]
+      · cases p.timing.binding <;> simp [Plan.work, QueuedSample.envelope, bound, hMeta]
   | take i wall busy =>
     dsimp only [planStep, takePlan]
     split
     · simp [Plan.work]
+    cases hs : s.binding.queued with
+    | none => simp [Plan.work]
+    | some q =>
+      cases q with
+      | validatedPush e =>
+        dsimp only
+        split
+        · simp [Plan.work]
+        · rename_i hNotLt
+          simp only [Plan.work, Option.isSome_some, Bool.toNat_true, Option.map_some,
+            Option.getD_some, Nat.zero_add, Nat.zero_le, and_true]
+          omega
+      | rawPull e =>
+        dsimp only
+        split
+        · simp [Plan.work]
+        · rename_i hNotOver
+          simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hNotOver
+          simp [Plan.work, hNotOver.1, hNotOver.2]
+  | received i t wall busy =>
+    rw [received_work]
+    dsimp only [planStep, takePlan]
     split
     · simp [Plan.work]
-    split <;> simp_all [Plan.work]
+    cases hs : s.binding.queued with
+    | none => simp [Plan.work]
+    | some q =>
+      cases q with
+      | validatedPush e =>
+        dsimp only
+        split
+        · simp [Plan.work]
+        · rename_i hNotLt
+          simp only [Plan.work, Option.isSome_some, Bool.toNat_true, Option.map_some,
+            Option.getD_some, Nat.zero_add, Nat.zero_le, and_true]
+          omega
+      | rawPull e =>
+        dsimp only
+        split
+        · simp [Plan.work]
+        · rename_i hNotOver
+          simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hNotOver
+          simp [Plan.work, hNotOver.1, hNotOver.2]
   | _ => simp [planStep, Plan.work]
 
-/-- All operations pay fixed and dispatch costs, including retries and refusals. -/
+/-- All operations pay fixed and dispatch costs and fit within `worst p` including
+bounded metadata validation. -/
 theorem bounded_step (p : Package) (s : Receiver p) (x : Input) :
     p.costs.dispatch + p.costs.fixed ≤ (step p s x).cost ∧
       (step p s x).cost ≤ worst p := by
   have limits := bounded_plan p s x
   have slots := Nat.mul_le_mul_right p.costs.slot limits.1
-  have bytes := Nat.mul_le_mul_right p.costs.perByte limits.2
+  have bytes := Nat.mul_le_mul_right p.costs.perByte limits.2.1
+  have metaB := Nat.mul_le_mul_right p.costs.perMetaByte limits.2.2
   change _ ≤ charge p.costs (planStep p s x).work ∧ charge p.costs (planStep p s x).work ≤ _
   dsimp only [worst, charge]
   omega
@@ -96,7 +179,7 @@ theorem run_balanced (p : Package) (s : Receiver p) (xs : List Input)
 
 /-- Binding tenure is exactly the number of retained snapshots, zero or one. -/
 def balancedQueue (q : BindingQueue) : Prop :=
-  q.acquired = q.released + q.sample.isSome.toNat
+  q.acquired = q.released + q.queued.isSome.toNat
 
 /-- Every movement conserves the binding credit, including eviction and drop-newest. -/
 theorem move_balanced (q : BindingQueue) (m : Movement) (h : balancedQueue q) :
@@ -151,19 +234,57 @@ theorem push_time_first (p : Package) (e : Envelope) (wall : Option Nat) (why : 
     (expired : expiry e wall = some why) : arrivalCheck p e wall = some why := by
   simp [arrivalCheck, push, pushCheck, admitted, expired]
 
-/-- A successful scheduled take transfers exactly the decoded value into a charged cell. -/
-theorem enabled_delivery (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
-    (wall : Option Nat) (busy : Bool) (v : UInt8) (slot : i < p.slots)
-    (free : (s.cells i).stage = .free) (queued : s.binding.sample = some e)
+/-- A validated push snapshot calls `takeSample` directly without repeating
+`preflight` (zero metadata re-traversal and `.preflight ∉ admissionStages`). -/
+theorem push_take_skips_preflight (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
+    (wall : Option Nat) (busy : Bool) (slot : i < p.slots) (free : (s.cells i).stage = .free)
+    (queued : s.binding.queued = some (.validatedPush e))
+    (size : e.outer.size ≤ 32 + p.channel.maxInner) :
+    let d := takePlan p s i wall busy
+    d.error = (takeSample p.channel s.history e wall busy).error ∧
+    d.value = (takeSample p.channel s.history e wall busy).value ∧
+    d.metaExamined = 0 ∧
+    AdmissionStage.preflight ∉ d.admissionStages := by
+  simp [takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size]
+
+/-- A raw pull sample executes full `receive` (including `preflight` once) with
+bounded metadata validation work. -/
+theorem pull_take_runs_full_receive (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
+    (wall : Option Nat) (busy : Bool) (slot : i < p.slots) (free : (s.cells i).stage = .free)
+    (queued : s.binding.queued = some (.rawPull e))
     (size : e.outer.size ≤ 32 + p.channel.maxInner)
-    (good : (receive p.channel s.history e wall busy).value = some v) :
+    (metaB : e.metadataWorkBytes ≤ p.channel.maxMetadataBytes) :
+    let d := takePlan p s i wall busy
+    d.error = (receive p.channel s.history e wall busy).error ∧
+    d.value = (receive p.channel s.history e wall busy).value ∧
+    d.metaExamined = e.metadataWorkBytes ∧
+    AdmissionStage.preflight ∈ d.admissionStages := by
+  simp [takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size, Nat.not_lt.mpr metaB]
+
+/-- A successful scheduled take transfers exactly the decoded value into a charged cell. -/
+theorem enabled_delivery (p : Package) (s : Receiver p) (i : Nat) (q : QueuedSample)
+    (wall : Option Nat) (busy : Bool) (v : UInt8) (slot : i < p.slots)
+    (free : (s.cells i).stage = .free) (queued : s.binding.queued = some q)
+    (size : q.envelope.outer.size ≤ 32 + p.channel.maxInner)
+    (metaB : q.envelope.metadataWorkBytes ≤ p.channel.maxMetadataBytes)
+    (good : (match q with
+      | .validatedPush e => takeSample p.channel s.history e wall busy
+      | .rawPull e => receive p.channel s.history e wall busy).value = some v) :
     let out := step p s (.take i wall busy)
     out.delivered = some v ∧ (out.next.cells i).bytes = [v] ∧
       (out.next.cells i).stage = .held ∧ out.next.binding.sample = none ∧
       out.next.binding.released = s.binding.released + 1 ∧
       (out.next.cells i).issued = (s.cells i).issued + 1 := by
-  simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
-    good, commit, applyUpdate, updatePool, slot, stepCell, move]
+  cases q with
+  | validatedPush e =>
+    dsimp only [QueuedSample.envelope] at size
+    simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
+      good, commit, applyUpdate, updatePool, slot, stepCell, move, BindingQueue.sample]
+  | rawPull e =>
+    dsimp only [QueuedSample.envelope] at size metaB
+    simp [step, planStep, takePlan, Nat.not_le.mpr slot, free, queued, Nat.not_lt.mpr size,
+      Nat.not_lt.mpr metaB, good, commit, applyUpdate, updatePool, slot, stepCell, move,
+      BindingQueue.sample]
 
 /-- Fair dispatch followed by a normal physical return frees the receiver's own cell. -/
 theorem service_completion (p : Package) (s : Receiver p) (j : Nat)
@@ -273,38 +394,142 @@ theorem installed_settings (b : Boundaries) (p actual : Package) (s : Setup)
   · exact no_downgrade s.mode p.route s.evidence
       (entry_admits_all s pass p.route (by simp [routes]))
 
-/-- The internal plan refines independent observable billing on every dispatch. -/
+private theorem take_refines (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
+    (busy : Bool) :
+    (planStep p s (.take i wall busy)).work =
+      observedWork p s (.take i wall busy) (step p s (.take i wall busy)) := by
+  dsimp only [step, observedWork, planStep, takePlan]
+  by_cases hBlk : p.slots ≤ i ∨ (s.cells i).stage ≠ .free
+  · simp only [hBlk, ↓reduceIte]
+    cases hq : s.binding.queued with
+    | none => simp [Plan.work]
+    | some q => cases q <;> simp [Plan.work, commit, move, hq]
+  · simp only [hBlk, ↓reduceIte]
+    cases hq : s.binding.queued with
+    | none => simp [Plan.work]
+    | some q =>
+      cases q with
+      | validatedPush e =>
+        by_cases hSz : 32 + p.channel.maxInner < e.outer.size
+        · simp [Plan.work, commit, move, hq, hSz]
+        · simp [Plan.work, commit, move, hq, hSz]
+      | rawPull e =>
+        by_cases hOver : 32 + p.channel.maxInner < e.outer.size ∨
+            p.channel.maxMetadataBytes < e.metadataWorkBytes
+        · rcases hOver with h1 | h2
+          · simp [Plan.work, commit, move, hq, h1]
+          · simp [Plan.work, commit, move, hq, h2]
+        · have ⟨h1, h2⟩ := not_or.mp hOver
+          simp [Plan.work, commit, move, hq, h1, h2]
+
+/-- The internal plan refines independent observable billing on every dispatch, including
+bounded metadata work across acceptance and refusal paths. -/
 theorem work_refinement (p : Package) (s : Receiver p) (x : Input) :
     (planStep p s x).work = observedWork p s x (step p s x) := by
   cases x with
   | offer writer e wall a =>
     dsimp only [step, observedWork, planStep, offerPlan]
-    split
-    · rfl
-    split
-    · rfl
-    split
-    · rfl
-    split
-    · rfl
-    · cases hs : s.binding.sample <;> simp [Plan.work, commit, lossEvent, hs]
+    by_cases hw : writer = p.writer
+    · subst hw
+      simp only [ne_eq, not_true_eq_false, ↓reduceIte]
+      cases hArr : arrivalCheck p e wall with
+      | some why => simp [Plan.work, commit]
+      | none =>
+        by_cases hRep : reportOK p s a = true
+        · simp only [hRep, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+          by_cases hDrop : s.binding.sample.isSome = true ∧ p.route.requested.dropOldest = false
+          · simp [Plan.work, commit, lossEvent, hDrop.1, hDrop.2]
+          · have hCond : (s.binding.sample.isSome && !p.route.requested.dropOldest) = false := by
+              cases hs : s.binding.sample.isSome <;> cases hd : p.route.requested.dropOldest <;>
+                simp_all
+            simp only [hCond, Bool.false_eq_true, ↓reduceIte]
+            cases p.timing.binding <;> cases hq : s.binding.queued <;>
+              simp [Plan.work, commit, lossEvent, BindingQueue.sample, QueuedSample.envelope, hq]
+        · simp [Plan.work, commit, hRep]
+    · simp [hw, Plan.work]
   | take i wall busy =>
     dsimp only [step, observedWork, planStep, takePlan]
-    split
-    · cases hs : s.binding.sample <;> simp [Plan.work, commit, move, hs]
-    split
-    · rfl
-    split
-    · simp_all [Plan.work, commit, move]
-    · simp_all [Plan.work, commit, move]
-      rename_i bound
-      rw [ite_eq_right (Nat.not_lt.mpr bound)]
-  | _ => rfl
+    by_cases hBlk : p.slots ≤ i ∨ (s.cells i).stage ≠ .free
+    · simp only [hBlk, ↓reduceIte]
+      cases hq : s.binding.queued with
+      | none => simp [Plan.work]
+      | some q => cases q <;> simp [Plan.work, commit, move, hq]
+    · simp only [hBlk, ↓reduceIte]
+      cases hq : s.binding.queued with
+      | none => simp [Plan.work]
+      | some q =>
+        cases q with
+        | validatedPush e =>
+          by_cases hSz : 32 + p.channel.maxInner < e.outer.size
+          · simp [Plan.work, commit, move, hq, hSz]
+          · simp [Plan.work, commit, move, hq, hSz]
+        | rawPull e =>
+          by_cases hOver : 32 + p.channel.maxInner < e.outer.size ∨
+              p.channel.maxMetadataBytes < e.metadataWorkBytes
+          · rcases hOver with h1 | h2
+            · simp [Plan.work, commit, move, hq, h1]
+            · simp [Plan.work, commit, move, hq, h2]
+          · have ⟨h1, h2⟩ := not_or.mp hOver
+            simp [Plan.work, commit, move, hq, h1, h2]
+  | received i t wall busy =>
+    rw [received_work, received_observed]
+    exact take_refines p s i wall busy
+  | submit _ => rfl
+  | forget _ => rfl
+  | service _ => rfl
+  | complete _ _ => rfl
+  | observe _ => rfl
 
 /-- The charged cost follows from the operation observed, without consulting the plan. -/
 theorem observed_cost (p : Package) (s : Receiver p) (x : Input) :
     (step p s x).cost = charge p.costs (observedWork p s x (step p s x)) := by
   rw [← work_refinement]
   rfl
+
+/-- Typed installation preserves the success projection of `install`. -/
+theorem install_checked_to_option (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) :
+    (installChecked b p actual s serial).toOption = install b p actual s serial := by
+  unfold installChecked install
+  by_cases hp : p = actual
+  · subst hp
+    simp only [ne_eq, not_true_eq_false, ↓reduceIte, true_and]
+    by_cases hf : b.fresh p.memory.readerRegion serial = true
+    · simp only [hf, Bool.not_true, Bool.false_eq_true, ↓reduceIte, true_and]
+      by_cases hb : boundaryChecks p b = true
+      · simp only [hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, true_and]
+        cases hc : checkChannel p.channel with
+        | error ce =>
+          have hCh : channelReady p.channel = false := by
+            simp [channelReady, hc, Except.isOk, Except.toBool]
+          have hQ : qualified p s = false := by simp [qualified, hCh]
+          simp [hQ, Except.toOption]
+        | ok vp =>
+          by_cases ha : access p.memory p.writer = true
+          · simp only [ha, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            by_cases he : (prepare s).errors = []
+            · simp only [he, List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                and_true]
+              by_cases hq : qualified p s = true
+              · simp [hq, Except.toOption]
+              · simp [hq, Except.toOption]
+            · have hne : (prepare s).errors.isEmpty = false := by
+                cases h : (prepare s).errors <;> simp_all
+              simp [hne, he, Except.toOption]
+          · have hQ : qualified p s = false := by simp [qualified, ha]
+            simp [ha, hQ, Except.toOption]
+      · simp [hb, Except.toOption]
+    · simp [hf, Except.toOption]
+  · simp [hp, Except.toOption]
+
+/-- Channel failures propagate their typed `ChannelError` (including
+`ReceivingIssue`) out of `installChecked`. -/
+theorem install_checked_preserves_channel_error (b : Boundaries) (p : Package) (s : Setup)
+    (serial : Nat) (ce : ChannelError)
+    (hf : b.fresh p.memory.readerRegion serial = true)
+    (hb : boundaryChecks p b = true)
+    (hce : checkChannel p.channel = .error ce) :
+    installChecked b p p s serial = .error (.channelRefused ce) := by
+  simp [installChecked, hf, hb, hce]
 
 end UPProtocol.Safety

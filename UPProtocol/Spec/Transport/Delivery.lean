@@ -146,7 +146,7 @@ inductive Control where
   | close
   deriving DecidableEq
 
-/-- Unsupported direct sink operations follow W637's optional Unimplemented convention. -/
+/-- Unsupported direct sink operations follow 's optional Unimplemented convention. -/
 def unknown (b : Boundary) (push : Bool) (cmd : Control) : UCode :=
   if cmd == .close then .ok
   else if b == .library || push then .notFound else .unimplemented

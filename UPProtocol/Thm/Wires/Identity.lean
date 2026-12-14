@@ -11,7 +11,7 @@ import UPProtocol.Thm.Wires.Profile
 `membership_first` and `bound_id` separate raw admission from numeric declaration.
 
 ## up-spec References
-* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc (req~wire-e2e-data-id-profile-v1~1)
+* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc (req~wire-e2e-data-id-profile-v1~2)
 * up-l1/wires/e2e-profile-v1/sender-membership.adoc (req~wire-e2e-data-id-membership-exact~1)
 -/
 
@@ -53,16 +53,38 @@ theorem ids_distinct (p : Plan) (ids : List Nat) (ok : configureRoute p = some i
   · contradiction
   split at valid
   · contradiction
+  split at valid
+  · contradiction
   exact collected_distinct _ _ _ _ _ (by simp) valid
 
 /-- Applicable empty inputs require independent agreement at both ends. -/
 theorem locality_bound (p : Plan) (r : Relation) (id : Nat)
     (applies : required p.key r.sender = true) (ok : checkRelation p r = .ok id) :
     ∃ name, context p.key.locality = some name ∧ context r.key.locality = some name ∧
-      context p.configured = some name ∧ context r.configured = some name := by
+      p.configured.context = some name ∧ r.configured.context = some name := by
   unfold checkRelation at ok
   simp only [applies,bind,Except.bind,throw,throwThe,MonadExceptOf.throw,pure,Except.pure] at ok
-  grind
+  repeat' first | contradiction | split at ok
+  all_goals simp_all [authorityAgreement]
+  all_goals grind
+
+/-- When the agreement check succeeds, the comparison values are exactly equal:
+`none` agrees only with explicit `none`, and a name only with the same canonical name. -/
+theorem agreement_exact (c : Configured) (d : Locality) (b : Bool)
+    (ok : authorityAgreement c d = .ok b) :
+    d ≠ .missing ∧ ∃ x y, c.context = some x ∧ context d = some y ∧ (b = true ↔ x = y) := by
+  unfold authorityAgreement at ok
+  split at ok
+  · cases ok
+  · rename_i hd
+    split at ok
+    · cases ok
+    · rename_i y hy
+      split at ok
+      · cases ok
+      · rename_i x hx
+        cases ok
+        exact ⟨hd, x, y, hx, hy, by simp⟩
 
 /-- Admission ties the actual raw metadata to the method, tuple digest and enabled table. -/
 theorem bound_id (p : Plan) (s : RawSource) (n : Numbers) (id : Nat)
@@ -80,5 +102,15 @@ theorem bound_id (p : Plan) (s : RawSource) (n : Numbers) (id : Nat)
   cases bound
   obtain ⟨mem, same⟩ := (numerical_sound _ _).mp ok
   exact ⟨by simpa using check, same.symm ▸ computed, config, mem, ids_distinct p ids config⟩
+
+/-- An invalid route key (e.g., request at resource 0 with no fixed sink) is refused
+even when `p.senders = []`. -/
+theorem empty_invalid_route_rejected (p : Plan) (hLoc : p.key.locality ≠ .missing)
+    (hCtx : (context p.key.locality).isSome = true) (hBad : validRouteKey p.key = false) :
+    validate p = .error ⟨p.key, "receiver", p.senders.head?.map Relation.sender,
+      .invalidTuple⟩ := by
+  have hNone : (context p.key.locality).isNone = false := by
+    cases h : context p.key.locality <;> simp [h] at hCtx ⊢
+  simp [validate, hLoc, hNone, hBad]
 
 end UPProtocol.Wires.E2E

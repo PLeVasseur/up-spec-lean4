@@ -30,9 +30,10 @@ def aligned (s : State) (i : Nat) : Prop :=
     (s.pending i).isSome = decide (i < s.next) ∧ (s.pending i).map Ticket.frame = s.taken i ∧
     s.primitive.count i = 0 ∧ s.attemptsLog.count i = 0 ∧
     s.occupied.count i = (if i < s.next then 1 else 0) ∧ i ∉ s.released
-  | some (.forwarded _) =>
+  | some (.forwarded x) =>
     i < s.next ∧ s.pending i = none ∧ s.occupied.count i = 0 ∧
-    s.primitive.count i = 0 ∧ s.attemptsLog.count i = 0
+    s.primitive.count i = 0 ∧ s.attemptsLog.count i = 0 ∧
+    s.taken i = some x.frame ∧ witnessed x = true
   | some (.discarded d) =>
     i < s.next ∧ s.pending i = none ∧
     s.occupied.count i = (if i ∈ s.released then 0 else 1) ∧
@@ -134,35 +135,36 @@ private theorem dropped (ok : Conserved r s) (n : Nat) (c : Cause) (v : Reverse)
   · exact ok
   · exact loss ok (by assumption) c .worker v
 
-private theorem moved (ok : Conserved r s) (p : s.pending i = some t) (x : Transfer) :
+private theorem moved (ok : Conserved r s) (p : s.pending i = some t) (x : Transfer)
+    (same : x.frame = t.frame) (wit : witnessed x = true) :
     Conserved r (settle s i (.forwarded x)) := by
   obtain ⟨free, lt, input⟩ := live ok p
   refine ⟨fun j => ?_, ?_⟩
   · have h := ok.atIndex j
     by_cases eq : j = i
     · subst j
-      simp [aligned, settle, free, lt, p, input] at h ⊢
+      simp [aligned, settle, free, lt, p, input, same, wit] at h ⊢
       simp [h]
     · simpa [aligned, settle, free, eq, List.count_erase_of_ne eq] using h
   · simp [settle, free]
     exact Nat.le_trans List.length_erase_le ok.fits
 
 private theorem parked (ok : Conserved r s) (p : s.pending i = some t) (n : Nat)
-    (v : Reverse) :
-    Conserved r (park r s i { t with fuel := n } v) := by
+    (w : Option Nat) (v : Reverse) :
+    Conserved r (park r s i { t with fuel := n } w v) := by
   have kept := replace ok p ⟨t.frame, n, .parked⟩ rfl
   unfold park
   split
   · exact ⟨kept.atIndex, kept.fits⟩
   · split
     · rename_i x _ _ _
-      have old := dropped kept x .full v
+      have old := dropped kept x (victimCause (hold s i ⟨t.frame, n, .parked⟩) x w) v
       exact ⟨old.atIndex, old.fits⟩
     · exact loss ok p _ _ _
 
-private theorem taken (ok : Conserved r s) (x : Ingress) (c : Capacity) (w : Option Nat)
-    (who : CounterOwner) (v : Reverse) : Conserved r (receiveFrame r s x c w who v) := by
-  unfold receiveFrame
+private theorem takenCore (ok : Conserved r s) (x : Ingress) (c : Capacity) (w : Option Nat)
+    (who : CounterOwner) (v : Reverse) : Conserved r (receiveCore r s x c w who v) := by
+  unfold receiveCore
   split
   · exact ok
   · rename_i room
@@ -187,43 +189,40 @@ private theorem taken (ok : Conserved r s) (x : Ingress) (c : Capacity) (w : Opt
       split
       · exact loss good held _ _ _
       · split
-        · exact parked good held _ _
+        · exact parked good held _ _ _
         · exact good
+
+private theorem taken (ok : Conserved r s) (x : Ingress) (c : Capacity) (w : Option Nat)
+    (who : CounterOwner) (v : Reverse) : Conserved r (receiveFrame r s x c w who v) := by
+  unfold receiveFrame
+  split
+  · exact ok
+  · exact takenCore ok x c w who v
 
 private theorem failure (ok : Conserved r s) (p : s.pending i = some t)
     (w : Option Nat) (c : UCode) (v : Reverse) : Conserved r (onFailure r s i t w c v) := by
   unfold onFailure
   split
   · exact dropped ok _ _ _
-  · split
-    · exact dropped ok _ _ _
-    · exact parked ok p t.fuel v
+  · exact parked ok p t.fuel w v
 
 private theorem finished (ok : Conserved r s) (p : s.pending i = some t)
-    (w : Option Nat) (a : Return) (lock : Bool) (v : Reverse) :
-    Conserved r (returned r s i t w a lock v) := by
-  have sent : Conserved r { s with
-    physical := s.physical ++ [i]
-    violations := if (expiry t.frame w).isSome then i :: s.violations else s.violations } :=
+    (w : Option Nat) (a : Return) (v : Reverse) :
+    Conserved r (returned r s i t w a v) := by
+  have sent : Conserved r { s with physical := s.physical ++ [i] } :=
     ⟨ok.atIndex, ok.fits⟩
   unfold returned
   dsimp only
   split
   · exact ok
-  · split
-    · exact dropped ok _ _ _
-    · cases a with
-      | success => exact moved sent p _
-      | failure =>
-        dsimp only
-        split
-        · exact dropped ok _ _ _
-        · exact failure ok p _ _ _
-      | ackLost =>
-        dsimp only
-        split
-        · exact dropped sent _ _ _
-        · exact failure sent p _ _ _
+  · cases a with
+    | success =>
+      dsimp only
+      split
+      · exact moved sent p _ rfl (by assumption)
+      · exact dropped sent _ _ _
+    | failure => exact failure ok p _ _ _
+    | ackLost => exact failure sent p _ _ _
 
 private theorem released (ok : Conserved r s) (d : Loss)
     (lost : s.journal i = some (.discarded d)) :
@@ -268,14 +267,18 @@ theorem conserve_step (ok : Conserved r s) (a : Input) :
     simp only [applyInput, step]
     cases p : s.pending n with
     | none => exact ok
-    | some t => exact finished ok p _ _ _ v
+    | some t => exact finished ok p _ _ v
   | drain =>
     simp only [applyInput, step, sweep]
     split
     · exact ok
     · split
-      · exact dropped ok _ _ _
       · exact ok
+      · split
+        · exact dropped ok _ _ _
+        · split
+          · exact dropped ok _ _ _
+          · exact ok
 
 /-- From activation, total capacity and coverage hold even with arbitrary release delays. -/
 theorem conservation (r : Route) (xs : List Input) : Conserved r (run r xs) := by

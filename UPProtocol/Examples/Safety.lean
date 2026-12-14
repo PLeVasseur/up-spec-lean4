@@ -14,7 +14,7 @@ See `UPProtocol.Thm.Safety` for the corresponding general proofs.
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~1`
+  `req~ssr-element-configurations~2`
 * safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc `req~ssr-peer-fault-model~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
@@ -23,7 +23,7 @@ See `UPProtocol.Thm.Safety` for the corresponding general proofs.
 * up-l1/wires/e2e/replay-window.adoc `req~wire-e2e-window-judges-frame~1`
   `req~wire-e2e-window-late-bit-set~1`, `req~wire-e2e-reference-change-lost~1`
 * up-l1/wires/e2e/incarnations-and-resync.adoc `req~wire-e2e-run-extended~1`
-  `req~wire-e2e-other-restart-cost~1`, `req~wire-e2e-receiver-at-most-one-retired~1`
+  `req~wire-e2e-other-restart-cost~2`, `req~wire-e2e-receiver-at-most-one-retired~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc
   `req~ssr-e2e-figures-saturating~1`, `req~ssr-e2e-gap-counted-at-once~1`
 -/
@@ -48,19 +48,20 @@ private def qos : QoS :=
 private def parts : List Source := [.package 7 2, .part 8 3]
 
 private def route : Route :=
-  { routeId := 12, key := 19, requested := qos, offered := qos, finite := some (.response 54),
-    responseBound := some 54, assurance := some .asilB, assessed := some .asilB,
+  { routeId := 12, key := 19, requested := qos, offered := qos, finite := some (.response 182),
+    responseBound := some 182, assurance := some .asilB, assessed := some .asilB,
     budget := some budget.routeLimit, sources := parts, fact := none,
-    timingSupport := { phases := some [1], reset := some 3, faults := some [5, 7],
-                       configuration := some (.package 7 2),
-                       record := some (.part 8 3, .established) },
-    assuranceSupport := { record := some (.package 7 2, .established) } }
+    timingSupport := { phases := .given [1], reset := .given (.scope 3),
+                       faults := .given [5, 7], configuration := .given (.package 7 2),
+                       record := .given (.part 8 3, .established) },
+    assuranceSupport := { record := .given (.package 7 2, .established) } }
 
 private def setup : Setup :=
   { mode := .locked, routes := [route],
     evidence := { declared := parts, graph := some parts, members := some parts, asil := true,
-                  packages := [{ id := 7, revision := 2, authority := some .supported }] },
-    capacity := 32, provider := 4, contract := .package 7 2,
+                  packages := [{ id := 7, revision := 2, authority := some .supported }],
+                  compatibility := [.package 7 2] },
+    capacity := 256, provider := 4, contract := .package 7 2,
     readable := true, check := ⟨4, .package 7 2, true⟩, placed := true }
 
 private def inventory : Inventory :=
@@ -121,7 +122,7 @@ private def platform : Boundaries :=
 
 #guard Wires.E2E.tuple (routeKey channel) (rawSource publisher) =
   some (id01.map UInt8.toBitVec)
-#guard worst pkg = 54
+#guard worst pkg = 182
 #guard servicesReady graph
 #guard coversSlots graph 2
 #guard !(coversSlots graph 3)
@@ -129,7 +130,7 @@ private def platform : Boundaries :=
 #guard install platform pkg pkg setup 1 |>.isSome
 #guard (install platform pkg { pkg with slots := 3 } setup 1).isNone
 #guard (install platform pkg { pkg with epoch := 43 } setup 1).isNone
-#guard !(qualified { pkg with costs := ⟨0, 0, 0, 0⟩ } setup)
+#guard !(qualified { pkg with costs := ⟨0, 0, 0, 0, 0⟩ } setup)
 #guard !(channelReady { channel with maxInner := 2^32 - 31 })
 #guard channelReady { channel with maxInner := 2^32 - 33 }
 #guard !(access { memory with readerRegion := 22 } 8)
@@ -173,7 +174,9 @@ private def badPackage : Package :=
 #guard modes.all fun m =>
   (buildRoute m { route with responseBound := none } setup.evidence).error.isSome
 #guard (buildRoute .report { route with budget := some 1 } setup.evidence).error.isNone
-#guard (buildRoute .enforce { route with budget := some 1 } setup.evidence).error.isSome
+#guard (budgetFindings .report [{ route with budget := some 1 }]).length = 1
+#guard (prepare { setup with mode := .enforce, routes := [{ route with budget := some 1 }] }).errors
+  |>.any fun e => e.1 == .route 12
 #guard (buildRoute .off { route with assessed := none } setup.evidence).error.isSome
 #guard ordinary { route with
   finite := none, responseBound := none, assurance := none, assessed := none } = none
@@ -196,7 +199,8 @@ private def strict : Evidence :=
 #guard !(normalized [route, route])
 #guard !(uniqueIssues { strict with issues := [deviation, deviation] })
 #guard current deviation { ack with reference := "" } = false
-#guard (ackRows [route] strict).map (·.2.1) = [false, true]
+#guard (ackRows [route] strict).map (·.status) = [.stale, .current]
+#guard (ackRows [route] strict).map (·.valid) = [true, true]
 #guard reached route { deviation with failure := true }
 #guard !(reached { route with fact := some 6 } { deviation with failure := true })
 #guard (finding 19 [ack] { deviation with failure := true }).severity = .forbidden
@@ -226,7 +230,7 @@ private def refused : Setup := { setup with check := { setup.check with passed :
   [.running [route], .init 2]
 #guard restartGroup [.running [route], .safeStop [route]] 5 = [.init 5, .init 5]
 
-/-! ## Shared route settings and the W637 RF2 and RF3 fixtures -/
+/-! ## Shared route settings and the RF2 and RF3 fixtures -/
 
 private def peerEndpoint (q : QoS) : Route :=
   { route with key := 20, requested := q, offered := q }
@@ -254,17 +258,47 @@ private def both : Evidence := { strict with uses := [helper] }
 #guard (transition .report both).map Finding.rule =
   ["req~ssr-strict-declared-graph-finding-unadmitted~1",
    "req~ssr-strict-declared-graph-finding-misused-helper~1",
-   "req~ssr-strict-declared-graph-finding-helper-out-of-phase~1"]
+   "req~ssr-strict-declared-graph-finding-helper-out-of-phase~1",
+   "req~ssr-strict-rule-helper-declaration~1"]
 #guard (transition .report { both with uses := [{ helper with selected := true }] }).map
-  Finding.rule = ["req~ssr-strict-declared-graph-finding-helper-out-of-phase~1"]
+  Finding.rule = ["req~ssr-strict-declared-graph-finding-helper-out-of-phase~1",
+    "req~ssr-strict-rule-helper-declaration~1"]
 #guard (siteTriggers strict { helper with kind := .adapter, declaredRole := some 3 }).length = 3
 #guard (siteTriggers strict { helper with kind := .forbiddenCrate }).length = 2
-#guard siteTriggers strict { helper with selected := true, runtime := false, role := 1 } = []
-#guard (siteTriggers strict { helper with
-  kind := .adapter, role := 1, selected := true, accounted := false }).length = 1
+#guard siteTriggers strict
+  { helper with selected := true, runtime := false, role := 1, declaredRole := some 1 } = []
+#guard (siteTriggers strict { helper with selected := true, runtime := false, role := 1 }).map
+  Trigger.rule = ["req~ssr-strict-rule-helper-declaration~1"]
+private def plainAdapter : UseSite :=
+  { helper with kind := .adapter, selected := true, runtime := false, role := 1 }
+#guard (siteTriggers strict plainAdapter).map Trigger.rule =
+  ["req~ssr-strict-rule-adapter-declaration~1"]
+private def unaccounted : UseSite :=
+  { helper with
+    kind := .adapter
+    role := 1
+    selected := true
+    accounted := false
+    declaredRole := some 1 }
+#guard (siteTriggers strict unaccounted).length = 1
 #guard (inspectRoute .locked { route with uses := [helper] } setup.evidence).map
-  Finding.subject = [.route 12, .route 12, .route 12]
-#guard (prepare { setup with evidence := both }).errors.length = 3
+  Finding.subject = [.route 12, .route 12, .route 12, .route 12]
+#guard (prepare { setup with evidence := both }).errors.length = 4
+-- Declared and observed roles are crossed for helpers and adapters.
+private def goodHelper : UseSite :=
+  { helper with selected := true, runtime := false, role := 1, declaredRole := some 1 }
+#guard (siteTriggers strict { goodHelper with declaredRole := some 2 }).map Trigger.rule =
+  ["req~ssr-strict-declared-graph-finding-helper-out-of-phase~1"]
+#guard (siteTriggers strict { goodHelper with role := 2 }).map Trigger.rule =
+  ["req~ssr-strict-declared-graph-finding-helper-out-of-phase~1"]
+#guard (siteTriggers strict { goodHelper with kind := .adapter, declaredRole := some 3 }).map
+  Trigger.rule = ["req~ssr-strict-declared-graph-finding-adapter-declared-out-of-role~1",
+    "req~ssr-strict-declared-graph-finding-adapter-used-out-of-role~1"]
+#guard (siteTriggers strict { goodHelper with kind := .adapter, role := 2 }).map
+  Trigger.rule = ["req~ssr-strict-declared-graph-finding-adapter-used-out-of-role~1"]
+#guard siteTriggers strict { goodHelper with kind := .adapter } = []
+#guard (prepare { setup with routes := [{ route with uses := [{ goodHelper with
+  kind := .adapter, runtime := true, declaredRole := none }] }] }).errors.length = 1
 #guard (prepare { setup with evidence := both, capacity := 16 }).errors.getLast? =
   some (.setup, .storage)
 #guard (prepare { setup with mode := .report, evidence := both }).errors = []
@@ -296,18 +330,101 @@ private def rf3 : Evidence :=
 private def missingProof : Setup :=
   { setup with routes := [{ route with
     responseBound := none, timingSupport := {},
-    assuranceSupport := { record := some (.package 7 2, .missing) } }] }
+    assuranceSupport := { record := .given (.package 7 2, .missing) } }] }
 
 #guard (prepare { setup with evidence := strict }).stored.any fun r =>
   decide (r.deviations = [(deviation, true, [12])] ∧ r.packages = setup.evidence.packages)
 #guard (prepare { setup with mode := .off, evidence := strict }).stored = none
 #guard (prepare missingProof).stored.any fun r =>
-  decide (r.claims.map (·.support.record) = [none, some (.package 7 2, .missing)]) &&
+  decide (r.claims.map (·.support.record) =
+    [.absent .undeclared, .given (.package 7 2, .missing)]) &&
     r.claims.all (fun c => !c.admitted)
 #guard (prepare setup).report.any fun r =>
-  decide (r.claims.map (·.support.reset) = [some 3, none])
-#guard (prepare { setup with capacity := rows (reportFor setup) }).written
-#guard !(prepare { setup with capacity := rows (reportFor setup) - 1 }).written
+  decide (r.claims.map (·.support.reset) = [.given (.scope 3), .absent .undeclared])
+-- Locked refuses failed timing support and missing assurance support, each alone.
+private def failedTiming : Route :=
+  { route with timingSupport := { route.timingSupport with
+    record := .given (.part 8 3, .failed) } }
+private def missingAssurance : Route :=
+  { route with assuranceSupport := { record := .given (.package 7 2, .missing) } }
+#guard ordinary failedTiming = some (.unestablished .timing (.state .failed))
+#guard ordinary missingAssurance = some (.unestablished .assurance (.state .missing))
+#guard [Mode.off, .report, .enforce, .locked].all fun m =>
+  (buildRoute m failedTiming setup.evidence).error.isSome &&
+    (buildRoute m missingAssurance setup.evidence).error.isSome
+#guard ordinary { route with assuranceSupport := { record := .given (.package 9 9, .established) } }
+  = some (.unestablished .assurance (.stale (.package 9 9)))
+private def phaseless : ClaimSupport := { route.timingSupport with phases := .absent .missing }
+#guard ordinary { route with timingSupport := phaseless } = some (.unestablished .timing .phases)
+--  absence states: undeclared, missing and unavailable stay distinct in the report, and
+-- the declared `not applicable` domain is a value, not an absence.
+private def absences : ClaimSupport :=
+  { route.timingSupport with phases := .absent .missing, faults := .absent .unavailable,
+                             reset := .given .notApplicable }
+#guard (prepare { setup with routes := [{ route with timingSupport := absences }] }).report.any
+  fun r => r.claims.any fun c => c.support.phases = .absent .missing &&
+    c.support.faults = .absent .unavailable && c.support.reset = .given .notApplicable
+#guard (prepare { setup with routes := [failedTiming] }).stored.any fun r =>
+  r.claims.all (fun c => !c.admitted)
+-- Functional-only control: no claims, no support needed.
+private def functional : Route :=
+  { route with
+    finite := none
+    assurance := none
+    assessed := none
+    timingSupport := {}
+    assuranceSupport := {} }
+#guard ordinary functional = none
+-- The exact package revision needs a disclosure, an authority and compatibility.
+#guard (buildRoute .locked route { setup.evidence with packages := [] }).error.isSome
+#guard (buildRoute .locked route { setup.evidence with
+  packages := [{ id := 7, revision := 2, authority := none }] }).error.isSome
+#guard (buildRoute .locked route { setup.evidence with
+  packages := [{ id := 7, revision := 2, authority := some .gap }] }).error.isSome
+#guard (buildRoute .locked route { setup.evidence with
+  packages := [{ id := 7, revision := 1, authority := some .supported }] }).error.isSome
+#guard (buildRoute .locked route { setup.evidence with compatibility := [] }).error.isSome
+#guard (buildRoute .report route { setup.evidence with packages := [] }).error.isNone
+#guard (buildRoute .report route { setup.evidence with packages := [] }).findings.map
+  Finding.rule = ["req~ssr-strict-rule-package-unoffered~1"]
+private def extended : PackageRow := { id := 7, revision := 2, authority := some (.extension "c") }
+#guard (buildRoute .locked route { setup.evidence with packages := [extended] }).error.isNone
+-- A used part missing from the sources is reached and reported as inconsistent.
+private def knownFailure : Issue := ⟨.part 9 1, 1, 1, none, true⟩
+private def hidden : Route :=
+  { route with uses := [{ goodHelper with part := .part 9 1 }] }
+#guard reached hidden knownFailure
+#guard (buildRoute .locked hidden { setup.evidence with issues := [knownFailure] }).error.isSome
+#guard ((buildRoute .report hidden setup.evidence).findings.map Finding.rule).contains
+  "req~ssr-strict-known-failure-scope-no-unproved-exclusion~1"
+#guard !reached route knownFailure
+-- Scope, guarantee, package class, coexistence and item rows are all present.
+#guard (reportFor setup).scopes = [⟨12, some .asilB, some .asilB, false⟩]
+#guard (reportFor { setup with routes := [functional] }).scopes = [⟨12, none, none, true⟩]
+#guard (reportFor setup).guarantees.map GuaranteeRow.declared = [none, none, none, none]
+private def acquireDecl : GuaranteeDecl :=
+  { scope := .route 12, guarantee := .acquire, kind := .routeScoped, required := true,
+    state := .established, configuration := some (.package 7 2), evidence := some (.part 8 3) }
+#guard (reportFor { setup with guarantees := [acquireDecl] }).guarantees.map
+  GuaranteeRow.admitted = [false, true, false, false]
+private def narrowDecl : GuaranteeDecl := { acquireDecl with kind := .helperLocal }
+#guard (reportFor { setup with guarantees := [narrowDecl] }).guarantees.map
+  GuaranteeRow.established = [false, false, false, false]
+#guard (reportFor { setup with helperScopes := [3] }).guarantees.length = 8
+#guard (reportFor { setup with evidence := { setup.evidence with
+  packages := [{ id := 7, revision := 2, authority := none }] } }).classes.map Prod.snd =
+  [.unauthorized]
+#guard (reportFor setup).coexistence = some false
+private def adoptedReport := reportFor { setup with
+  evidence := both, adopted := ["req~ssr-strict-declared-graph-finding-unadmitted~1"] }
+#guard adoptedReport.findings.all fun f => adoptedReport.items.any (·.1 == f.rule)
+#guard adoptedReport.items.contains ("req~ssr-strict-declared-graph-finding-unadmitted~1", true)
+#guard adoptedReport.items.contains
+  ("req~ssr-strict-declared-graph-finding-misused-helper~1", false)
+#guard (prepare { setup with capacity := requiredCapacity setup }).written
+#guard prepare { setup with capacity := requiredCapacity setup - 1 } = ⟨[], [(.setup, .storage)],
+  none, none⟩
+#guard rows (reportFor setup) ≤ requiredCapacity setup
 #guard (prepare { setup with provider := 17 }).errors = [(.transport, .providerFailed)]
 #guard (install platform pkg pkg { setup with provider := 17 } 1).isNone
 #guard (install platform pkg pkg { setup with contract := .package 7 3 } 1).isNone
@@ -493,10 +610,11 @@ private def late : Receipt := takeNow (message (frame 5 [])) skipped
 
 #guard pending skipped = 1
 #guard skipped.joinedAt = some ⟨42, 4⟩
-#guard skipped.neverArrived = .exact 4
+#guard skipped.neverArrived = .exact 0
+#guard skipped.adoption = none
 private def contended := (receive channel {} good (some 15) true).history
 #guard (takeNow good contended).history.neverArrived = .exact 0
-#guard (takeNow (message (frame 4 [])) contended).history.neverArrived = .unknown
+#guard (takeNow (message (frame 4 [])) contended).history.neverArrived = .exact 0
 #guard skipped.gaps = .exact 1
 #guard skipped.lost = .exact 0
 #guard skipped.ref.map (·.window.holes) = some [5]
@@ -517,21 +635,30 @@ private def contended := (receive channel {} good (some 15) true).history
 private def recordStamp (h : History) (s : Stamp) : History :=
   remember h s (replay true 2 h.ref s)
 
+/-- A resynchronization run of another, older incarnation, one stamp per counter. -/
+private def runOf (h : History) (incarnation : Nat) (cs : List Nat) : History :=
+  cs.foldl (fun h c => recordStamp h ⟨incarnation, c⟩) h
+
+-- An immediate restart is not an adoption: no publication and zero contributions.
 private def restart := recordStamp atFour ⟨43, 1⟩
-private def saturated := recordStamp {} ⟨42, 2^32⟩
-
-#guard restart.adoption = some ⟨⟨43, 1⟩, .exact 1, .exact 1⟩
-#guard restart.neverArrived = .exact 5
-#guard (recordStamp {} ⟨42, 2^32 - 1⟩).neverArrived = .exact (2^32 - 1)
-#guard saturated.neverArrived = .saturated
+#guard restart.adoption = none
+#guard restart.neverArrived = .exact 0 && restart.undelivered = .exact 0
+#guard restart.restarts = .exact 1 && restart.resyncs = .exact 0
+-- A genuine run adoption at counter 2^32 + 1 after two arrivals: an exact maximum never-arrived
+-- count beside a saturated not-delivered figure.
+private def joinedHigh := recordStamp {} ⟨50, 0⟩
+private def saturated := runOf joinedHigh 42 [2^32 - 1, 2^32, 2^32 + 1]
+#guard saturated.adoption = some ⟨⟨42, 2^32 + 1⟩, .saturated, .exact (2^32 - 1)⟩
+#guard saturated.neverArrived = .exact (2^32 - 1) && saturated.undelivered = .saturated
+#guard (runOf joinedHigh 42 [2^32 + 5, 2^32 + 6, 2^32 + 7]).neverArrived = .saturated
 #guard saturated.complete
-#guard (recordStamp (recordStamp contended ⟨42, 4⟩) ⟨43, 0⟩).neverArrived = .unknown
-#guard (recordStamp (recordStamp contended ⟨42, 4⟩) ⟨43, 0⟩).adoption =
-  some ⟨⟨43, 0⟩, .exact 0, .exact 0⟩
-#guard (recordStamp { atFour with observed := [⟨43, 0⟩, ⟨43, 2⟩] } ⟨43, 3⟩).adoption =
-  some ⟨⟨43, 3⟩, .exact 3, .exact 1⟩
+-- Lost history forces unknown at a nonempty run adoption, while an empty prefix stays exact.
+#guard (runOf (recordStamp contended ⟨42, 4⟩) 40 [1, 2, 3]).neverArrived = .unknown
+#guard missingPrefix (recordStamp contended ⟨42, 4⟩) ⟨43, 0⟩ = .exact 0
+#guard (runOf { atFour with observed := [⟨41, 0⟩] } 41 [2, 3, 4]).adoption =
+  some ⟨⟨41, 4⟩, .exact 4, .exact 1⟩
 
--- W637 SS11 uses every intermediate delivery. Five was consumed and has no late copy.
+--  SS11 uses every intermediate delivery. Five was consumed and has no late copy.
 private def failedFive := encode (sender 5) [1, 5] false true
 private def emittedSix := encode failedFive.sender [1, 6] false false
 
@@ -569,9 +696,9 @@ private def figuresAdvance (before after : Figure) : Bool :=
 #guard figuresAdvance (.exact (2^32 - 1)) .saturated
 #guard figuresAdvance .saturated .saturated
 #guard (recordStamp through68 ⟨42, 69⟩).complete = false
-#guard (recordStamp (recordStamp through68 ⟨42, 69⟩) ⟨43, 1⟩).neverArrived = .unknown
+#guard (runOf (recordStamp through68 ⟨42, 69⟩) 41 [1, 2, 3]).neverArrived = .unknown
 
--- W637 FG7 request control. The corresponding Publish late frame fills without delivery.
+--  FG7 request control. The corresponding Publish late frame fills without delivery.
 private def requestFull := Wires.Replay.judge .request (Wires.Replay.start 4) 68
 private def requestFill := Wires.Replay.judge .request requestFull.window 30
 
@@ -610,7 +737,18 @@ private def done : Receiver pkg := run pkg returning [.complete ticket .returned
 #guard (step pkg active (offer 8 (message (frame 1 (List.replicate 9 0))))).cost = 10
 #guard (step pkg active (.submit ticket)).cost = 12
 #guard ((step pkg active (.forget ticket)).next.cells 0).stage = .forgotten
-#guard (step pkg returning (.complete ticket .blocked)).status = some .waiting
+-- Only a labelled wait on the policy-named dependency 76 of the element's slot 0 is
+-- admissible (waiting, charge kept). An unlabelled wait, a wait on another dependency, or any
+-- wait after the policy's names are removed is an explicit contract failure, charge kept.
+#guard approvedWaits graph = [(.element, 0, 76)]
+#guard (step pkg returning (.complete ticket (.waits ⟨.element, 0, 76, false⟩))).status =
+  some .waiting
+#guard (step pkg returning (.complete ticket .blocked)).status = some .failed
+#guard ((step pkg returning (.complete ticket .blocked)).next.cells 0).contractFailures = 1
+#guard ((step pkg returning (.complete ticket .blocked)).next.cells 0).stage = .executing
+#guard (step pkg returning (.complete ticket (.waits ⟨.element, 0, 75, false⟩))).status =
+  some .failed
+#guard (approvedWaits { graph with named := [] }) = []
 #guard (step pkg returning (.complete ticket .incomplete)).status = some .waiting
 #guard (step pkg returning (.complete ticket .panic)).status = some .failed
 #guard (step pkg returning (.complete ticket .reentry)).status = some .rejected
@@ -712,6 +850,18 @@ private def pullStale := step pkg initial (.offer 8 good (some 16) ⟨10, 20⟩)
 #guard pullStale.next.binding.sample = some good
 #guard (step pkg pullStale.next (.take 0 (some 16) false)).refusal = some .expired
 #guard (step pkg initial (.offer 8 good none ⟨0, 25⟩)).refusal = some .arrivalReport
+-- A pull arrival recorded at 12 ends its band at 1062. A read at 1063 may be stale,
+-- but a completed transport receive at 1063 is an ordered service point: it checks the gap and
+-- publishes, independently of queue success and without recording an arrival, so the next read
+-- at 1064 sees the miss. An unstamped take alone is only a sub-operation.
+private def gap12 := (step pkg initial (.offer 8 good (some 16) ⟨10, 12⟩)).next
+#guard gap12.monitor.origin = 12
+#guard ((run pkg gap12 [.observe (.read 1063), .received 0 1063 (some 16) false,
+  .observe (.read 1064)]).monitor.readout.map (·.value)) = some 1
+#guard ((run pkg gap12 [.observe (.read 1063), .received 0 1063 (some 16) false,
+  .observe (.read 1064)]).monitor.serial) = gap12.monitor.serial
+#guard ((run pkg gap12 [.observe (.read 1063), .take 0 (some 16) false,
+  .observe (.read 1064)]).monitor.readout.map (·.value)) = some 0
 #guard (step pkg initial (.offer 8 good none ⟨20, 10⟩)).next.monitor.serial = 0
 #guard active.monitor.serial = 3
 #guard active.binding.acquired = 3
@@ -725,6 +875,325 @@ private def pullStale := step pkg initial (.offer 8 good (some 16) ⟨10, 20⟩)
   let old := step pkg second (.submit ticket)
   fresh.instanceId == 2 && decide (old.status = some .rejected) &&
     decide ((old.next.cells 0).stage = .held ∧ (old.next.cells 0).bytes = [8])
+
+/-! ## Vertical composition boundary checks -/
+
+-- push take uses takeSample (no preflight repeat, 0 metadata work); pull take runs full.
+private def pushTakePlan := takePlan pushPkg queued 0 (some 15) false
+private def pullQueued := (step pkg initial (offer 8 good)).next
+private def pullTakePlan := takePlan pkg pullQueued 0 (some 15) false
+
+#guard queued.binding.queued = some (.validatedPush good)
+#guard AdmissionStage.preflight ∉ pushTakePlan.admissionStages
+#guard pushTakePlan.metaExamined = 0
+#guard pushTakePlan.value = some 7
+#guard (step pushPkg queued (.take 0 (some 15) false)).delivered = some 7
+#guard pullQueued.binding.queued = some (.rawPull good)
+#guard AdmissionStage.preflight ∈ pullTakePlan.admissionStages
+#guard pullTakePlan.metaExamined = good.metadataWorkBytes
+#guard pullTakePlan.value = some 7
+
+-- typed checkChannel / installChecked / reinstallChecked preserve lower diagnostics.
+private def noLocalityChannel : Channel := { channel with locality := .missing }
+private def emptyAuthPublisher : Basics.UUri := { publisher with authorityName := "" }
+private def badPeerChannel : Channel :=
+  { channel with
+    source := emptyAuthPublisher, locality := .named "a.example", peer := .explicitNone }
+private def badAccessMemory : Access := { memory with readerRegion := 22 }
+private def badAccessPlatform : Boundaries :=
+  { fresh := fun region n => decide (region = 22 ∧ n ≥ 1),
+    transport := fun ctx a => decide (ctx = 6 ∧ a = badAccessMemory),
+    placed := fun region n size => decide (region = 22 ∧ n = 2 ∧ size = 40),
+    execution := fun ctx c => decide (ctx = 6 ∧ c = pkg.costs) }
+
+#guard (installChecked platform pkg pkg setup 1).isOk
+#guard (installChecked platform pkg pkg setup 1).toOption.isSome ==
+  (install platform pkg pkg setup 1).isSome
+#guard match checkChannel noLocalityChannel with
+  | .error (.receivingPlanRefused iss) =>
+      iss.receivingRole == "protected-topic-receiver" && iss.sendingRole.isNone &&
+        iss.problem == .missingLocality
+  | _ => false
+#guard match installChecked platform { pkg with channel := noLocalityChannel }
+    { pkg with channel := noLocalityChannel } setup 1 with
+  | .error (.channelRefused (.receivingPlanRefused iss)) =>
+      iss.receivingRole == "protected-topic-receiver" && iss.problem == .missingLocality
+  | _ => false
+#guard match checkChannel badPeerChannel with
+  | .error (.receivingPlanRefused iss) =>
+      iss.receivingRole == "protected-topic-receiver" &&
+        iss.sendingRole == some "publisher" && iss.problem == .localityConflict
+  | _ => false
+#guard match installChecked badAccessPlatform { pkg with memory := badAccessMemory }
+    { pkg with memory := badAccessMemory } setup 1 with
+  | .error (.accessRefused 8 (some .qm) (some .b)) => true
+  | _ => false
+#guard match reinstallChecked platform pkg pkg setup active with
+  | .error (.reinstallNotQuiescent false) => true
+  | _ => false
+#guard match reinstallChecked platform pkg pkg setup pullStale.next with
+  | .error (.reinstallNotQuiescent true) => true
+  | _ => false
+#guard (reinstallChecked platform pkg pkg setup done).isOk
+
+-- bounded raw metadata work across both acceptance and refusal paths.
+private def validTraceparent : String :=
+  "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+private def oversizedMeta : Envelope :=
+  { good with attributes :=
+      { good.attributes with traceparent := some (String.ofList (List.replicate 200 'a')) } }
+private def shortMeta : Envelope := good
+private def longerMeta : Envelope :=
+  { good with attributes := { good.attributes with traceparent := some validTraceparent } }
+
+#guard preflight channel oversizedMeta = some .oversized
+#guard (step pushPkg base (push oversizedMeta (some 15))).refusal = some .oversized
+#guard (step pushPkg base (push oversizedMeta (some 15))).cost =
+  charge pushPkg.costs ⟨0, 0, 0⟩
+#guard (step pushPkg base (push shortMeta (some 15))).cost <
+  (step pushPkg base (push longerMeta (some 15))).cost
+#guard (step pushPkg base (push longerMeta (some 15))).cost ≤ worst pushPkg
+#guard (step pushPkg base (push shortMeta (some 16))).refusal = some .expired
+#guard (step pushPkg base (push longerMeta (some 16))).refusal = some .expired
+#guard (step pushPkg base (push shortMeta (some 16))).cost <
+  (step pushPkg base (push longerMeta (some 16))).cost
+#guard (step pushPkg base (push longerMeta (some 16))).cost ≤ worst pushPkg
+
+/-! ## Additional safety checks
+
+Each counterexample is replayed against the fixed model and must now be defeated. -/
+
+-- Capacity preflight runs before any check: zero builds, no report, one storage cause.
+private def shortage : Setup := { setup with capacity := 0, evidence := { strict with acks := [] } }
+#guard prepare shortage = ⟨[], [(.setup, .storage)], none, none⟩
+#guard advance (.init 0) (.enter 0 shortage) = (.init 1, some .storage)
+#guard prepare { shortage with capacity := requiredCapacity shortage - 1 } =
+  ⟨[], [(.setup, .storage)], none, none⟩
+#guard (prepare { shortage with capacity := requiredCapacity shortage }).stored.any fun r =>
+  r = reportFor shortage && !r.findings.isEmpty && !r.refusals.isEmpty
+#guard (prepare { shortage with mode := .off }).report.isNone
+
+-- A deadline endpoint without J or a local budget cannot escape the route budget.
+private def q2 : QoS := { qos with timing := some { timing with publication := none } }
+private def second : Route :=
+  { route with key := 20, budget := none, requested := q2, offered := q2 }
+#guard (prepare { setup with routes := [route, second] }).errors.length = 1
+#guard (prepare { setup with routes := [route, second] }).errors =
+  (prepare { setup with routes := [second, route] }).errors
+#guard (budgetFindings .locked [route, second]).map (·.endpoints.map EndpointBound.key) = [[20]]
+#guard (budgetFindings .locked [route, second]).map Finding.budget = [some 1134]
+#guard (budgetFindings .locked [route, second]).all fun f =>
+  f.endpoints = [⟨20, 1024, 24, 2, none, none, 1⟩]
+-- Both failing endpoints, an over-budget one and an unbounded one, appear in one finding.
+#guard (budgetFindings .enforce [{ route with budget := some 1 }, second]).map
+  (·.endpoints.map fun b => (b.key, b.bound)) = [[(19, some 1084), (20, none)]]
+#guard budgetFindings .enforce [{ route with budget := some 1 }] ≠
+  budgetFindings .enforce [{ route with budget := some 2, key := 20 }]
+#guard (prepare { setup with mode := .report, routes := [route, second] }).errors = []
+#guard (prepare { setup with mode := .report, routes := [route, second] }).report.any fun r =>
+  r.findings.any (·.rule == "req~ssr-detection-bound-refused~2")
+#guard budgetFindings .off [route, second] = []
+-- Equality passes and a deadline-less endpoint contributes nothing.
+#guard budgetFindings .locked [{ route with budget := some 1084 }] = []
+private def q3 : QoS := { q2 with timing := none }
+private def eventOnly : Route := { second with requested := q3, offered := q3 }
+#guard budgetFindings .locked [route, eventOnly] = []
+
+-- A claim backed by an uninstalled configuration revision is refused in every mode.
+private def staleSupport : ClaimSupport :=
+  { route.timingSupport with configuration := .given (.package 7 99) }
+private def staleRoute : Route := { route with timingSupport := staleSupport }
+private def stalePkg : Package := { pkg with route := staleRoute }
+#guard modes.all fun m => (buildRoute m staleRoute setup.evidence).error =
+  some (.unestablished .timing (.uninstalled (.package 7 99)))
+#guard !(installChecked platform stalePkg stalePkg { setup with routes := [staleRoute] } 1).isOk
+#guard !(prepare { setup with routes := [staleRoute] }).errors.isEmpty
+
+-- Three-way revision status independent of validity, request outcomes that include
+-- shared refusals, and a report obligation that rejects erased content.
+private def badAcks : List Ack :=
+  [{ ack with reference := "" }, { ack with revision := 1 }, { ack with revision := 3 }]
+private def badAck : Evidence := { strict with acks := badAcks }
+#guard (ackRows [route] badAck).map (·.status) = [.current, .stale, .unmatched]
+#guard (ackRows [route] badAck).map (·.valid) = [false, true, true]
+#guard (ackRows [route] { badAck with issues := [] }).map (·.status) =
+  [.unmatched, .unmatched, .unmatched]
+--  unique-target resolution: two active deviations with one identity are unmatched.
+#guard (ackRows [route] { badAck with issues := [deviation, deviation] }).map (·.status) =
+  [.unmatched, .unmatched, .unmatched]
+private def q4 : QoS := { q2 with reliable := false }
+private def unreliable : Route := { second with requested := q4, offered := q4 }
+private def conflicted : Setup := { setup with routes := [route, unreliable] }
+#guard (prepare conflicted).stored.any fun r =>
+  (r.refusals.contains (.route 12, .conflict .reliability)) && r.claims.length = 4 &&
+    r.claims.all fun c => !c.admitted
+-- A required and established guarantee on a refused route reports `(true, true, false)`.
+#guard (reportFor { conflicted with guarantees := [acquireDecl] }).guarantees.any fun row =>
+  row.required && row.established && !row.admitted
+private def auditCase : Setup := { shortage with capacity := 256 }
+private def auditReport : Report := reportFor auditCase
+private def noFind : Report :=
+  { auditReport with claims := [], records := [], builds := [], findings := [],
+                     acknowledgements := [], failures := [], refusals := [] }
+#guard !(reportFor auditCase).findings.isEmpty && !(reportFor auditCase).refusals.isEmpty
+example : ¬ ReportObligation auditCase noFind :=
+  erased_findings_fail auditCase noFind (by decide) (by simp [noFind])
+
+-- Join and immediate restart are not adoptions. A genuine run adoption counts.
+private def joined : History := recordStamp {} ⟨42, 4⟩
+private def restarted : History := recordStamp joined ⟨43, 1⟩
+example : joined.neverArrived = .exact 0 ∧ joined.adoption = none := by decide
+#guard restarted.undelivered = .exact 0 && restarted.neverArrived = .exact 0 &&
+  restarted.adoption.isNone && restarted.resyncs = .exact 0
+private def recovered : History := runOf joined 40 [0, 1, 2]
+#guard recovered.resyncs = .exact 1 && recovered.adoption.any (fun a =>
+  a.undelivered == .exact 2 && a.missing == .exact 0)
+#guard recovered.undelivered = .exact 2 && recovered.neverArrived = .exact 0
+
+-- Text is charged by UTF-8 bytes, so the 180-byte string hits the size gate.
+private def utf : String := String.ofList (List.replicate 60 '海')
+private def multi : Envelope := { good with attributes := { attrs with traceparent := some utf } }
+#guard utf.utf8ByteSize = 180 && multi.metadataWorkBytes = 197
+#guard preflight channel multi = some .oversized
+#guard (step pkg { instanceId := 1 } (.offer 8 multi (some 10) ⟨10, 10⟩)).next.binding.queued.isNone
+
+/-! ## Additional safety checks -/
+
+-- Shared peer-death and peer-restart work with a heap-class-none route
+-- (`req~ssr-allocating-drop-ends-value~3`, `req~ssr-allocating-drop-route-path~2`,
+-- `req~ssr-destruction-on-later-route-op~2`, `req~ssr-destruction-inline-permitted~2`,
+-- `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`,
+-- `req~ssr-peer-failure-no-shared-work-release~1`,
+-- `req~ssr-peer-restart-no-shared-work-release~1`,
+-- `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`):
+-- On a non-waiting route, heap-releasing drops go to the release service while proven zero-heap
+-- drops stay eligible inline; on a waiting-tolerant route, EVERY drop in shared peer-death or
+-- peer-restart work (both heap-freeing and zero-heap) defers to a later eligible same-route op.
+#guard inlinePermitted true true true (.peerFailureSharedHeapNone .peerDeath) == false
+#guard inlinePermitted true true false (.peerFailureSharedHeapNone .peerDeath) == true
+#guard mustHandoffToReleaseService true true (.peerFailureSharedHeapNone .peerDeath) == true
+#guard inlinePermitted true true true (.peerFailureSharedHeapNone .peerRestart) == false
+#guard inlinePermitted true true false (.peerFailureSharedHeapNone .peerRestart) == true
+#guard mustHandoffToReleaseService true true (.peerFailureSharedHeapNone .peerRestart) == true
+#guard selectEndingPath false false true (.peerFailureSharedHeapNone .peerDeath) ==
+  .laterSameRouteOp
+#guard selectEndingPath false true false (.peerFailureSharedHeapNone .peerDeath) ==
+  .laterSameRouteOp
+#guard selectEndingPath false false true (.peerFailureSharedHeapNone .peerRestart) ==
+  .laterSameRouteOp
+#guard selectEndingPath false true false (.peerFailureSharedHeapNone .peerRestart) ==
+  .laterSameRouteOp
+#guard selectEndingPath false false true .eligible == .inlinePath
+#guard selectEndingPath true true true (.peerFailureSharedHeapNone .peerDeath) == .releaseService
+#guard selectEndingPath true true false (.peerFailureSharedHeapNone .peerDeath) == .inlinePath
+#guard selectEndingPath true true true (.peerFailureSharedHeapNone .peerRestart) == .releaseService
+#guard selectEndingPath true true false (.peerFailureSharedHeapNone .peerRestart) == .inlinePath
+#guard asyncCompositionAdmitted [.mandatoryReleaseService .leaseDrop true] false == false
+#guard asyncCompositionAdmitted [.mandatoryReleaseService .nonDropTransition true] false == false
+#guard asyncCompositionAdmitted [.mandatoryReleaseService .nonDropTransition true] true == true
+
+--  (`req~ssr-strict-report-routes-ending-paths~2`): 3-way absence distinct from
+-- `inapplicable` and preserved verbatim in the compliance report.
+private def endingRoutes : List Route :=
+  [ { route with routeId := 1, key := 1, endingPath := .given (.declared 7) },
+    { route with routeId := 2, key := 2, endingPath := .given .inapplicable },
+    { route with routeId := 3, key := 3, endingPath := .absent .undeclared },
+    { route with routeId := 4, key := 4, endingPath := .absent .missing },
+    { route with routeId := 5, key := 5, endingPath := .absent .unavailable } ]
+#guard (reportFor { auditCase with routes := endingRoutes }).endingPaths ==
+  [ (1, .given (.declared 7)), (2, .given .inapplicable),
+    (3, .absent .undeclared), (4, .absent .missing), (5, .absent .unavailable) ]
+
+--  (`req~ssr-strict-report-ack-target-resolution~1`): record-level precedence order:
+-- `multiTarget` beats `sourceCollision` and `zeroTargets`; then `missing`; then the active-match
+-- count after source qualification (`0` `zeroTargets`, `1` `resolved`, `> 1` `sourceCollision`).
+private def partDev : Issue :=
+  { source := .part 1 1, id := 9, revision := 2, qualifier := none, failure := false }
+private def pkgDev : Issue :=
+  { source := .package 2 1, id := 9, revision := 2, qualifier := none, failure := false }
+private def collEv : Evidence := { issues := [partDev, pkgDev] }
+private def baseAck : Ack :=
+  { source := .part 1 1, id := 9, revision := 2, reference := "R", approver := "A", date := "D" }
+#guard resolveAckTarget collEv { baseAck with suppliedIds := some [(none, 9), (none, 99)] } ==
+  .multiTarget
+#guard resolveAckTarget collEv { baseAck with suppliedIds := some [] } == .missing
+#guard resolveAckTarget collEv { baseAck with suppliedIds := some [(none, 9)] } == .sourceCollision
+#guard resolveAckTarget collEv { baseAck with suppliedIds := some [(none, 99)] } == .zeroTargets
+#guard resolveAckTarget collEv { baseAck with suppliedIds := some [(some (.part 1 1), 9)] } ==
+  .resolved
+
+--  (`req~ssr-strict-report-ack-target-resolution~1`,
+-- `req~ssr-strict-report-ack-freshness~3`): unqualified `(DEV-7, 4)` against three same-category
+-- part records (binding, wire, provider) and no package match is a `sourceCollision` in both
+-- declaration orders, with status `unmatched`; a source-qualified control resolves uniquely.
+private def dev7 (part : Nat) : Issue :=
+  { source := .part part 1, id := 7, revision := 4, qualifier := none, failure := false }
+private def threePartEv : Evidence := { issues := [dev7 10, dev7 20, dev7 30] }
+private def threePartRevEv : Evidence := { issues := [dev7 30, dev7 10, dev7 20] }
+private def dev7Ack : Ack :=
+  { baseAck with id := 7, revision := 4, suppliedIds := some [(none, 7)] }
+#guard resolveAckTarget threePartEv dev7Ack == .sourceCollision
+#guard resolveAckTarget threePartRevEv dev7Ack == .sourceCollision
+#guard ackStatus threePartEv dev7Ack == .unmatched
+#guard resolveAckTarget threePartEv { dev7Ack with suppliedIds := some [(some (.part 20 1), 7)] } ==
+  .resolved
+#guard ackStatus threePartEv { dev7Ack with suppliedIds := some [(some (.part 20 1), 7)] } ==
+  .current
+
+--  (`req~ssr-strict-report-routes-ending-paths~2`): `undeclared` takes precedence over
+-- `missing` whenever the present setup record omits the ending path.
+#guard endingPathField { setup := some none, report := some none } == .absent .undeclared
+#guard endingPathField { setup := none, report := some none } == .absent .missing
+#guard endingPathField { setup := none, report := none } == .absent .unavailable
+#guard endingPathField { setup := some (some (.declared 7)), report := none } ==
+  .given (.declared 7)
+
+--  (`req~ssr-qos-neither-asil-refusal-forbidden~1`): ASIL non-detector receive route
+-- declaring neither deadline nor `event_only` produces a `forbidden` finding (refused in
+-- Enforce/Locked, reported without refusal in Report, admitted in Off).
+private def neitherRoute : Route :=
+  { route with requested := { route.requested with timing := none, eventOnly := false },
+               offered := { route.offered with timing := none, eventOnly := false },
+               detector := false }
+private def asilEv : Evidence := { asil := true }
+#guard (inspectRoute .enforce neitherRoute asilEv).any fun f =>
+  f.severity == .forbidden && f.rule == "req~ssr-qos-neither-asil-refusal-forbidden~1"
+#guard (buildRoute .enforce neitherRoute asilEv).error.isSome
+#guard (buildRoute .report neitherRoute asilEv).error.isNone
+#guard (buildRoute .off neitherRoute asilEv).error.isNone
+
+--  (`req~ssr-bound-work-iterations~2`, `req~ssr-wait-returns~3`,
+-- `req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-returns-on-peer-death~2`):
+-- `W + 3` wake-pass accounting: W = 2 gives exact ceiling 5 across initial check (1) +
+-- 2 re-entries (2) + switching check into timeOnly (1) + timerResume (1), while spurious wakes
+-- in timeOnly add 0 passes and peerDeath returns promptly.
+private def waitFlood : List WaitEvent :=
+  [ .check 1 false, .wake 2 false, .wake 3 false, .wake 4 false,
+    .wake 5 false, .wake 6 false, .wake 7 false, .timerResume 11 false ]
+private def waitRes : WaitLoop := runWait { deadline := 10, wakeLimit := 2 } waitFlood
+#guard waitRes.passes == 5 && waitRes.stage == .done .expired
+private def waitPeer : WaitLoop :=
+  runWait { deadline := 10, wakeLimit := 2 }
+    [ .check 1 false, .wake 2 false, .wake 3 false, .wake 4 false,
+      .wake 5 false, .peerDeath 6 ]
+#guard waitPeer.passes == 4 && waitPeer.stage == .done .peerDead
+private def waitAtD : WaitLoop :=
+  runWait { deadline := 10, wakeLimit := 2 } [ .check 10 false, .check 10 true ]
+#guard waitAtD.stage == .done .ready
+
+--  (`req~ssr-bound-work-iterations~2`, `req~ssr-wait-wake-pass-limit-time-only~1`,
+-- `req~ssr-wait-time-only-unsupported-refused~1`): an unbounded flood of non-terminal OS
+-- interruptions and spurious wakes in the time-only continuation adds 0 passes, so the
+-- whole-call total stays at exactly `W + 3 = 5`; a backend that cannot absorb interruptions is
+-- refused at setup and never yields a wait loop.
+private def waitIntr : WaitLoop :=
+  runWait { deadline := 10, wakeLimit := 2 }
+    ([ .check 1 false, .wake 2 false, .wake 3 false, .wake 4 false ] ++
+      (List.range 50).map (fun i => WaitEvent.timerInterrupt (5 + i % 4)) ++
+      [ .wake 9 true, .timerResume 10 true ])
+#guard waitIntr.passes == 5 && waitIntr.stage == .done .ready
+#guard (admitWait { wakeLimit := 2, absorbsInterruptions := false } 10).isNone
+#guard (admitWait { wakeLimit := 2, absorbsInterruptions := true } 10).map (·.wakeLimit) == some 2
 
 end Examples
 

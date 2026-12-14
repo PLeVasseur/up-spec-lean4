@@ -8,11 +8,13 @@ import UPProtocol.Spec.Prelude
 
 ## Main theorems
 `exact_identity`, `configured_bounds` and `measured_refused` separate evidence from observation.
+`shared_member` and `shared_combined` bind shared permits to every participant.
 
 ## up-spec References
-basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-class2-permit~1`,
-`req~sdk-heap-class2-permit-envelope-no-count-only~1`,
+basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-class2-permit~2`,
+`req~sdk-heap-class2-permit-envelope-no-count-only~2`,
 basics/resources/heap-policies.adoc, `req~sdk-heap-five-part-policy~1`,
+`def~sdk-heap-policy-evidence-state~1`,
 basics/resources/heap-allocators-and-cleanup.adoc (allocator contract and cleanup).
 -/
 
@@ -32,15 +34,57 @@ inductive Actor where
   | source (id : Nat)
   deriving DecidableEq
 
-/-- Waiting policy. Absence of a particular fact means it is explicitly unknown. -/
+/-- Waiting policy for one operation, under `def~sdk-heap-policy-evidence-state~1`.
+Absence of a particular dependent fact means it is explicitly unknown. -/
 inductive Wait where
-  /-- Call does not wait. -/
+  /-- Established: the call does not wait. -/
   | immediate
-  /-- Dependency identity and whether a finite logical deadline is guaranteed. -/
+  /-- Established: the call can wait. Dependency identity and whether a finite logical deadline is
+  guaranteed are dependent points, each `none` when unknown. -/
   | waits (dependency : Option Nat) (finite : Option Bool)
-  /-- The allocator contract says nothing about waiting. -/
-  | unknown
+  /-- Unknown wait capability. A dependent answer the contract establishes independently, such as a
+  contract-backed finite logical deadline, is preserved here. Every other dependent point
+  is `none`, that is explicitly unknown. -/
+  | unknown (dependency : Option Nat) (finite : Option Bool)
+  /-- Not applicable: the part does not provide the operation. The operation is identified as
+  unsupported and its wait flag is inapplicable, never an established `no`. -/
+  | unsupported
   deriving DecidableEq
+
+/-- The three evidence states of one policy point. -/
+inductive EvidenceState (α : Type) where
+  /-- The contract fixes this answer, including a definite negative. -/
+  | established (answer : α)
+  /-- Applicable or potentially applicable, and not fixed by the contract. -/
+  | unknown
+  /-- The question cannot arise. -/
+  | notApplicable
+  deriving DecidableEq
+
+/-- Contract silent on everything, the conservative reading of a missing answer. -/
+def Wait.silent : Wait := .unknown none none
+
+/-- Evidence state of the "can this operation wait?" point. -/
+def Wait.canWait : Wait → EvidenceState Bool
+  | .immediate => .established false
+  | .waits _ _ => .established true
+  | .unknown _ _ => .unknown
+  | .unsupported => .notApplicable
+
+/-- Evidence state of the dependent finite-deadline point. It is inapplicable only when the
+trigger is established false or the operation is unsupported. -/
+def Wait.deadline : Wait → EvidenceState Bool
+  | .immediate | .unsupported => .notApplicable
+  | .waits _ f | .unknown _ f => match f with
+    | some b => .established b
+    | none => .unknown
+
+/-- Evidence state of the dependent awaited-dependency point. -/
+def Wait.dependency : Wait → EvidenceState Nat
+  | .immediate | .unsupported => .notApplicable
+  | .waits d _ | .unknown d _ => match d with
+    | some n => .established n
+    | none => .unknown
 
 /-- Abnormal termination and process loss are independent questions for each ending path. -/
 structure Ending where
@@ -116,6 +160,8 @@ structure Scope where
   config : Configuration
   /-- Canonically ordered, concrete operation inventory, including allocator contracts. -/
   paths : List Path
+  /-- Reached dependencies the permit covers, in canonical inventory order. -/
+  dependencies : List Nat
   deriving DecidableEq
 
 /-- Bounds must be derived independently for live and peak usage. -/
@@ -155,6 +201,36 @@ def matchesScope (expected : Scope) (p : Permit) : Bool :=
   !p.name.trimAscii.isEmpty && !c.build.trimAscii.isEmpty && !c.patch.trimAscii.isEmpty &&
   !c.config.trimAscii.isEmpty && !expected.paths.isEmpty &&
   decide (p.scope = expected) && justified p
+
+/-- A single named permit record shared by several Class 2 participants of one route
+(`req~sdk-heap-class2-permit~2`): it lists every participant's exact scope, including its
+part, direction, operations and reached dependencies, and justifies the combined live and peak
+demand of all participants. -/
+structure Shared where
+  /-- Auditable identity. -/
+  name : String
+  /-- Every participating part and direction, each with its exact scope. -/
+  members : List Scope
+  /-- Combined live envelope evidence. -/
+  live : Evidence
+  /-- Combined peak envelope evidence. -/
+  peak : Evidence
+  deriving DecidableEq
+
+/-- Combined demand is the sum of each participant's fixed-unit formula, with distinct
+participants and a positive unit size for each. -/
+def Shared.justified (sh : Shared) : Bool :=
+  !sh.members.isEmpty && decide ((sh.members.map (·.actor)).Nodup) &&
+    sh.members.all (fun m => decide (0 < m.config.unitBytes)) &&
+    decide (sh.live = .derived (sh.members.map fun m => m.config.active * m.config.unitBytes).sum ∧
+      sh.peak = .derived (sh.members.map fun m => m.config.limit * m.config.unitBytes).sum)
+
+/-- A shared permit covers a participant only when it lists that exact scope. -/
+def Shared.covers (expected : Scope) (sh : Shared) : Bool :=
+  let c := expected.config
+  !sh.name.trimAscii.isEmpty && !c.build.trimAscii.isEmpty && !c.patch.trimAscii.isEmpty &&
+  !c.config.trimAscii.isEmpty && !expected.paths.isEmpty &&
+  decide (expected ∈ sh.members) && sh.justified
 
 /-- Worked peer configuration. Capacity covers eight connections and two reconnects. -/
 def peers : Configuration := ⟨"middleware", "1.0.2", "eight-peers", 8, 2, 128, some 2⟩

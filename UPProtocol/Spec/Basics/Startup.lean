@@ -8,6 +8,7 @@ import UPProtocol.Spec.Basics.Status
 
 ## Main theorems
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
+From `Memory.initial`: `initial_reachable_separate` and `initial_budget`.
 
 ## up-spec References
 basics/resources/startup-memory.adoc:105–211,294–307,479–492,559–582,
@@ -355,6 +356,10 @@ structure Report where
   /-- Observed sealing and no unfinished handling. -/
   final : Bool
   deriving DecidableEq
+
+/-- Well-formed initial memory: open, empty, and with the computed deployment
+ceiling for this layout rather than a caller-chosen budget. Stages and requests start empty. -/
+def Memory.initial (load : Load) : Memory := { linked := { budget := placedBudget load } }
 
 /-- Count only retained backing and publish the finality signal on each report. -/
 def report (s : Memory) (cap : Nat) : Report :=

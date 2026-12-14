@@ -7,8 +7,8 @@ The scheduler advances strictly past the head command's deadline, runs its timer
 queues the work and grants a retry turn. No reply or cancellation intervenes.
 
 ## up-spec References
-* up-l3/usubscription/v3/README.adoc:687-710
-* up-l3/usubscription/v4/reset-objects-and-sequences.adoc:152-213
+* up-l3/usubscription/v3/README.adoc:681-704
+* up-l3/usubscription/v4/reset-objects-and-sequences.adoc:152-218
 -/
 
 namespace UPProtocol.Execution.Subscription
@@ -31,24 +31,29 @@ private theorem keep (s : State) (n : Nat) (h : ∀ x ∈ s.holders, x.options.e
   intro x mem
   simp [alive, h x mem]
 
-private theorem issue_again (p : Policy) (s : State) (k : Kind) (o : Options)
-    (holders : ∀ h ∈ s.holders, h.options.expiry = none)
+private theorem issue_again (p : Policy) (ok : p.endpointsValid) (s : State) (k : Kind)
+    (o : Options) (holders : ∀ h ∈ s.holders, h.options.expiry = none)
     (needed : if k = .start then s.holders ≠ [] else s.holders = []) :
     (issue p s k o).next = s.next + 1 ∧ continuing (issue p s k o) := by
-  cases k <;> simp [issue, continuing, persist] at needed ⊢ <;> simp [needed]
+  obtain ⟨r, hr⟩ := Option.isSome_iff_exists.mp
+    (encode_total p ok ⟨s.next, s.episode, k, s.now + p.timeout, o, .live, s.seq⟩)
+  cases k <;> simp [issue, hr, continuing, persist] at needed ⊢ <;> simp [needed]
   exact holders
 
 /-- A serviced timeout sends exactly one replacement and establishes the same premise anew. -/
-theorem next_attempt (p : Policy) (s : State) (due : continuing s) :
+theorem next_attempt (p : Policy) (ok : p.endpointsValid) (s : State) (due : continuing s) :
     let t := (roundEvents s).foldl (step p) s
     t.next = s.next + 1 ∧ continuing t := by
   obtain ⟨lease, c, cs, head, live, ep, needed⟩ := due
   have late : c.due < max (c.due + 1) s.now := by omega
-  cases k : c.kind <;> simp [k] at needed <;>
-    simp [roundEvents, head, step, advance, keep s _ lease, retire, persist, live, k,
+  cases k : c.kind <;> simp [k] at needed
+  · have hne : s.holders.isEmpty = false := by cases hh : s.holders <;> simp_all
+    simp [roundEvents, head, step, advance, keep s _ lease, hne, retire, persist, live, k,
+      timeout, late, retry, required, ep]
+    exact issue_again p ok _ .start _ lease needed
+  · simp [roundEvents, head, step, advance, retire, persist, live, k,
       needed, timeout, late, retry, required, ep]
-  · exact issue_again _ _ .start _ lease needed
-  · exact issue_again _ _ .stop _ (by simp) rfl
+    exact issue_again p ok _ .stop _ (by simp) rfl
 
 /-- Generate an ordinary input trace, recomputing the selected attempt after each round. -/
 def schedule (p : Policy) : Nat → State → List Event
@@ -58,12 +63,13 @@ def schedule (p : Policy) : Nat → State → List Event
     es ++ schedule p n (es.foldl (step p) s)
 
 /-- No fixed retry cap under persistent need and the specified service assumption. -/
-theorem scheduled_attempts (p : Policy) (s : State) (n : Nat) (due : continuing s) :
+theorem scheduled_attempts (p : Policy) (ok : p.endpointsValid) (s : State) (n : Nat)
+    (due : continuing s) :
     ((schedule p n s).foldl (step p) s).next = s.next + n := by
   induction n generalizing s with
   | zero => rfl
   | succ n ih =>
-    obtain ⟨sent, again⟩ := next_attempt p s due
+    obtain ⟨sent, again⟩ := next_attempt p ok s due
     rw [schedule, List.foldl_append, ih _ again, sent]
     omega
 
@@ -81,7 +87,8 @@ theorem idle_reads (p : Policy) (s : State) (n id : Nat) (due : retryDue s id) :
 theorem service_reachable :
     continuing (run {} [.join 1 {}]) ∧
     continuing (run {} [.join 1 {}, .leave 1]) := by
-  simp [continuing, run, step, join, leave, needsStart, Policy.remote, issue, persist,
-    retire, stopDue, validTopic, Uri.valid, alive, State.debt, aggregate]
+  constructor
+  · refine ⟨by decide, ⟨0, 1, .start, 300000, {}, .live, 0⟩, [], ?_, rfl, ?_, ?_⟩ <;> decide
+  · refine ⟨by decide, ⟨1, 1, .stop, 300000, {}, .live, 1⟩, [], ?_, rfl, ?_, ?_⟩ <;> decide
 
 end UPProtocol.Execution.Subscription

@@ -8,11 +8,14 @@ import UPProtocol.Spec.Basics.Permits
 
 ## Main theorems
 `exact_identity`, `configured_bounds` and `measured_refused` separate evidence from observation.
+`dependency_bound`, `shared_member` and `shared_combined` bind dependencies and shared permits.
+`unknown_keeps_deadline` and `unsupported_not_no` keep the three evidence states distinct.
 
 ## up-spec References
-basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-class2-permit~1`,
-`req~sdk-heap-class2-permit-envelope-no-count-only~1`,
+basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-class2-permit~2`,
+`req~sdk-heap-class2-permit-envelope-no-count-only~2`,
 basics/resources/heap-policies.adoc, `req~sdk-heap-five-part-policy~1`,
+`def~sdk-heap-policy-evidence-state~1`,
 basics/resources/heap-allocators-and-cleanup.adoc (allocator contract and cleanup).
 -/
 
@@ -35,6 +38,44 @@ theorem configured_bounds (s : Scope) (p : Permit) (h : matchesScope s p) :
 theorem measured_refused (s : Scope) (p : Permit) (n : Nat) :
     matchesScope s { p with peak := .measured n } = false := by
   simp [matchesScope, justified]
+
+/-- An unknown wait capability keeps an independently established finite deadline. -/
+theorem unknown_keeps_deadline (d : Option Nat) (b : Bool) :
+    (Wait.unknown d (some b)).canWait = .unknown ∧
+      (Wait.unknown d (some b)).deadline = .established b := ⟨rfl, rfl⟩
+
+/-- Without an independent answer every dependent point of an unknown wait stays unknown. -/
+theorem silent_dependents :
+    Wait.silent.deadline = .unknown ∧ Wait.silent.dependency = .unknown := ⟨rfl, rfl⟩
+
+/-- An unsupported operation is never an established non-waiting operation, and it is always
+distinguishable from an unknown one. -/
+theorem unsupported_not_no (w : Wait) (h : w = .unsupported) :
+    w.canWait ≠ .established false ∧ w.canWait ≠ .unknown ∧ w.deadline = .notApplicable := by
+  subst h; simp [Wait.canWait, Wait.deadline]
+
+/-- An established "waits" asserts the trigger; it is never used for an unknown capability. -/
+theorem waits_established (d : Option Nat) (f : Option Bool) :
+    (Wait.waits d f).canWait = .established true := rfl
+
+/-- An accepted permit binds the covered dependency inventory exactly. -/
+theorem dependency_bound (s : Scope) (p : Permit) (h : matchesScope s p) :
+    p.scope.dependencies = s.dependencies := by
+  rw [(exact_identity s p h).1]
+
+/-- A shared permit covers only a listed participant scope. -/
+theorem shared_member (s : Scope) (sh : Shared) (h : sh.covers s) : s ∈ sh.members := by
+  simp only [Shared.covers, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2
+
+/-- A covering shared permit justifies the combined live and peak demand of all its
+distinct participants. -/
+theorem shared_combined (s : Scope) (sh : Shared) (h : sh.covers s) :
+    (sh.members.map (·.actor)).Nodup ∧
+    sh.live = .derived (sh.members.map fun m => m.config.active * m.config.unitBytes).sum ∧
+    sh.peak = .derived (sh.members.map fun m => m.config.limit * m.config.unitBytes).sum := by
+  simp only [Shared.covers, Shared.justified, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.2.1.1.2, h.2.2⟩
 
 /-- The example's two numeric bounds are derived from parameters, independent of measurement. -/
 theorem peer_bounds :

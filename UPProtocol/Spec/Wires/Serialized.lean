@@ -12,7 +12,10 @@ send and read use fixed formats. receiveValue commits replay before inner decode
 read_counted and committed_on_failure separate complete input from storage and replay.
 
 ## up-spec References
-* up-l1/wires/serialized/format-and-encoding.adoc (req~wire-serialized-one-format~1)
+* up-l1/wires/serialized/format-and-encoding.adoc (req~wire-serialized-one-format~1,
+  req~wire-serialized-largest-encoding-stated~1)
+* up-l1/wires/e2e/headers-and-records.adoc (req~wire-e2e-header-format~1,
+  req~wire-e2e-serialized-distinct-encoding-id~1)
 * up-l1/wires/serialized/decoding-refusals-and-examples.adoc
   (req~wire-serialized-decode-input-only~1)
 -/
@@ -157,7 +160,8 @@ def readXcdr (e : XCDR2.Endpoint) (bs : Bytes) (allocationAvailable : Bool) :
   | some v => if allocationAvailable then .ok v else .error .allocationFailed
 
 /-- A same-type inner wire. Functions and size claims are supplied by its format contract.
-The two adapters below reuse the complete checked decoders, including XCDR2 evolution. -/
+Output extent (`maximum`) and maximum admitted input (`maxInput`, e.g., for XCDR2 evolved
+writers) are carried independently. -/
 structure Contract (α : Type) where
   /-- Setup validation for the supplied grammar and version. -/
   valid : Bool
@@ -165,7 +169,7 @@ structure Contract (α : Type) where
   encoding : Nat
   /-- Minimum complete output extent, without the E2E header. -/
   minimum : Nat
-  /-- Exact maximum if the inner format declares one. -/
+  /-- Exact maximum output extent if the inner format declares one. -/
   maximum : Option Nat
   /-- Checked encoder. -/
   encode : α → Option Bytes
@@ -175,18 +179,69 @@ structure Contract (α : Type) where
   allocateWrite : Bool
   /-- Declared fallible decoding site. -/
   allocateRead : Bool
+  /-- Maximum admitted inner input extent when evolution admits longer writers. -/
+  maxInput : Option Nat := none
+  /-- Finite maximum of a bounded variable-length grammar, if any. Distinct from
+  `maximum`, the exact declared output ceiling used for exact sizing. -/
+  grammarMax : Option Nat := none
+  /-- Inner grammar identity, for the deployment's identifier assignment. -/
+  grammar : Nat := 0
+  /-- Inner grammar version. -/
+  version : Nat := 0
 
-/-- Both string grammars accept an empty value. Only counted strings need a length word. -/
+/-- Size classes of an inner format. -/
+inductive SizeClass where
+  /-- No finite grammar maximum. -/
+  | unbounded
+  /-- Variable length up to a finite maximum. -/
+  | bounded (max : Nat)
+  /-- Every encoding has this exact length. -/
+  | fixed (size : Nat)
+  deriving DecidableEq, Repr
+
+/-- Classify a contract by its declared extents. -/
+def Contract.sizeClass {α : Type} (k : Contract α) : SizeClass :=
+  match k.maximum, k.grammarMax with
+  | some n, _ => if k.minimum = n then .fixed n else .bounded n
+  | none, some g => .bounded g
+  | none, none => .unbounded
+
+/-- Finite inner bound if the format has one. -/
+def Contract.bound {α : Type} (k : Contract α) : Option Nat := k.maximum <|> k.grammarMax
+
+/-- Effective maximum admitted inner input extent. -/
+def Contract.effectiveMaxInput {α : Type} (k : Contract α) : Option Nat :=
+  k.maxInput <|> k.maximum
+
+/-- Grammar identity of the two example string codecs. -/
+def Codec.grammar : Codec → Nat
+  | .counted => 1
+  | .raw => 2
+
+/-- Wire identity of a detail format: identifier, grammar and version, excluding the local
+allocation-site policy. -/
+def Format.grammarId (f : Format) : Rpc.Grammar := ⟨f.encoding, f.codec.grammar, f.version⟩
+
+/-- Both string grammars accept an empty value. Only counted strings need a length word. A
+four-byte count admits bodies below `2^32`, so counted is bounded variable-length with grammar
+maximum `4 + (2^32 - 1)`; raw has no count and no grammar bound. -/
 def bytesContract (f : Format) : Contract Bytes :=
-  ⟨approved f,f.encoding,if f.codec = .raw then 0 else 4,none,
-    render f.codec,parse f.codec,f.allocateWrite,f.allocateRead⟩
+  { valid := approved f, encoding := f.encoding, minimum := if f.codec = .raw then 0 else 4
+    maximum := none, encode := render f.codec, decode := parse f.codec
+    allocateWrite := f.allocateWrite, allocateRead := f.allocateRead, maxInput := none
+    grammarMax := if f.codec = .counted then some (4 + (2^32 - 1)) else none
+    grammar := f.codec.grammar, version := f.version }
 
-/-- An XCDR2 writer has one exact extent. Reader alternatives are checked separately. -/
+/-- An XCDR2 adapter carries reader output extent (`maximum`) and largest admitted writer
+input extent (`maxInput:= some (XCDR2.maxInput e)`) independently. -/
 def xcdrContract (e : XCDR2.Endpoint) (id : Nat) (writeAlloc readAlloc : Bool) :
     Contract XCDR2.Value :=
-  let size := XCDR2.extent e.reader
-  ⟨XCDR2.ready e && decide (0xf000 ≤ id ∧ id ≤ 0xfffe),id,size,some size,
-    XCDR2.encode e.maxSize e.reader,XCDR2.decode e,writeAlloc,readAlloc⟩
+  let outSize := XCDR2.extent e.reader
+  let inMax := XCDR2.maxInput e
+  { valid := XCDR2.ready e && decide (0xf000 ≤ id ∧ id ≤ 0xfffe), encoding := id
+    minimum := outSize, maximum := some outSize, encode := XCDR2.encode e.maxSize e.reader
+    decode := XCDR2.decode e, allocateWrite := writeAlloc, allocateRead := readAlloc
+    maxInput := some inMax, grammar := 3, version := 2 }
 
 /-- The same deployment binds native and serialized assignments. Error and control grammar
 absence means header only, distinct from a present empty raw string. -/
@@ -210,16 +265,32 @@ structure Composition (α : Type) where
 
 variable {α : Type}
 
-/-- Reject unusable extents before reservation (req~ssr-e2e-max-length-stated~1).
-An exact-size success contract with optional details has a separate maximum per row. -/
+/-- The whole on-wire format the deployment must assign to the outer identifier: the inner
+success grammar plus the presence and grammar of error and refusal detail. -/
+def Composition.described (d : Composition α) : Rpc.Described :=
+  ⟨d.inner.encoding, d.inner.grammar, d.inner.version,
+    d.errorDetail.map Format.grammarId, d.controlDetail.map Format.grammarId⟩
+
+/-- Reject unusable extents before reservation. When an inner contract declares a maximum
+admitted input (e.g., XCDR2 evolution), `maxExtent` must accommodate `h + effectiveMaxInput`
+so every admitted writer fits. -/
 def setup (d : Composition α) : Bool :=
   let h := headerSize d.kind
   let fits := fun n => decide (h + n ≤ d.maxExtent ∧ h + n ≤ d.routeBound)
   let valid := fun f : Format => approved f && fits (bytesContract f).minimum
-  d.inner.valid && d.deployment.valid && decide (d.outer ∈ d.deployment.serialized ∧
-    d.outer ≠ d.inner.encoding ∧ d.maxExtent < 2^32) && fits d.inner.minimum &&
-    d.inner.maximum.all (fun n => decide (h + n = d.maxExtent)) &&
+  d.inner.valid && d.deployment.valid && d.deployment.assigns d.outer d.described &&
+    decide (d.outer ≠ d.inner.encoding ∧ d.maxExtent < 2^32) && fits d.inner.minimum &&
+    d.inner.effectiveMaxInput.all (fun n => decide (h + n = d.maxExtent)) &&
+    d.inner.maximum.all (fun n => decide (h + n ≤ d.maxExtent ∧ h + n ≤ d.routeBound)) &&
     (d.kind != .response || (d.errorDetail.all valid && d.controlDetail.all valid))
+
+/-- Admitted outer extent for reservation: the composition ceiling and route bound intersected
+with the header plus any finite inner bound. -/
+def reservation (d : Composition α) : Nat :=
+  let ceiling := min d.maxExtent d.routeBound
+  match d.inner.bound with
+  | some n => min ceiling (headerSize d.kind + n)
+  | none => ceiling
 
 /-- Checked body construction. A declared write failure produces no bytes. -/
 def encodeBody (k : Contract α) (value : α) (available : Bool) : Except SendError Bytes := do
@@ -264,21 +335,24 @@ def emitReply (d : Composition α) (r : Reply) (input : Body α) (available : Bo
 
 /-- Select composition shape before identity, then parse the complete inner encoding only
 after ID, echo and status checks (req~wire-e2e-common-corrupt-excluded-combinations~1).
+The full incoming extent is checked against the composition's own ceiling `P_max` before any
+integrity or inner work (`req~wire-e2e-header-format~1`).
 A forbidden body is corrupt. Malformed contents under an admitted grammar are inner failure. -/
 def checkReply (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet) (available : Bool) :
     Except Rpc.Failure (Rpc.Outcome α) := do
   if !setup d || d.kind != .response then throw .setup
   let .bound n := bindSource c.plan p.sender | throw .invalidMetadata
+  if p.bytes.length > d.maxExtent then throw .encoding
   let body := p.bytes.drop 48
   let row := field p.bytes 29 1
   let detail := details d row
   let allowed := row == 0 || detail.isSome || body.isEmpty
   if !integrity .response p.bytes body allowed then throw (.wire .corrupt)
   if let some why := classifyID n (field p.bytes 0 4) then throw (.wire why)
-  if let some why := Rpc.checkEcho ⟨c.clientID,c.sent,p.status⟩ p.bytes then throw why
+  if let some why := Rpc.checkEcho ⟨c.clientID,c.sent,p.outer⟩ p.bytes then throw why
   if row = 0 then return .value (← decodeBody d.inner body available)
   let decoded ← detail.mapM (fun f => decodeBody (bytesContract f) body available)
-  if row = 1 then return .ordinary p.status decoded
+  if row = 1 then return .ordinary ((UCode.ofNat? (field p.bytes 30 2)).getD .unknown) decoded
   let kind := field p.bytes 32 1
   return if row = 2 then .finalRejection kind else .advisory kind
 
@@ -293,12 +367,14 @@ structure Delivery (α : Type) where
   /-- Common gates actually entered. -/
   gates : List Rpc.Gate
 
-/-- Inner processing is reachable only from the successful commit branch. -/
+/-- Inner processing is reachable only from the successful commit branch. A frame longer than
+the composition ceiling stops at the encoding stage before the replay commit. -/
 def ingress (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat)
     (present : Bool) : Rpc.Screen Replay.Receipt :=
   Rpc.screen t.plan a.sender (fun _ => a.onTime) (fun _ => present && outer == d.outer)
     (fun _ =>
       if !setup d || d.kind != Replay.incoming t.plan.key then ⟨t,.setup⟩
+      else if a.payload.length > d.maxExtent then ⟨t,.encoding⟩
       else Replay.receive t a)
 
 /-- Preserve the original table on every early failure. -/
@@ -348,7 +424,7 @@ def sendProtected (d : Composition α) (s : Sender) (v : α) (available : Bool) 
       | .error why => fail why
       | .ok bs =>
         let n := headerSize d.kind + bs.length
-        if n > d.maxExtent ∨ n > d.routeBound then fail .extent
+        if n > reservation d then fail .extent
         else finish locked (d.kind == .request) (some bs)
 
 /-- A failed tie cannot report an outcome or change the reused call. -/
@@ -362,23 +438,32 @@ structure Response (α : Type) where
   /-- Ordered trace after a successful tie. -/
   gates : List Rpc.Gate
 
-/-- Correlation and raw admission precede both the clock and all codec work. -/
-def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
-    (pkt : Rpc.Packet) (now : Nat) (available : Bool) : Response α :=
+/-- Correlation and raw admission precede both the clock and all codec work. The time gate keeps
+call expiry, clock failure, response age and operation expiry distinct ; only the first
+two end the call, and acceptance is judged at the completion instant against `D`. A failed
+call-clock read is call expiry, not a message refusal, and posts no frame debit. -/
+def receiveReplyClocked (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (pkt : Rpc.Packet) (k : Rpc.Clocks) (available : Bool) : Response α :=
   match Rpc.correlate c tie with
   | none => ⟨{call := c},none,none,[]⟩
   | some token =>
-    let q := Rpc.screen c.plan pkt.sender (fun _ => isWithinDeadline now c.deadline)
+    let v := Rpc.timeVerdict c.deadline k
+    let q := Rpc.screen c.plan pkt.sender (fun _ => v == .onTime)
       (fun _ => pkt.present && pkt.encoding == d.outer)
       (fun _ => checkReply c d pkt available)
     let result := match q with
       | .missing => .error .membership
-      | .expired => .error .ttl
+      | .expired => .error v.failure
       | .unprotected => .error .unprotected
       | .checked result => result
     let charge := match result with
-      | .error why => some (Rpc.debit c.plan.key why)
+      | .error why => if why.chargesFrame then some (Rpc.debit c.plan.key why) else none
       | .ok _ => none
-    ⟨Rpc.step c (some now) (.arrival token result),some result,charge,q.trace⟩
+    ⟨Rpc.step c k.wall (.arrival token result),some result,charge,q.trace⟩
+
+/-- Receive with only a readable wall bound and no separate response-age or operation check. -/
+def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (pkt : Rpc.Packet) (now : Nat) (available : Bool) : Response α :=
+  receiveReplyClocked c tie d pkt ⟨some now, none, none, true⟩ available
 
 end UPProtocol.Wires.Serialized

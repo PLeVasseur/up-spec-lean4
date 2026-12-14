@@ -12,7 +12,7 @@ import UPProtocol.Thm.Basics.Hex
 
 ## up-spec References
 basics/uuid.adoc:26–28,112–136, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
-basics/uattributes.adoc:232–273, `dsn~up-attributes-id~2`, `dsn~up-attributes-ttl-timeout~2`.
+basics/uattributes.adoc:232–273, `dsn~up-attributes-id~3`, `dsn~up-attributes-ttl-timeout~3`.
 -/
 
 namespace UPProtocol.Basics
@@ -24,15 +24,21 @@ theorem never_expires (id : UUID) (now : Nat) :
     id.expired none now = false ∧ id.expired (some 0) now = false := by
   simp [expired]
 
-/-- A positive TTL permits the last millisecond, even at the maximum timestamp. -/
-theorem timely (id : UUID) (ttl : Fin (2^32)) (positive : 0 < ttl.val) (now : Nat) :
-    id.expired (some ttl) now = false ↔ now ≤ id.timestamp + ttl.val := by
-  simp [expired, positive]
+/-- A positive TTL on a UUIDv7 permits the last millisecond, even at the maximum timestamp. -/
+theorem timely (id : UUID) (ttl : Fin (2^32)) (positive : 0 < ttl.val) (v7 : id.isV7 = true)
+    (now : Nat) : id.expired (some ttl) now = false ↔ now ≤ id.timestamp + ttl.val := by
+  simp [expired, positive, v7]
 
-/-- Only a strict overrun expires a positive TTL. -/
-theorem expired_iff (id : UUID) (ttl : Fin (2^32)) (positive : 0 < ttl.val) (now : Nat) :
-    id.expired (some ttl) now = true ↔ id.timestamp + ttl.val < now := by
-  simp [expired, positive]
+/-- Only a strict overrun expires a positive TTL on a UUIDv7. -/
+theorem expired_iff (id : UUID) (ttl : Fin (2^32)) (positive : 0 < ttl.val) (v7 : id.isV7 = true)
+    (now : Nat) : id.expired (some ttl) now = true ↔ id.timestamp + ttl.val < now := by
+  simp [expired, positive, v7]
+
+/-- `dsn~up-attributes-ttl-timeout~3`. Under a positive TTL an ID that is not a UUIDv7 makes the
+message ineligible at every receiving time, with no timestamp read from non-v7 bits. -/
+theorem non_v7_ineligible (id : UUID) (ttl : Fin (2^32)) (positive : 0 < ttl.val)
+    (other : id.isV7 = false) (now : Nat) : id.expired (some ttl) now = true := by
+  simp [expired, positive, other]
 
 /-- The hex-and-dash codec preserves both full words independently of version. -/
 theorem text_round_trip (id : UUID) : parse? id.text = some id := by

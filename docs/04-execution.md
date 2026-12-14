@@ -1,224 +1,227 @@
 # Execution guide
 
-This finite model targets sealed W637 tree `92fa3d1590e9fcaf66719a35d1197ec89a2db983`.
-Start with the [scenarios](../UPProtocol/Examples/Execution.lean), then open the
-[specifications](../UPProtocol/Spec/Execution.lean) and [proofs](../UPProtocol/Thm/Execution.lean).
+This finite model targets the sealed up-spec tree
+`1563402e7290b88b8e19908e86b6adb57441df1e` (v0.5.0).
+Start with the [neutral scenarios](../UPProtocol/Examples/Execution.lean) and
+[profile scenarios](../UPProtocol/Examples/Profile.lean), then open the
+[neutral specifications](../UPProtocol/Spec/Execution.lean),
+[profile RPC specification](../UPProtocol/Spec/Profile/Execution/Rpc.lean), and their
+[proofs](../UPProtocol/Thm/Execution.lean) and
+[profile proofs](../UPProtocol/Thm/Profile/Execution/Rpc.lean).
 All source paths below are relative to the sealed tree. SDK credit is zero.
 
-## RPC from creation to disposal
+## Rule-to-transition map
 
-[Rpc](../UPProtocol/Spec/Execution/Rpc.lean) uses monotonic milliseconds from creation.
-The `Calls.setup` trace rounds one microsecond up to one millisecond. A response at 101
-can still be read at 120. A first response or peer-loss observation at 102 is too late.
-A provider success includes even a zero-byte result. A generic consumer tolerates absence.
-The protobuf layer supplies a trusted decode of the received bytes. `consume` checks body
-presence and agreement with the error code. Reversed protobuf field order is legal.
-An unprotected advisory on a protected route survives ordinary refusals in `timeoutReason`.
-Protection results and decoded headers are inputs. The model supplies no cryptography.
+| Domain | Lean spec & proofs | Governing sealed anchors |
+| --- | --- | --- |
+| Neutral RPC | `Spec/Execution/Wire.lean`, `Spec/Execution/Rpc.lean`, `Thm/Execution/Rpc.lean` | `up-l2/api.adoc:303-538`, `basics/error_model.adoc:112-214`, `basics/uattributes.adoc:511-582,644-792`, `up-l1/utransport.adoc:491,675`, `up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc:734-742,832-848`, `up-l2/execution/notifications-abandonment-and-timers.adoc:49-128,269-390,521-587,660-682` |
+| Rust Profile RPC | `Spec/Profile/Execution/Rpc.lean`, `Thm/Profile/Execution/Rpc.lean` | `safety/requirements/up-rust/up-l2/api/{rpc-deadlines-and-correlation,rpc-response-checks,rpc-response-admission-and-outcomes,rpc-server-requests,rpc-server-refusals-and-sets}.adoc`, `safety/requirements/up-rust/up-l1/runtime/{allocation-waits-clocks-and-qos,lease-drops}.adoc`, `safety/requirements/up-rust/up-l1/route-observation/ttl-judgement-and-rounding.adoc` |
+| Streamer & Carrier | `Spec/Execution/Carrier.lean`, `Spec/Execution/Streamer.lean`, `Thm/Execution/{Streamer,Journal,Retry,Conservation}.lean` | `up-l2/dispatchers/README.adoc:70-97,133-216,317-441`, `up-l2/streamer/{per-frame-checks-and-filters,workers-and-route-gates,loss-accounting-and-rpc-errors,egress-metadata-and-invariants,forwarding-and-payloads}.adoc` |
+| Shared Subscriptions | `Spec/Execution/SubscriptionWire.lean`, `Spec/Execution/Subscription.lean`, `Thm/Execution/{Subscription,Service}.lean` | `up-l3/usubscription/v3/README.adoc:162-321,543,681-704`, `up-l3/usubscription/v4/{overview-and-subscriber,reset-objects-and-sequences,topics-states-and-notifications}.adoc`, `up-core-api/uprotocol/core/usubscription/{v3,v4}/usubscription.proto` |
+| Discovery | `Spec/Execution/Discovery.lean`, `Thm/Execution/Discovery.lean` | `up-l3/udiscovery/v3/{client,service}.adoc`, `up-core-api/uprotocol/core/udiscovery/v3/{udiscovery,udiscovery_replicator}.proto` |
+| uTwin | `Spec/Execution/Twin.lean`, `Thm/Execution/Twin.lean` | `up-l3/utwin/v2/README.adoc:114-261`, `up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-74` |
 
-Only `poll` and `register` return a pending wait. Each installs a timer and rechecks its
-own latch atomically. Other actions are runtime events. The two-slot simulation tags timer
-deliveries by tenure and serial. See [Rpc proofs](../UPProtocol/Thm/Execution/Rpc.lean)
-`pending_covered`, `response_wakes`, `old_timer`, `next_progress_timeout` and `terminal_trace`.
-Dropping a delivered but unread value retires the handle and preserves the decision.
-`disposed_trace` excludes later reads. `drive_drain` requires a release opportunity for
-each charged owner. `delivered_balance` covers arbitrary post-acceptance actions.
-A genuinely lost handle can retain charges. There is no remote cancellation action.
+## Neutral RPC from creation to disposal
 
-* `up-l2/api.adoc` 303–483, `dsn~communication-layer-rpc-server-response-correlation~1`,
-  `dsn~communication-layer-rpc-client-call-options-ttl~1` and
-  `dsn~communication-layer-rpc-client-timeout-deadline-exceeded~1`.
-* `up-l2/execution/notifications-abandonment-and-timers.adoc` 46–115, 275–374, 508–584,
-  `req~sdk-owned-frame-async-kept-pending-notification~1`,
-  `req~sdk-owned-frame-async-kept-abandon-owners-at-most-once~1` and
-  `req~sdk-owned-frame-async-kept-committed-result-stands~1`.
-* `basics/error_model.adoc` 166–183 and
-  `up-l2/streamer/loss-accounting-and-rpc-errors.adoc` 469–484.
+[Wire](../UPProtocol/Spec/Execution/Wire.lean) reuses the signed 32-bit wire status
+representation from `UPProtocol.Spec.Basics.Proto` (`RawCode := Int32`, `ReceivedStatus`) so
+unrecognized wire status codes (such as `17` or `-1`) propagate intact to callers without
+collapsing to `Ok` or `Unknown`, while outbound provider codes remain canonical `UCode`.
+Mismatched decoded `UStatus` candidates are exposed separately in `Delivery.mismatchedDetails`.
 
-## Checked carriers and bounded work
+[Rpc](../UPProtocol/Spec/Execution/Rpc.lean) tracks logical expiry `D = r.start + r.ttl`
+strictly before every other transition:
 
-[Wire](../UPProtocol/Spec/Execution/Wire.lean) assumes normalized hosts, checked scalar
-widths and in-range protobuf inputs. Instance zero fails checked use even in a filter.
-Service type zero is legal. [Carrier](../UPProtocol/Spec/Execution/Carrier.lean) checks
-message roles, exclusive headers, UUIDv7 and trace syntax before binding limits.
-See `shape_iff` and `admitted_roles` for the corresponding obligations. A Publish
-may restrict the destination authority with all four numeric wildcards. Serialized data
-always includes its encoding. See `basics/uri.adoc` 203–283, `basics/uattributes.adoc`
-234–334, 435–447 and the message-specific rules in the validation table at 817 ff.
+* **First-event commitment:** `drive` closes any pending tenure strictly past `D` (`now > D`)
+  via `closeIfExpired` BEFORE running any action — including `.abandon` and `.lose` — separating
+  handle disposal (`dropped = true`) from the immutable decision (`strict_past_deadline_always_expires`).
+  `System.step` closes all due pending tenures across both slots (`closeAllDue`) before any
+  other slot or server event runs. `.clockFailed` models a failed required deadline-clock read.
+* **Neutral arrival classification:** `Response.arrival : ArrivalClass` separates `.terminal`
+  (regular response), `.finalRefusal kind` (terminal `Aborted` tagged with `finalRefusalKind`),
+  `.advisory kind` (non-terminal advisory keeping the call open and occupying the advisory
+  priority slot), and `.refused reason` (admission/wire/unprotected refusal keeping the call
+  open and NEVER populating `advisory`).
+* **Explicit transport receipt:** `Event.receive` checks `r.start ≤ now ≤ r.start + r.ttl`
+  before admitting a request into `System.received`; `Event.dispatch` dispatches ONLY requests
+  previously admitted by timely transport receipt.
+* **Wait and cleanup guarantees:** `pending_covered`, `response_wakes`, `async_terminal_wakes`,
+  `old_timer`, `terminal_trace`, `disposed_trace`, `drive_drain`, and `delivered_balance` cover
+  wait registrations, wake-before-retire, and per-owner release conservation.
 
-Metadata reuse needs valid parsing, unchanged meaning, a fit and no pending update.
-Rebuild placement independently. The `Routes.collision` fixture changes byte order on
-an unchanged layout. Binding observations supply conversion bytes, native held-view or
-source-access admission, and changed coverage. The model checks the choice and drops a
-stale protection claim. It does not prove physical storage, synchronization or ABI facts.
-See `up-l2/streamer/egress-metadata-and-invariants.adoc` 24–59 and
-`req~up-streamer-carrier-metadata-convert-or-refuse~1`, plus
-`up-l2/streamer/forwarding-and-payloads.adoc` 664–715.
+## Rust Profile RPC
 
-[Streamer](../UPProtocol/Spec/Execution/Streamer.lean) models a locked route, one reverse
-reservation and one writer. `Route.capacity` bounds all forward slots. `Route.slots` bounds
-only retention. A take charges a slot through preparation, parking, outstanding submit and
-discard cleanup. Transfer or explicit release returns it. Exhaustion leaves ingress untaken.
-A successful reverse call holds its own reservation until `reverseDone`. The allocation key
-abstracts a fresh response UUID. See `sent_valid` and `unreserved_loss`.
+[Profile Execution RPC](../UPProtocol/Spec/Profile/Execution/Rpc.lean) refines neutral RPC
+under the `up-rust` safety requirements (verified in
+[Profile Execution RPC proofs](../UPProtocol/Thm/Profile/Execution/Rpc.lean)):
 
-* [Conservation](../UPProtocol/Thm/Execution/Conservation.lean) proves `trace_balanced` and
-  `accounted` from activation. Admission history, primitive increments and reverse calls
-  are independent observations. A fabricated hole fails `aligned`. The unbounded journal
-  is proof history. The diagnostic counter projection saturates at UInt32 maximum.
-* [Journal](../UPProtocol/Thm/Execution/Journal.lean) proves immutable decisions, gate
-  latching and the parked bound. [Retry](../UPProtocol/Thm/Execution/Retry.lean) charges
-  one abstract unit per worker action. `containment`, `right_turn` and `shared_slots`
-  cover one interleaved pass with reserved budgets. `scheduled_drain` assumes sufficient
-  dedicated start/return pairs. There is no wall-time bound or fairness guarantee.
-  See `up-l2/streamer/egress-metadata-and-invariants.adoc` 525–550 and 724–759.
+* **Dual clock domains & instant serialization:** `ClockSample` separates monotonic time
+  (`mono`) from wall time (`wall`). RPC call deadlines, DC1(e) response wire age, and server
+  TTL admission use `wall`. Ordinary wall-clock backward adjustments are never reinterpreted as
+  monotonic rollback. A failed required wall-clock read (`wall = none`) expires every still-
+  pending call once, increments `deadlineClockFailures` without adding any frame refusal count,
+  keeps already-committed outcomes unchanged, and ignores later recovery. `stepInstant` runs all
+  eligible equal-time arrivals at `t = D` before the closing phase at `D`.
+* **Tenure tie first, then applicable membership, then wall-clock TTL:** `deliverIngress` is
+  the ONLY external response arrival entry point (there is no `.response` slot action). Full
+  tenure tie (slot, tenure, sent, request correlation, peer identity, peer incarnation) executes
+  FIRST outside the slot: mismatches count `peerTieMismatch` and leave `lastOrdinary` and
+  `timeoutDiag` completely untouched (`peer_tie_mismatch_leaves_slot_untouched`). After a
+  successful tie, applicable pre-substitution declared-sender membership (non-explicit-only E2E
+  route with empty raw source authority) runs BEFORE wall-clock/TTL checks
+  (`membership_short_circuits_wall_clock`).
+* **Single response TTL & wire bridge:** `ArrivalEvidence` uses `ev.response.ttl` as the sole
+  response TTL. Zero TTL skips wall-clock sampling and never expires (`zero_ttl_never_expires_or_reads_clock`).
+  Positive TTL uses wall time independently of call deadline (`dc1e_rejects_aged_response_before_deadline`)
+  and agrees with `UPProtocol.Wires.Rpc.timeVerdict` consumed by
+  `UPProtocol.Profile.Wires.Serialized.receiveReplyArbitrated` (`serialized_wire_agrees_with_profile_age`).
+* **Plain and protected wire admission & unified ledger:** Plain-route non-OK responses complete
+  directly; plain-route OK responses with absent payload obey `allowAbsentPayload`; plain-route
+  OK responses with present payload require wire acceptance. Protected verdicts are checked for
+  consistency against outer `commstatus` and body (`protectedVerdictConsistent`). Every refusal
+  exit debits `IngressCounters.totalClientRefusals` by exactly 1 under its exact deciding cause
+  (`deliverIngress_refusal_conservation`).
+* **Ordered 4-step server admission & completion:** `ServerRequest` is distinct from outbound
+  `Invocation`/`Request`. `serverAdmit` runs Step 1 (zero-TTL / unreadable clock / expired),
+  Step 2 (payload admission & protected-native preflight, refusing protected empty requests),
+  Step 3 (E2E wire check), and Step 4 (payload decode) in strict short-circuit order, counting
+  each cause separately and recording sent or unsent answers. `serverComplete` completes active
+  handlers with explicit sent/unsent answer accounting.
+* **Lease ownership:** `leaseHeld = true` blocks slot reuse even after `observe` and full
+  owner `cleanup` until explicit `dropLease` (`live_lease_blocks_reuse`,
+  `dropped_lease_allows_reuse`).
 
-## Decision index for A09 and W637
+## Streamer and Carrier
 
-Each S number below refers to the A09 specification finding. These decisions apply to the
-modeled paths. A witness for a policy choice shows why an extra premise matters.
+[Carrier](../UPProtocol/Spec/Execution/Carrier.lean) and
+[Streamer](../UPProtocol/Spec/Execution/Streamer.lean) model one locked route, one reverse
+reservation, and one writer:
 
-### S01–S04 · Streamer
+* **Refusal precedence (`req~up-streamer-refusal-cause-precedence~1`):** `refusal` evaluates
+  strictly in the order: (1) `expired` (`DeadlineExceeded`), (2) `clock` (`Internal`),
+  (3) `gated` (`Unavailable`), (4) static `limits` (unreserved source, envelope shape/width,
+  metadata reuse/conversion, native or encoding filter, payload size, token size). Proven
+  exhaustively by `refusal_precedence`. `Frame.status` uses `Option RawCode` (retaining signed
+  32-bit unrecognized response codes).
+* **Final-on-success submit & unified post-failure decision:** Eligibility is sampled at submit
+  start. A completed `.success` is ALWAYS final (`commit`, `handoff_clock`): neither gate
+  changes nor elapsed time during an in-flight submit cause loss, violations, or RPC errors.
+  Failed dispositions (`.failure` and `.ackLost`) share `postFailure`: `expired` (`DeadlineExceeded`)
+  -> `clock` (`Internal`) -> closed-gate `.failed .unavailable` (`Unavailable`) -> retry
+  eligibility. Both counter bucket and RPC status code derive from this single decision.
+* **Eviction victim & parked rescan:** `victimCause` classifies an evicted ticket under the full
+  precedence order (`expired` -> `clock` -> `gated` -> `full`). `sweep` (`Event.drain`) rescans
+  any non-invoked parked ticket under `expired` -> `clock` -> `gated` even on an open route.
+* **Conservation & bounded work:** [Conservation](../UPProtocol/Thm/Execution/Conservation.lean),
+  [Journal](../UPProtocol/Thm/Execution/Journal.lean), and
+  [Retry](../UPProtocol/Thm/Execution/Retry.lean) prove `trace_balanced`, `accounted`,
+  `trace_fits`, `containment`, `shared_slots`, and `scheduled_drain`. Unreserved frames are
+  counted Streamer-wide by `ingest` without touching any route (`foreign_untouched`).
 
-See the [handoff proofs](../UPProtocol/Thm/Execution/Streamer.lean). Paths in this section
-are under `up-l2/streamer/` except for the dispatcher chapter.
+## Shared Subscriptions
 
-* **S01** · `per-frame-checks-and-filters.adoc` 315–334, 376 and
-  `up-l2/dispatchers/README.adoc` 416–422 give expiry priority at TTL + 2 or later.
-  This implementation also refuses at +1. Next come gate, source reservation, shape and
-  width, metadata, payload representation or filter, payload size, token size and unreadable
-  clock. `expiry_first` and `simultaneous` check the intersection. The reverse route
-  independently checks reservation, generation, gate and capacity.
-* **S02** · `loss-accounting-and-rpc-errors.adoc` 95–108, 282, 440–443 and
-  `req~up-streamer-discard-only-listed~1` close the retry list. `retry_stop` and
-  `final_retry` charge one send failure for ineligibility or exhaustion. The reason
-  selects the code. A next-hop format rejection gives InvalidArgument on an open route.
-  On an open route, expiry first detected at a failed return prevents parking. The send
-  failure counts once and reports DeadlineExceeded. See `expired_failure` and line 103.
-* **S03** · `per-frame-checks-and-filters.adoc` 52–70 distinguishes the Streamer window
-  from receiver expiry. `workers-and-route-gates.adoc` 431–435 and 628 settle gate races.
-  `closed_start`, `commit` and `closed_failure` distinguish a blocked start, in-flight
-  success and in-flight failure. The latter counts send failure and returns Unavailable.
-  The time check during a suspended submit needs transport cooperation. `late_offer`
-  assumes a TTL interlock at return. `handoff_clock` records a late completed weak-leg
-  transfer as physical and a violation. `duplicate_physical` exposes lost acknowledgments.
-* **S04** · `loss-accounting-and-rpc-errors.adoc` 392, 445–448 and 637 exclude malformed
-  frames from RPC accounting. `malformed_table` records a route fault only. An identifiable
-  request with impossible correlation incurs an unsent report and zero reverse calls.
-  See `dsn~dispatcher-rpc-error-response-unsent-accounted~1` in the dispatcher chapter
-  and `req~up-streamer-rpc-response-not-sent-counted~1` in the loss chapter.
+[SubscriptionWire](../UPProtocol/Spec/Execution/SubscriptionWire.lean) and
+[Subscription](../UPProtocol/Spec/Execution/Subscription.lean) model one topic across v3 and v4:
 
-### S05–S08 · Shared subscriptions
+* **Membership-required v3 & v4 stops:** `stopDue` ALWAYS requires membership (`member_guard`):
+  a nonmember never sends a stop or supersedes a pending start. A genuine pending v3 holder
+  still sends one stop even with survivors; v4 requires the last holder.
+* **Single current Subscribe attempt:** Each topic maintains at most ONE live `.start` attempt.
+  Issuing a newer `.start`, issuing a `.stop`, or emptying holders supersedes earlier starts
+  (moving them to `supersededStarts`), preventing superseded replies from deciding status or
+  retrying. Joining checks `s.now ≤ c.due`, preventing reuse of an already-expired live flag.
+* **Last v4 holder expiry teardown:** In v4, when the last holder expires in `advance` while
+  residual active or pending peer interest remains (and neither a finite upstream expiration
+  already ended nor a stop is already outstanding), `advance` issues ONE remote Unsubscribe.
+* **Transport ordering across reset & v4 unordered-peer repairs:** `reset` clears all local and
+  remote subscription tables while preserving external transport causal ordering (`seq`,
+  `peerSeq`). Under `orderedPeer = true`, pre-reset in-transit commands remain strictly older
+  than post-reset commands. Under `orderedPeer = false`, v4 implements all three unordered-peer
+  repairs (stale stop confirmation, stale `SUBSCRIBED` after confirmed stop, and first
+  qualifying stale weaker `SUBSCRIBED` with echoed-topic validation and duplicate suppression).
+* **Wire relay & decoded boundary:** `issue` queues calls and transit packets ONLY when
+  `encodeCall` produces a valid `Relay`; `runChecked` enforces `Policy.activate`. `Reply.success`
+  validates echoed topic equality against `p.topic`. `decodeTimestamp` rejects negative values,
+  out-of-range nanos, and off-grid sub-millisecond nanos. Subscriber identity in v3 is carried
+  in the RPC source UUri (`usubscription.proto` lines 45–48, 179–183), not reserved field 2.
+* **Topology separation for sampling:** `Policy.remoteForwarding` (cross-host or v4
+  cross-transport/cross-implementation forwarding) governs downsampling independently of
+  `Policy.remote` (distinct peer requiring remote RPCs), so shared-instance cross-transport
+  subscriptions honor requested sampling periods without sending self-RPCs.
 
-[Subscription](../UPProtocol/Spec/Execution/Subscription.lean) serializes one topic with
-authenticated client identities and a monotone tick before business events. The holder
-and observer roles are independent. A v4 cancellation stops holder notices immediately.
-Reset snapshots each role, clears storage, then notifies both, even on a tracked refusal.
-See [Subscription proofs](../UPProtocol/Thm/Execution/Subscription.lean). Source paths
-here are under `up-l3/usubscription/` unless qualified.
+## Discovery
 
-* **S05** · `v3/README.adoc` 189–204 and 281–291,
-  `req~usubscription-v3-unsubscribe-subscribe-pending~1`. A pending cancellation
-  sends a stop even with survivors. `shared_teardown` ignores the superseded start
-  in both reply orders. A surviving client explicitly repeats after confirmation.
-  `nonmember_stop` contrasts the literal topic rule with `member_guard`. V4 requires
-  the last member, as `remaining_prevents_stop` proves. An exceeded v3 renewal removes
-  that row immediately. Returning off is policy under `v3/README.adoc` 127–160.
-* **S06** · `up-core-api/uprotocol/core/usubscription/v3/usubscription.proto` 45–48,
-  99–116 and 174–209 retains stale subscriber comments. The reserved field and
-  `v3/README.adoc` 162–178, 269–274 govern
-  [relay bytes](../UPProtocol/Spec/Execution/SubscriptionWire.lean).
-  `subscriber_comment_witness`, `identity_is_source` and `v3_reserved` locate identity in
-  the source. V3 nests period field 3 inside field 3. The details helper accepts pre-encoded
-  Any values. The shared relay omits producer-specific details. V4 uses direct fields.
-* **S07** · `v4/overview-and-subscriber.adoc` 341–413,
-  `req~usubscription-v4-subscribe-remote-response~1` and
-  `v4/topics-states-and-notifications.adoc` 166–258. Admit off, pending and active.
-  Malformed success grants no failure resend. `stale_episode` excludes prior episodes.
-  `earlier_success` and `renewal_order` show the residual ordering choice for overlapping
-  starts. By default each live reply applies to every surviving holder. `newestOnly`
-  is a separate supersession experiment. `applicable_success` states the premises.
-* **S08** · `v4/overview-and-subscriber.adoc` 99–112, 341. A shared service handles
-  same-host bridging locally. A distinct publisher-domain instance receives the relay.
-  `shared_service` and `relay_exact` check the distinction.
+[Discovery](../UPProtocol/Spec/Execution/Discovery.lean) models recursive lookup, replication,
+and child reconciliation:
 
-`past_renewal` and `rejected_reply` implement the v4 no-change rule at the peer.
-See `req~usubscription-v4-subscribe-expiration-extension-past-no-update~1` and lines
-298–334 of the v4 overview. The default upstream lease is indefinite. The fastest period
-wins, with omission dominant. `mixed_expiry` checks two holders. Sampling is an illustrative
-local consumer, separate from static route activation. Volatile cursors stay out of changes.
-See `v4/topics-states-and-notifications.adoc` 274 and
-`v4/reset-objects-and-sequences.adoc` 35–112, 152–214 and 307–356.
+* **Half-open lifetimes from creation/origin:** `fresh` (`received ≤ now < untilMs`) and
+  `current` (`invoked ≤ now < expires`) are strictly half-open. `fromParent` ALWAYS bounds both
+  residence and metadata from response creation time (`residence_bound`), never from receipt.
+  `replicate` flushes expired replicas before existence checks.
+* **Strict provenance ranking:** `unique` selects the highest-ranked record per key as an
+  indivisible unit in strict order `localAuth > childReplicated > parentFresh > parentCached`,
+  breaking ties by `updateSeq` (higher wins) and `branchPriority` (lower wins), invariant under
+  list reordering (`outranks_wins_either_order`). Incoming `.parent`/`.root` hop rows are
+  promoted to `.parentFresh` so fresh parent responses supersede older cached copies.
+* **Integrated budget-aware refresh:** `Search` retains original `createdAt` and `deadline`.
+  `visit ... (.finish refresh)` runs `resolveWith` with the remaining call budget. When budget
+  is exhausted (`remaining = 0`) on a subsecond winner, it fails with `DeadlineExceeded`. Any
+  refreshed candidate MUST match key, `fresh now`, `matchesItem q`, non-stale provenance, and
+  is re-checked for caller visibility (`authorized_resolveWith`).
+* **Full-scope reconciliation:** `reconcile` requires `fullScope = true` before replacing a
+  child slice or flushing on `NotFound`. Without full-scope visibility assurance, both
+  `.success` and `.failure .notFound` log an error and preserve unexpired cached data
+  (`filtered_preserves_cache`). Full-scope snapshots compute lifetimes from response `origin`.
 
-[Service](../UPProtocol/Thm/Execution/Service.lean) proves `scheduled_attempts` for any
-finite retry count under continuing demand and scheduled tick, timer, queue and retry
-actions, with no intervening reply or cancellation. `service_reachable` covers both kinds.
-`idle_reads` demonstrates the limit. V4 uses five minutes, v3 at least five minutes.
-See `req~usubscription-v4-remote-retry-indefinitely~1` and `v3/README.adoc` 687–710.
+## uTwin
 
-### S09–S12 · Discovery
+[Twin](../UPProtocol/Spec/Execution/Twin.lean) models managed ingress and `GetLastMessages`:
 
-[Discovery](../UPProtocol/Spec/Execution/Discovery.lean) takes authenticated child and
-root responses. See the [search proofs](../UPProtocol/Thm/Execution/Discovery.lean).
-Paths here are under `up-l3/udiscovery/v3/` unless qualified.
+* **Pre-lookup whole-batch validation:** `batch` checks `ks.all Uri.topic` BEFORE deduplication,
+  permissions, or lookups (`batch_rejects_any_invalid`). Any method URI, wildcard, or zero-
+  instance key rejects the entire call with `InvalidArgument`. Concrete keys retain configurable
+  empty and deduplication policies (`batch_choices`).
+* **Cache integrity & wire fixture:** `latest_arrival`, `key_integrity`, `get_key`, `presence`,
+  `malformed_ok`, `field_round_trip`, and the 74-byte `Cache.fixture` verify the untargeted
+  Publish profile.
 
-* **S09** · `client.adoc` 162 still names a format absent from
-  `up-core-api/uprotocol/uoptions.proto` 220–290. `format_not_encoded` and
-  `registry_needed` distinguish external format knowledge from the five descriptor fields.
-  Check the ID against the URI. Preserve resources and optional permission. Default an
-  omitted level to zero only during authorization, as local policy.
-* **S10** · `service.adoc` 48–52, 99–120, 137–174 and `client.adoc` 164–212.
-  Validate before permission and lookup. Search local to root even after a hit. Retain
-  the closest live copy before filtering visibility. Return all visible matches and deny
-  all-restricted matches. See `nearest_authority`, `authorized`, `denied_miss` and
-  `no_partial_return`. Only FindServices has the recursive authority stub rejection.
-  `outbound` computes a positive remaining budget. Parent scheduling is external.
-* **S11** · `service.adoc` 107–120, 167–174, 201–210. Parent cache residence uses the
-  shorter positive limit after converting seconds to milliseconds. Zero response TTL is
-  defensive. `transit_changes_hit` compares origins. `subsecond_response` shows why
-  renewing the original TTL can extend validity. `resolved_lifetime` bounds emission by
-  metadata validity. Less than a whole second fails the response with Unavailable by
-  policy. Replication uses invocation time and both positive limits.
-* **S12** · `service.adoc` 212–240 and 315–393,
-  `dsn~discovery-data-reconciliation-not-found~2`. Mixed removal returns NotFound.
-  `mixed_delete` exhibits permitted rollback choices. This profile rejects repeated keys
-  in an update. `snapshot_complete` and `omitted_row` replace the entire matching child
-  slice. Other failures are logged. `sibling_due` preserves independent child schedules.
-  `two_hops` transmits actual changes with a subtree grant. The caller drains the outbox
-  in order, one record per RPC. Topology authentication and network delivery are inputs.
+## Proof boundaries and assumptions
 
-### S13 · uTwin
+* Host URI grammar, scalar widths, protobuf wire decoding, authenticated caller identities,
+  and physical memory / cryptographic verification are modeled as typed inputs at module
+  boundaries rather than derived from platform or hardware implementations.
+* Neutral layers (`UPProtocol/Spec/Execution/*`) never import profile or safety modules and
+  never cite `safety/` requirements.
+* Finite scheduler traces (`Service.scheduled_attempts`, `Retry.scheduled_drain`) prove progress
+  under stated service assumptions; they do not establish platform scheduling fairness.
 
-[Twin](../UPProtocol/Spec/Execution/Twin.lean) and [proofs](../UPProtocol/Thm/Execution/Twin.lean)
-follow `up-l3/utwin/v2/README.adoc` 114–148, 163–217 and 228–243,
-`req~utwin-store-last-published-event~1` and `req~utwin-getlastmessages-permissions~1`.
-`latest_arrival` covers the raw replacement fold. Managed ingress and restore validate
-the source and UUID. `presence` couples encoding to data even for present empty bytes.
-`get_key` checks local and peer hits. Remote success need not be newer. Stale local reuse
-after a failed lookup is configurable. `malformed_ok` rejects invalid external successes.
+## Additional execution invariants
 
-`batch_choices` permits one response per occurrence or distinct key, independently
-accepting or rejecting the empty batch. Clients use `findResult` by topic. The decoded
-field round trip and the full 74-byte `Cache.fixture` cover the untargeted Publish subset
-of `up-core-api/uprotocol/core/utwin/v2/utwin.proto` 49–70 and the v1 message descriptors.
-The adapter assumes a protobuf decoder. General wire parsing is outside this model.
-
-## Additional rule anchors by proof
-
-* `decoded_error` and `absent_status` — `dsn~service-error-model-failed-rpc-status-available~1`
-  and `dsn~up-attributes-response-commstatus-default~1`.
-* `scheduled_drain` and `expiry_first` — `dsn~dispatcher-retry-bounded~1` and
-  `dsn~dispatcher-rpc-error-commstatus-deadline-exceeded~1`.
-* `closed_failure` and `no_recount` — `req~up-streamer-gated-rpc-unavailable~1` and
-  `req~up-streamer-limit-refusal-no-recount~1`.
-* `copy_bound` and `trace_fits` — `req~up-streamer-byte-identity~1` and
-  `req~up-streamer-overflow-policy~1`.
-* `applicable_success` and `renewal_exception` —
-  `req~usubscription-v3-subscribe-remote-response~1` and
-  `req~usubscription-v4-subscribe-unsubscribe-pending~1`.
-* `remaining_prevents_stop` and `shared_v4` —
-  `req~usubscription-v4-unsubscribe-subscribe-pending~1` and
-  `dsn~usubscription-v4-state-machine-remote-unsubscribe~1`.
-* `nearest_authority` and `no_partial_return` —
-  `dsn~discovery-getservicetopics-wildcard-support~1` and `dsn~discovery-recursive-async~2`.
-* `mixed_delete` — `dsn~discovery-setservicetopic-remove~2`.
+* `dsn~dispatcher-rpc-error-commstatus-permission-denied~3` and
+  `dsn~dispatcher-rpc-error-commstatus-internal~3`. `Streamer.Cause.routeUnauthorized` maps
+  route-only send authorization denial to `UCode.permissionDenied`, and unmapped send failures
+  (such as `UCode.outOfRange`) map to `UCode.internal` while `UCode.unknown` remains
+  `UCode.unknown` (`route_permission_denied_and_internal_fallback`).
+* Upward discovery replication and reconciliation scoping (`def~discovery-upward-candidate-set~1`,
+  `dsn~discovery-upward-replication-branch-winner~1`,
+  `dsn~discovery-reconciliation-snapshot-branch-winners~1`,
+  `dsn~discovery-upward-replication-last-winner-removed~1`,
+  `dsn~discovery-query-evaluation-order~2`, `dsn~discovery-getservicetopics-wildcard-support~3`,
+  `dsn~discovery-recursive-local-first~3`, `dsn~discovery-recursive-central~4`,
+  `dsn~discovery-recursive-async~4`). `Discovery.Provenance` models all five provenance ranks
+  including `directGrantee`; `upwardCandidates`, `upwardWinner`, `upwardReplicate`,
+  `reconciliationSnapshot`, `reconciliationResolve`, and `upwardRemovalNeeded` exclude
+  parent-derived records while preserving local query serving (`upward_replicate_branch_only`,
+  `reconciliation_snapshot_excludes_parent`, `reconciliation_stage4_scope`,
+  `reconciliation_parent_only_not_found`, `parent_cache_triggers_upward_removal`). A
+  child-recognized parent reconciliation `GetServiceTopics()` read (`isReconciliationRead`)
+  takes precedence over `recursive`: even with `recursive = true` and `authority_name = "*"`,
+  `ascends` is `false`, `outbound` is `none`, and lookup stays local-only over ranks 1–3
+  (`reconciliation_precedes_recursive`), whereas an ordinary authorized recursive wildcard query
+  ascends and waits for parent completion (`ordinary_recursive_wildcard_ascends`). `visitTimed`
+  models `t == D` non-expiry and failed deadline-clock expiry
+  (`discovery_exact_deadline_and_clock_failure`).
+* `req~usubscription-v4-remote-stale-stop-repair~2` and
+  `req~usubscription-v4-remote-stale-start-repair~2` match the positive confirmation model.
+* Every execution SID and `path:line` citation resolves identically in
+  `1563402e7290b88b8e19908e86b6adb57441df1e`.

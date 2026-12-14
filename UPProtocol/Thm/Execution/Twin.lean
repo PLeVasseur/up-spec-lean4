@@ -162,16 +162,45 @@ theorem malformed_ok (r : Response) (ok : r.status.code = .ok)
 /-- Each occurrence selected by the server policy gets an independent lookup. -/
 theorem batch_lift (dedup reject : Bool) (a : Access) (c : Cache) (ks : List Uri)
     (rs : List Response) (ok : batch dedup a c ks reject = .ok rs) :
-    rs = (if dedup then ks.eraseDups else ks).map (get a c) := by
+    ks.all Uri.topic = true ∧ rs = (if dedup then ks.eraseDups else ks).map (get a c) := by
   unfold batch at ok
   split at ok <;> simp_all
 
-/-- Independent empty and duplicate policies for the repeated descriptor. -/
-theorem batch_choices (a : Access) (c : Cache) (k : Uri) :
+/-- Any invalid key (method URI, wildcard, zero instance, etc.) in a batch rejects the
+ENTIRE call with `InvalidArgument` before deduplication, permissions or lookups. -/
+theorem batch_rejects_any_invalid (dedup reject : Bool) (a : Access) (c : Cache)
+    (ks : List Uri) (k : Uri) (mem : k ∈ ks) (bad : k.topic = false) :
+    batch dedup a c ks reject = .error .invalidArgument := by
+  have hall : ks.all Uri.topic = false := by
+    rw [List.all_eq_false]
+    exact ⟨k, mem, by simp [bad]⟩
+  simp [batch, hall]
+
+/-- Independent empty and duplicate policies for concrete topic keys (`k.topic = true`). -/
+theorem batch_choices (a : Access) (c : Cache) (k : Uri) (valid : k.topic = true) :
     batch true a c [] = .error .invalidArgument ∧ batch true a c [] false = .ok [] ∧
     batch true a c [k, k] = .ok [get a c k] ∧
     batch false a c [k, k] = .ok [get a c k, get a c k] := by
-  simp [batch, List.eraseDups, List.eraseDupsBy, List.eraseDupsBy.loop]
+  simp [batch, valid, List.eraseDups, List.eraseDupsBy, List.eraseDupsBy.loop]
+
+/--  (`badBatch`, `badKey`, `correctBatch`):
+1. A batch mixing a permitted cached topic with a method URI returns whole-call `InvalidArgument`.
+2. Wildcard (`major = 255`) and zero-instance (`instanceId = 0`) batches return `InvalidArgument`.
+3. Positive control: concrete topics `[topic, topic2]` return `[.ok,.permissionDenied]`. -/
+theorem batch_rejects_invalid_keys_whole_call :
+    let topic : Uri := ⟨"b", 7, 1, 1, 32768⟩
+    let meth : Uri := ⟨"b", 7, 1, 1, 1⟩
+    let wild : Uri := { topic with major := 255 }
+    let zeroInst : Uri := { topic with instanceId := 0 }
+    let access : Access := ⟨"a", [topic], 0, false, none⟩
+    let ev : Publication := ⟨topic, ⟨28672, 9223372036854775808⟩, .cs1, 0, some (7, [])⟩
+    let isInv : Except UCode (List Response) → Bool := fun x =>
+      match x with | .error .invalidArgument => true | _ => false
+    isInv (batch true access (receive empty ev) [topic, meth]) = true ∧
+    isInv (batch false access empty [wild]) = true ∧
+    isInv (batch true access empty [zeroInst]) = true ∧
+    (batch false access (receive empty ev) [topic, { topic with resource := 32769 }]).toOption.map
+      (fun rs => rs.map (fun r => r.status.code)) = some [.ok, .permissionDenied] := by decide
 
 /-- Round trip at the decoded field boundary, including status and message presence. -/
 theorem field_round_trip (rs : List Response) : decode (encode rs) = some rs := by

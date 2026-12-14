@@ -8,6 +8,7 @@ import UPProtocol.Spec.Basics.Transition
 
 ## Main theorems
 `cut_progress`, `earlier_survive`, `untouched_memory`, `stale_alias` and `return_order`.
+`failed_retired` and `register_fresh` establish permanent identity uniqueness.
 
 ## up-spec References
 basics/resources/modes-and-lifetimes.adoc:444–472, `req~sdk-mode-no-setup-at-runtime~1`,
@@ -84,7 +85,8 @@ theorem multi_target (f : Fleet) (p : Plan) (x : Input) (multi : p.multi) (h : x
 theorem empty_refused (f : Fleet) (p : Plan) (empty : taken p = []) :
     start? f p = none := by simp [start?, empty]
 
-/-- A single entry leaves the memory open while a different live setup still needs it. -/
+/-- A single entry leaves that memory's phase unchanged while a different live setup still needs
+it. The memory stays open only if it was open before the call. -/
 theorem shared_memory (f : Fleet) (p : Plan) (x : Input) (single : p.multi = false)
     (h : x ∈ f.live) (other : x ∉ taken p) :
     (start f p).fleet.memory x.memory = f.memory x.memory := by
@@ -94,5 +96,31 @@ theorem shared_memory (f : Fleet) (p : Plan) (x : Input) (single : p.multi = fal
     simp [single] at test
     exact other (test x h rfl)
   simp [start, absent]
+
+/-- A successful registration is fresh against every identity ever registered,
+including setups consumed by an earlier failed transition. -/
+theorem register_fresh (f : Fleet) (x : Input) (ok : (register f x).2 = .recorded) :
+    ∀ y ∈ known f, y.transport ≠ x.transport ∧ y.setup ≠ x.setup := by
+  intro y mem
+  unfold register at ok
+  split at ok
+  · cases ok
+  split at ok
+  · cases ok
+  rename_i h
+  have := (List.any_eq_false.mp (Bool.eq_false_iff.mpr h)) y mem
+  simp only [Bool.or_eq_true, beq_iff_eq, not_or] at this
+  exact this
+
+/-- A consumed failed setup is retired permanently by the transition. -/
+theorem failed_retired (f : Fleet) (p : Plan) (x : Input) (failed : p.failed = some x) :
+    x ∈ known (start f p).fleet := by
+  simp [known, start, failed]
+
+/-- Any later registration reusing a retired setup number is refused by name. -/
+theorem retired_not_reused (f : Fleet) (p : Plan) (x y : Input) (failed : p.failed = some x)
+    (same : y.setup = x.setup) : (register (start f p).fleet y).2 ≠ .recorded := by
+  intro ok
+  exact (register_fresh _ y ok x (failed_retired f p x failed)).2 same.symm
 
 end UPProtocol.Basics.Transition

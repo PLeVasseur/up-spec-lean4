@@ -139,11 +139,17 @@ theorem link_failure_reusable (h : Handle) (p : Pool) (k : Key) (w : Slot)
   exact vacancy_grants h _ k.index k.generation _ _ bound openRoute zc small
     (List.getElem?_set_self lt)
 
-/-- Size known to exceed the bound leaves every slot untouched. -/
+/-- Size known to exceed the bound on a known open route leaves every slot untouched. -/
 theorem exact_oversize (h : Handle) (p : Pool) (m : Message) (n : Nat)
-    (codec : Nat → Option Bytes) (openRoute : p.port.closed = false)
+    (codec : Encoder) (known : routeKnown h p)
     (big : h.route.maxBytes < n) : encode h p m n codec = (.outOfRange,p) := by
-  simp [encode, openRoute, big]
+  simp [encode, known, big]
+
+/-- A stale or foreign pool is reported as NotFound before any size check or codec
+call, whatever the requested size. -/
+theorem encode_route_first (h : Handle) (p : Pool) (m : Message) (n : Nat) (codec : Encoder)
+    (unknown : routeKnown h p = false) : encode h p m n codec = (.notFound,p) := by
+  simp [encode, unknown]
 
 /-- No tickets exist initially and each declared physical cell starts free. -/
 theorem initial_consistent (h : Handle) (p : Pool) (ok : initial h = some p) :
@@ -324,20 +330,22 @@ theorem grant_has_return (h : Handle) (p q : Pool) (n : Nat) (m : Message) (k : 
     have bound : p.bound = (h.route,h.capability) := by simp at closed; exact closed.2
     simp [giveBack, lookup, guard, bound, List.getElem?_set_self lt]
 
-/-- Any failing encoder after a successful grant returns the writer once, still unexposed. -/
+/-- Any failing encoder after a successful grant returns the writer once, still
+unexposed, and reports the exact status of its typed failure reason. -/
 theorem failed_encode_returns (h : Handle) (p q : Pool) (k : Key) (n : Nat) (m : Message)
+    (f : CodecFailure)
     (granted : grant h p n { m with encoding := some h.route.encoding } = .ok (k,q))
-    (openRoute : p.port.closed = false) (ok : n ≤ h.route.maxBytes) :
-    let result := encode h p m n (fun _ => none)
-    result.1 = .invalidArgument ∧ result.2.returns = p.returns + 1 ∧
+    (known : routeKnown h p) (ok : n ≤ h.route.maxBytes) :
+    let result := encode h p m n (fun _ => .error f)
+    result.1 = f.status ∧ result.2.returns = p.returns + 1 ∧
       giveBack h result.2 k = none := by
   obtain ⟨a,back,amount⟩ := grant_has_return _ _ _ _ _ _ granted
   have spent := (give_back_once h q a k back).2
-  simp [encode, openRoute, Nat.not_lt.mpr ok, granted, back, amount, spent]
+  simp [encode, known, Nat.not_lt.mpr ok, granted, back, amount, spent]
 
 /-- A ticket outside the held set cannot cause a decoder call. -/
 theorem unheld_no_decode (h : Handle) (p : Pool) (t : Ticket)
-    (gone : t ∉ p.port.held) (codec : Bytes → Option Bytes) :
+    (gone : t ∉ p.port.held) (codec : Decoder) :
     (readHeld h p t true codec).calls = 0 := by
   simp [readHeld, read, gone, guard]
   rfl
@@ -345,6 +353,28 @@ theorem unheld_no_decode (h : Handle) (p : Pool) (t : Ticket)
 /-- Every slot starts on an alignment multiple, including an empty payload's slot. -/
 theorem aligned_address (r : Route) (i : Nat) : offset r i % r.alignment = 0 := by
   simp [offset, Route.stride, ← Nat.mul_assoc]
+
+/-- The translation subtracts exactly the leading stride. -/
+theorem physical_formula (base : Nat) (r : Route) (i byte : Nat) :
+    physicalByte base r i byte = base + i * r.stride + byte := by
+  simp [physicalByte, offset, Nat.succ_mul]
+
+/-- Every mapped byte of every admitted slot lies inside the admitted backing
+`[base, base + backing)`, whenever setup admitted `stride * slots ≤ backing`. -/
+theorem physical_in_backing (base backing : Nat) (r : Route) (i byte : Nat)
+    (slot : i < r.slots) (inSlot : byte < r.stride) (fits : r.stride * r.slots ≤ backing) :
+    base ≤ physicalByte base r i byte ∧ physicalByte base r i byte < base + backing := by
+  rw [physical_formula]
+  have step : (i + 1) * r.stride ≤ r.slots * r.stride := Nat.mul_le_mul_right _ slot
+  rw [Nat.succ_mul] at step
+  rw [Nat.mul_comm r.stride] at fits
+  omega
+
+/-- With an aligned base, the first byte of every slot is aligned. -/
+theorem physical_aligned (base : Nat) (r : Route) (i : Nat) (aligned : base % r.alignment = 0) :
+    physicalByte base r i 0 % r.alignment = 0 := by
+  rw [physical_formula, Nat.add_zero, Nat.add_mod, aligned, Nat.zero_add, Nat.mod_mod]
+  simp [Route.stride, ← Nat.mul_assoc]
 
 /-- Closure prevents callback entry even after later edits, cancellations or cleanup. -/
 theorem never_callback (h : Handle) (p : Pool) (es : List Event) (i : Nat)
@@ -428,5 +458,21 @@ theorem raw_history_pins (h : Handle) (p : Pool) (es : List Event)
   induction es generalizing p with
   | nil => exact ok
   | cons e es ih => exact ih _ (raw_pins h p e ok)
+
+/-- The bounded-attempt encoder only ever sees the requested span: two encoders that
+agree at `requested` give the same outcome, whatever the physical grant. -/
+theorem attempt_span (h : Handle) (p : Pool) (m : Message) (n : Nat) (c₁ c₂ : Encoder)
+    (same : c₁ n = c₂ n) : encodeAttempt h p m n c₁ = encodeAttempt h p m n c₂ := by
+  simp only [encodeAttempt, same]
+
+/-- An encoding longer than the requested span is refused with OutOfRange; the granted
+slot is returned exactly once and nothing is published. -/
+theorem attempt_overflow (h : Handle) (p q : Pool) (m : Message) (n : Nat) (codec : Encoder)
+    (k : Key) (bs : Bytes) (known : routeKnown h p) (serial : h.route.wire = .serialized)
+    (unfixed : h.route.fixed = false) (fits : n ≤ h.route.maxBytes)
+    (granted : grant h p n { m with encoding := some h.route.encoding } = .ok (k,q))
+    (out : codec n = .ok bs) (long : n < bs.length) :
+    encodeAttempt h p m n codec = (.outOfRange,(giveBack h q k).getD q) := by
+  simp [encodeAttempt, known, serial, unfixed, Nat.not_lt.mpr fits, granted, out, long]
 
 end UPProtocol.Transport.ZeroCopy

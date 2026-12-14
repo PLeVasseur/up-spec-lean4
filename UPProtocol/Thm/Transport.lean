@@ -19,7 +19,7 @@ import UPProtocol.Thm.Transport.ZeroCopy
 ## up-spec References
 
 * `basics/uattributes.adoc`
-  * `def~umessage-send-validation-set~1`
+  * `def~umessage-send-validation-set~2`
 * `up-l1/utransport.adoc`
   * `dsn~utransport-send-refusal-order~1`
 * `up-l1/utransport-owned/overview-and-send.adoc`

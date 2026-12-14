@@ -11,7 +11,7 @@ independent of send validation. `installLevel` consumes already resolved permiss
 `unique_feature`, `class_iff` and `resolved_levels`.
 
 ## up-spec References
-basics/namespace.adoc:31–63, `dsn~namespace-no-reserved-category~1`,
+basics/namespace.adoc:31–63, `dsn~namespace-no-reserved-category~2`,
 basics/name_number_registry.adoc:64–78, `req~up-l3-vendor-uentity-name-core-prohibited~1`,
 basics/payload_encoding_registry.adoc:110–165, `req~payload-encoding-identifier-space-disjoint~1`,
 basics/permissions.adoc:74–93,180–201, `dsn~permissions-install-level-check~1`.

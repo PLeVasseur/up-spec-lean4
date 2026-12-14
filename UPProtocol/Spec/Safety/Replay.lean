@@ -15,9 +15,10 @@ See `Thm.Safety.Replay` for reference continuity and conditional recovery.
 * up-l1/wires/e2e/replay-window.adoc `req~wire-e2e-window-judges-frame~1`
   `req~wire-e2e-window-late-bit-set~1`, `req~wire-e2e-reference-change-lost~1`
 * up-l1/wires/e2e/incarnations-and-resync.adoc `req~wire-e2e-run-extended~1`
-  `req~wire-e2e-other-restart-cost~1`, `req~wire-e2e-receiver-at-most-one-retired~1`
+  `req~wire-e2e-other-restart-cost~2`, `req~wire-e2e-receiver-at-most-one-retired~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc
-  `req~ssr-e2e-figures-saturating~1`, `req~ssr-e2e-gap-counted-at-once~1`
+  `req~ssr-e2e-figures-saturating~1`, `req~ssr-e2e-gap-counted-at-once~1`,
+  `req~ssr-e2e-adoption-not-delivered~2`, `req~ssr-e2e-never-arrived-reported-at-adoption~2`
 -/
 
 namespace UPProtocol.Safety
@@ -281,11 +282,15 @@ def missingPrefix (h : History) (s : Stamp) : Figure :=
       decide (x.incarnation = s.incarnation ∧ x.counter < s.counter)
     figure (s.counter - seen)
 
-/-- Commit diagnostics once, including refused late frames. Capture history before insertion. -/
+/-- Commit diagnostics once, including refused late frames. Capture history before insertion.
+Only a run adoption (`.resync`, re-adoption included) publishes an adoption and contributes to
+the two adoption figures. A join and an immediate restart are not adoptions and add nothing to
+either figure (`req~ssr-e2e-adoption-not-delivered~2`,
+`req~ssr-e2e-never-arrived-reported-at-adoption~2`). -/
 def remember (h : History) (s : Stamp) (d : Decision) : History :=
   let stamps := if s ∈ h.observed then h.observed else s :: h.observed
-  let event := if d.change = .same then none
-               else some (Adoption.mk s (figure s.counter) (missingPrefix h s))
+  let event := if d.change = .resync
+               then some (Adoption.mk s (figure s.counter) (missingPrefix h s)) else none
   let updated := { h with
     joinedAt := if d.change = .joined then some s else h.joinedAt,
     observed := stamps.take 64, complete := h.complete && stamps.length ≤ 64,

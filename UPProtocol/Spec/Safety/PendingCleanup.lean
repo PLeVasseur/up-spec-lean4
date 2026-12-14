@@ -13,9 +13,24 @@ See `Thm.Safety.PendingCleanup` for conservation and conditional completion.
 * safety/requirements/up-rust/up-l1/runtime/ownership-passing-and-no-replay.adoc
   `req~ssr-charge-restored-on-completion~1`, `req~ssr-charge-restored-at-most-once-element~1`
 * safety/requirements/up-rust/up-l1/runtime/destruction-outcomes-and-external-code.adoc
-  `req~ssr-no-early-reuse-on-stall~1`, `req~ssr-forgotten-value-charged~1`
+  `req~ssr-no-early-reuse-on-stall~1`, `req~ssr-forgotten-value-charged~1`,
+  `req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+  `req~ssr-destruction-inline-permitted~2`
+* safety/requirements/up-rust/up-l1/runtime/lease-drops.adoc
+  `req~ssr-allocating-drop-ends-value~3`, `req~ssr-allocating-drop-route-path~2`
+* safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc
+  `req~ssr-peer-failure-no-shared-work-release~1`,
+  `req~ssr-peer-restart-no-shared-work-release~1`
 * safety/requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc
-  `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~1`
+  `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~1`,
+  `req~ssr-cleanup-wait-named-dependency-only-element~1`
+* safety/requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc
+  `req~ssr-release-service-dispatch-per-value~1`,
+  `req~ssr-nonwaiting-release-service-starts-autonomously~1`,
+  `req~ssr-nonwaiting-release-service-destroys~3`,
+  `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`
+* safety/requirements/up-rust/up-l2/execution/pending-cleanup-isolation.adoc
+  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`
 -/
 
 namespace UPProtocol.Safety
@@ -28,6 +43,28 @@ structure PoolId where
   route : Nat
   /-- Instance generation. -/
   instanceId : Nat
+  /-- Setup-fixed release policy: the (owner, slot, dependency) waits it names. -/
+  approved : List (Owner × Nat × Nat) := []
+  deriving DecidableEq
+
+/-- The waits a dependency graph approves: a release path of an owner and slot that waits for a
+named dependency (`req~ssr-cleanup-wait-named-dependency-only-element~1`). -/
+def approvedWaits (g : Graph) : List (Owner × Nat × Nat) :=
+  g.paths.filterMap fun p => match p.operation, p.waitsFor with
+    | .release o, some d => if d ∈ g.named then some (o, p.index, d) else none
+    | _, _ => none
+
+/-- A labelled external wait observed for one executing cleanup: the owner, the slot,
+the dependency waited for and whether its policy is finite or unbounded. -/
+structure WaitLabel where
+  /-- Release owner. -/
+  owner : Owner
+  /-- Physical slot. -/
+  index : Nat
+  /-- Dependency waited for. -/
+  dependency : Nat
+  /-- The policy bounds the wait by a finite deadline. -/
+  finite : Bool
   deriving DecidableEq
 
 /-- Bind a physical return to one slot, owner and nonwrapping tenure. -/
@@ -74,6 +111,8 @@ structure Cell where
   bindingCredits : Nat := 0
   /-- Element observations. -/
   elementCredits : Nat := 0
+  /-- Explicit contract failures: observed waits that no setup policy approves. -/
+  contractFailures : Nat := 0
   deriving DecidableEq
 
 /-- Reconstruct the acquisition token from the current table entry. -/
@@ -84,8 +123,10 @@ def token (id : PoolId) (index : Nat) (c : Cell) : Token :=
 inductive Outcome where
   /-- Physical completion. -/
   | returned
-  /-- External wait. -/
+  /-- External wait that identifies no dependency; never an approved wait. -/
   | blocked
+  /-- External wait labelled with its owner, slot, dependency and policy. -/
+  | waits (label : WaitLabel)
   /-- Incomplete chain. -/
   | incomplete
   /-- Destruction failure. -/
@@ -129,11 +170,25 @@ def finish (c : Cell) : Outcome → Cell × Status
     ({ c with stage := .free, bytes := [], physical := c.physical + 1,
               bindingCredits := c.bindingCredits + 1, elementCredits := c.elementCredits + 1 },
       .restored)
-  | .blocked | .incomplete => (c, .waiting)
+  | .blocked | .incomplete | .waits _ => (c, .waiting)
   | .panic => ({ c with stage := .failed }, .failed)
   | .reentry => (c, .rejected)
 
-/-- One bounded slot operation. Rejected and blocked actions retain the payload. -/
+/-- A wait is admissible exactly when it is labelled for this cell's owner and slot and the
+setup policy names its dependency. -/
+def approvedWait (id : PoolId) (index : Nat) (c : Cell) : Outcome → Bool
+  | .waits l => l.owner == c.owner && l.index == index &&
+      id.approved.contains (l.owner, l.index, l.dependency)
+  | _ => false
+
+/-- An external wait outside the approved relation (including an unlabelled one). -/
+def unapprovedWait (id : PoolId) (index : Nat) (c : Cell) : Outcome → Bool
+  | .blocked => true
+  | .waits l => !approvedWait id index c (.waits l)
+  | _ => false
+
+/-- One bounded slot operation. Rejected and blocked actions retain the payload. An unapproved
+wait is recorded as an explicit contract failure; the charge is kept. -/
 def stepCell (id : PoolId) (index : Nat) (c : Cell) (cmd : Command) : Cell × Status :=
   match cmd with
   | .acquire owner bytes =>
@@ -150,7 +205,10 @@ def stepCell (id : PoolId) (index : Nat) (c : Cell) (cmd : Command) : Cell × St
     if c.stage = .pending then ({ c with stage := .executing }, .accepted)
     else (c, .rejected)
   | .confirm t outcome =>
-    if c.stage = .executing ∧ token id index c = t then finish c outcome
+    if c.stage = .executing ∧ token id index c = t then
+      if unapprovedWait id index c outcome then
+        ({ c with contractFailures := c.contractFailures + 1 }, .failed)
+      else finish c outcome
     else (c, .rejected)
 
 /-- A finite prefix of this table models the setup-reserved cells. -/
@@ -180,5 +238,125 @@ def runPool (id : PoolId) (capacity : Nat) (pool : Pool) (xs : List (Nat × Comm
 /-- This deferred-only profile offers no deadline, recovery time or sustained rate. -/
 def supportedRelease (deadline recovery throughput : Option Nat) : Bool :=
   deadline.isNone && recovery.isNone && throughput.isNone
+
+/-- Peer-failure transition kind sharing work with a route whose heap class is `none`
+(`req~ssr-peer-failure-no-shared-work-release~1`,
+`req~ssr-peer-restart-no-shared-work-release~1`). -/
+inductive PeerFailureKind where
+  /-- Shared peer-death handling. -/
+  | peerDeath
+  /-- Shared peer-restart handling. -/
+  | peerRestart
+  deriving DecidableEq, Repr
+
+/-- Execution context of a serialized-route value ending or lease drop
+(`req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+`req~ssr-allocating-drop-route-path~2`, `req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`). -/
+inductive ExecContext where
+  /-- Eligible runtime context sharing no native or heap-class-`none` peer-failure work. -/
+  | eligible
+  /-- Native operation work. -/
+  | nativeWork
+  /-- Work caused by a native operation. -/
+  | nativeCaused
+  /-- Work shared by a native route. -/
+  | nativeShared
+  /-- Peer-death or peer-restart work shared by a route whose heap class is `none`. -/
+  | peerFailureSharedHeapNone (kind : PeerFailureKind)
+  deriving DecidableEq, Repr
+
+/-- Cause making destruction of a still-live owned value due. -/
+inductive DestructionCause where
+  /-- Lease drop relinquishing caller ownership. -/
+  | leaseDrop
+  /-- Non-drop transition (discard, expiry, or peer-death/peer-restart transition). -/
+  | nonDropTransition
+  deriving DecidableEq, Repr
+
+/-- Serialized-route ending branch chosen for a value ending or lease drop
+(`req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+`req~ssr-allocating-drop-ends-value~3`, `req~ssr-allocating-drop-route-path~2`,
+`req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`). -/
+inductive EndingPathChoice where
+  /-- Release branch A: inline on the ending or drop path (eligible context only). -/
+  | inlinePath
+  /-- Release branch B: deferred to an independent later eligible operation of the same route
+  (waiting-tolerant route in an excluded context). -/
+  | laterSameRouteOp
+  /-- Release branch C: lock-free handoff to the route's autonomous release service
+  (non-waiting route for a possibly waiting release or an excluded context). -/
+  | releaseService
+  deriving DecidableEq, Repr
+
+/-- Mode-specific context exclusion (`req~ssr-destruction-on-route-path~2`,
+`req~ssr-destruction-on-later-route-op~2`, `req~ssr-allocating-drop-route-path~2`,
+`req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`):
+native-related work is always excluded in both release modes; in peer-death or peer-restart work
+shared with a heap-class-`none` route, a waiting-tolerant route (`nonWaitingRoute = false`)
+excludes every ending regardless of `releasesHeap`, whereas a non-waiting route
+(`nonWaitingRoute = true`) excludes inline execution only when `releasesHeap = true`. -/
+def excludedForMode (nonWaitingRoute releasesHeap : Bool) : ExecContext → Bool
+  | .eligible => false
+  | .nativeWork | .nativeCaused | .nativeShared => true
+  | .peerFailureSharedHeapNone _ => if nonWaitingRoute then releasesHeap else true
+
+/-- Whether an execution context is excluded from inline destruction on a non-waiting release
+route (`req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`). -/
+def excludedContext (releasesHeap : Bool) : ExecContext → Bool :=
+  excludedForMode true releasesHeap
+
+/-- Whether inline destruction is permitted on a non-waiting release route
+(`req~ssr-destruction-inline-permitted~2`): requires a non-waiting release route, an immediately
+proven non-waiting destruction, and a non-excluded context. -/
+def inlinePermitted (nonWaitingRoute provenNonWaiting releasesHeap : Bool)
+    (ctx : ExecContext) : Bool :=
+  nonWaitingRoute && provenNonWaiting && !excludedContext releasesHeap ctx
+
+/-- Mandatory release-service handoff (`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`):
+a non-waiting release route in an excluded context MUST submit the still-live value to its
+autonomous release service, even when the release is immediately proven non-waiting. -/
+def mustHandoffToReleaseService (nonWaitingRoute releasesHeap : Bool)
+    (ctx : ExecContext) : Bool :=
+  nonWaitingRoute && excludedContext releasesHeap ctx
+
+/-- Select the governing release branch for a serialized-route value ending or lease drop
+(`req~ssr-allocating-drop-ends-value~3`, `req~ssr-allocating-drop-route-path~2`,
+`req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+`req~ssr-destruction-inline-permitted~2`,
+`req~ssr-nonwaiting-drop-ineligible-context-handoff~2`). Both lease drops and non-drop
+transitions follow the identical release-mode split. -/
+def selectEndingPath (nonWaitingRoute provenNonWaiting releasesHeap : Bool)
+    (ctx : ExecContext) : EndingPathChoice :=
+  if !nonWaitingRoute then
+    if excludedForMode false releasesHeap ctx then .laterSameRouteOp else .inlinePath
+  else
+    if !provenNonWaiting || excludedForMode true releasesHeap ctx then .releaseService
+    else .inlinePath
+
+/-- Four independent pending-cleanup triggers requiring scheduler isolation
+(`req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`). -/
+inductive AsyncCleanupTrigger where
+  /-- Trigger (1): non-waiting release over a potentially waiting dependency. -/
+  | waitingDependency
+  /-- Trigger (2): deferred binding return. -/
+  | deferredBindingReturn
+  /-- Trigger (3): serialized-value handoff to a later eligible same-route operation
+  (sub-run 3a: excluded native work; sub-run 3b: peer-death/restart with heap-class-`none`). -/
+  | sameRouteHandoff (peerHeapNoneSubrun : Bool)
+  /-- Trigger (4): mandatory release-service submission of a still-live value from an excluded
+  context on a non-waiting release route (sub-run 4a: native-related work; sub-run 4b: with no
+  native route, peer-death/restart work shared solely with a heap-class-`none` route). -/
+  | mandatoryReleaseService (cause : DestructionCause) (peerHeapNoneSubrun : Bool)
+  deriving DecidableEq, Repr
+
+/-- Setup admission of an asynchronous composition (`req~ssr-async-unisolatable-refused~3`,
+`req~ssr-async-unisolatable-refused-layer~3`): any trigger requires an isolating scheduler. -/
+def asyncCompositionAdmitted (triggers : List AsyncCleanupTrigger)
+    (schedulerIsolates : Bool) : Bool :=
+  triggers.isEmpty || schedulerIsolates
 
 end UPProtocol.Safety

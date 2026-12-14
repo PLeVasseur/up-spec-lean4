@@ -18,7 +18,7 @@ import UPProtocol.Spec.Wires.Profile
 * up-l1/wires/xcdrv2/decoding-and-validation.adoc (req~wire-xcdr2-decode-checks-first~1,
   req~wire-xcdr2-decode-boolean-byte~1, req~wire-xcdr2-value-after-checks~1).
 * up-l1/wires/xcdrv2/type-evolution.adoc (req~wire-xcdr2-evolution~1,
-  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~1).
+  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~2).
 * up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc (req~wire-xcdr2-identity~1).
 -/
 

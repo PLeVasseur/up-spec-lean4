@@ -8,7 +8,9 @@ import UPProtocol.Spec.Execution.Streamer
 exercise expiry precedence, absent messages and in-progress submissions.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
+  (`dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
+  `dsn~dispatcher-rpc-error-commstatus-internal~3`)
 * up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
 * up-l2/streamer/workers-and-route-gates.adoc:431-455,628
 * up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
@@ -33,10 +35,23 @@ theorem expiry_window (f : Frame) (now : Nat) (pos : f.ttl ≠ 0) :
   simp [expiry, pos]
   omega
 
+/-- Exhaustive refusal precedence table (`req~up-streamer-refusal-cause-precedence~1`):
+1. Expiry (`expired`, `DeadlineExceeded`) beats unreadable clock, gate and all static limits.
+2. Unreadable clock (`clock`, `Internal`) beats closed gate and all static limits.
+3. Closed gate (`gated`, `Unavailable`) beats static limits when time is admissible.
+4. Otherwise static `limits r f` governs. -/
+theorem refusal_precedence (r : Route) (g : Bool) (w : Option Nat) (f : Frame) :
+    (expiry f w = some .expired → refusal r g w f = some .expired) ∧
+    (expiry f w = some .clock → refusal r g w f = some .clock) ∧
+    (expiry f w = none → g = true → refusal r g w f = some .gated) ∧
+    (expiry f w = none → g = false → refusal r g w f = limits r f) := by
+  refine ⟨fun h => by simp [refusal, h], fun h => by simp [refusal, h],
+    fun h hg => by simp [refusal, h, hg], fun h hg => by simp [refusal, h, hg]⟩
+
 /-- Mandatory expiry preempts every competing gate or limit in this profile. -/
 theorem expiry_first (r : Route) (g : Bool) (w : Option Nat) (f : Frame)
     (known : expiry f w = some .expired) :
-    refusal r g w f = some .expired := by simp [refusal, known]
+    refusal r g w f = some .expired := (refusal_precedence r g w f).1 known
 
 /-- No frame admitted for forwarding can bypass the common decoded shape checks. -/
 theorem admitted_shape (r : Route) (f : Frame) (ok : limits r f = none) :
@@ -130,23 +145,42 @@ theorem closed_start (r : Route) (s : State) (i : Nat) (w : Option Nat) (v : Rev
   simp only [step, held, Option.elim, submit, refusal, closed]
   split
   · simp [held, idle]
-  · cases j : s.journal i <;> cases e : expiry t.frame w == some .expired <;>
+  · cases j : s.journal i <;> cases e : expiry t.frame w <;>
       simp [drop, held, account, settle, j, idle]
 
-/-- An on-time success commits even if the gate changed during the call (RG9). -/
-theorem commit (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat) (v : Reverse)
-    (invoked : t.stage = .invoked) (live : expiry t.frame w = none)
-    (fresh : s.journal i = none) :
-    let u := returned r s i t w .success true v
-    u.journal i = some (.forwarded (transfer r t.frame)) ∧ u.physical = s.physical ++ [i] ∧
-      u.pending i = none := by
-  simp [returned, invoked, live, settle, fresh]
+/-- An admitted frame (its static limits passed) always has a metadata witness: reuse
+of eligible bytes or an actual specified conversion. -/
+theorem admitted_witnessed (r : Route) (f : Frame) (ok : limits r f = none) :
+    witnessed (transfer r f) = true := by
+  have hm : f.metadata.reusable = true ∨ f.metadata.conversion.isSome = true := by
+    unfold limits at ok
+    split at ok
+    · cases ok
+    · split at ok
+      · cases ok
+      · split at ok
+        · cases ok
+        · rename_i _ _ h
+          cases hr : f.metadata.reusable
+          · right
+            cases hc : f.metadata.conversion <;> simp_all
+          · left; rfl
+  cases hr : f.metadata.reusable with
+  | true => simp [witnessed, transfer, hr]
+  | false =>
+    have hc : f.metadata.conversion.isSome = true := by simpa [hr] using hm
+    obtain ⟨c, hc'⟩ := Option.isSome_iff_exists.mp hc
+    simp [witnessed, transfer, hr, hc']
 
-/-- An interlocked transport checks its offer before committing a late handoff. -/
-theorem late_offer (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
-    (v : Reverse) (invoked : t.stage = .invoked) (late : expiry t.frame w = some .expired) :
-    returned r s i t w .success true v = drop r s i .expired v := by
-  simp [returned, invoked, late]
+/-- A completed `.success` of an admitted frame is ALWAYS final, even if the gate closed or the
+TTL passed while submit was in progress (`per-frame-checks-and-filters.adoc:364-366`). -/
+theorem commit (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat) (v : Reverse)
+    (invoked : t.stage = .invoked) (fresh : s.journal i = none)
+    (admitted : limits r t.frame = none) :
+    let u := returned r s i t w .success v
+    u.journal i = some (.forwarded (transfer r t.frame)) ∧ u.physical = s.physical ++ [i] ∧
+      u.violations = s.violations ∧ u.pending i = none := by
+  simp [returned, invoked, settle, fresh, admitted_witnessed r t.frame admitted]
 
 private def src : Uri := ⟨"a", 10, 1, 1, 0⟩
 private def r : Route := { id := 4, source := src }
@@ -155,7 +189,7 @@ private def f : Frame :=
     sink := some ⟨"b", 5, 1, 1, 1⟩, ttl := 2 }
 private def take : Input := { event := .receiveFrame (.message f) .available .worker }
 private def beginSend : Input := { event := .start 0 }
-private def fail : Input := { event := .finish 0 (.failure .unavailable) true }
+private def fail : Input := { event := .finish 0 (.failure .unavailable) }
 private def close : Input := { event := .close .disabled }
 
 /-- The last permitted transient failure is terminal even with spare retention. -/
@@ -164,12 +198,13 @@ theorem final_retry :
     s.pending 0 = none ∧ counter s (.failed .unavailable) = 1 ∧
     rpc (s.journal 0) = some .sent := by decide
 
-/-- Expiry at a failed return blocks retention but does not double-charge the failure. -/
+/-- Expiry detected at a failed return selects `.expired` (counted in `.expired`, NOT
+send failure) and replies `DeadlineExceeded` on both open and closed routes. -/
 theorem expired_failure :
     let stopped := run r [take, beginSend, { fail with wall := some 4 }]
     let refused := run r [{ take with wall := some 4 }]
-    stopped.parked = [] ∧ counter stopped (.failed .unknown) = 1 ∧
-      counter stopped .expired = 0 ∧ counter refused .expired = 1 ∧
+    stopped.parked = [] ∧ counter stopped (.failed .unknown) = 0 ∧
+      counter stopped .expired = 1 ∧ counter refused .expired = 1 ∧
       counter refused (.failed .unknown) = 0 ∧
       (match stopped.journal 0 with
        | some (.discarded l) => (l.rpc.bind Report.generated).map ErrorReply.status
@@ -181,9 +216,10 @@ theorem malformed_table :
     s.journal 0 = some (.discarded ⟨4, .malformed, .primitive, none⟩) ∧ s.busy = none := by
   decide
 
-/-- A closed gate changes an in-flight format failure's reply, preserving its counter. -/
+/-- A closed gate changes an in-flight on-time format failure's reply to `Unavailable`, counted
+once as a send failure. -/
 theorem closed_failure :
-    let es := [take, beginSend, close, { event := .finish 0 (.failure .invalidArgument) true }]
+    let es := [take, beginSend, close, { event := .finish 0 (.failure .invalidArgument) }]
     let s := run r es
     counter s (.failed .unknown) = 1 ∧ s.parked = [] ∧
       (match s.journal 0 with
@@ -192,8 +228,8 @@ theorem closed_failure :
 
 /-- One logical commit does not imply at-most-once delivery under lost acknowledgments. -/
 theorem duplicate_physical :
-    let s := run r [take, beginSend, { event := .finish 0 .ackLost false },
-      beginSend, { event := .finish 0 .success false }]
+    let s := run r [take, beginSend, { event := .finish 0 .ackLost },
+      beginSend, { event := .finish 0 .success }]
     s.physical = [0, 0] ∧ s.journal 0 = some (.forwarded (transfer r f)) := by decide
 
 /-- The first gate sweep consumes the only reverse slot. The second skip is still counted. -/
@@ -204,9 +240,20 @@ theorem sweep_occupancy :
     counter s .gated = 2 ∧ s.parked = [] := by decide
 
 /-- The conversion implementation refines the separate observed-carrier predicate. -/
-theorem transfer_faithful (route : Route) (input : Frame) :
+theorem transfer_faithful (route : Route) (input : Frame) (admitted : limits route input = none) :
     faithful route input (transfer route input) = true := by
-  simp [faithful, transfer]
+  have w := admitted_witnessed route input admitted
+  unfold faithful
+  rw [w]
+  simp [transfer]
+
+/-- Faithfulness needs a witness: an ineligible header with no specified conversion
+admits no faithful transfer at all, so the absent-conversion default cannot pass. -/
+theorem no_default_conversion (route : Route) (input : Frame) (out : Transfer)
+    (ineligible : input.metadata.reusable = false) (absent : input.metadata.conversion = none)
+    (same : out.frame = input) : faithful route input out = false := by
+  subst same
+  simp [faithful, witnessed, ineligible, absent]
 
 /-- An ineligible header with a specified conversion is converted even on an equal layout.
 The transfer retains its payload and context and drops a stale claim. -/
@@ -242,7 +289,7 @@ theorem rpc_recorded (route : Route) (s : State) (i : Nat) (frame : Frame)
 
 /-- A gate before submission blocks it. An in-flight successful return still commits. -/
 theorem tie_order :
-    let complete : Input := { event := .finish 0 .success true }
+    let complete : Input := { event := .finish 0 .success }
     (run r [take, close, beginSend, complete]).physical = [] ∧
     (run r [take, beginSend, close, complete]).journal 0 =
       some (.forwarded (transfer r f)) := by decide
@@ -261,12 +308,122 @@ theorem simultaneous :
        | some (.discarded l) => (l.rpc.bind Report.generated).map ErrorReply.status
        | _ => none) = some .deadlineExceeded := by decide
 
-/-- A committed late transfer on a weak leg cannot be recalled. The interlock rejects
-the same offer before commit. The time at start alone proves neither property. -/
+/-- A timely-started submit whose `.success` returns late commits as forwarded with
+zero loss, zero violation and zero RPC error. -/
 theorem handoff_clock :
-    let late := fun lock => run r [take, beginSend,
-      { event := .finish 0 .success lock, wall := some 4 }]
-    (late true).physical = [] ∧ counter (late true) .expired = 1 ∧
-    (late false).physical = [0] ∧ (late false).violations = [0] := by decide
+    let late := run r [take, beginSend, { event := .finish 0 .success, wall := some 4 }]
+    late.physical = [0] ∧ late.violations = [] ∧ counter late .expired = 0 ∧
+    late.journal 0 = some (.forwarded (transfer r f)) ∧ late.busy = none := by decide
+
+/-- A frame this route does not reserve leaves the route state untouched, whatever
+its gate, capacity or retention: no slot is taken and no route counter moves. -/
+theorem foreign_untouched (r : Route) (s : State) (f : Frame) (cap : Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) (other : f.source ≠ r.source) :
+    receiveFrame r s (.message f) cap wall who rev = s := by
+  simp [receiveFrame, foreign, reserves, other]
+
+/-- A frame no route reserves is counted once Streamer-wide; every route is unchanged. -/
+theorem ingest_unreserved (st : Streamer) (f : Frame) (cap : Capacity) (wall : Option Nat)
+    (who : CounterOwner) (rev : Reverse) (none_ : ∀ x ∈ st.routes, reserves x.1 f = false) :
+    let t := ingest st f cap wall who rev
+    t.routes = st.routes ∧ t.unreserved = st.unreserved + 1 ∧
+      t.unsentRpc = st.unsentRpc + (if f.kind = .request then 1 else 0) := by
+  have : st.routes.any (fun x => reserves x.1 f) = false := by
+    rw [List.any_eq_false]; intro x mem; simp [none_ x mem]
+  simp [ingest, this]
+
+/-- An expired eviction victim is lost as expired, and its generated reply code is
+DeadlineExceeded, on the overflow path as on every other terminal path. -/
+theorem victim_expired (s : State) (x : Nat) (wall : Option Nat) (vt : Ticket)
+    (p : s.pending x = some vt) (e : expiry vt.frame wall = some .expired) :
+    victimCause s x wall = .expired ∧ code (victimCause s x wall) = .deadlineExceeded := by
+  simp [victimCause, p, e, code]
+
+/-- A victim with admissible time (`expiry = none`) on an open route is lost
+under the overflow policy as `.full`. -/
+theorem victim_full (s : State) (x : Nat) (wall : Option Nat) (vt : Ticket)
+    (p : s.pending x = some vt) (e : expiry vt.frame wall = none) (openGate : s.gate = none) :
+    victimCause s x wall = .full := by
+  simp [victimCause, p, e, openGate]
+
+/-! ## Boundary Theorems -/
+
+private def causeAndCode (s : State) : Option (Cause × Option UCode) :=
+  match s.journal 0 with
+  | some (.discarded d) => some (d.cause, (d.rpc.bind Report.generated).map ErrorReply.status)
+  | _ => none
+
+/--  (`clockGate`, `clockFilter`, `controlExpiry`):
+unreadable wall clock (`wall = none`) on a positive-TTL request produces `.clock` (`Internal`)
+BEFORE a closed gate (`Unavailable`) and BEFORE an encoding filter (`PermissionDenied`), while
+expiry still beats both (`controlExpiry`). -/
+theorem clock_beats_gate_and_filter :
+    let rt : Route := { id := 1, source := src }
+    let recvNoClock : Input := { event := .receiveFrame (.message f) .available .worker,
+                                 wall := none }
+    let recvExpired : Input := { event := .receiveFrame (.message f) .available .worker,
+                                 wall := some 4 }
+    causeAndCode (run rt [close, recvNoClock]) = some (.clock, some .internal) ∧
+    refusal { rt with encoding := some (9, []) } false none
+      { f with payload := .serialized 1 [1] } = some .clock ∧
+    causeAndCode (run rt [close, recvExpired]) = some (.expired, some .deadlineExceeded) := by
+  decide
+
+/--  (`expiredOpen`, `expiredClosed`, `clockClosed`):
+on failed submits (both open and closed routes), expiry produces `.expired` (`DeadlineExceeded`,
+counter `.expired = 1`, send-failure counter `0`), and unreadable clock produces `.clock`
+(`Internal`), preempting closed-gate `.failed.unavailable`. -/
+theorem failed_submit_preserves_time_causes :
+    let rt : Route := { id := 1, source := src }
+    let failAt (w : Option Nat) : Input :=
+      { event := .finish 0 (.failure .invalidArgument), wall := w }
+    let openExp := run rt [take, beginSend, failAt (some 4)]
+    let closedExp := run rt [take, beginSend, close, failAt (some 4)]
+    let closedClk := run rt [take, beginSend, close, failAt none]
+    causeAndCode openExp = some (.expired, some .deadlineExceeded) ∧
+    counter openExp .expired = 1 ∧ counter openExp (.failed .unknown) = 0 ∧
+    causeAndCode closedExp = some (.expired, some .deadlineExceeded) ∧
+    causeAndCode closedClk = some (.clock, some .internal) := by decide
+
+/--  (`goodLate`):
+a timely-started submit that returns `.success` at elapsed 4 (past TTL 2) commits as forwarded
+with zero loss, zero violations and zero RPC errors. -/
+theorem late_success_commits_cleanly :
+    let rt : Route := { id := 1, source := src }
+    let s := run rt [take, beginSend, { event := .finish 0 .success, wall := some 4 }]
+    s.physical = [0] ∧ s.violations = [] ∧ s.busy = none ∧
+    s.journal 0 = some (.forwarded (transfer rt f)) := by decide
+
+/--  (`oldVictim`, `openDrain`):
+1. Displacing a positive-TTL victim while the clock is unreadable classifies the victim as
+   `.clock`, NOT `.full`.
+2. Rescanning/draining a parked expired ticket on an OPEN route drops it as `.expired` (`parked =
+   []`, `DeadlineExceeded`). -/
+theorem victim_clock_and_open_drain_rescan :
+    let topic : Uri := ⟨"b", 7, 1, 1, 32768⟩
+    let pub : Frame := { f with kind := .publish, source := topic, sink := none }
+    let full (x : Frame) (w : Option Nat) : Input :=
+      { event := .receiveFrame (.message x) .full .worker, wall := w }
+    let victims := run { r with source := topic, slots := 1, overflow := .oldest }
+      [full pub (some 0), full { pub with ttl := 0, id := ⟨94208, 9223372036854775808⟩ } none]
+    let drained := run r [full f (some 0), { event := .drain 0, wall := some 4 }]
+    victims.parked = [1] ∧
+    causeAndCode victims = some (.clock, none) ∧
+    drained.parked = [] ∧
+    causeAndCode drained = some (.expired, some .deadlineExceeded) := by decide
+
+/--  (`dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
+`dsn~dispatcher-rpc-error-commstatus-internal~3`):
+1. An unexpired RPC request on an open route where route authorization is denied maps to
+   `UCode.permissionDenied` (not `Internal` or `InvalidArgument`).
+2. An otherwise unmapped send failure such as `UCode.outOfRange` maps to `UCode.internal`, while
+   `UCode.unknown` stays `UCode.unknown`. -/
+theorem route_permission_denied_and_internal_fallback :
+    let deniedRt : Route := { r with routeAuthorized := false }
+    let s := run deniedRt [{ take with wall := some 0 }]
+    causeAndCode s = some (.routeUnauthorized, some .permissionDenied) ∧
+    code .routeUnauthorized = .permissionDenied ∧
+    code (.failed .outOfRange) = .internal ∧
+    code (.failed .unknown) = .unknown := by decide
 
 end UPProtocol.Execution.Streamer

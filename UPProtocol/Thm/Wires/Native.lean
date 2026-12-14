@@ -11,7 +11,7 @@ setup validates the released layout. assess gates storage, selection, identity a
 span_correspondence and selected_value connect meaningful bytes to protected shapes.
 
 ## up-spec References
-* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~1)
+* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~2)
 * up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-span-exact~1)
 -/
 
@@ -150,7 +150,8 @@ theorem reply_membership_first (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
     let r := timedReply c t a f now op
     r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
       r.client = some {call := Rpc.refuse token .membership} := by
-  simp [timedReply,ok,screened,Rpc.screen,missing,Rpc.Screen.trace,reject,callCause,Rpc.step]
+  simp [timedReply,ok,screened,Rpc.screen,missing,Rpc.Screen.trace,reject,callCause,Rpc.step,
+    Rpc.Failure.chargesFrame]
 
 /-- The call's own wall deadline is necessary regardless of any other supplied bound. -/
 theorem late_no_result (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
@@ -159,8 +160,10 @@ theorem late_no_result (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Fr
   unfold timedReply
   split
   · rfl
+  have v : Rpc.timeVerdict c.deadline ⟨some now, none, none, op ()⟩ = .callExpired := by
+    simp [Rpc.timeVerdict, isWithinDeadline, Nat.not_le.mpr late]
   cases h : member c.plan f.packet.sender <;>
-    simp [screened,Rpc.screen,isWithinDeadline,Nat.not_le.mpr late,h,reject,Except.toOption]
+    simp [screened,Rpc.screen,v,h,reject,Except.toOption]
 
 /-- On a tied arrival, release the claim even on a refusal with deferred return. -/
 theorem tied_releases (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
@@ -189,5 +192,11 @@ theorem coverage_length (a : Agreement) (h : Nat) (bs : Bytes) (r : Release)
   rw [List.length_drop]
   have := fits s hs
   omega
+
+/-- Admitted storage always has a non-null address, including for a present
+zero-byte value. -/
+theorem storage_non_null (a : Agreement) (f : Frame) (ok : storageOK a f) : f.base ≠ 0 := by
+  simp [storageOK] at ok
+  exact ok.2.1
 
 end UPProtocol.Wires.Native

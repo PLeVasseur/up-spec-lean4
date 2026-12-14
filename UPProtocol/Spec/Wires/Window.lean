@@ -15,9 +15,9 @@ import UPProtocol.Spec.Wires.Profile
   req~wire-e2e-window-repeat-refused~1, req~wire-e2e-window-late-request-delivered~1,
   req~wire-e2e-window-late-topic-refused~1, req~wire-e2e-window-lost-counted~1).
 * up-l1/wires/e2e/incarnations-and-resync.adoc (req~wire-e2e-run-started~1,
-  req~wire-e2e-run-extended~1, req~wire-e2e-run-ended~1, req~wire-e2e-run-adopted~1,
-  req~wire-e2e-other-restart-cost~1, req~wire-e2e-run-rule-subject-to-older-refusal~1).
-* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~1,
+  req~wire-e2e-run-extended~1, req~wire-e2e-run-ended~1, req~wire-e2e-run-adopted~2,
+  req~wire-e2e-other-restart-cost~2, req~wire-e2e-run-rule-subject-to-older-refusal~1).
+* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2,
   req~wire-e2e-early-refusal-no-state~1, req~wire-e2e-mismatch-no-lock~1).
 -/
 

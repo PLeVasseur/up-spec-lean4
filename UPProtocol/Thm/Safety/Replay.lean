@@ -13,9 +13,9 @@ import UPProtocol.Spec.Safety.Replay
 * up-l1/wires/e2e/replay-window.adoc `req~wire-e2e-window-judges-frame~1`
   `req~wire-e2e-window-late-bit-set~1`, `req~wire-e2e-reference-change-lost~1`
 * up-l1/wires/e2e/incarnations-and-resync.adoc `req~wire-e2e-run-extended~1`
-  `req~wire-e2e-run-started~1`, `req~wire-e2e-run-adopted~1`
+  `req~wire-e2e-run-started~1`, `req~wire-e2e-run-adopted~2`
   `req~wire-e2e-increasing-newer-delivered~1`
-  `req~wire-e2e-other-restart-cost~1`, `req~wire-e2e-receiver-at-most-one-retired~1`
+  `req~wire-e2e-other-restart-cost~2`, `req~wire-e2e-receiver-at-most-one-retired~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc
   `req~ssr-e2e-figures-saturating~1`, `req~ssr-e2e-gap-counted-at-once~1`
 -/
@@ -162,11 +162,39 @@ theorem incomplete_unknown (h : History) (s : Stamp)
     missingPrefix h s = .unknown := by
   simp [missingPrefix, unknown, positive]
 
-/-- Each adoption publishes its own count and separately adds it to the running total. -/
-theorem adoption_report (h : History) (s : Stamp) (d : Decision) (change : d.change ≠ .same) :
+/-- Each run adoption publishes its own count and separately adds it to both running totals
+-/
+theorem adoption_report (h : History) (s : Stamp) (d : Decision) (change : d.change = .resync) :
     (remember h s d).adoption = some ⟨s, figure s.counter, missingPrefix h s⟩ ∧
-      (remember h s d).neverArrived = h.neverArrived.add (missingPrefix h s) := by
+      (remember h s d).neverArrived = h.neverArrived.add (missingPrefix h s) ∧
+      (remember h s d).undelivered = h.undelivered.add (figure s.counter) := by
   cases he : d.refusal <;> simp [remember, refuse, change, he]
+
+/-- A join, an immediate restart or an unchanged reference is not a run adoption: it
+publishes no adoption and contributes zero to both adoption figures. -/
+theorem no_adoption_unless_resync (h : History) (s : Stamp) (d : Decision)
+    (change : d.change ≠ .resync) :
+    (remember h s d).adoption = h.adoption ∧
+      (remember h s d).neverArrived = h.neverArrived.add (.exact 0) ∧
+      (remember h s d).undelivered = h.undelivered.add (.exact 0) := by
+  cases he : d.refusal <;> simp [remember, refuse, change, he]
+
+/-- Adding a zero contribution leaves an exact or saturated figure unchanged. -/
+theorem add_zero_figure (f : Figure) (bounded : ∀ n, f = .exact n → n < 2^32) :
+    f.add (.exact 0) = f := by
+  cases f with
+  | exact n => simp [Figure.add, figure, bounded n rfl]
+  | saturated => rfl
+  | unknown => rfl
+
+/-- A join contributes nothing to either adoption figure and publishes no adoption. -/
+theorem join_not_adoption (inc : Bool) (limit : Nat) (h : History) (s : Stamp)
+    (fresh : h.ref = none) :
+    (remember h s (replay inc limit h.ref s)).adoption = h.adoption ∧
+      (remember h s (replay inc limit h.ref s)).neverArrived = h.neverArrived.add (.exact 0) ∧
+      (remember h s (replay inc limit h.ref s)).undelivered = h.undelivered.add (.exact 0) := by
+  apply no_adoption_unless_resync
+  simp [fresh, replay]
 
 /-- A later exact contribution cannot reestablish a cumulative total. -/
 theorem unknown_sticky (h : History) (s : Stamp) (d : Decision) (u : h.neverArrived = .unknown) :

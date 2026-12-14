@@ -4,20 +4,26 @@ import UPProtocol.Spec.Execution.SubscriptionWire
 # One topic with multiple subscribers and independent attempts
 
 ## Main definitions
-`step` consumes one serialized input. `issue` records a distinct command attempt.
-`advance` expires holders before business actions and retires ended calls.
+`step` consumes one serialized input. `issue` validates wire relay encoding before queuing any
+logical attempt or transit packet and maintains a single current Subscribe attempt
+per topic. `stopDue` requires membership in both v3 and v4. `advance`
+expires holders, sends one v4 Unsubscribe when the last holder expires with residual peer
+interest, and retires ended calls. `reset` preserves transport-level causal ordering
+across resets, while `!p.orderedPeer` enables all three v4 unordered-peer repairs
+using attributable echoed-topic replies. `Policy.remoteForwarding` is
+separate from `Policy.remote` for cross-transport sampling.
 
 ## up-spec References
-* up-l3/usubscription/v3/README.adoc:189-204,281-291,687-710
+* up-l3/usubscription/v3/README.adoc:187-205,275-321,543,681-704
 * req~usubscription-v3-subscribe-remote-response~1
-* up-l3/usubscription/v4/overview-and-subscriber.adoc:99-112,271-405,495-619
-* up-l3/usubscription/v4/reset-objects-and-sequences.adoc:35-112,152-214,307-356
+* up-l3/usubscription/v4/overview-and-subscriber.adoc:88-124,271-525,670-712
+* up-l3/usubscription/v4/reset-objects-and-sequences.adoc:35-112,152-236,312-361,423-429
 * up-l3/usubscription/v4/topics-states-and-notifications.adoc:166-258,274-315
 -/
 
 namespace UPProtocol.Execution.Subscription
 
-/-- Same-host cross-network handoff and shared demand are deployment decisions. -/
+/-- Same-host cross-network handoff, peer ordering and shared demand are deployment decisions. -/
 structure Policy where
   /-- Service rules. -/
   version : Version := .v4
@@ -33,17 +39,22 @@ structure Policy where
   localInstance : UInt16 := 1
   /-- Same host and distinct instances select a peer in v4. -/
   peerInstance : UInt16 := 1
-  /-- Alternative v3 reading for nonmembers. -/
-  memberOnly : Bool := false
-  /-- Proposed supersession of live starts. -/
-  newestOnly : Bool := false
+  /-- Whether the transport/peer applies this service's requests in send order.
+  When `false`, v4 unordered-peer repairs run on attributable superseded replies. -/
+  orderedPeer : Bool := true
   /-- Default to indefinite upstream coverage. False permits bounded relay leases. -/
   indefinite : Bool := true
   /-- Configured minimum in milliseconds. -/
   v3Timeout : Nat := 300000
   deriving Repr
 
-/-- Host decides v3 locality. Network and implementation also matter in v4. -/
+/-- Cross-host or v4 cross-transport/cross-implementation forwarding.
+Governs remote downsampling even on a shared-instance cross-transport topic. -/
+def Policy.remoteForwarding (p : Policy) : Bool :=
+  (p.topic.host != "" && p.topic.host != p.host) ||
+    (p.version == .v4 && !(p.sameNetwork && p.sameImplementation))
+
+/-- Distinct peer service requiring remote Subscribe/Unsubscribe RPCs. -/
 def Policy.remote (p : Policy) : Bool :=
   (p.topic.host != "" && p.topic.host != p.host) ||
     (p.version == .v4 && p.localInstance != p.peerInstance &&
@@ -71,7 +82,7 @@ inductive Phase where
   | timedOut
   /-- Recheck need before dispatch. -/
   | queued
-  /-- Accept confirmation only. -/
+  /-- Superseded: accepts confirmation/repair evidence only, never decides status or retries. -/
   | superseded
   deriving DecidableEq, Repr
 
@@ -89,11 +100,25 @@ structure Call where
   options : Options
   /-- Current wait state. -/
   phase : Phase := .live
+  /-- Transport-level causal sequence number spanning resets. -/
+  seq : Nat := 0
   deriving DecidableEq, Repr
 
-/-- Materialize an outgoing logical command on this topic at concrete endpoints. -/
+/-- Materialize an outgoing logical command on this topic at concrete endpoints. The shared
+directory relay transmits exactly the topic, the expiry and the period (`fields`). Producer
+Any details are never relayed, and `aggregate` drops a finite expiry under `indefinite`. -/
 def encodeCall (p : Policy) (c : Call) : Option Relay :=
   relay p.version p.host p.localInstance p.peerInstance p.topic c.kind c.options
+
+/-- Endpoint policy checked at activation: both directory commands for this topic
+can be materialized as wire relays, so no recorded remote attempt lacks a relay. -/
+def Policy.endpointsValid (p : Policy) : Bool :=
+  (relay p.version p.host p.localInstance p.peerInstance p.topic .start {}).isSome &&
+    (relay p.version p.host p.localInstance p.peerInstance p.topic .stop {}).isSome
+
+/-- Activate a policy only with valid endpoints when the topic is remote. -/
+def Policy.activate (p : Policy) : Except UCode Policy :=
+  if p.remote && !p.endpointsValid then .error .invalidArgument else .ok p
 
 /-- Visible holder fields exclude the sampling cursor. -/
 structure Subscriber where
@@ -124,8 +149,10 @@ inductive Output where
   | ok
   /-- Local failure. -/
   | error (code : UCode)
-  /-- Remote command in the outbox. -/
+  /-- Logical remote command attempt in the outbox (only emitted with a valid wire relay). -/
   | sent (call : Call)
+  /-- Wire transmission of that attempt. -/
+  | transmitted (id : Nat) (relay : Relay)
   /-- Final or ordinary v3 Update. -/
   | update (c : Change)
   /-- Change on service resource 0x8000. -/
@@ -138,7 +165,7 @@ inductive Output where
   | fetched (rows : List Change)
   /-- Dynamic delivery opportunity. -/
   | sampled (client : Nat)
-  /-- Malformed response. -/
+  /-- Malformed response (including omitted or mismatched echoed topic). -/
   | protocolError
   /-- Peer refused a past renewal. -/
   | rejected (id : Nat) (code : UCode)
@@ -146,7 +173,7 @@ inductive Output where
   | cleared
   deriving DecidableEq, Repr
 
-/-- Durable rows, remote episode state and independent observation traces. -/
+/-- Durable rows, remote episode state, unordered-peer repair history, and transport state. -/
 structure State where
   /-- Shared test clock in ms. -/
   now : Nat := 0
@@ -168,8 +195,15 @@ structure State where
   episode : Nat := 0
   /-- Fresh wire number. -/
   next : Nat := 0
-  /-- Every actionable call, including retries. -/
+  /-- Actionable calls (at most ONE current `.start` attempt, plus stops). -/
   calls : List Call := []
+  /-- Superseded `.start` attempts retained ONLY for v4 unordered-peer repair attribution
+  (NEVER decide status or retry). -/
+  supersededStarts : List Call := []
+  /-- Superseded start IDs already answered once (excludes duplicate repair sends). -/
+  answeredSuperseded : List Nat := []
+  /-- True after positive confirmation of the latest `.stop` until a later `.start` is sent. -/
+  lastStopConfirmed : Bool := false
   /-- Summarize unconfirmed ended stops. -/
   unresolved : Bool := false
   /-- RPC failure permits the optional v4 resend. -/
@@ -178,6 +212,10 @@ structure State where
   remotePending : Bool := false
   /-- Packets still subject to peer scheduling. -/
   transit : List Call := []
+  /-- Monotonic transport-level command sequence number spanning resets. -/
+  seq : Nat := 0
+  /-- Sequence of the latest command applied by an ordered peer, spanning resets. -/
+  peerSeq : Option Nat := none
   /-- Output history, outside service storage. -/
   log : List Output := []
   deriving Repr
@@ -217,45 +255,73 @@ def persist (p : Policy) (s : State) (rows : List Holder) (r : Relation)
     holders := rows, status := if rows.isEmpty then .off else r,
     log := s.log ++ before ++ after }
 
-/-- End retry eligibility without fabricating a successful confirmation. -/
+/-- End retry eligibility on a prior stop without fabricating a successful confirmation. -/
 def supersede (c : Call) : Call :=
   if c.kind == .stop && c.phase == .live then { c with phase := .superseded } else c
 
-/-- Every transmission receives a fresh id and the full command timeout. -/
+/-- Issue a new remote command ONLY if wire relay encoding succeeds.
+Enforces a single current `.start` attempt per topic by moving every prior `.start` into
+`supersededStarts`. -/
 def issue (p : Policy) (s : State) (k : Kind) (o : Options) : State :=
-  let c : Call := ⟨s.next, s.episode, k, s.now + p.timeout, o, .live⟩
-  let prior := if k == .start then s.calls.map supersede else s.calls
-  let keep := prior.filter fun a =>
-    if k == .stop then a.kind == .stop else
-      if a.kind == .stop then a.phase == .superseded else !p.newestOnly
-  let debt := s.unresolved || prior.any (fun a => a.kind == .stop && !keep.contains a)
-  let t := if k == .start then persist p s s.holders .pending else s
-  { t with
-    promised := o, calls := c :: keep, unresolved := debt, next := s.next + 1,
-    transit := c :: s.transit, log := t.log ++ [.sent c], failed := false,
-    remotePending := false, remoteStatus := if k == .start then .pending else .off }
+  let c : Call := ⟨s.next, s.episode, k, s.now + p.timeout, o, .live, s.seq⟩
+  match encodeCall p c with
+  | none => { s with log := s.log ++ [.error .invalidArgument] }
+  | some r =>
+    let oldStarts := (s.calls.filter (·.kind == .start)).map
+      fun a => { a with phase := .superseded }
+    let prior := if k == .start then s.calls.map supersede else s.calls
+    let keep := prior.filter fun a =>
+      if k == .stop then a.kind == .stop
+      else a.kind == .stop && a.phase == .superseded
+    let debt := s.unresolved || prior.any (fun a => a.kind == .stop && !keep.contains a)
+    let t := if k == .start then persist p s s.holders .pending else s
+    { t with
+      promised := if k == .start then o else t.promised
+      calls := c :: keep
+      supersededStarts := oldStarts ++ s.supersededStarts
+      lastStopConfirmed := if k == .start then false else s.lastStopConfirmed
+      unresolved := debt
+      next := s.next + 1
+      seq := s.seq + 1
+      transit := c :: s.transit
+      log := t.log ++ [.sent c, .transmitted c.id r]
+      failed := false
+      remotePending := false
+      remoteStatus := if k == .start then .pending else .off }
 
 /-- Start again on new demand after a completed but unestablished attempt. -/
 def needsStart (p : Policy) (s : State) : Bool :=
   p.remote && (s.debt || s.holders.isEmpty ||
-    (!s.calls.any (·.kind == .start) && s.status != .active))
+    (!s.calls.any (fun c => c.kind == .start && c.phase == .live && s.now ≤ c.due) &&
+      s.status != .active))
 
-/-- Combine the longest lifetime with the fastest period. Omission dominates both. -/
+/-- Merge one holder's demand: the longest lifetime and the fastest period, omission dominating. -/
+def mergeOptions (o : Options) (h : Holder) : Options :=
+  Options.mk (do return max (← o.expiry) (← h.options.expiry))
+    (do return min (← o.period) (← h.options.period))
+
+/-- Combine the longest lifetime with the fastest period. Omission dominates both. Every
+attempt, including a retry or recovery, recomputes this from the surviving holders. -/
 def aggregate (p : Policy) (rows : List Holder) : Options :=
-  let merge := fun (o : Options) (h : Holder) =>
-    Options.mk (do return max (← o.expiry) (← h.options.expiry))
-      (do return min (← o.period) (← h.options.period))
   match rows with
   | [] => {}
   | h :: hs =>
-    let o := hs.foldl merge h.options
+    let o := hs.foldl mergeOptions h.options
     if p.indefinite then { o with expiry := none } else o
 
-/-- Last removal retires all Subscribe attempts of this episode. -/
+/-- Last removal retires all Subscribe attempts of this episode into `supersededStarts`
+(leaving only `.stop` calls in `calls`). -/
 def retire (s : State) : State :=
-  if s.holders.isEmpty then { s with calls := s.calls.filter (·.kind == .stop) } else s
+  if s.holders.isEmpty then
+    let oldStarts := (s.calls.filter (·.kind == .start)).map
+      fun a => { a with phase := .superseded }
+    { s with
+      calls := s.calls.filter (·.kind == .stop)
+      supersededStarts := oldStarts ++ s.supersededStarts }
+  else s
 
-/-- Accept one join or renewal, changing options only after validation. -/
+/-- Accept one join or renewal, changing options only after validation.
+Checks `s.now ≤ c.due` before joining a live attempt. -/
 def join (p : Policy) (s : State) (id : Nat) (o : Options) : State :=
   if !validTopic p.version p.topic || (p.version == .v4 && !alive s.now o) then
     { s with log := s.log ++ [.error .invalidArgument] }
@@ -267,20 +333,25 @@ def join (p : Policy) (s : State) (id : Nat) (o : Options) : State :=
     else
       let last := (s.holders.find? (·.client == id)).bind Holder.last
       let rows := { client := id, options := o, last } :: others
-      let send := needsStart p s || (p.remote && !covers s.promised o)
-      let r := if !p.remote then Relation.active else if send then .pending else s.status
+      let confirmed := s.remoteStatus == .active && covers s.promised o
+      let joinable := s.calls.any fun c => c.kind == .start && c.phase == .live &&
+        s.now ≤ c.due && c.episode == s.episode && covers c.options o
+      let send := needsStart p s || (p.remote && !confirmed && !joinable)
+      let r := if !p.remote then Relation.active else if send then .pending
+        else if confirmed then .active else .pending
       let base := persist p s rows r
       let t := { base with episode := s.episode + (if s.holders.isEmpty then 1 else 0) }
       let u := if send then issue p t .start (aggregate p rows) else t
       { u with log := u.log ++ [.subscribed p.topic r] }
 
--- SPEC-GAP [A09-S05] V3 says a client calling on a pending topic. Membership is unstated.
-/-- V3 cancels a pending topic even with survivors. V4 requires the last member. -/
+/-- Membership is ALWAYS required for an Unsubscribe-triggered stop:
+a nonmember never sends a stop or supersedes a pending start. A genuine pending v3 member still
+sends one stop even with survivors; v4 requires the last member. -/
 def stopDue (p : Policy) (r : Relation) (member last : Bool) : Bool :=
-  p.remote && match r with
-    | .active => member && last
+  p.remote && member && match r with
+    | .active => last
     | .off => false
-    | .pending => if p.version == .v4 then member && last else !p.memberOnly || member
+    | .pending => p.version == .v3 || last
 
 /-- Idempotent empty response, including the no-record case. -/
 def leave (p : Policy) (s : State) (id : Nat) : State :=
@@ -292,32 +363,51 @@ def leave (p : Policy) (s : State) (id : Nat) : State :=
     let u := if due then issue p t .stop {} else t
     { u with log := u.log ++ [.ok] }
 
-/-- Age all holders independently. Expiry alone sends no stop. -/
+/-- Age all holders independently. In v4, when the last holder expires with residual active or
+pending peer interest — unless a finite upstream expiration already ended or a required stop is
+already outstanding — issue ONE remote Unsubscribe. -/
 def advance (p : Policy) (s : State) (now : Nat) : State :=
-  let t := retire (persist p s (s.holders.filter (alive now ·.options)) s.status)
+  let surviving := s.holders.filter (alive now ·.options)
+  let lastExpired := !s.holders.isEmpty && surviving.isEmpty
+  let hasResidual := s.remoteStatus == .active || s.remotePending ||
+    s.calls.any (fun c => c.kind == .start && c.phase != .superseded)
+  let upstreamEnded := s.promised.expiry.any (· < now)
+  let stopOutstanding := s.calls.any (fun c => c.kind == .stop && c.phase != .superseded)
+  let sendV4Stop := p.version == .v4 && p.remote && lastExpired && hasResidual &&
+    !upstreamEnded && !stopOutstanding
+  let t := retire (persist p s surviving s.status)
   let ended := fun (c : Call) => c.phase == .superseded && now > c.due
-  { t with
-    now, unresolved := t.unresolved || t.calls.any ended,
-    calls := t.calls.filter (fun c => !ended c),
+  let u := { t with
+    now
+    unresolved := t.unresolved || t.calls.any ended
+    calls := t.calls.filter (fun c => !ended c)
     peer := t.peer.filter (alive now) }
+  if sendV4Stop then issue p u .stop {} else u
 
-/-- Peer application is independent of local RPC completion and can be reordered. -/
+/-- Peer application is independent of local RPC completion and can be reordered.
+When `p.orderedPeer = true`, transport ordering (`peerSeq`) prevents obsolete commands (even
+across resets) from overwriting newer state. When `p.orderedPeer = false`, packets
+apply in arrival order and v4 unordered-peer repairs reconcile the peer. -/
 def applyPeer (p : Policy) (s : State) (id : Nat) : State :=
   match s.transit.find? (·.id == id) with
   | none => s
   | some c =>
     let t := { s with transit := s.transit.filter (·.id != id) }
     if s.now > c.due then t
-    else if c.kind == .stop then { t with peer := none }
-    else if alive s.now c.options then { t with peer := some c.options }
+    else if p.orderedPeer && s.peerSeq.any (c.seq ≤ ·) then t
+    else if c.kind == .stop then
+      { t with peer := none, peerSeq := if p.orderedPeer then some c.seq else s.peerSeq }
+    else if alive s.now c.options then
+      { t with peer := some c.options,
+               peerSeq := if p.orderedPeer then some c.seq else s.peerSeq }
     else if p.version == .v4 then
       { t with rejected := id :: s.rejected, log := t.log ++ [.rejected id .invalidArgument] }
     else { t with peer := none }
 
-/-- Result domain at the RPC boundary. Silence is modeled with a timer instead. -/
+/-- Result domain at the RPC boundary, including echoed topic validation. -/
 inductive Reply where
-  /-- Decodable status object or defaulted scalar. -/
-  | success (field : Option Nat)
+  /-- Decodable status object or defaulted scalar, plus echoed response topic. -/
+  | success (field : Option Nat) (echoedTopic : Option Uri := none)
   /-- Non-OK RPC. -/
   | failure
   /-- Missing body or unusable status object. -/
@@ -326,57 +416,139 @@ inductive Reply where
   | confirmed
   deriving DecidableEq, Repr
 
-/-- Apply an already correlated Subscribe reply, retaining every other attempt. -/
+/-- Convenience constructor for a well-formed Subscribe reply echoing `p.topic`. -/
+def Reply.ok (p : Policy) (r : Relation) : Reply :=
+  .success (some (tag p.version r)) (some p.topic)
+
+/-- Apply an already correlated Subscribe reply for the CURRENT attempt. -/
 def fanout (p : Policy) (s : State) (r : Relation) : State :=
   { persist p s s.holders r with
     remoteStatus := r, failed := false,
     remotePending := r == .pending }
 
--- SPEC-GAP [A09-S07] Overlapping starts in one episode lack an explicit ordering rule.
-/-- Only the addressed attempt ends. A failed stop remains unconfirmed. -/
+/-- Apply a reply to a live current call or a superseded call.
+1. Only the current `.live` `.start` attempt can update holder status via `fanout`; echoed
+   `topic` must match `p.topic` (otherwise `.protocolError`).
+2. Superseded `.start` replies NEVER update holder status. Under `!p.orderedPeer` (v4), a
+   first attributable echoed-topic `SUBSCRIBED` reply triggers Repair 2 (withdraw after
+   confirmed stop when no holders remain) or Repair 3 (re-assert stronger demand when weaker).
+3. Positive `.confirmed` on a superseded `.stop` under `!p.orderedPeer` (v4) triggers Repair 1
+   (re-assert coverage while holders remain). -/
 def reply (p : Policy) (s : State) (id : Nat) (result : Reply) : State :=
   match s.calls.find? (·.id == id) with
-  | none => s
   | some c =>
     if s.now > c.due || (c.phase != .live && c.phase != .superseded) then s
     else
       let t := { s with calls := s.calls.filter (·.id != id) }
-      if c.kind == .stop then { t with unresolved := s.unresolved || result != .confirmed }
-      else if c.episode != s.episode || s.holders.isEmpty then t
+      if c.kind == .stop then
+        let u := { t with
+          unresolved := s.unresolved || result != .confirmed
+          lastStopConfirmed := if result == .confirmed && c.phase == .live then true
+            else s.lastStopConfirmed }
+        -- Repair 1 (`req~usubscription-v4-remote-stale-stop-repair~2`)
+        if c.phase == .superseded && result == .confirmed && !p.orderedPeer &&
+            p.version == .v4 && !u.holders.isEmpty then
+          issue p u .start (aggregate p u.holders)
+        else u
+      else if c.phase != .live || c.episode != s.episode || s.holders.isEmpty then t
       else
         let bad := { t with failed := false, log := t.log ++ [.protocolError] }
         match (if s.rejected.contains id then Reply.failure else result) with
-        | .success field => (decode p.version field).elim bad (fanout p t)
+        | .success field echoed =>
+          if echoed != some p.topic then bad
+          else (decode p.version field).elim bad (fanout p t)
         | .failure => { t with failed := true }
         | _ => bad
+  | none =>
+    -- Check superseded starts for v4 unordered-peer Repairs 2 & 3
+    match s.supersededStarts.find? (·.id == id) with
+    | none => s
+    | some c =>
+      if s.now > c.due || s.answeredSuperseded.contains id then s
+      else
+        let t := { s with answeredSuperseded := id :: s.answeredSuperseded }
+        if p.orderedPeer || p.version != .v4 || s.rejected.contains id then t
+        else match result with
+          | .success field echoed =>
+            if echoed != some p.topic then t
+            else match decode .v4 field with
+              | some .active =>
+                if s.holders.isEmpty && s.lastStopConfirmed then
+                  -- Repair 2 (`req~usubscription-v4-remote-stale-start-repair~2`)
+                  issue p t .stop {}
+                else if !s.holders.isEmpty && !covers c.options (aggregate p s.holders) then
+                  -- Repair 3 (`req~usubscription-v4-remote-stale-weaker-start-repair~1`)
+                  issue p t .start (aggregate p s.holders)
+                else t
+              | _ => t
+          | _ => t
 
 /-- A timeout only ends the wire attempt, with no synchronous resend. -/
 def timeout (now id : Nat) (c : Call) : Call :=
   if c.id == id && c.phase == .live && now > c.due then { c with phase := .timedOut }
   else c
 
-/-- Check current need at the actual retry point. -/
+/-- Check current need at the actual retry point (superseded calls never retry). -/
 def required (s : State) (c : Call) : Bool :=
-  if c.kind == .start then c.episode == s.episode && !s.holders.isEmpty
+  if c.kind == .start then c.phase != .superseded && c.episode == s.episode && !s.holders.isEmpty
   else c.phase != .superseded && s.holders.isEmpty
 
-/-- A retry replaces just this expired attempt, preserving independent subscriptions. -/
+/-- A retry replaces just this expired current attempt, preserving independent subscriptions. -/
 def retry (p : Policy) (s : State) (id : Nat) : State :=
   match s.calls.find? (·.id == id) with
   | none => s
   | some c =>
     if c.phase == .queued && required s c then
-      issue p { s with calls := s.calls.filter (·.id != id) } c.kind c.options
+      let o := if c.kind == .start then aggregate p s.holders else c.options
+      issue p { s with calls := s.calls.filter (·.id != id) } c.kind o
     else s
 
-/-- Dynamic consumer sampling. An omitted period allows every arrival. -/
+/-- Dynamic consumer sampling using `Policy.remoteForwarding`.
+An omitted period allows every arrival; cross-transport shared-instance forwarding honors
+the requested sampling period without sending a self-RPC. -/
 def sample (p : Policy) (s : State) : State :=
   let due := fun (h : Holder) =>
-    !p.remote || p.version == .v3 || h.last.all fun t => t + (h.options.period.getD 0).toNat ≤ s.now
+    !p.remoteForwarding || p.version == .v3 ||
+      h.last.all fun t => t + (h.options.period.getD 0).toNat ≤ s.now
   if s.status != .active then s else
     { s with
       log := s.log ++ (s.holders.filter due).map (fun h => .sampled h.client),
       holders := s.holders.map (fun h => if due h then { h with last := some s.now } else h) }
+
+/-- V3 FetchSubscriptions selector: a oneof of an exact topic or a subscriber. -/
+inductive V3Selector where
+  /-- Exact, wildcard-free topic. -/
+  | topic (u : Uri)
+  /-- Exact authenticated subscriber identity. -/
+  | subscriber (client : Nat)
+  deriving DecidableEq, Repr
+
+/-- V4 FetchSubscriptions filter: independent optional topic pattern and subscriber. -/
+structure V4Filter where
+  /-- Optional topic pattern, admitted directionally (pattern accepts the tracked topic). -/
+  topic : Option Uri := none
+  /-- Optional exact authenticated subscriber identity. -/
+  subscriber : Option Nat := none
+  deriving DecidableEq, Repr
+
+/-- A query is tagged with the API version that defines its shape. -/
+inductive Query where
+  /-- V3 oneof selector. -/
+  | v3 (selector : V3Selector)
+  /-- V4 independent filters. -/
+  | v4 (filter : V4Filter)
+  deriving DecidableEq, Repr
+
+/-- Validate a query against the service version. None means InvalidArgument. -/
+def Query.select (p : Policy) (q : Query) (h : Holder) : Option Bool :=
+  match q, p.version with
+  | .v3 (.topic u), .v3 => if validTopic .v3 u then some (u == p.topic) else none
+  | .v3 (.subscriber n), .v3 => some (n == h.client)
+  | .v4 f, .v4 =>
+    if f.topic.all (·.valid) then
+      some (f.topic.all (·.accepts p.topic) && f.subscriber.all (· == h.client))
+    else none
+  | _, _ => none
 
 /-- Local and remote input alphabet. Clock advances are explicit. -/
 inductive Event where
@@ -402,8 +574,8 @@ inductive Event where
   | watch (id : Nat)
   /-- End the observer role without affecting holder rights. -/
   | unwatch (id : Nat)
-  /-- Filter by topic pattern and optional authenticated client. -/
-  | query (pattern : Uri) (client : Option Nat)
+  /-- Versioned FetchSubscriptions request. -/
+  | query (q : Query)
   /-- Fetch this topic. -/
   | fetch
   /-- Publication arrival. -/
@@ -413,11 +585,14 @@ inductive Event where
   /-- Reset from an authenticated service source. -/
   | reset (callerType : UInt16)
 
-/-- Clear storage before emitting reset notifications from a retained snapshot. -/
+/-- Clear all local/remote subscription storage before emitting reset notifications from a
+retained snapshot, while preserving external transport/peer state (`peer`, `transit`, `seq`,
+`peerSeq`). -/
 def reset (p : Policy) (s : State) : State :=
   let events := s.holders.flatMap fun h => notices p s ⟨p.topic, h.visible, .off⟩ false true
   { next := s.next, now := s.now, episode := s.episode + 1, peer := s.peer,
-    transit := s.transit, log := s.log ++ [.cleared] ++ events ++ [.ok] }
+    transit := s.transit, seq := s.seq, peerSeq := s.peerSeq,
+    log := s.log ++ [.cleared] ++ events ++ [.ok] }
 
 /-- Serialized processing. Restart only resets volatile sampling history. -/
 def step (p : Policy) (s : State) : Event → State
@@ -431,13 +606,19 @@ def step (p : Policy) (s : State) : Event → State
       if c.id == id && c.phase == .timedOut then { c with phase := .queued } else c }
   | .retry id => retry p s id
   | .recover =>
-    if p.version == .v4 && s.failed && !s.holders.isEmpty then issue p s .start {} else s
-  | .watch id => { s with observers := s.observers.insert id }
-  | .unwatch id => { s with observers := s.observers.erase id }
-  | .query pattern client =>
-    let rows := s.holders.filter fun h => pattern.accepts p.topic && client.all (· == h.client)
+    if p.version == .v4 && s.failed && !s.holders.isEmpty then
+      issue p s .start (aggregate p s.holders) else s
+  | .watch id =>
+    if !validTopic p.version p.topic then { s with log := s.log ++ [.error .invalidArgument] }
+    else { s with observers := s.observers.insert id }
+  | .unwatch id =>
+    if !validTopic p.version p.topic then { s with log := s.log ++ [.error .invalidArgument] }
+    else { s with observers := s.observers.erase id }
+  | .query q =>
+    let valid := (q.select p { client := 0 }).isSome
+    let rows := s.holders.filter fun h => (q.select p h).getD false
     let xs := rows.map fun h => Change.mk p.topic h.visible s.status
-    { s with log := s.log ++ [if pattern.valid then .fetched xs else .error .invalidArgument] }
+    { s with log := s.log ++ [if valid then .fetched xs else .error .invalidArgument] }
   | .fetch =>
     let rows := s.holders.map fun h => Change.mk p.topic h.visible s.status
     { s with log := s.log ++ [.fetched rows] }
@@ -449,7 +630,23 @@ def step (p : Policy) (s : State) : Event → State
 /-- Run from empty, with durable and transient output evidence. -/
 def run (p : Policy) (events : List Event) : State := events.foldl (step p) {}
 
-/-- Project command kinds and wire numbers in emission order. -/
+/-- Checked entry point enforcing `Policy.activate` before executing a trace. -/
+def runChecked (p : Policy) (events : List Event) : Except UCode State :=
+  p.activate.map fun ap => run ap events
+
+/-- Wire transmissions in emission order, distinct from logical attempts (`sends`). -/
+def wireSends (s : State) : List Nat :=
+  s.log.filterMap fun e => match e with
+    | .transmitted id _ => some id
+    | _ => none
+
+/-- The log without wire transmission records. -/
+def logical (s : State) : List Output :=
+  s.log.filter fun e => match e with
+    | .transmitted .. => false
+    | _ => true
+
+/-- Project logical command kinds and attempt numbers in emission order. -/
 def sends (s : State) : List (Kind × Nat) :=
   s.log.filterMap fun e => match e with
     | .sent c => some (c.kind, c.id)

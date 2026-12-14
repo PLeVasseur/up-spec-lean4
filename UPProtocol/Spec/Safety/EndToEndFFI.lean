@@ -15,13 +15,13 @@ See `Thm.Safety.EndToEndFFI` for the installation and scoped isolation results.
 * safety/requirements/up-rust/up-l1/route-observation/ttl-checking-and-refusal-causes.adoc
   `req~ssr-qos-ttl-checked-at-arrival~1`
 * safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
-  `req~ssr-qos-deadline~1`
+  `req~ssr-qos-deadline~3`
 * safety/requirements/up-rust/up-l1/route-observation/loss-counting-and-reports.adoc
   `req~ssr-error-no-silent-loss~1`, `req~ssr-loss-counted-once~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc
   `req~ssr-e2e-e2e-counter-once~1`, `req~ssr-e2e-unprotected-topic~1`
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~1`
+  `req~ssr-element-configurations~2`
 * safety/requirements/up-rust/up-l1/peers/faulty-peer-model.adoc `req~ssr-peer-fault-model~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
@@ -39,8 +39,10 @@ structure Costs where
   fixed : Nat
   /-- Per-slot try cost. -/
   slot : Nat
-  /-- Charge per acquired byte including all passes. -/
+  /-- Charge per acquired payload byte including all passes. -/
   perByte : Nat
+  /-- Charge per raw metadata/text byte validated before traversal. -/
+  perMetaByte : Nat := 1
   deriving DecidableEq
 
 /-- One versioned, single-route configuration. Queue depth one is a local restriction. -/
@@ -81,7 +83,8 @@ structure Package where
 
 /-- All cells are indexed within the same partition, route and instance. -/
 def poolId (p : Package) (instanceId : Nat) : PoolId :=
-  ⟨p.memory.readerRegion, p.route.key, instanceId⟩
+  { partition := p.memory.readerRegion, route := p.route.key, instanceId
+    approved := approvedWaits p.graph }
 
 /-- Named platform obligations for interpreting the executable model against other domains. -/
 structure Boundaries where
@@ -100,20 +103,25 @@ def boundaryChecks (p : Package) (b : Boundaries) : Bool :=
     b.placed p.memory.readerRegion p.slots (32 + p.channel.maxInner) &&
     b.execution p.context p.costs
 
-/-- Logical operations for the abstract tariff, independent of representation cost. -/
+/-- Logical operations for the abstract tariff, including bounded metadata validation
+iterations. -/
 structure Work where
   /-- Bounded slot probes. -/
   slots : Nat := 0
-  /-- Outer bytes admitted for processing. -/
+  /-- Outer payload bytes admitted for processing. -/
   bytes : Nat := 0
+  /-- Raw metadata/text bytes traversed during validation (bounded by `maxMetadataBytes`). -/
+  metaBytes : Nat := 0
+  deriving DecidableEq
 
 /-- Charge one dispatch even for refusal, empty polls, contention and repeated attempts. -/
 def charge (c : Costs) (w : Work) : Nat :=
-  c.dispatch + c.fixed + w.slots * c.slot + w.bytes * c.perByte
+  c.dispatch + c.fixed + w.slots * c.slot + w.bytes * c.perByte + w.metaBytes * c.perMetaByte
 
-/-- One queue operation and at most one sender-slot and one owner-slot probe. -/
+/-- One queue operation, at most two slot probes, bounded outer extent and bounded raw
+metadata validation. -/
 def worst (p : Package) : Nat :=
-  charge p.costs ⟨2, 32 + p.channel.maxInner⟩
+  charge p.costs ⟨2, 32 + p.channel.maxInner, p.channel.maxMetadataBytes⟩
 
 /-- Mandatory settings, reaction fit, named evidence, image and cleanup gates. -/
 def qualified (p : Package) (s : Setup) : Bool :=
@@ -126,26 +134,59 @@ def qualified (p : Package) (s : Setup) : Bool :=
     p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
     Source.package p.id p.revision ∈ p.route.sources ∧ reader p.memory = .b ∧
     0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
-    0 < p.costs.perByte ∧ worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) &&
+    0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
+    worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) &&
   imageMode p.image s.mode && coversSlots p.graph p.slots &&
   releaseGate p.image p.route.sources && channelReady p.channel &&
   access p.memory p.writer && servicesReady p.graph && reactionFits p.timing p.budget
 
-/-- A binding owns one private immutable snapshot until it is taken or evicted. -/
+/-- Typed queue stage separating a pre-validated push snapshot from a raw pull sample so
+push take NEVER repeats common metadata/size/membership preflight. -/
+inductive QueuedSample where
+  /-- Push snapshot that already passed `pushCheck` (`preflight` + `expiry` + `protection`). -/
+  | validatedPush (envelope : Envelope)
+  /-- Raw pull sample awaiting full `receive` admission at take. -/
+  | rawPull (envelope : Envelope)
+  deriving DecidableEq
+
+/-- Extract the underlying envelope from either queue stage. -/
+def QueuedSample.envelope : QueuedSample → Envelope
+  | .validatedPush e => e
+  | .rawPull e => e
+
+/-- Observable admission stage marker proving push take skips `preflight`. -/
+inductive AdmissionStage where
+  /-- Common size, metadata and raw sender membership admission. -/
+  | preflight
+  /-- Wall-clock TTL check. -/
+  | ttl
+  /-- Outer protected encoding check. -/
+  | protection
+  /-- E2E header/CRC/replay/inner decode. -/
+  | e2eDecode
+  deriving DecidableEq, Repr
+
+/-- A binding owns one private immutable snapshot (typed by push/pull stage) until taken
+or evicted. -/
 structure BindingQueue where
-  /-- Sole waiting snapshot. -/
-  sample : Option Envelope := none
+  /-- Sole waiting staged snapshot. -/
+  queued : Option QueuedSample := none
   /-- Observable acquisitions, including a newest sample immediately dropped. -/
   acquired : Nat := 0
   /-- Snapshots relinquished by the binding. -/
   released : Nat := 0
+  deriving DecidableEq
+
+/-- Underlying envelope projection preserving `binding.sample` compatibility. -/
+def BindingQueue.sample (q : BindingQueue) : Option Envelope :=
+  q.queued.map QueuedSample.envelope
 
 /-- One binding action. Both forms of overflow count as queue arrivals. -/
 inductive Movement where
   /-- No item reached or left the queue. -/
   | stay
-  /-- Store this sample, ending the prior tenure if full. -/
-  | store (e : Envelope) (a : Arrival)
+  /-- Store this staged sample, ending the prior tenure if full. -/
+  | store (s : QueuedSample) (a : Arrival)
   /-- An observable drop of the new arrival. -/
   | drop (a : Arrival)
   /-- Consume the snapshot, including on refusal. -/
@@ -154,9 +195,9 @@ inductive Movement where
 /-- The one binding credit is distinct from a decoded application owner's later return. -/
 def move (q : BindingQueue) : Movement → BindingQueue
   | .stay => q
-  | .store e _ => ⟨some e, q.acquired + 1, q.released + q.sample.isSome.toNat⟩
+  | .store s _ => ⟨some s, q.acquired + 1, q.released + q.queued.isSome.toNat⟩
   | .drop _ => { q with acquired := q.acquired + 1, released := q.released + 1 }
-  | .take => { q with sample := none, released := q.released + q.sample.isSome.toNat }
+  | .take => { q with queued := none, released := q.released + q.queued.isSome.toNat }
 
 /-- One normative route counter per observed lost frame. Detailed reasons live on the step. -/
 inductive Loss where
@@ -201,6 +242,10 @@ inductive Observation where
   | read (stamp : Nat)
   /-- Application responds. -/
   | react (stamp : Nat)
+  /-- An ordered monotonic service point: a completed transport receive, a completed wait or a
+  completed service pass checks the current gap and publishes the determined count, never
+  recording an arrival. -/
+  | service (stamp : Nat)
 
 /-- All traces start with the entry gap at relative tick zero. -/
 structure Receiver (p : Package) where
@@ -221,11 +266,61 @@ structure Receiver (p : Package) where
   /-- True tick corresponding to the current gap, initially runtime entry. -/
   lastActual : Nat := 0
 
-/-- Initialization consumes an externally fresh serial for this pool. -/
+/-- Typed installation refusal preserving channel receiving-plan diagnostics (role, sender,
+context cause), writer/reader access levels, setup errors and restart recovery cause
+-/
+inductive InstallError where
+  /-- Declared package differs from actual binary package. -/
+  | packageMismatch
+  /-- Installation serial is not fresh for this reader region. -/
+  | staleSerial (region serial : Nat)
+  /-- Platform boundary checks failed. -/
+  | boundaryFailed
+  /-- Protected topic channel check failed (preserves `ReceivingIssue` / role / sender). -/
+  | channelRefused (error : ChannelError)
+  /-- Physical writer/reader access levels or isolation checks failed. -/
+  | accessRefused (writer : Nat) (writerLevel readerLevel : Option Level)
+  /-- Startup mode/route preparation failed with named errors. -/
+  | setupRefused (errors : List (Subject × Cause))
+  /-- Remaining package qualification criteria failed. -/
+  | notQualified
+  /-- Reinstall attempted before backing queue and owner slots became quiescent. -/
+  | reinstallNotQuiescent (queueOccupied : Bool)
+  deriving DecidableEq
+
+/-- Typed checked installation returning exact `InstallError` diagnostics instead of
+erasing refusals to `none`. -/
+def installChecked (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
+    Except InstallError (Receiver p) :=
+  if p ≠ actual then .error .packageMismatch
+  else if !b.fresh p.memory.readerRegion serial then
+    .error (.staleSerial p.memory.readerRegion serial)
+  else if !boundaryChecks p b then .error .boundaryFailed
+  else match checkChannel p.channel with
+    | .error ce => .error (.channelRefused ce)
+    | .ok _ =>
+      if !access p.memory p.writer then
+        .error (.accessRefused p.writer p.memory.writer p.memory.level)
+      else
+        let prep := prepare s
+        if !prep.errors.isEmpty then .error (.setupRefused prep.errors)
+        else if !qualified p s then .error .notQualified
+        else .ok { instanceId := serial }
+
+/-- Initialization consumes an externally fresh serial for this pool (Boolean/Option
+projection of `installChecked`). -/
 def install (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
     Option (Receiver p) :=
   if p = actual ∧ b.fresh p.memory.readerRegion serial ∧ boundaryChecks p b ∧
       qualified p s ∧ (prepare s).errors = [] then some { instanceId := serial } else none
+
+/-- Typed checked reinstallation preserving non-quiescent recovery causes. -/
+def reinstallChecked (b : Boundaries) (p actual : Package) (s : Setup) (prior : Receiver p) :
+    Except InstallError (Receiver p) :=
+  if prior.binding.queued.isSome ||
+      !(List.range p.slots).all (fun i => (prior.cells i).stage == .free) then
+    .error (.reinstallNotQuiescent prior.binding.queued.isSome)
+  else installChecked b p actual s (prior.instanceId + 1)
 
 /-- Reusing the same backing requires quiescence and a new serial, even for identical packages. -/
 def reinstall (b : Boundaries) (p actual : Package) (s : Setup) (prior : Receiver p) :
@@ -250,6 +345,9 @@ inductive Input where
   | complete (t : Token) (result : Outcome)
   /-- One scheduled monitor action. -/
   | observe (event : Observation)
+  /-- A completed transport receive (take) with its ordered monotonic completion stamp: the take
+  itself, then a service point for the current gap at that stamp. -/
+  | received (index : Nat) (stamp : Nat) (wall : Option Nat) (busy : Bool)
 
 /-- Cached decision shared by the queue, ownership transfer and tariff. -/
 structure Plan where
@@ -261,6 +359,10 @@ structure Plan where
   probe : Option Nat := none
   /-- Bounded acquired frame presented to the receive path. -/
   examined : Option Envelope := none
+  /-- Bounded raw metadata bytes traversed during validation. -/
+  metaExamined : Nat := 0
+  /-- Admission stages executed in this step. -/
+  admissionStages : List AdmissionStage := []
   /-- Single table mutation. -/
   update : Option (Nat × Command) := none
   /-- Application output. -/
@@ -270,58 +372,102 @@ structure Plan where
   /-- Scheduled monitor action. -/
   observation : Option Observation := none
 
-/-- The tariff counts actual logical slot attempts and the copy or inspection extent. -/
+/-- The tariff counts logical slot probes, payload copy/inspection extent, AND bounded
+metadata validation work across both acceptance and refusal paths. -/
 def Plan.work (d : Plan) : Work :=
   let copied := match d.movement with
-    | .store e _ => e.outer.size
+    | .store s _ => s.envelope.outer.size
     | _ => 0
   ⟨d.probe.isSome.toNat + d.examined.isSome.toNat,
-    copied + (d.examined.map fun e => e.outer.size).getD 0⟩
+    copied + (d.examined.map fun e => e.outer.size).getD 0,
+    d.metaExamined⟩
 
 /-- Push performs membership, time, then the protection check before the queue boundary. -/
 def pushCheck (c : Channel) (e : Envelope) (wall : Option Nat) : Option Fault :=
   (preflight c e).orElse fun _ => (expiry e wall).orElse fun _ => protection c e
 
-/-- Only push sees the route's wall reading before enqueue. Pull checks at acquisition. -/
+/-- Only push sees the route's wall reading before enqueue. Pull checks physical payload
+and raw metadata bounds before queueing. -/
 def arrivalCheck (p : Package) (e : Envelope) (wall : Option Nat) : Option Fault :=
   match p.timing.binding with
   | .push => pushCheck p.channel e wall
-  | .pull _ => if 32 + p.channel.maxInner < e.outer.size then some .oversized else none
+  | .pull _ =>
+    if 32 + p.channel.maxInner < e.outer.size ||
+        p.channel.maxMetadataBytes < e.metadataWorkBytes then
+      some .oversized
+    else none
+
+/-- Metadata bytes validated on a push offer (0 if rejected by size/metadata bound before
+traversal, otherwise `e.metadataWorkBytes` even on later refusals such as expiry). -/
+def offerMetaBytes (p : Package) (e : Envelope) : Nat :=
+  match p.timing.binding with
+  | .push =>
+    if 32 + p.channel.maxInner < e.outer.size ||
+        p.channel.maxMetadataBytes < e.metadataWorkBytes then 0
+    else e.metadataWorkBytes
+  | .pull _ => 0
 
 /-- Accept only ordered queue-entry evidence within the binding's declared latency. -/
 def reportOK (p : Package) (s : Receiver p) (a : Arrival) : Bool :=
   decide (s.monitor.now ≤ a.recorded ∧ s.lastActual ≤ a.actual ∧ a.actual ≤ a.recorded ∧
     a.recorded ≤ a.actual + p.timing.latency)
 
-/-- Overflow happens only after the applicable arrival checks. -/
+/-- Overflow happens only after the applicable arrival checks. Push stores a
+`.validatedPush` snapshot; pull stores a `.rawPull` sample. -/
 def offerPlan (p : Package) (s : Receiver p) (writer : Nat) (e : Envelope)
     (wall : Option Nat) (a : Arrival) : Plan :=
   let base : Plan := { history := s.history }
   if writer ≠ p.writer then { base with error := some .excluded } else
+  let metaW := offerMetaBytes p e
+  let stages := match p.timing.binding with
+    | .push => if metaW == 0 then [] else [.preflight, .ttl, .protection]
+    | .pull _ => []
+  let checkedBase : Plan := { base with metaExamined := metaW, admissionStages := stages }
   match arrivalCheck p e wall with
-  | some why => { base with error := some why }
+  | some why => { checkedBase with error := some why }
   | none =>
-    if !reportOK p s a then { base with error := some .arrivalReport }
+    if !reportOK p s a then { checkedBase with error := some .arrivalReport }
     else if s.binding.sample.isSome && !p.route.requested.dropOldest then
-      { base with movement := .drop a }
-    else { base with movement := .store e a }
+      { checkedBase with movement := .drop a }
+    else
+      let staged := match p.timing.binding with
+        | .push => QueuedSample.validatedPush e
+        | .pull _ => QueuedSample.rawPull e
+      { checkedBase with movement := .store staged a }
 
-/-- The take owns the queued bytes until a single verdict transfers or refuses the value. -/
+/-- The take owns the queued bytes until a single verdict transfers or refuses the value.
+Push snapshots (`.validatedPush`) call `takeSample` directly without repeating `preflight`
+pull samples (`.rawPull`) run full `receive` with bounded metadata work
+-/
 def takePlan (p : Package) (s : Receiver p) (idx : Nat) (wall : Option Nat)
     (busy : Bool) : Plan :=
   let base : Plan := { history := s.history, probe := some idx }
   if p.slots ≤ idx ∨ (s.cells idx).stage ≠ .free then { base with error := some .pressure }
-  else match s.binding.sample with
+  else match s.binding.queued with
     | none => base
-    | some e =>
+    | some (.validatedPush e) =>
       if 32 + p.channel.maxInner < e.outer.size then
+        { base with movement := .take, error := some .oversized }
+      else
+        let result := takeSample p.channel s.history e wall busy
+        let acquire := result.value.map fun v => (idx, Command.acquire .element [v])
+        { base with
+          movement := .take, examined := some e, metaExamined := 0,
+          admissionStages := [.ttl, .protection, .e2eDecode],
+          history := result.history, value := result.value,
+          error := result.error, update := acquire }
+    | some (.rawPull e) =>
+      if 32 + p.channel.maxInner < e.outer.size ||
+          p.channel.maxMetadataBytes < e.metadataWorkBytes then
         { base with movement := .take, error := some .oversized }
       else
         let result := receive p.channel s.history e wall busy
         let acquire := result.value.map fun v => (idx, Command.acquire .element [v])
         { base with
-          movement := .take, examined := some e, history := result.history,
-          value := result.value, error := result.error, update := acquire }
+          movement := .take, examined := some e, metaExamined := e.metadataWorkBytes,
+          admissionStages := [.preflight, .ttl, .protection, .e2eDecode],
+          history := result.history, value := result.value,
+          error := result.error, update := acquire }
 
 /-- Cleanup is scheduled independently from application traffic. -/
 def planStep (p : Package) (s : Receiver p) (input : Input) : Plan :=
@@ -335,6 +481,8 @@ def planStep (p : Package) (s : Receiver p) (input : Input) : Plan :=
   | .service i => cleanup i .dispatch
   | .complete t result => cleanup t.index (.confirm t result)
   | .observe event => { history := s.history, observation := some event }
+  | .received i stamp wall busy =>
+    { takePlan p s i wall busy with observation := some (.service stamp) }
 
 /-- Apply at most one owner operation under the receiver's original serial. -/
 def applyUpdate (p : Package) (s : Receiver p) (cmd : Option (Nat × Command)) :
@@ -360,6 +508,8 @@ def track (p : Package) (s : Receiver p) (d : Plan) : Monitor × Nat :=
       | some (.publish t) => update t .publish
       | some (.read t) => update t .read
       | some (.react t) => update t .react
+      | some (.service t) =>
+        monitorStep p.timing ceiling (update t (.check s.monitor.serial false)) t .publish
     (next, s.lastActual)
 
 /-- Observable result and abstract service charge of a single opportunity. -/
@@ -376,6 +526,8 @@ structure Step (p : Package) where
   loss : Option Loss
   /-- Tariff ticks. -/
   cost : Nat
+  /-- Executed admission stages for push/pull sequencing verification. -/
+  admissionStages : List AdmissionStage := []
 
 /-- Commit the cached decision atomically in this transition model. -/
 def commit (p : Package) (s : Receiver p) (d : Plan) : Step p :=
@@ -387,7 +539,7 @@ def commit (p : Package) (s : Receiver p) (d : Plan) : Step p :=
       binding := move s.binding d.movement, history := d.history, cells,
       losses := book s.losses loss, monitor := observed.1, lastActual := observed.2,
       blockedPolls := saturating s.blockedPolls (decide (d.error = some .pressure)).toNat }
-  ⟨next, d.value, status, d.error, loss, charge p.costs d.work⟩
+  ⟨next, d.value, status, d.error, loss, charge p.costs d.work, d.admissionStages⟩
 
 /-- A dispatch contains no peer-controlled drain or retry loop. -/
 def step (p : Package) (s : Receiver p) (e : Input) : Step p :=
@@ -403,22 +555,30 @@ def scheduledInputs (xs : List Probe) (serial : Nat) (path : Service) : List Inp
     [.observe (.probe ⟨path.check, serial, false⟩), .observe (.publish path.publish),
      .observe (.read path.read), .observe (.react path.react)]
 
-/-- Independent billing reconstruction from the input, prior queue and visible outcome.
-A copy on store pays for the whole extent. Drop-newest and preflight pay fixed costs.
-Take reserves an owner probe and, for a bounded acquired sample, a frame inspection.
-No representation-level time bound follows without platform evidence. -/
+/-- Independent billing reconstruction from the input, prior queue and visible outcome,
+including bounded metadata validation work on both acceptance and refusal paths
+-/
 def observedWork (p : Package) (s : Receiver p) (x : Input) (out : Step p) : Work :=
   match x with
-  | .offer _ e _ _ =>
-    if out.refusal.isSome || out.loss == some .newest then {} else ⟨0, e.outer.size⟩
-  | .take .. =>
-    match s.binding.sample with
-    | none => ⟨1, 0⟩
-    | some e =>
-      if out.next.binding.sample.isSome || 32 + p.channel.maxInner < e.outer.size then
-        ⟨1, 0⟩
-      else ⟨2, e.outer.size⟩
+  | .offer writer e _ _ =>
+    if writer ≠ p.writer then {}
+    else
+      let metaW := offerMetaBytes p e
+      if out.refusal.isSome || out.loss == some .newest then ⟨0, 0, metaW⟩
+      else ⟨0, e.outer.size, metaW⟩
+  | .take .. | .received .. =>
+    match s.binding.queued with
+    | none => ⟨1, 0, 0⟩
+    | some (.validatedPush e) =>
+      if out.next.binding.queued.isSome || 32 + p.channel.maxInner < e.outer.size then
+        ⟨1, 0, 0⟩
+      else ⟨2, e.outer.size, 0⟩
+    | some (.rawPull e) =>
+      if out.next.binding.queued.isSome || 32 + p.channel.maxInner < e.outer.size ||
+          p.channel.maxMetadataBytes < e.metadataWorkBytes then
+        ⟨1, 0, 0⟩
+      else ⟨2, e.outer.size, e.metadataWorkBytes⟩
   | .observe .. => {}
-  | _ => ⟨1, 0⟩
+  | _ => ⟨1, 0, 0⟩
 
 end UPProtocol.Safety

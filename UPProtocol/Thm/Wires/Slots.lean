@@ -12,10 +12,8 @@ acquire, commit and receive model try-lock contention and one committed transiti
 contention_preserves and epoch_replay distinguish acquisition from counter judgment.
 
 ## up-spec References
-* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~1)
+* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-replay-window~1)
-* safety/requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc
-  (req~ssr-e2e-slot-under-lock~1, req~ssr-e2e-contended-refused~1)
 -/
 
 namespace UPProtocol.Wires.Replay
@@ -209,7 +207,7 @@ theorem receive_rule (t : Table) (a : Arrival) :
         | _ => exact against_rule _ _ _ _
       simp [linearized _ _ _ free, free, rule]
 
--- SPEC-GAP [A08-S05]: a checked frame may lose an initial race.
+-- SPEC-GAP []: a checked frame may lose an initial race.
 /-- A later winner owns the empty slot. The earlier arrival is contended, never joined. -/
 theorem initial_race (t : Table) (i : Nat) (a b : Stamp)
     (free : (t.cells i).held = none) (empty : (t.cells i).state = .init) :
@@ -366,18 +364,44 @@ theorem evidence_independent (x : Slot) (s : Stamp) (p : Policy) (e : Evidence) 
 theorem sticky_unknown (x : Slot) (s : Stamp) (j : Result)
     (h : x.figures.cumulative = .unknown) :
     (account x s j).figures.cumulative = .unknown := by
-  simp [account,observe,charge,h,accumulate]
-  split <;> rfl
+  cases hj : j.event <;> simp [account,observe,charge,hj,h,accumulateAt]
 
 /-- Every publication at a non-join transition preserves both join coordinates. -/
 theorem join_retained (x : Slot) (s : Stamp) (j : Result) (h : j.event ≠ .join) :
     (account x s j).figures.join = x.figures.join := by
-  simp [account,observe,charge,h]
-  split <;> rfl
+  cases hj : j.event <;> simp_all [account,observe,charge]
+
+/-- A join records its coordinates and changes neither adoption figure. -/
+theorem join_no_adoption (x : Slot) (s : Stamp) (j : Result) (hj : j.event = .join) :
+    let f := (account x s j).figures
+    f.join = some s ∧ f.notDelivered = x.figures.notDelivered ∧
+      f.neverArrived = x.figures.neverArrived ∧ f.cumulative = x.figures.cumulative := by
+  simp [account,observe,charge,hj]
+
+/-- An immediate restart changes neither adoption figure. -/
+theorem restart_no_adoption (x : Slot) (s : Stamp) (j : Result) (hj : j.event = .restart) :
+    let f := (account x s j).figures
+    f.notDelivered = x.figures.notDelivered ∧ f.neverArrived = x.figures.neverArrived ∧
+      f.cumulative = x.figures.cumulative := by
+  simp [account,observe,charge,hj]
+
+/-- A run adoption at counter `c` adds `c` to not-delivered and reports
+never-arrived as `c` less the evidenced distinct prior counters. -/
+theorem resync_adoption (x : Slot) (s : Stamp) (j : Result) (hj : j.event = .resync) :
+    let f := (account x s j).figures
+    let c := x.figures.ceiling
+    f.notDelivered = accumulateAt c x.figures.notDelivered (readingAt c s.counter) ∧
+      f.neverArrived = some (absent c x.evidence s) := by
+  simp [account,observe,charge,hj]
+
+/-- Every transition keeps the slot's publication ceiling. -/
+theorem account_ceiling (x : Slot) (s : Stamp) (j : Result) :
+    (account x s j).figures.ceiling = x.figures.ceiling := by
+  cases hj : j.event <;> simp [account,observe,charge,hj]
 
 /-- A lost sole observation in a nonempty prefix rules out an exact contribution. -/
-theorem lost_evidence (e : Evidence) (x s : Stamp) (prior : before s x = true)
-    (missing : x ∉ e.seen) : absent (missed e x) s = .unknown := by
+theorem lost_evidence (c : Option Nat) (e : Evidence) (x s : Stamp) (prior : before s x = true)
+    (missing : x ∉ e.seen) : absent c (missed e x) s = .unknown := by
   have positive : s.counter ≠ 0 := by simp [before] at prior; omega
   simp [absent, positive, missed, missing]
   split

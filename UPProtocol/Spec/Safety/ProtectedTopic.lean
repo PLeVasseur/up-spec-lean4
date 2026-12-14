@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Basics.UAttributes
+import UPProtocol.Spec.Profile.Wires.Identity
 import UPProtocol.Spec.Safety.Checksum
 import UPProtocol.Spec.Safety.Replay
 import UPProtocol.Spec.Wires.Identity
@@ -13,6 +14,8 @@ import UPProtocol.Spec.Wires.Identity
 See `Thm.Safety.ProtectedTopic` for corruption, membership, decode and exhaustion.
 
 ## up-spec References
+* safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
+  `req~ssr-bound-work-peer-independent~1`
 * basics/uattributes.adoc, basics/payload_encoding_registry.adoc
   `req~payload-encoding-range-private-use~1`
 * up-l1/wires/e2e/headers-and-records.adoc `req~wire-e2e-serialized-distinct-encoding-id~1`
@@ -25,7 +28,7 @@ See `Thm.Safety.ProtectedTopic` for corruption, membership, decode and exhaustio
 * safety/requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc
   `req~ssr-e2e-unprotected-refusal-named~1`
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc `req~wire-e2e-decode-failure-advances~1`
-* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc `req~wire-e2e-data-id-profile-v1~1`
+* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc `req~wire-e2e-data-id-profile-v1~2`
 * safety/requirements/up-rust/up-l1/wires/e2e/sender-membership-checks.adoc
   `req~ssr-e2e-membership-check-order~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc
@@ -78,6 +81,8 @@ structure Channel where
   increasing : Bool
   /-- Required strict increases. -/
   limit : Nat
+  /-- Setup bound on raw metadata/text bytes inspected before traversal. -/
+  maxMetadataBytes : Nat := 128
   deriving DecidableEq
 
 /-- Structural translation before substitution, preserving every raw authority octet. -/
@@ -89,17 +94,51 @@ def routeKey (c : Channel) : Wires.E2E.RouteKey := ⟨.publish, c.resource, none
 
 /-- The single relationship binds the sender's declaration to the configured tuple. -/
 def publisherRelation (c : Channel) : Wires.E2E.Relation :=
-  ⟨"publisher", rawSource c.source, { routeKey c with locality := c.peer }, c.peer⟩
+  ⟨"publisher", rawSource c.source, { routeKey c with locality := c.peer },
+    .ofLocality c.peer⟩
 
 /-- Single-publisher route plan pairing the receiver declaration with the sender relation. -/
 def channelPlan (c : Channel) : Wires.E2E.Plan :=
-  ⟨routeKey c, [publisherRelation c], c.locality⟩
+  ⟨routeKey c, [publisherRelation c], .ofLocality c.locality⟩
 
-/-- Wires validates both contexts and compares them before hashing for local sources. -/
-def channelReady (c : Channel) : Bool :=
-  originatable c.formats && Basics.endpoint (some c.source) Basics.UUri.topic &&
-    decide (Wires.E2E.configureRoute (channelPlan c) = some [c.dataId.toNat] ∧
-      1 ≤ c.limit ∧ c.limit ≤ 255 ∧ 32 + c.maxInner < 2^32)
+/-- Profile receiving plan binding an explicit receiving role to `channelPlan`. -/
+def channelReceivingPlan (c : Channel) : Profile.Wires.Identity.ReceivingPlan :=
+  ⟨"protected-topic-receiver", channelPlan c⟩
+
+/-- Typed channel validation error preserving role, sender and context diagnostics from
+the lower Profile Wires layer instead of erasing them to `Bool`/`Option`. -/
+inductive ChannelError where
+  /-- Outer/inner format assignment is not originatable. -/
+  | formatsNotOriginatable
+  /-- Source URI is not a valid concrete Publish topic endpoint. -/
+  | invalidSourceEndpoint
+  /-- Lower-layer receiving plan validation failed (carries role, sender and cause). -/
+  | receivingPlanRefused (issue : Profile.Wires.Identity.ReceivingIssue)
+  /-- Derived numerical Data-ID disagrees with declared `dataId`. -/
+  | dataIdMismatch (expected : Nat) (derived : List Nat)
+  /-- Resync limit outside `[1, 255]`. -/
+  | invalidLimit (limit : Nat)
+  /-- `32 + maxInner` overflows 32-bit wire extent. -/
+  | extentOverflow (maxInner : Nat)
+  deriving DecidableEq, Repr
+
+/-- Typed channel admission rebuilt on `Profile.Wires.Identity.validateReceiving`
+Preserves every refusal field rather than collapsing to `Bool`. -/
+def checkChannel (c : Channel) :
+    Except ChannelError (Profile.Wires.Identity.ValidatedPlan (channelReceivingPlan c)) :=
+  if !originatable c.formats then .error .formatsNotOriginatable
+  else if !Basics.endpoint (some c.source) Basics.UUri.topic then .error .invalidSourceEndpoint
+  else match Profile.Wires.Identity.validateReceiving (channelReceivingPlan c) with
+    | .error iss => .error (.receivingPlanRefused iss)
+    | .ok vp =>
+      if vp.ids ≠ [c.dataId.toNat] then .error (.dataIdMismatch c.dataId.toNat vp.ids)
+      else if !(1 ≤ c.limit ∧ c.limit ≤ 255) then .error (.invalidLimit c.limit)
+      else if !(32 + c.maxInner < 2^32) then .error (.extentOverflow c.maxInner)
+      else .ok vp
+
+/-- Boolean projection of `checkChannel` preserving existing predicate compatibility
+-/
+def channelReady (c : Channel) : Bool := (checkChannel c).isOk
 
 /-- Publish is the only sending role. All calls use the original channel and incarnation. -/
 structure Sender where
@@ -172,14 +211,26 @@ def Envelope.outer (e : Envelope) : Array UInt8 := e.payload.getD #[]
 def Envelope.idTimeMs (e : Envelope) : Nat :=
   (e.attributes.id.map Basics.UUID.timestamp).getD 0
 
+/-- Raw metadata and text byte count inspected during structural validation.
+Checked against `Channel.maxMetadataBytes` BEFORE traversing or splitting strings. Every text
+field is charged by its acquired UTF-8 encoded length, never its character count, so a
+multi-byte string cannot pass the byte limit by a smaller character count. -/
+def Envelope.metadataWorkBytes (e : Envelope) : Nat :=
+  (e.attributes.traceparent.map String.utf8ByteSize).getD 0 +
+  (e.attributes.token.map String.utf8ByteSize).getD 0 +
+  (e.attributes.source.map fun u => u.authorityName.utf8ByteSize).getD 0 +
+  (e.attributes.sink.map fun u => u.authorityName.utf8ByteSize).getD 0
+
 /-- Structural validation includes UUID, source, legal optional sink and paired presence. -/
 def metadataOK (e : Envelope) : Bool :=
   e.attributes.kind == .publish && Basics.valid e.attributes e.payload.isSome &&
     e.metadataBytes == e.outer.size
 
-/-- Physical size and metadata precede the raw, pre-substitution membership test. -/
+/-- Physical payload and raw metadata bounds precede string traversal and membership
+checks. -/
 def preflight (c : Channel) (e : Envelope) : Option Fault :=
-  if 32 + c.maxInner < e.outer.size then some .oversized
+  if 32 + c.maxInner < e.outer.size || c.maxMetadataBytes < e.metadataWorkBytes then
+    some .oversized
   else if !metadataOK e then some .metadata
   else match e.attributes.source with
     | none => some .metadata

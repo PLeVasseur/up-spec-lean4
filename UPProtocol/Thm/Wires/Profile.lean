@@ -16,8 +16,6 @@ Use `reserve` and `finish` for senders. `verifySerialized` covers all physical p
   req~wire-e2e-common-serialized-coverage~1, req~wire-e2e-common-corrupt-response-tuples~1).
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-length-crc-corrupt~1,
   req~wire-e2e-corrupt-first~1, req~wire-e2e-undeclared-before-mismatch~1).
-* safety/requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc
-  (req~ssr-e2e-counter-per-encode~1)
 -/
 
 namespace UPProtocol.Wires

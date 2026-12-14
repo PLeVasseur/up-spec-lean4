@@ -8,9 +8,9 @@ import UPProtocol.Thm.Safety.EndToEndFFI
 
 ## up-spec References
 * safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
-  `req~ssr-qos-deadline~1`
+  `req~ssr-qos-deadline~3`
 * safety/requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc
-  `req~ssr-qos-detection-bound-stated~1`
+  `req~ssr-qos-detection-bound-stated~3`
 * safety/requirements/up-rust/up-l1/runtime/ownership-passing-and-no-replay.adoc
   `req~ssr-charge-restored-on-completion~1`
 * safety/requirements/up-rust/up-l1/runtime/setup-refusal-and-restart.adoc
@@ -18,13 +18,16 @@ import UPProtocol.Thm.Safety.EndToEndFFI
 
 namespace UPProtocol.Safety
 
-/-- A snapshot can enter only via an authorized offer that passed arrival admission. -/
-theorem queue_source (p : Package) (s : Receiver p) (x : Input) (e : Envelope)
-    (stored : (step p s x).next.binding.sample = some e) :
-    s.binding.sample = some e ∨
-      ∃ wall a, x = .offer p.writer e wall a ∧ arrivalCheck p e wall = none ∧
-        reportOK p s a = true := by
-  change (move s.binding (planStep p s x).movement).sample = some e at stored
+/-- A queued sample can enter only via an authorized offer that passed arrival admission. -/
+theorem queue_source (p : Package) (s : Receiver p) (x : Input) (q : QueuedSample)
+    (stored : (step p s x).next.binding.queued = some q) :
+    s.binding.queued = some q ∨
+      ∃ wall a, x = .offer p.writer q.envelope wall a ∧ arrivalCheck p q.envelope wall = none ∧
+        reportOK p s a = true ∧
+        q = (match p.timing.binding with
+          | .push => .validatedPush q.envelope
+          | .pull _ => .rawPull q.envelope) := by
+  change (move s.binding (planStep p s x).movement).queued = some q at stored
   cases x with
   | offer writer sample wall a =>
     dsimp only [planStep, offerPlan] at stored
@@ -37,50 +40,99 @@ theorem queue_source (p : Package) (s : Receiver p) (x : Input) (e : Envelope)
     split at stored
     · exact .inl stored
     · simp [move] at stored
+      subst stored
       right
-      exact ⟨wall, a, by grind, by grind, by grind⟩
+      cases hB : p.timing.binding <;> simp [QueuedSample.envelope] at *
+      · exact ⟨wall, a, by grind, by grind, by grind⟩
+      · exact ⟨wall, a, by grind, by grind, by grind⟩
   | take i time busy =>
     left
     dsimp only [planStep, takePlan] at stored
     split at stored
     · exact stored
+    cases hq : s.binding.queued with
+    | none => simp [hq, move] at stored
+    | some qs =>
+      cases qs with
+      | validatedPush e =>
+        simp only [hq] at stored
+        split at stored <;> simp [move] at stored
+      | rawPull e =>
+        simp only [hq] at stored
+        split at stored <;> simp [move] at stored
+  | received i t time busy =>
+    left
+    dsimp only [planStep, takePlan] at stored
     split at stored
     · exact stored
-    split at stored <;> contradiction
-  | _ => exact .inl stored
+    cases hq : s.binding.queued with
+    | none => simp [hq, move] at stored
+    | some qs =>
+      cases qs with
+      | validatedPush e =>
+        simp only [hq] at stored
+        split at stored <;> simp [move] at stored
+      | rawPull e =>
+        simp only [hq] at stored
+        split at stored <;> simp [move] at stored
+  | submit _ => exact .inl stored
+  | forget _ => exact .inl stored
+  | service _ => exact .inl stored
+  | complete _ _ => exact .inl stored
+  | observe _ => exact .inl stored
 
 /-- Trace provenance uses the actual prefix of the offer, including its clock evidence. -/
-theorem queued_origin (p : Package) (s : Receiver p) (xs : List Input) (e : Envelope)
-    (stored : (run p s xs).binding.sample = some e) :
-    s.binding.sample = some e ∨
-    ∃ pre post wall a, xs = pre ++ .offer p.writer e wall a :: post ∧
-      arrivalCheck p e wall = none ∧ reportOK p (run p s pre) a = true := by
+theorem queued_origin (p : Package) (s : Receiver p) (xs : List Input) (q : QueuedSample)
+    (stored : (run p s xs).binding.queued = some q) :
+    s.binding.queued = some q ∨
+    ∃ pre post wall a, xs = pre ++ .offer p.writer q.envelope wall a :: post ∧
+      arrivalCheck p q.envelope wall = none ∧ reportOK p (run p s pre) a = true ∧
+      q = (match p.timing.binding with
+        | .push => .validatedPush q.envelope
+        | .pull _ => .rawPull q.envelope) := by
   induction xs generalizing s with
   | nil => exact .inl stored
   | cons x xs ih =>
     rcases ih (step p s x).next stored with prior | later
-    · rcases queue_source p s x e prior with before | ⟨wall, a, rfl, pass, ok⟩
+    · rcases queue_source p s x q prior with before | ⟨wall, a, rfl, pass, ok, tag⟩
       · exact .inl before
-      · exact .inr ⟨[], xs, wall, a, rfl, pass, ok⟩
-    · obtain ⟨pre, post, wall, a, rfl, pass, ok⟩ := later
-      exact .inr ⟨x :: pre, post, wall, a, rfl, pass, ok⟩
+      · exact .inr ⟨[], xs, wall, a, rfl, pass, ok, tag⟩
+    · obtain ⟨pre, post, wall, a, rfl, pass, ok, tag⟩ := later
+      exact .inr ⟨x :: pre, post, wall, a, rfl, pass, ok, tag⟩
 
 /-- Any delivered octet used an actual acquired frame and one free owner cell. -/
 theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
     (busy : Bool) (v : UInt8) (delivered : (step p s (.take i wall busy)).delivered = some v) :
-    i < p.slots ∧ (s.cells i).stage = .free ∧ ∃ e, s.binding.sample = some e ∧
-      e.outer.size ≤ 32 + p.channel.maxInner ∧
-      (receive p.channel s.history e wall busy).value = some v := by
+    i < p.slots ∧ (s.cells i).stage = .free ∧ ∃ q, s.binding.queued = some q ∧
+      q.envelope.outer.size ≤ 32 + p.channel.maxInner ∧
+      (match q with
+        | .validatedPush e => (takeSample p.channel s.history e wall busy).value = some v
+        | .rawPull e => e.metadataWorkBytes ≤ p.channel.maxMetadataBytes ∧
+            (receive p.channel s.history e wall busy).value = some v) := by
   change (takePlan p s i wall busy).value = some v at delivered
   dsimp only [takePlan] at delivered
   split at delivered
   · contradiction
-  split at delivered
-  · contradiction
-  next e held =>
-    split at delivered
-    · contradiction
-    exact ⟨by omega, by grind, e, held, by omega, delivered⟩
+  next hReady =>
+    cases hq : s.binding.queued with
+    | none => simp [hq] at delivered
+    | some qs =>
+      cases qs with
+      | validatedPush e =>
+        simp only [hq] at delivered
+        split at delivered
+        · contradiction
+        · exact ⟨by omega, by grind, .validatedPush e, rfl, by simp [QueuedSample.envelope]; omega,
+            delivered⟩
+      | rawPull e =>
+        simp only [hq] at delivered
+        split at delivered
+        · contradiction
+        next hBounds =>
+          simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hBounds
+          exact ⟨by omega, by grind, .rawPull e, rfl,
+            by simp [QueuedSample.envelope]; exact Nat.le_of_not_lt hBounds.1,
+            Nat.le_of_not_lt hBounds.2, delivered⟩
 
 /-- Installation through take, including actual origin, per-frame binding and owner transfer. -/
 theorem delivery_provenance (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
@@ -100,26 +152,63 @@ theorem delivery_provenance (b : Boundaries) (p actual : Package) (s : Setup) {s
       out.next.binding.released = state.binding.released + 1 ∧
       (out.next.cells i).issued = (state.cells i).issued + 1 := by
   obtain ⟨_, _, _, _, _, rfl⟩ := installed_evidence _ _ _ _ _ installed
-  obtain ⟨slot, free, e, queued, bound, value⟩ := take_source _ _ _ _ _ _ delivered
+  obtain ⟨slot, free, q, queued, bound, modeOk⟩ := take_source _ _ _ _ _ _ delivered
   rcases queued_origin _ _ _ _ queued with empty | origin
   · contradiction
-  obtain ⟨pre, post, time, a, input, adm, recorded⟩ := origin
-  obtain ⟨valid, fresh, protectedFrame, _, id, block, expected, parsed, ok, decoded⟩ :=
-    accepted_checks _ _ _ _ _ _ value
-  obtain ⟨_, rfl⟩ := verified_identity _ _ _ _ ok
-  exact ⟨pre, post, e, time, a, block, input, adm, recorded, queued, valid, fresh,
-    protectedFrame, expected, parsed, ok, decoded,
-    (enabled_delivery _ _ _ _ _ _ _ slot free queued bound value).2⟩
+  obtain ⟨pre, post, time, a, input, adm, recorded, tag⟩ := origin
+  have hSample : (run p { instanceId := serial } xs).binding.sample = some q.envelope := by
+    simp [BindingQueue.sample, queued]
+  cases q with
+  | validatedPush e =>
+    have hPush : p.timing.binding = .push := by
+      cases hB : p.timing.binding with
+      | push => rfl
+      | pull b => simp [hB] at tag
+    have hPre : preflight p.channel e = none := by
+      dsimp only [QueuedSample.envelope] at adm
+      unfold arrivalCheck pushCheck at adm
+      simp only [hPush] at adm
+      cases hp : preflight p.channel e with
+      | none => rfl
+      | some f => simp [hp, Option.orElse] at adm
+    have hMeta : e.metadataWorkBytes ≤ p.channel.maxMetadataBytes :=
+      Nat.le_of_not_lt fun hGt => by
+        rw [metadata_oversized_refused_first p.channel e hGt] at hPre
+        contradiction
+    obtain ⟨fresh, protectedFrame, _, id, block, expected, parsed, ok, decoded⟩ :=
+      takeSample_accepted_checks _ _ _ _ _ _ modeOk
+    obtain ⟨_, rfl⟩ := verified_identity _ _ _ _ ok
+    exact ⟨pre, post, e, time, a, block, input, adm, recorded, hSample, hPre, fresh,
+      protectedFrame, expected, parsed, ok, decoded,
+      (enabled_delivery _ _ _ (.validatedPush e) _ _ _ slot free queued bound hMeta modeOk).2⟩
+  | rawPull e =>
+    obtain ⟨hMeta, hVal⟩ := modeOk
+    obtain ⟨valid, fresh, protectedFrame, _, id, block, expected, parsed, ok, decoded⟩ :=
+      accepted_checks _ _ _ _ _ _ hVal
+    obtain ⟨_, rfl⟩ := verified_identity _ _ _ _ ok
+    exact ⟨pre, post, e, time, a, block, input, adm, recorded, hSample, valid, fresh,
+      protectedFrame, expected, parsed, ok, decoded,
+      (enabled_delivery _ _ _ (.rawPull e) _ _ _ slot free queued bound hMeta hVal).2⟩
 
-/-- Inspection charges reflect the actual extent acquired on the successful take path. -/
+/-- Inspection charges reflect the actual extent and mode-appropriate metadata work on the
+successful take path. -/
 theorem delivery_charge (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
     (busy : Bool) (v : UInt8) (delivered : (step p s (.take i wall busy)).delivered = some v) :
-    ∃ e, s.binding.sample = some e ∧
-      (step p s (.take i wall busy)).cost = charge p.costs ⟨2, e.outer.size⟩ := by
-  obtain ⟨slot, free, e, held, bound, _⟩ := take_source _ _ _ _ _ _ delivered
-  refine ⟨e, held, ?_⟩
-  simp [step, planStep, commit, takePlan, Nat.not_le.mpr slot, free, held,
-    Nat.not_lt.mpr bound, Plan.work]
+    ∃ q, s.binding.queued = some q ∧
+      (step p s (.take i wall busy)).cost = charge p.costs (match q with
+        | .validatedPush e => ⟨2, e.outer.size, 0⟩
+        | .rawPull e => ⟨2, e.outer.size, e.metadataWorkBytes⟩) := by
+  obtain ⟨slot, free, q, held, bound, modeOk⟩ := take_source _ _ _ _ _ _ delivered
+  refine ⟨q, held, ?_⟩
+  cases q with
+  | validatedPush e =>
+    dsimp only [QueuedSample.envelope] at bound
+    simp [step, planStep, commit, takePlan, Nat.not_le.mpr slot, free, held,
+      Nat.not_lt.mpr bound, Plan.work]
+  | rawPull e =>
+    dsimp only [QueuedSample.envelope] at bound
+    simp [step, planStep, commit, takePlan, Nat.not_le.mpr slot, free, held,
+      Nat.not_lt.mpr bound, Nat.not_lt.mpr modeOk.1, Plan.work]
 
 /-- A fresh acquisition with valid bytes remains possible after any excluded prefix. -/
 theorem enabled_after_prefix (p : Package) (serial : Nat) (xs : List (Nat × Envelope))
@@ -152,11 +241,28 @@ theorem enabled_after_prefix (p : Package) (serial : Nat) (xs : List (Nat × Env
   have free : (before.cells 0).stage = .free :=
     congrArg (fun pool : Pool => (pool 0).stage) unchanged.2.2.2.2
   have good : reportOK p before ⟨0, 0⟩ = true := by simp [reportOK, start, origin, enterMonitor]
+  have hPre : preflight p.channel e = none := (accepted_checks _ _ _ _ _ _ valid).1
+  have hTakeVal : (takeSample p.channel {} e wall false).value = some v := by
+    simpa [receive, hPre] using valid
+  have hFits := arrival_fits p e wall pass
   let q := (step p before (.offer p.writer e wall ⟨0, 0⟩)).next
-  apply (enabled_delivery p q 0 e wall false v slot _ _ (arrival_fits _ _ _ pass) _).1
-  · simp [q, step, planStep, offerPlan, pass, good, empty, commit, applyUpdate, free]
-  · simp [q, step, planStep, offerPlan, pass, good, empty, commit, move]
-  · simp [q, step, planStep, offerPlan, pass, good, empty, commit, hist, valid]
+  cases hB : p.timing.binding with
+  | push =>
+    apply (enabled_delivery p q 0 (.validatedPush e) wall false v slot _ _ hFits.1 hFits.2 _).1
+    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, applyUpdate, free,
+        BindingQueue.sample]
+    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, move, hB,
+        BindingQueue.sample]
+    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, hist, hTakeVal,
+        BindingQueue.sample]
+  | pull b =>
+    apply (enabled_delivery p q 0 (.rawPull e) wall false v slot _ _ hFits.1 hFits.2 _).1
+    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, applyUpdate, free,
+        BindingQueue.sample]
+    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, move, hB,
+        BindingQueue.sample]
+    · simp [q, step, planStep, offerPlan, pass, good, empty, commit, hist, valid,
+        BindingQueue.sample]
 
 /-- An accepted queue arrival resets the gap, including a drop on a full route. -/
 theorem arrival_recorded (p : Package) (s : Receiver p) (e : Envelope) (wall : Option Nat)
@@ -268,8 +374,20 @@ theorem dispatch_source (p : Package) (s : Receiver p) (x : Input) (j : Nat)
     repeat split at requested <;> try contradiction
   | take i wall busy =>
     dsimp only [planStep, takePlan] at requested
-    repeat split at requested <;> try contradiction
-    simp at requested
+    split at requested
+    · contradiction
+    · cases hq : s.binding.queued with
+      | none => simp [hq] at requested
+      | some q =>
+        cases q <;> simp only [hq] at requested <;> split at requested <;> simp at requested
+  | received i t wall busy =>
+    dsimp only [planStep, takePlan] at requested
+    split at requested
+    · contradiction
+    · cases hq : s.binding.queued with
+      | none => simp [hq] at requested
+      | some q =>
+        cases q <;> simp only [hq] at requested <;> split at requested <;> simp at requested
   | _ => simp_all [planStep]
 
 /-- A pending submission persists through all competing operations before its first service. -/

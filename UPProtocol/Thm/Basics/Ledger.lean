@@ -9,6 +9,7 @@ import UPProtocol.Thm.Basics.Permits
 
 ## Main theorems
 `conserved`, `grant_iff`, `pending_persists`, `no_fallback` and `peer_overlap`.
+`run_issued`, `hold_provenance`, `operate_in_unissued` and `operate_in_release`.
 
 ## up-spec References
 basics/resources/heap-allocators-and-cleanup.adoc, `req~sdk-heap-pending-cleanup-charged~1`,
@@ -250,5 +251,130 @@ theorem release_terminal (h : Hold) (a b : Attempt) (release : a.action = .relea
     operate next b d = (next, some .precheck) := by
   simp only [operate, ok, Bool.not_true, Bool.false_eq_true, ↓reduceIte, release]
   simp [mayCall, current]
+
+/-- Every held charge was issued by this book for its scope, permit and a granted request. -/
+def Issued (b : Book s p) : Prop :=
+  ∀ t ∈ b.held, t.scope = s ∧ t.permit = p.name ∧ t.request ∈ b.operations.granted
+
+/-- Lifecycle events keep the grant history and only shrink or keep the held charges. -/
+private theorem lifecycle_step (b : Book s p) (e : Event) (life : ∀ r d, e ≠ .reserve r d) :
+    (step b e).1.operations = b.operations ∧ ∀ t ∈ (step b e).1.held, t ∈ b.held := by
+  cases e with
+  | reserve r d => exact absurd rfl (life r d)
+  | defer t' => simp only [step]; split <;> simp
+  | finish t' =>
+    simp only [step]; split <;> simp [without]
+    all_goals intro _ h _; exact h
+  | release t' =>
+    simp only [step]; split <;> simp [without]
+    all_goals intro _ h _; exact h
+
+/-- Every event preserves issuance provenance of held charges. -/
+theorem issued_step (b : Book s p) (e : Event) (h : Issued b) : Issued (step b e).1 := by
+  intro t mem
+  cases e with
+  | reserve r denial =>
+    simp only [step] at mem ⊢
+    split at mem
+    · exact h t mem
+    · simp only [deny]
+      obtain ⟨a, b', c⟩ := h t mem
+      exact ⟨a, b', c⟩
+    · rcases List.mem_cons.mp mem with eq | old
+      · subst eq; exact ⟨rfl, rfl, List.mem_cons_self⟩
+      · obtain ⟨a, b', c⟩ := h t old
+        exact ⟨a, b', List.mem_cons_of_mem _ c⟩
+  | defer t' =>
+    obtain ⟨ops, sub⟩ := lifecycle_step b (.defer t') (by intro _ _ h; cases h)
+    rw [ops]; exact h t (sub t mem)
+  | finish t' =>
+    obtain ⟨ops, sub⟩ := lifecycle_step b (.finish t') (by intro _ _ h; cases h)
+    rw [ops]; exact h t (sub t mem)
+  | release t' =>
+    obtain ⟨ops, sub⟩ := lifecycle_step b (.release t') (by intro _ _ h; cases h)
+    rw [ops]; exact h t (sub t mem)
+
+/-- In any checked run, the book is licensed and every held charge comes from one of
+its own successful grants, never from a denial or an unlicensable scope. -/
+theorem run_issued (scope : Scope) (permit : Permit) (es : List Event) (b : Book scope permit)
+    (ok : run? scope permit es = some b) : matchesScope scope permit ∧ Issued b := by
+  refine ⟨b.license, ?_⟩
+  simp only [run?] at ok
+  obtain ⟨b0, init, rfl⟩ := Option.map_eq_some_iff.mp ok
+  have start : Issued b0 := by
+    unfold initial? at init
+    split at init
+    · cases init; intro t mem; cases mem
+    · cases init
+  clear ok init
+  induction es generalizing b0 with
+  | nil => exact start
+  | cons e es ih => exact ih _ (issued_step _ _ start)
+
+/-- A hold constructed through the book carries a live, undeferred charge. -/
+theorem hold_provenance (b : Book s p) (owner : Nat) (t : Ticket) (h : Hold)
+    (ok : b.hold? owner t = some h) : h.ticket = t ∧ t ∈ b.held ∧ t ∉ b.pending := by
+  unfold Book.hold? at ok
+  split at ok
+  · rename_i live
+    refine ⟨?_, live⟩
+    split at ok
+    · rename_i x hx
+      split at ok
+      · cases ok
+        simpa using List.find?_some hx
+      · cases ok
+    · cases ok; rfl
+  · cases ok
+
+/-- A hold whose charge this book does not hold is refused, changing nothing. -/
+theorem operate_in_unissued (b : Book s p) (h : Hold) (a : Attempt) (d : Option RefusalCode)
+    (gone : h.ticket ∉ b.held) : operateIn b h a d = (b, h, some .invalidTicket) := by
+  simp [operateIn, Book.hold?, gone]
+
+/-- Once the book records a hold, any presented hold for that ticket other than the
+current record (a stale revision, a forgotten spent attempt or another owner) is refused,
+changing nothing. -/
+theorem stale_refused (b : Book s p) (h cur : Hold) (a : Attempt) (d : Option RefusalCode)
+    (rec : b.record? h.ticket = some cur) (stale : h ≠ cur) :
+    operateIn b h a d = (b, h, some .invalidTicket) := by
+  have : b.hold? h.owner h.ticket ≠ some h := by
+    unfold Book.hold?
+    rw [rec]
+    by_cases o : cur.owner = h.owner <;>
+      by_cases live : h.ticket ∈ b.held ∧ h.ticket ∉ b.pending <;>
+      simp [o, live]
+    exact fun e => stale e.symm
+  simp [operateIn, this]
+
+/-- Every attempt that changes a hold, including a refused one, is recorded as the
+book's current hold for that ticket, so later reconstruction returns it. -/
+theorem operate_in_records (b : Book s p) (h : Hold) (a : Attempt) (d : Option RefusalCode)
+    (changed : (operate h a d).1 ≠ h) (cur : b.hold? h.owner h.ticket = some h) :
+    (operateIn b h a d).1.record? h.ticket = some (operate h a d).1 := by
+  have keep : (operate h a d).1.ticket = h.ticket := by
+    unfold operate
+    split
+    · rfl
+    · split
+      · rfl
+      · split <;> rfl
+  simp only [operateIn, cur, changed, ↓reduceIte]
+  split <;> simp [Book.record?, Book.store, keep]
+
+/-- A completed release ends the hold and removes its charge in one transition. -/
+theorem operate_in_release (b : Book s p) (h : Hold) (a : Attempt) (release : a.action = .release)
+    (ok : mayCall h a) (cur : b.hold? h.owner h.ticket = some h) :
+    let next := operateIn b h a none
+    next.1.held = without h.ticket b.held ∧ next.2.1.released ∧ next.2.2 = none ∧
+      h.ticket ∉ next.1.held := by
+  have live : h.released = false := by simp [mayCall, current] at ok; grind
+  have changed : (operate h a none).1 ≠ h := by
+    simp [operate, ok, release]
+    intro e
+    rw [← e] at live
+    simp at live
+  simp only [operateIn, cur, ↓reduceIte, changed]
+  simp [operate, ok, release, without, Book.store]
 
 end UPProtocol.Basics.Heap

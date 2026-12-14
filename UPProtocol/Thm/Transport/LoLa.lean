@@ -1,15 +1,15 @@
 import UPProtocol.Spec.Transport.LoLa
 
 /-!
-# LoLa numeric and byte round trips
+# LoLa neutral numeric and byte round trips
 
 ## Main definitions
 
-* `checkEnvelope`, `encode`, `handBack`, `pull`, `revisit`, `discard`, `complete`.
+* `checkEnvelope`, `encode`.
 
 ## Main theorems
 
-* `round_trip`, `emitted_parts`, `envelope_round_trip`, `discard_once`.
+* `round_trip`, `emitted_parts`, `envelope_round_trip`, `intent_required`.
 
 ## up-spec References
 
@@ -17,10 +17,6 @@ import UPProtocol.Spec.Transport.LoLa
   * `dsn~up-transport-lola-envelope-layout~1`
 * `up-l1/bindings/lola/routing-hints-and-general-rules.adoc`
   * `dsn~up-transport-lola-hint-use~1`
-  * `dsn~up-transport-lola-retained-discard-counted-at-most-once~1`
-* `safety/requirements/up-rust/up-l1/bindings/lola/sample-envelope-and-refusals.adoc`
-  * `req~ssr-binding-lola-envelope-checks~1`
-  * `req~ssr-binding-lola-pull-refused-sample-one-work-unit~1`
 -/
 
 namespace UPProtocol.Transport.LoLa
@@ -82,18 +78,6 @@ theorem emitted_parts (p : Parts) (base a : Nat) :
   rw [first]
   simp [f, header]
 
-/-- Check two wins even when the physical length or the route also conflicts. -/
-theorem fields_first (r : Route) (parse : Bytes → Option Metadata.Decoded)
-    (t : Metadata.Transfer) (d : Metadata.Decoded) (parsed : parse t.metadata = some d)
-    (format : d.format = r.metadataFormat) (invalid : Metadata.fields d = false) :
-    handBack r parse t = .error .required := by
-  simp [handBack,Metadata.admission,parsed,format,invalid]
-
-/-- Every refusal propagates without requesting a view, independently of payload bytes. -/
-theorem refusal_hides_payload (d : Except Metadata.Failure Metadata.Decoded)
-    (c : Metadata.Failure) (bad : d = .error c) (slice : Unit → Bytes) :
-    Metadata.view d slice = .error c := by rw [bad]; rfl
-
 /-- Truncation fails even when hint steering and retention are disabled. -/
 theorem no_short_envelope (r : Limits) (base : Nat) (bs : Bytes) (lt : bs.length < 24) :
     checkEnvelope r base bs = none := by
@@ -110,16 +94,6 @@ theorem no_short_envelope (r : Limits) (base : Nat) (bs : Bytes) (lt : bs.length
 theorem intent_required (cfg : Setup) (a : Acquisition cfg)
     (bad : a.request.isSome ≠ a.slot.length.isSome) : encode a = none := by
   simp [encode, agrees, bad, guard]
-
-/-- The Rust admission evidence forces the fixed branch and the original length. -/
-theorem rust_length (cfg : Setup) (a : Acquisition cfg) (rust : cfg.profile = .rust)
-    (ok : (encode a).isSome) : a.slot.length = a.request := by
-  have fixed := cfg.checked
-  simp [supported, rust] at fixed
-  by_cases same : a.slot.length = a.request
-  · exact same
-  · simp [encode, agrees, fixed.2, same, guard] at ok
-    contradiction
 
 /-- The last byte of a canonical emission is exactly the end of the logical payload. -/
 theorem assembled_extent (p : Parts) (base a : Nat) :
@@ -149,19 +123,5 @@ theorem envelope_round_trip (p : Parts) (base : Nat) (r : Limits)
   simp only [assembled_extent, Bind.bind, Option.bind, geometry, src, dst, source, sink,
     Bool.true_and, guard, ite_true, pure]
   exact congrArg some (emitted_parts p base r.alignment)
-
-/-- Discard removes the identity and charges the holding route, regardless of the hint. -/
-theorem discard_once {cfg : Setup} (s : Receiver cfg) (id route : Nat) (bs : Bytes)
-    (kept : s.retained.lookup id = some (route,bs)) :
-    ∃ a, discard s id = some a ∧ a.counts = (route,.retainedLoss) :: s.counts ∧
-      discard a id = none := by
-  have dead : (s.retained.filter (·.1 != id)).lookup id = none := by
-    simp [List.lookup_eq_none_iff]
-    grind
-  refine ⟨{ s with retained := s.retained.filter (·.1 != id)
-                   pending := (id,bs) :: s.pending
-                   counts := (route,.retainedLoss) :: s.counts },?_,rfl,?_⟩
-  · simp [discard, kept]
-  · simp [discard, dead]
 
 end UPProtocol.Transport.LoLa

@@ -7,7 +7,7 @@ import UPProtocol.Spec.Execution.Wire
 `relay` builds the envelope and serialized payload. `decode` isolates client states.
 
 ## up-spec References
-* up-l3/usubscription/v3/README.adoc:162-191,269-286
+* up-l3/usubscription/v3/README.adoc:162-185,263-280
 * up-l3/usubscription/v4/topics-states-and-notifications.adoc:65-103,166-184
 * up-core-api/uprotocol/core/usubscription/{v3,v4}/usubscription.proto
 -/
@@ -79,6 +79,14 @@ def statusBytes (v : Version) (r : Relation) : Bytes :=
 def timestamp (ms : Nat) : Bytes :=
   Proto.scalar 1 (ms / 1000) ++ Proto.scalar 2 (ms % 1000 * 1000000)
 
+/-- Decode a Google Timestamp `(seconds, nanos)` at the wire boundary:
+rejects negative components, out-of-range nanos (`≥ 10^9`), and off-grid sub-millisecond
+nanoseconds (`nanos % 1000000 ≠ 0`). -/
+def decodeTimestamp (seconds nanos : Int) : Option Nat :=
+  if 0 ≤ seconds && 0 ≤ nanos && nanos < 1000000000 && nanos % 1000000 == 0 then
+    some (seconds.toNat * 1000 + nanos.toNat / 1000000)
+  else none
+
 /-- Nested v3 attributes. Any details are pre-encoded by the caller. -/
 structure V3Attributes where
   /-- Common time and sampling options. -/
@@ -99,8 +107,8 @@ def v4Fields (o : Options) : List (Nat × Bytes) :=
   (o.expiry.toList.map fun t => (2, Proto.blob 2 (timestamp t))) ++
     o.period.toList.map fun p => (3, Proto.scalar 3 p.toNat)
 
--- SPEC-GAP [A09-S06]: v3 comments mention identity. Field 2 is reserved in both requests.
-/-- Tag list is derived from the same fields that form the payload. -/
+/-- Tag list is derived from the same fields that form the payload. Subscriber identity is
+carried in the RPC source UUri, not in reserved field 2. -/
 def fields (v : Version) (u : Uri) (k : Kind) (o : Options) : List (Nat × Bytes) :=
   let topic := [(1, Proto.blob 1 (Proto.uri u))]
   match k, v with

@@ -5,16 +5,15 @@ import UPProtocol.Thm.Wires.Slots
 # Response admission, call tenure and server refusal classes
 
 ## Main definitions
-answer implements the Rust finality specialization. correlate and step model live calls.
+`answer` classifies wire refusals. `correlate`, `step` and `postOnce` model live calls and
+single-use frame accounting.
 
 ## Main theorems
-final_excludes_delivery and advisory_precedes separate server and client decisions.
+`final_excludes_delivery` and `advisory_precedes` separate server and client decisions.
 
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc
   (req~wire-e2e-data-id-undeclared-source-response-membership-after-tenure-tie~1)
-* safety/requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc
-  (req~ssr-e2e-final-advisory-class~1)
 -/
 
 namespace UPProtocol.Wires.Rpc
@@ -34,10 +33,11 @@ theorem refuse_releases {c : Client} (token : Claim c) :
 theorem claim_exclusive {c : Client} (token : Claim c) (t : Tenure) :
     (correlate (claimed token) t).isNone = true := by simp [correlate, claimed]
 
-/-- A later refusal never masks the last advisory at logical TTL. -/
+/-- A later refusal never masks the last advisory when the call expires strictly after its
+logical TTL. -/
 theorem advisory_precedes {c : Client} (token : Claim c) (k : Nat)
     (got : c.advisory = some k) (why : Failure) :
-    (expire (refuse token why) c.deadline).timeout = some (.advisory k) := by
+    (expire (refuse token why) (c.deadline + 1)).timeout = some (.advisory k) := by
   simp [expire, step, timeoutName, refuse, claimed, token.pending, got]
 
 /-- A deferred owner remains charged until its actual return, with one route debit. -/
@@ -58,7 +58,7 @@ theorem one_route (k q : RouteKey) (why : Failure) (counts : Counters) (bin : Co
   simp [post,debit]
   grind
 
-/-- Echo and status checks follow the order in req~ssr-e2e-client-refusal-named~1. -/
+/-- Echo and status checks succeed iff the response echoes the call stamp and status. -/
 theorem echo_success (call : Call) (bs : Bytes) :
     checkEcho call bs = none ↔ echoes call bs = true := by
   simp [checkEcho,echoes]
@@ -67,7 +67,8 @@ theorem echo_success (call : Call) (bs : Bytes) :
   simp
   grind [Stamp]
 
-/-- Exactly one transfer with a dedicated unprotected bin, never an E2E debit. -/
+/-- Unit-delta lemma: `debit` builds a single-count charge with deferred owner
+and dedicated unprotected bin. See `post_once_idempotent` for single-use history posting. -/
 theorem charge_once (k : RouteKey) (why : Failure) :
     (debit k why).count = 1 ∧ (debit k why).owner = .deferred ∧
     ((debit k why).counter = .unprotected ↔ why = .unprotected) := by
@@ -133,11 +134,11 @@ def DeliveryRange (p : Policy) (x : Slot) (r : Reference) (d : Stamp) : Prop :=
 /-- A final answer excludes the tag from both prior and future delivery ranges. -/
 theorem final_excludes_delivery (p : Policy) (x : Slot) (r : Reference) (s : Stamp)
     (why : Cause) (k : Nat) (ref : reference x.state = some r)
-    (ok : ReferenceOK p r) (final : answer p x s why = .control true k) :
+    (ok : ReferenceOK p r) (final : answer undeliverable p x s why = .control true k) :
     ¬DeliveryRange p x r s := by
   have valid := ok.retired
   have newest := ok.strict
-  have flag : finalCase p x s why = true := by
+  have flag : undeliverable p x s why = true := by
     unfold answer at final
     split at final
     · contradiction
@@ -146,7 +147,7 @@ theorem final_excludes_delivery (p : Policy) (x : Slot) (r : Reference) (s : Sta
     · contradiction
     · exact (Answer.control.inj final).1
   unfold DeliveryRange StrictPast
-  cases why <;> simp [finalCase, ref] at flag
+  cases why <;> simp [undeliverable, ref] at flag
   all_goals
     simp only [Option.any_eq_true_iff_get, Option.all_eq_true_iff_get] at flag
     grind
@@ -342,13 +343,135 @@ theorem range_covers (p : Policy) (x y : Slot) (r t : Reference) (d : Stamp)
 /-- No tag delivered in an earlier or later reachable epoch can receive a final answer. -/
 theorem final_never_delivered (p : Policy) (x y : Slot) (r t : Reference) (s : Stamp)
     (why : Cause) (k : Nat) (ref : reference x.state = some r)
-    (ok : ReferenceOK p r) (final : answer p x s why = .control true k)
+    (ok : ReferenceOK p r) (final : answer undeliverable p x s why = .control true k)
     (joined : Joined p y t) (order : Chain p y t x r ∨ Chain p x r y t) : ¬ InEpoch t s := by
   have mode : p.increasing = true → p.strict = true := by
     intro inc
-    cases why <;> simp [answer,refusalKind] at final <;> simp [finalCase,ref,inc] at final
+    cases why <;> simp [answer,refusalKind] at final <;> simp [undeliverable,ref,inc] at final
     all_goals grind
   exact fun tag => final_excludes_delivery p x r s why k ref ok final
     (range_covers p x y r t s mode joined tag order)
+
+/-- Posting for one receiving route leaves every other route's store unchanged, even
+when both routes share the same key projection and resource number. -/
+theorem post_to_isolated (l : Ledger) (p q : Plan) (d : Charge) (other : q ≠ p) :
+    postTo l p d q = l q := by
+  unfold postTo
+  split <;> simp [other]
+
+/-- A debit derived from the tied plan increments exactly that plan's bin. -/
+theorem post_to_tied (l : Ledger) (p : Plan) (why : Failure) :
+    postTo l p (debit p.key why) p p.key (counterFor why) =
+      sat (l p p.key (counterFor why) + 1) := by
+  simp [postTo, post, debit]
+
+/-- A charge that names another key cannot be posted into this plan's store. -/
+theorem post_to_foreign (l : Ledger) (p : Plan) (d : Charge) (foreign : d.route ≠ p.key) :
+    postTo l p d = l := by
+  simp [postTo, foreign]
+
+/-- The shared key projection alone merges two plans: posting both debits into one
+`Counters` adds them into the same bin. -/
+theorem shared_key_merges (counts : Counters) (p q : Plan) (same : p.key = q.key)
+    (small : counts p.key .membership + 2 < 2^32 - 1) :
+    post (post counts (debit p.key .membership)) (debit q.key .membership) p.key .membership =
+      counts p.key .membership + 2 := by
+  rw [same] at small ⊢
+  have fits : counts q.key .membership + 1 ≤ 4294967295 := by omega
+  simp [post, debit, counterFor, returnOwner, sat]
+  rw [Nat.min_eq_left fits, Nat.min_eq_left (by omega)]
+
+/-- Reposting an already-debited frame identity into `ChargeHistory` is a no-op,
+preventing double-counting of one refused frame. -/
+theorem post_once_idempotent (h : ChargeHistory) (frameId : Nat) (p : Plan) (d : Charge)
+    (matchKey : d.route = p.key) :
+    let h1 := postOnce h frameId p d
+    postOnce h1 frameId p d = h1 := by
+  by_cases hMem : frameId ∈ h.chargedFrames
+  · simp [postOnce, hMem]
+  · simp [postOnce, hMem, matchKey]
+
+/-- The time judgements are separate: at wall 20 with call deadline 30 and matched TTL
+15, a response created at 3 is aged while one created at 17 is on time; an unreadable clock, wall
+31 and a missed operation bound are three further, distinct verdicts. -/
+theorem verdicts_distinct :
+    timeVerdict 30 ⟨some 20, some 3, some 15, true⟩ = .responseAged ∧
+    timeVerdict 30 ⟨some 20, some 17, some 15, true⟩ = .onTime ∧
+    timeVerdict 30 ⟨none, some 17, some 15, true⟩ = .clockFailed ∧
+    timeVerdict 30 ⟨some 31, some 17, some 15, true⟩ = .callExpired ∧
+    timeVerdict 30 ⟨some 20, none, none, false⟩ = .operationExpired := by decide
+
+/-- A frame-only refusal (aged response, missed operation bound, or any other refusal
+that does not end the call) keeps the call pending and releases the claim. -/
+theorem frame_only_pending {α : Type} (c : Client) (now : Option Nat) (token : Claim c)
+    (why : Failure) (keeps : why.endsCall = false) :
+    let u := step (α := α) c now (.arrival token (.error why))
+    u.call.openCall = c.openCall ∧ u.call.claimed = false ∧ u.timeout = none := by
+  cases why <;> simp_all [step, refuse, claimed, Failure.endsCall]
+
+/-- A failed wall-clock read ends the call as expired, but it is charged under its
+own name, never as an ordinary call-deadline expiry. -/
+theorem clock_failure_ends {α : Type} (c : Client) (now : Option Nat) (token : Claim c) :
+    (step (α := α) c now (.arrival token (.error .clockFailure))).call.openCall = false ∧
+      counterFor .clockFailure ≠ counterFor .ttl := by
+  simp [step, counterFor]
+
+/-- Acceptance is judged at the completion instant: a successful decision closes the
+call only at `t ≤ D`; at `t > D` the call expires instead. -/
+theorem completion_checked {α : Type} (c : Client) (t : Nat) (token : Claim c) (o : Outcome α)
+    (late : c.deadline < t) :
+    (step c (some t) (.arrival token (.ok o))).timeout =
+      some (timeoutName {c with claimed := false})
+    := by
+  simp [step, Nat.not_le.mpr late]
+
+/-- The neutral rule never classes an answer as final. -/
+theorem advisory_only_never_final (p : Policy) (x : Slot) (s : Stamp) (why : Cause) (k : Nat) :
+    answer advisoryOnly p x s why ≠ .control true k := by
+  unfold answer advisoryOnly
+  split
+  · simp
+  · split <;> simp
+
+/-- An idle observation at exactly `t = D` commits nothing. -/
+theorem timer_at_deadline_pending (c : Client) :
+    step (α := Unit) c (some c.deadline) .timer = {call := c} := by
+  simp [step]
+
+/-- The first idle decision strictly after `D` ends a pending call. -/
+theorem timer_after_deadline_ends (c : Client) (t : Nat) (late : c.deadline < t)
+    (live : c.openCall = true) (free : c.claimed = false) :
+    (step (α := Unit) c (some t) .timer).call.openCall = false := by
+  simp [step, live, free, late]
+
+/-- A tied CRC refusal is recorded on the tenure, so with no admitted advisory and
+no later refusal, expiry names that wire refusal. -/
+theorem tied_crc_named {c : Client} (token : Claim c) (noAdvice : c.advisory = none) :
+    timeoutName (refuse token (.wire .corrupt)) = .refusal (.wire .corrupt) := by
+  simp [timeoutName, refuse, claimed, noAdvice]
+
+/-- Neither a failed tie nor a tied CRC refusal establishes advisory history. -/
+theorem crc_no_advisory {c : Client} (token : Claim c) :
+    (refuse token (.wire .corrupt)).advisory = c.advisory := by
+  simp [refuse, claimed]
+
+/-- Only absence defaults the effective outer status to zero. -/
+theorem absent_status_zero (p : Packet) (h : p.status = none) : p.outer = 0 := by
+  simp [Packet.outer, h]
+
+/-- A present raw outer status keeps its exact signed number. -/
+theorem raw_status_kept (p : Packet) (n : Int32) (h : p.status = some n) :
+    p.outer = n.toInt := by
+  simp [Packet.outer, h]
+
+/-- An effective outer status outside the protected domain (`17`, `65536` or any
+negative value) never matches a protected status in `0` through `16`. -/
+theorem unrecognized_status_refused (call : Call) (bs : Bytes)
+    (id : field bs 24 4 = call.clientID) (inc : (stamp bs).incarnation = call.sent.incarnation)
+    (ctr : (stamp bs).counter = call.sent.counter) (inDomain : field bs 30 2 ≤ 16)
+    (outside : call.commstatus < 0 ∨ 16 < call.commstatus) :
+    checkEcho call bs = some .outerStatus := by
+  have differ : (field bs 30 2 : Int) ≠ call.commstatus := by omega
+  simp [checkEcho, id, inc, ctr, differ]
 
 end UPProtocol.Wires.Rpc

@@ -10,9 +10,9 @@ readField checks live generation and field identity. advance judges acceptance e
 released_unreadable and exact_tie cover release and clock boundaries.
 
 ## up-spec References
-* up-l1/wires/native/frame-return-and-examples.adoc (req~wire-native-view-lifetime~1)
+* up-l1/wires/native/frame-return-and-examples.adoc (req~wire-native-view-lifetime~2)
 * up-l1/wires/native/bounded-execution-and-deadlines.adoc
-  (req~wire-native-deadline-acceptance-events~1)
+  (req~wire-native-deadline-acceptance-events~3)
 -/
 
 namespace UPProtocol.Wires.Native
@@ -51,41 +51,65 @@ inductive Wait where
 inductive Signal where
   /-- Designated acceptance event. -/
   | accepted
+  /-- Terminal send failure ending the operation while pending and timely. -/
+  | sendFailure
   /-- Explicit cancellation. -/
   | cancel
   /-- Unrelated wakeup. -/
   | wake
-  /-- Peer failure notification. -/
+  /-- Peer failure notification (such as awaited peer death). -/
   | peerLoss
   /-- Shutdown notification. -/
   | shutdown
   deriving DecidableEq, Repr
 
-/-- Terminal results and nonterminal observations for one wait. -/
+/-- Terminal results and nonterminal observations for one wait. fixes four committed
+outcomes: `success`, `failed` (terminal send failure or `reportedLoss` peer failure), `cancelled`,
+and `expired` (`req~wire-native-deadline-acceptance-events~3`). -/
 inductive Progress where
   /-- Continue waiting. -/
   | pending
   /-- Accepted within bounds. -/
   | success
+  /-- Terminal send failure committed while pending and timely (`t ≤ D`). -/
+  | failed
   /-- Bound missed or clock unavailable. -/
   | expired
   /-- Cancelled operation. -/
   | cancelled
-  /-- Isolated peer loss. -/
+  /-- Isolated peer failure committed while pending and timely (`t ≤ D`). -/
   | reportedLoss
   deriving DecidableEq, Repr
 
-/-- One serialized event, with explicit cancellation and shutdown terminating the wait. -/
+/-- Both terminal send failure and peer failure commit the `failed` outcome class
+(`req~wire-native-deadline-acceptance-events~3`). -/
+def Progress.isFailed : Progress → Bool
+  | .failed | .reportedLoss => true
+  | _ => false
+
+/-- Every applicable bound was read and still holds at the event (`t ≤ D`, equality timely). -/
+def Wait.live : Wait → Bool
+  | .idle => true
+  | .bounded op ttl => timely op && ttl.all timely
+
+/-- One serialized event judged against a still-pending operation. Acceptance, terminal send/peer
+failure, or cancellation/shutdown commits only while pending and timely (`t ≤ D`); an operation
+still pending at `t > D`, or whose deadline clock read failed, commits `expired` whatever the
+event (`req~wire-native-deadline-acceptance-events~3`). An observation at
+`t = D` with no terminating event commits nothing. -/
 def advance (w : Wait) (s : Signal) : Progress :=
-  let valid := match w with
-    | .idle => true
-    | .bounded op ttl => timely op && ttl.all timely
-  if s = .cancel ∨ s = .shutdown then .cancelled
-  else if !valid then .expired
+  if !w.live then .expired
   else match s with
     | .accepted => .success
+    | .sendFailure => .failed
+    | .cancel | .shutdown => .cancelled
     | .peerLoss => .reportedLoss
-    | _ => .pending
+    | .wake => .pending
+
+/-- Fold one event into the committed outcome: the first terminating event stands and no later
+event, cancellation included, changes it. -/
+def settle (p : Progress) (w : Wait) (s : Signal) : Progress :=
+  if p = .pending then advance w s else p
 
 /-- The owner cell is keyed by the source allocation, generation and reserved destination.
 The address space here is one shared address space. -/
@@ -207,12 +231,22 @@ inductive Transport where
   | forwarding (address alignment : Nat) (raceFree : Bool)
   deriving DecidableEq, Repr
 
+/-- Disjoint attribution of every byte of one native frame write. -/
+structure Partition where
+  /-- Header (wire) byte positions. -/
+  wire : List Nat
+  /-- Readable field byte positions of the agreed layout. -/
+  fields : List Nat
+  /-- Internal and external padding positions. -/
+  padding : List Nat
+  deriving DecidableEq, Repr
+
 /-- Explicit storage phases. No pending or terminal phase contains a writable slot. -/
 inductive Tx where
   /-- Writable uninitialized slot. -/
   | granted (path : Transport) (size : Nat)
-  /-- Complete write ready for transfer. -/
-  | initialized (path : Transport) (bytes : Bytes)
+  /-- Complete write ready for transfer, with the observed layout write partition. -/
+  | initialized (path : Transport) (bytes : Bytes) (layout : Partition)
   /-- Access consumed with boundary copy count. -/
   | sent (copies : Nat)
   /-- Unused grant relinquished. -/
@@ -221,23 +255,81 @@ inductive Tx where
   | pending
   deriving DecidableEq, Repr
 
-/-- One in-place write initializes the disjoint sets of field, wire and padding bytes. -/
-def writeOnce (tx : Tx) (bs : Bytes) (fields wire padding : List Nat) : Option Tx := do
+/-- The layout-determined write partition of an `extent a h` frame: the header span `[0,h)`,
+the readable field bytes of the agreed layout placed at the value offset, and every other byte
+as padding. The three sets must be disjoint and cover the frame exactly; no caller chooses the
+attribution. -/
+def layoutPartition (a : Agreement) (h : Nat) : Option Partition := do
+  let fs ← flatten [] 0 a.expected.size a.expected.layout
+  let n := extent a h
+  let wire := List.range h
+  let fields := (readable fs).map (offset a h + ·)
+  let padding := (List.range n).filter fun i => !(wire.contains i || fields.contains i)
+  guard ((wire ++ fields ++ padding).mergeSort = List.range n)
+  return ⟨wire, fields, padding⟩
+
+/-- One in-place write of a granted `extent a h` slot initializes exactly the layout partition,
+which the initialized state retains as its write witness. -/
+def writeOnce (tx : Tx) (a : Agreement) (h : Nat) (bs : Bytes) : Option Tx := do
   let .granted path n := tx | none
-  guard (bs.length = n ∧ (fields ++ wire ++ padding).mergeSort = List.range n)
-  return .initialized path bs
+  let part ← layoutPartition a h
+  guard (bs.length = n ∧ n = extent a h)
+  return .initialized path bs part
 
 /-- Consume only initialized storage. Forwarding goes directly to aligned egress. -/
 def transmit : Tx → Option Tx
-  | .initialized .zeroCopy _ => some (.sent 0)
-  | .initialized .owned _ => some (.sent 1)
-  | .initialized (.forwarding addr align raceFree) _ =>
+  | .initialized .zeroCopy _ _ => some (.sent 0)
+  | .initialized .owned _ _ => some (.sent 1)
+  | .initialized (.forwarding addr align raceFree) _ _ =>
     if raceFree ∧ align > 0 ∧ addr % align = 0 then some (.sent 1) else none
   | _ => none
 
 /-- End access on a failed or cancelled send, independently of pending cleanup. -/
 def abandon : Tx → Option Tx
-  | .granted _ _ | .initialized _ _ => some .returned
+  | .granted _ _ | .initialized _ _ _ => some .returned
   | _ => none
+
+/-- Linear store of leases keyed by storage identity, so releasing a key invalidates every
+subsequent read using even a stale copy of the handle. -/
+abbrev LeaseStore := Key → Option Lease
+
+/-- Install a newly borrowed lease in the store at its identity key. A key that has
+ever held a lease keeps it as a revocation tombstone: reinstalling a stale handle at an occupied
+key is refused, so a release persists against every later install. -/
+def installLease (store : LeaseStore) (l : Lease) : LeaseStore :=
+  match store l.identity with
+  | none => fun k => if k = l.identity then some l else store k
+  | some _ => store
+
+/-- Release a lease in the store by key; any subsequent lookup sees the released owner
+-/
+def releaseInStore (store : LeaseStore) (k : Key) (immediate : Bool) : LeaseStore :=
+  fun q => if q = k then (store q).map (release · immediate) else store q
+
+/-- Read a field through the linear store, ensuring a released key cannot be read via a
+stale immutable copy. -/
+def readInStore (store : LeaseStore) (v : View m a f) (k : Key) (name : List String)
+    (i : Nat) : Option Word := do
+  let l ← store k
+  readField v l name i
+
+/-- Single-use transmit transitions starting from a granted slot. -/
+inductive TxStep : Tx → Tx → Prop where
+  /-- Grant a fresh uninitialized slot from pending. -/
+  | grant (path : Transport) (n : Nat) : TxStep .pending (.granted path n)
+  /-- Complete in-place initialization of exactly the layout partition. -/
+  | init {tx tx' : Tx} {a : Agreement} {h : Nat} {bs : Bytes}
+      (ok : writeOnce tx a h bs = some tx') : TxStep tx tx'
+  /-- Consume initialized storage for transmission. -/
+  | send {tx tx' : Tx} (ok : transmit tx = some tx') : TxStep tx tx'
+  /-- Abandon a granted or initialized slot. -/
+  | cancel {tx tx' : Tx} (ok : abandon tx = some tx') : TxStep tx tx'
+
+/-- Reachable transmit states from `.pending` via `TxStep`. -/
+inductive TxReachable : Tx → Prop where
+  /-- Initial pending state. -/
+  | start : TxReachable .pending
+  /-- One single-use step from a reachable state. -/
+  | step {a b : Tx} : TxReachable a → TxStep a b → TxReachable b
 
 end UPProtocol.Wires.Native

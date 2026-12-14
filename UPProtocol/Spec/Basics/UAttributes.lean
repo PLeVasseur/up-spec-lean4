@@ -11,8 +11,8 @@ import UPProtocol.Spec.Basics.Status
 `validation_iff` compares the decision to a separate relation. `invalid_first` orders refusal.
 
 ## up-spec References
-basics/uattributes.adoc:99–137,221–234,611–630,754–790,857–883,
-`def~umessage-send-validation-set~1`, `dsn~up-attributes-traceparent~2`,
+basics/uattributes.adoc:99–137,221–234,613–632,756–792,859–885,
+`def~umessage-send-validation-set~2`, `dsn~up-attributes-traceparent~3`,
 `dsn~up-attributes-request-priority~2`, basics/upriority.adoc:26–58,
 up-core-api/uprotocol/v1/uattributes.proto:29–129, umessage.proto:27–34,
 up-l1/utransport.adoc:252–310, `dsn~utransport-send-refusal-order~1`.
@@ -51,8 +51,10 @@ structure Header (Kind Encoding : Type) where
   encoding : Option Encoding := none
   deriving DecidableEq, BEq
 
-/-- Descriptor scalars after ordinary protobuf field extraction. -/
-abbrev Raw := Header Int32 Scalar32
+/-- Descriptor scalars after ordinary protobuf field extraction. Tag 12 keeps every wire
+occurrence in order, so no out-of-width occurrence can be lost to last-value-wins merging
+before the enclosing read is checked (`req~uattributes-data-model-proto-read-width~2`). -/
+abbrev Raw := Header Int32 (List Scalar32)
 
 /-- Known type and narrow encoding, still subject to validation. -/
 abbrev UAttributes := Header UMessageType Id16
@@ -85,25 +87,31 @@ def rebind {K E K' E' : Type} (a : Header K E) (kind : K') (enc : Option E') :
   ⟨kind, a.id, a.source, a.sink, a.priority, a.ttl, a.permissionLevel, a.token, a.requestId,
     a.commstatus, a.traceparent, enc⟩
 
-/-- Widen the checked ID for the descriptor. -/
+/-- Widen the checked ID for the descriptor as its single occurrence. -/
 def encode (a : UAttributes) : Raw :=
-  rebind a (descriptor a.kind).1 (a.encoding.map fun n => Fin.ofNat _ n.val)
+  rebind a (descriptor a.kind).1 (a.encoding.map fun n => [Fin.ofNat _ n.val])
 
-/-- Optional pre-merge boundary for tag 12. No oversized occurrence may be overwritten. -/
-def readEncoding? (a : Raw) (values : List Scalar32) : Option Raw :=
-  if values.all (fun n => decide (n.val < 65536)) then some { a with encoding := values.getLast? }
+/-- Record every wire occurrence of tag 12, in order, without merging. -/
+def withEncoding (a : Raw) (values : List Scalar32) : Raw :=
+  { a with encoding := if values.isEmpty then none else some values }
+
+/-- The enclosing read fails if any tag-12 occurrence is over-wide, before last-value-wins
+merging; otherwise the last occurrence wins. -/
+def mergeEncoding? (values : List Scalar32) : Option Id16 :=
+  if values.all (fun n => decide (n.val < 65536)) then
+    values.getLast?.bind fun n => if h : n.val < 65536 then some ⟨n.val, h⟩ else none
   else none
 
-/-- Unknown type or an over-wide ID fails conversion, even on an empty payload. -/
+/-- Unknown type or any over-wide encoding occurrence fails conversion, even on an empty
+payload. A successful read therefore validated every occurrence. -/
 def decode? (a : Raw) : Option UAttributes := do
   let k ← kind? a.kind
   match a.encoding with
   | none => some (rebind a k none)
-  | some n =>
-    if h : n.val < 65536 then some (rebind a k (some ⟨n.val, h⟩)) else none
+  | some ns => (mergeEncoding? ns).map fun n => rebind a k (some n)
 
--- SPEC-GAP [A06-S05] Tag 6 has no presence bit in proto3.
-/-- Normalize a richer API through implicit presence and default elision. -/
+/-- Tag 6 has implicit proto3 presence (basics/uattributes.adoc:28–32): an omitted tag and an
+explicit zero both decode to `0`. A richer API normalizes through this elision. -/
 def wireTtl (t : Option Scalar32) : Option Scalar32 := t.filter (· != 0)
 
 /-- At request creation apply CS4 only for an omitted choice. -/
@@ -119,15 +127,29 @@ def rpcPriority (n : Int32) : Bool := n == 5 || n == 6 || n == 7
 def traceField (n : Nat) (cs : List Char) : Bool :=
   cs.length == n && cs.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
 
-/-- W3C acab820be9db7b3433668baa5cdd43f57f4c4be0 §3.2. For later versions
-use the recommended known-prefix check without interpreting extension fields. -/
-def traceValue (s : String) : Bool :=
+/-- Version-independent header character domain: visible ASCII only, with no space, control
+character or NUL in any field, including an extension field. -/
+def headerChars (cs : List Char) : Bool := cs.all fun c => 0x21 ≤ c.toNat && c.toNat ≤ 0x7e
+
+/-- `dsn~up-attributes-traceparent~3`: W3C Trace Context Level 3, Editor's Draft of 29 June 2026,
+§3.2 (commit acab820be9db7b3433668baa5cdd43f57f4c4be0). Version `00` has exactly four fields.
+For a later version the pinned draft fixes only the known prefix; the validity of the remaining
+extension fields under that later version is the explicit external premise `ext`, applied to the
+extension text after the flags field. Interpretation of extension fields is separate from the
+version-independent character domain, which is always checked. -/
+def traceValueWith (ext : List Char → Bool) (s : String) : Bool :=
+  headerChars s.toList &&
   match s.toList.splitOn '-' with
   | v :: trace :: parent :: flags :: rest =>
-    traceField 2 v && v != ['f', 'f'] && (v != ['0', '0'] || rest.isEmpty) &&
+    traceField 2 v && v != ['f', 'f'] &&
+    (if v == ['0', '0'] then rest.isEmpty else ext (List.intercalate ['-'] rest)) &&
     traceField 32 trace && trace.any (· != '0') &&
     traceField 16 parent && parent.any (· != '0') && traceField 2 flags
   | _ => false
+
+/-- The send check uses the known-prefix reading for later versions: no extension premise beyond
+the character domain. A deployment pinning a later grammar supplies it through `traceValueWith`. -/
+def traceValue (s : String) : Bool := traceValueWith (fun _ => true) s
 
 /-- Required concrete address with the right role. -/
 def endpoint (o : Option UUri) (role : UUri → Prop) [DecidablePred role] : Bool :=
@@ -154,7 +176,7 @@ def shape (a : UAttributes) : Bool :=
     endpoint a.source UUri.method && endpoint a.sink UUri.reply && noAuth &&
     a.requestId.any UUID.isV7
 
-/-- W637 send validation accepts the unset sentinel or one of the seven classes. -/
+/--  send validation accepts the unset sentinel or one of the seven classes. -/
 def priorityInDomain (n : Int32) : Bool := decide (0 ≤ n ∧ n ≤ 7)
 
 /-- Registry assignments and payload content are opaque at this stage. -/

@@ -5,15 +5,21 @@ import UPProtocol.Thm.Basics.UAttributes
 # Request context, provider bytes and deadline provenance
 
 ## Main definitions
-`reply` constructs a service result. `consume` and `advance` model distinct client duties.
+`reply` constructs a service result. `providerCopies` and `providerReply` state the provider copy
+duties. `clientKey` is the separate client correlation key. `consume` and `advance` model the
+client's terminal-outcome duties, including non-terminal arrivals and failed clock reads.
 
 ## Main theorems
-`reply_passes`, `production_fresh`, `expired_not_delivered` and `commit_survives`.
+`reply_passes`, `production_fresh`, `expired_not_delivered`, `commit_survives`, `clientKey_iff`
+and `nonterminal_pending`.
 
 ## up-spec References
-basics/error_model.adoc:125–183, `dsn~service-error-model-error-status-code~1`,
-basics/uattributes.adoc:232–273,754–790, `dsn~up-attributes-response-correlation-id~2`,
-basics/payload_encoding_registry.adoc, up-l2/api.adoc:370–478,
+basics/error_model.adoc:125–217, `dsn~service-error-model-failed-rpc~3`,
+basics/uattributes.adoc:721–766, `dsn~up-attributes-response-correlation-id~2`,
+`dsn~up-attributes-client-response-match~1`, basics/payload_encoding_registry.adoc,
+up-l2/api.adoc:410–532, `dsn~communication-layer-rpc-client-terminal-event~1`,
+`dsn~communication-layer-rpc-client-advisory-keeps-pending~1`,
+`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`,
 `dsn~communication-layer-rpc-client-deadline-clock~1`,
 up-l2/execution/operation-kinds-and-waits.adoc (wait outcomes).
 -/
@@ -26,13 +32,15 @@ theorem reply_inputs (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok
   simp [valid, shape, kind] at ok
   grind
 
-/-- Reply fields pass the selected contract. Production checks ID freshness separately. -/
+/-- Reply fields pass the selected contract for a checked serialized-Any input. Production checks
+ID freshness and detail envelopes separately. -/
 theorem reply_passes (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok : valid q p)
-    (id : UUID) (v7 : id.isV7) (result : Outcome) : conforms q result (reply q id result) := by
+    (id : UUID) (v7 : id.isV7) (result : Outcome) (wf : result.wellFormed) :
+    conforms q result (reply q id result) := by
   obtain ⟨src, dst, req⟩ := reply_inputs q p kind ok
   have present : q.id.isSome := by cases h : q.id <;> simp_all
-  simp [conforms, reply, canSend, valid, shape, correlated, sameInvocation, src, dst, req,
-    present, kind, v7, request_priority_domain q p ok]
+  simp [conforms, reply, canSend, valid, shape, providerCopies, providerReply, src, dst, req,
+    present, kind, v7, request_priority_domain q p ok, wf]
   decide
 
 /-- A returned production record extends the history with a previously absent response ID. -/
@@ -44,7 +52,13 @@ theorem production_fresh (m out : UMessage) (r : Outcome) (l l' : History) (rev 
   obtain ⟨a, ha, _, x, _, ⟨hne, fresh⟩, rfl, rfl⟩ := h
   exact ⟨x, rfl, by simpa using fresh, rfl, by simpa [ha] using hne⟩
 
-/-- A06-S09. Dropping an unknown present tag would change failure into success. -/
+/-- Production refuses an outcome whose detail is not a decodable Any envelope. -/
+theorem malformed_detail_refused (m : UMessage) (log : History) (rev t b : Nat)
+    (msg : Option String) (ds : List Proto.Bytes) (bad : ds.all Proto.anyValid = false) :
+    produce? m (.offline (some (msg, ds))) log rev t b = none := by
+  simp [produce?, Outcome.wellFormed, bad, guard, failure, Alternative.failure]
+
+/-- Dropping an unknown present tag would change failure into success. -/
 theorem unknown_status_loss :
     interpret (some 99) none none false = .failed 99 none ∧
     interpret (some (-99)) none none false = .failed (-99) none ∧
@@ -55,7 +69,8 @@ theorem failure_preserved (n : Int32) (ne : n ≠ 0) (e : Option Id16) (p : Opti
     (extract : Bool) : ∃ detail, interpret (some n) e p extract = .failed n detail := by
   simp [interpret, ne]
 
-/-- A06-S08. Two valid methods can satisfy single-message rules but disagree in context. -/
+/-- Two valid methods can satisfy single-message rules and the provider copy duties but
+disagree on the invoked endpoint; the client key and the provider policy both reject it. -/
 theorem wrong_method :
     let id := UUID.mk 28672 (2^63)
     let q : UAttributes :=
@@ -64,12 +79,35 @@ theorem wrong_method :
     let r : UAttributes :=
       { kind := .response, id := some ⟨28673, 2^63⟩, requestId := some id,
         sink := q.source, source := some ⟨"", 1, 1, 1, 2⟩, priority := 5, ttl := 8 }
-    valid q false ∧ valid r false ∧ correlated q r ∧ sameInvocation q r = false := by decide
+    valid q false ∧ valid r false ∧ providerCopies q r ∧ providerReply q r = false ∧
+      clientKey q r = false := by decide
 
 /-- With exact provider context two different invoked endpoints cannot pass. -/
-theorem method_preserved (q r : UAttributes) (h : sameInvocation q r) : r.source = q.sink := by
-  simp [sameInvocation] at h
+theorem method_preserved (q r : UAttributes) (h : providerReply q r) : r.source = q.sink := by
+  simp [providerReply] at h
   exact h.2
+
+/-- The client key holds exactly for a response with a present matching `requestId` and
+reversed endpoints (`dsn~up-attributes-client-response-match~1`), in both directions. -/
+theorem clientKey_iff (q r : UAttributes) :
+    clientKey q r ↔ r.kind = .response ∧ r.requestId.isSome ∧ r.requestId = q.id ∧
+      r.source = q.sink ∧ r.sink = q.source := by
+  simp [clientKey]
+
+/-- The response's own ID, status, priority, TTL and other non-key fields never affect
+client correlation; the provider copy duties stay separate obligations. -/
+theorem clientKey_ignores_copies (q r : UAttributes) (id : Option UUID) (p : Int32)
+    (t : Scalar32) (c : Option Int32) (e : Option Id16) :
+    clientKey q { r with id := id, priority := p, ttl := t, commstatus := c, encoding := e } =
+      clientKey q r := by
+  simp [clientKey]
+
+/-- Every exact provider reply is correlated by the client key. -/
+theorem providerReply_clientKey (q r : UAttributes) (h : providerReply q r) : clientKey q r := by
+  simp only [providerReply, providerCopies, Bool.and_eq_true, decide_eq_true_eq] at h
+  simp only [clientKey, decide_eq_true_eq]
+  obtain ⟨⟨⟨⟨⟨-, hk⟩, hq⟩, -⟩, hreq, hsink, -, -⟩, hsrc⟩ := h
+  exact ⟨by revert hk; cases r.kind <;> decide, hreq ▸ hq, hreq, hsrc, hsink⟩
 
 /-- A retry strictly past a positive message TTL never delivers, regardless of correlation. -/
 theorem expired_not_delivered (a : UAttributes) (p : Option Proto.Bytes) (i : UUID) (now : Nat)
@@ -92,15 +130,36 @@ theorem wait_tie {α : Type} (n : Nat) (passed offered : α) :
 /-- Past the invocation deadline a monotonic call times out independently of wall-clock time. -/
 theorem monotonic_timeout (q : UAttributes) (wall mono t d : Nat) (e : Event) (late : d < mono) :
     advance wall mono e (.active q (.monotonic t) d) = .done .timeout := by
-  simp [advance, isWithinDeadline, Nat.not_le.mpr late]
+  cases e <;> simp [advance, isWithinDeadline, Nat.not_le.mpr late]
 
-/-- The selected client policy never completes on mismatched copied fields or endpoints. -/
+/-- A failed required deadline-clock read while pending expires the call
+(`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`), whatever the readings. -/
+theorem clock_failure_expires (q : UAttributes) (c : Clock) (wall mono d : Nat) :
+    advance wall mono .clockFailed (.active q c d) = .done .timeout := by
+  simp [advance]
+
+/-- An advisory, provisional or refused arrival commits nothing
+(`dsn~communication-layer-rpc-client-advisory-keeps-pending~1`): before the deadline the call
+stays active, and after it the call can only expire. -/
+theorem nonterminal_pending (q : UAttributes) (c : Clock) (wall mono d : Nat) (m : UMessage)
+    (why : Pending) :
+    advance wall mono (.held m why) (.active q c d) =
+      advance wall mono .observe (.active q c d) := by
+  simp [advance]
+
+/-- A stop never commits success: every stopped outcome carries a failure status. -/
+theorem stop_not_ok (s : Stop) : s.code ≠ .ok := by
+  cases s with
+  | cancel => decide
+  | sendFailed c => exact c.property
+  | peerFailed c => exact c.property
+
+/-- The client policy completes only on the client key, without requiring copied fields. -/
 theorem consume_exact (q r : UAttributes) (p : Option Proto.Bytes) (extract : Bool) (x : Result)
     (ok : consume q ⟨some r, p⟩ extract = some x) :
-    r.requestId = q.id ∧ r.source = q.sink ∧ r.sink = q.source ∧
-    r.priority = q.priority ∧ r.ttl = q.ttl := by
-  simp [consume, guard, sameInvocation, correlated, Option.bind_eq_some_iff,
-    failure, Alternative.failure] at ok
-  grind
+    r.kind = .response ∧ r.requestId.isSome ∧ r.requestId = q.id ∧ r.source = q.sink ∧
+      r.sink = q.source := by
+  simp [consume, guard, Option.bind_eq_some_iff, failure, Alternative.failure] at ok
+  exact (clientKey_iff q r).mp ok.1.2
 
 end UPProtocol.Basics.Rpc

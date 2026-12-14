@@ -15,7 +15,7 @@ The guards below illustrate the results in `UPProtocol.Thm.Transport` on concret
 ## up-spec References
 
 * `basics/uattributes.adoc`
-  * `def~umessage-send-validation-set~1`
+  * `def~umessage-send-validation-set~2`
 * `up-l1/utransport.adoc`
   * `dsn~utransport-send-refusal-order~1`
 * `up-l1/utransport-owned/overview-and-send.adoc`
@@ -26,8 +26,6 @@ The guards below illustrate the results in `UPProtocol.Thm.Transport` on concret
   * `dsn~up-transport-someip-live-uniqueness~1`
 * `up-l1/bindings/lola/profile-and-sample-envelope.adoc`
   * `dsn~up-transport-lola-envelope-layout~1`
-* `safety/requirements/up-rust/up-l1/bindings/iceoryx2/cell-reuse-and-teardown.adoc`
-  * `req~ssr-binding-iceoryx2-t-reserves-h-before-reserved~1`
 -/
 
 namespace UPProtocol.Transport.Examples
@@ -74,10 +72,21 @@ private def fifo := arrive (arrive (arrive service none 1001) (some malformed) 1
 #guard (receive fifo registration.pattern 1005).1.toOption == some localTopic
 #guard (receive fifo registration.pattern 1006).2.fifo.isEmpty
 #guard (dispatch fifo 1006).1.isNone
-#guard (unregister queued registration none).1.isNone
+-- Held undelivered message: unregistration cancels it and completes; after
+-- re-registration of the same tuple it is never delivered, while a later arrival is.
+#guard (unregister queued registration none).1 == some .ok
+#guard (unregister queued registration none).2.owed.isEmpty
+private def reRegistered := (register (unregister queued registration none).2 registration).2
+#guard (dispatch reRegistered 1000).1.isNone
+#guard ((dispatch (arrive reRegistered (some publication) 1000) 1000).1.map
+  (·.generation)) == some 1
 #guard (unregister (dispatch queued 1000).2 registration none).1.isNone
 #guard (unregister (dispatch queued 1000).2 registration (some 0)).1 == some .ok
 #guard (dispatch (unregister (dispatch queued 1000).2 registration (some 0)).2 1001).1.isNone
+-- Reentrant case: after self-unregistration and re-registration, the old running call (an
+-- earlier generation) does not block a new unregistration of the tuple.
+private def selfEnded := (unregister (dispatch queued 1000).2 registration (some 0)).2
+#guard (unregister (register selfEnded registration).2 registration none).1 == some .ok
 
 /-! ## Binding vectors at the presence boundaries -/
 
@@ -92,7 +101,7 @@ private def fifo := arrive (arrive (arrive service none 1001) (some malformed) 1
 #guard serviceName "local" publication == "up/device1/3BA/1/3/9876"
 #guard iceAdmitted [.inlineBytes 8] [.inlineBytes 8] true true true
 #guard !iceAdmitted [.inlineBytes 8] [.inlineBytes 8] true false true
--- The W637 Zenoh vector supplies the codec pair. Only the outer framing is modeled.
+-- The Zenoh vector supplies the codec pair. Only the outer framing is modeled.
 private def zenohVector : Bytes :=
   [0x01,0x0A,0x12,0x09,0xE6,0x71,0x00,0x00,0x00,0x00,0x93,0x01,0x11,0x10,
    0xD4,0xC3,0xE6,0x17,0xEF,0x42,0x93,0x10,0x01,0x1A,0x0B,0x10,0xAB,0x21,
@@ -115,7 +124,11 @@ private def zenohEmpty := { zenohFields with payload := some [] }
 #guard (zenoh (fun _ => [7]) "local" empty).map Resource.attachment == some [1,7]
 #guard (zenoh (fun _ => [7]) "local" publication).map Resource.key ==
   some "up/device1/3BA/1/3/9876/{}/{}/{}/{}/{}"
-#guard zenohPriority .cs4 == some "INTERACTIVE_LOW"
+#guard zenohPriority .cs4 == "INTERACTIVE_LOW"
+-- An unspecified priority uses the effective CS1 class.
+#guard zenohPriority .unspecified == "DATA_LOW" && zenohPriority .cs1 == "DATA_LOW"
+#guard (zenoh (fun _ => [7]) "local" { publication with priority := .unspecified }).map
+  Resource.priority == some "DATA_LOW"
 #guard cloudUInt (-1) == none && cloudUInt 0 == some 0
 #guard cloudUInt 2147483647 == some 2147483647 && cloudUInt 2147483648 == none
 #guard (cloud { publication with ttl := some 2147483647 }).toOption.isSome
@@ -142,7 +155,19 @@ private def zenohEmpty := { zenohFields with payload := some [] }
 private def withToken := { SomeIp.request with token := some "" }
 #guard withToken.valid && withToken != SomeIp.request
 #guard (mqtt "local" false SomeIp.request).toOption.isSome
-#guard (mqtt "local" false SomeIp.request).toOption == (mqtt "local" false withToken).toOption
+#guard (mqtt "local" false SomeIp.request).toOption != (mqtt "local" false withToken).toOption
+#guard ((mqtt "local" false withToken).toOption.bind (·.properties.lookup "10")) == some ""
+#guard ((mqtt "local" false SomeIp.request).toOption.bind (·.properties.lookup "10")) == none
+-- One domain test for every emitted authority, including a local substitution.
+private def ipFuture :=
+  { localTopic with source := { localTopic.source with authority := "[v1.a+b]" } }
+#guard ipFuture.valid
+#guard (match mqtt "local" false ipFuture with | .error c => c == .outOfRange | .ok _ => false)
+private def localSource := { localTopic with source := { localTopic.source with authority := "" } }
+#guard (match mqtt "l+cal" false localSource with | .error c => c == .outOfRange | .ok _ => false)
+#guard (mqtt "local" false localSource).toOption.isSome
+#guard (mqtt "local" false
+  { localTopic with source := { localTopic.source with authority := "[v1.ab]" } }).toOption.isSome
 #guard (reconnect ⟨false,60,["topic"],false⟩ false).2 == ["topic"]
 #guard (reconnect ⟨false,60,["topic"],false⟩ true).2.isEmpty
 
@@ -173,13 +198,20 @@ private def traceHandle : Handle := ⟨traceRoute,{ cap with complement := [1,2]
 #guard (setup route { cap with backingBytes := 0 }).map Diagnosis.code == some .failedPrecondition
 #guard (setup route { cap with wireAllocates := true }).map Diagnosis.setting == some .heap
 #guard (admitRoute { loanRoute with policy := .wait } { lender with policies := [.wait] }).isNone
+-- An eight-byte route selecting inspection of Library index 8 is refused at setup,
+-- naming the path; index 7 is producible and admitted.
+private def inspect8 :=
+  { route with maxBytes := 8, paths := [⟨.send,[],none⟩,⟨.inspect,[],some [8]⟩] }
+#guard (setup inspect8 cap).map Diagnosis.setting == some (.requiredExtent .inspect)
+#guard (setup inspect8 cap).map Diagnosis.code == some .failedPrecondition
+#guard (setup { inspect8 with paths := [⟨.send,[],none⟩,⟨.inspect,[],some [7]⟩] } cap).isNone
 #guard (consume traceHandle { message := publication, complement := [1] } .trace).isNone
 #guard (consume traceHandle { message := publication, complement := [2] } .trace).isSome
-#guard (readFrame own bytes true some).calls == 1
-#guard (readFrame own empty true some).calls == 0
-#guard (readFrame own publication true some).code == .invalidArgument
-#guard (readFrame loan malformed false some).code == .invalidArgument
-#guard (readFrame loan bytes false (fun _ => none)).value == some bytes
+#guard (readFrame own bytes true .ok).calls == 1
+#guard (readFrame own empty true .ok).calls == 0
+#guard (readFrame own publication true .ok).code == .invalidArgument
+#guard (readFrame loan malformed false .ok).code == .invalidArgument
+#guard (readFrame loan bytes false (fun _ => .error .invalidInput)).value == some bytes
 
 private def crossing : Adapter.Offer :=
   { route, direction := .toClassic, kind := .publish, encoding := some 9
@@ -216,15 +248,42 @@ private def afterClose := (Owned.manage own received .close).2
 #guard (Owned.receive own sent 0 false .overrun).toOption.isNone
 #guard received.copies == [⟨1,2,3⟩,⟨0,1,3⟩]
 #guard Owned.read afterClose 2 == some bytes
-#guard (Owned.readHeld own afterClose 2 true some).value == some bytes
-#guard (Owned.readHeld native afterClose 2 true some).calls == 0
-#guard (Owned.release own afterClose 2).map (fun a => (Owned.readHeld own a 2 true some).calls) ==
+#guard (Owned.readHeld own afterClose 2 true .ok).value == some bytes
+#guard (Owned.readHeld native afterClose 2 true .ok).calls == 0
+#guard (Owned.release own afterClose 2).map (fun a => (Owned.readHeld own a 2 true .ok).calls) ==
   some 0
 #guard ((Owned.release own afterClose 2).bind (Owned.read · 2)).isNone
 #guard ((Owned.release own afterClose 2).bind (Owned.release own · 2)).isNone
-#guard (Owned.typedSend own {} publication 0 (fun _ => some []) .normal).2.copies.isEmpty
-#guard (Owned.typedSend own {} publication 3 (fun _ => none) .normal).2.live.isEmpty
-#guard (Owned.typedSend own {} publication 1 (fun _ => some [7]) .linkDown).2.live.isEmpty
+#guard (Owned.typedSend own {} publication 0 (fun _ => .ok []) .normal).2.copies.isEmpty
+#guard (Owned.typedSend own {} publication 3 (fun _ => .error .invalidInput) .normal).2.live.isEmpty
+#guard (Owned.typedSend own {} publication 1 (fun _ => .ok [7]) .linkDown).2.live.isEmpty
+-- Typed codec failures keep their reason through every wrapper.
+#guard (Owned.typedSend own {} publication 3 (fun _ => .error .allocationFailed) .normal) ==
+  (.resourceExhausted, {})
+#guard (Owned.typedSend own {} publication 3 (fun _ => .error .tooLarge) .normal).1 == .outOfRange
+#guard (Owned.typedSend own {} publication 3 (fun _ => .error .unrepresentable) .normal).1 ==
+  .invalidArgument
+#guard (readFrame own bytes true (fun _ => .error .allocationFailed)).code == .resourceExhausted
+#guard (readFrame own bytes true (fun _ => .error .tooLarge)).code == .outOfRange
+-- A foreign arena is NotFound before size or codec, at any size.
+private def stranger : Handle := ⟨{ route with number := 12 },cap,by decide⟩
+#guard (Owned.typedSend stranger sender publication 1 (fun _ => .ok [7]) .normal).1 == .notFound
+#guard (Owned.typedSend stranger sender publication 99 (fun _ => .ok [7]) .normal).1 == .notFound
+#guard (Owned.typedSend own sender publication 99 (fun _ => .ok [7]) .normal).1 == .outOfRange
+-- A refused sender has a checked, single-use release.
+private def downLink := (Owned.send own sender 0 .linkDown).2
+#guard downLink.live.lookup 0 == sender.live.lookup 0
+#guard (Owned.release own downLink 0).isNone
+#guard (Owned.releaseSender own downLink 0).any fun a =>
+  a.live.lookup 0 == none && a.copies == downLink.copies && a.next == downLink.next &&
+    (Owned.send own a 0 .normal).1 == .failedPrecondition &&
+    (Owned.releaseSender own a 0).isNone
+#guard (Owned.releaseSender stranger downLink 0).isNone
+#guard (Owned.releaseSender own sent 0).isNone
+-- Binding control steps, including a self-close, keep a borrowed block stable.
+#guard (Owned.bindingHistory own received [(.close, none), (.close, none)]).live.lookup 2 ==
+  received.live.lookup 2
+#guard (received.live.lookup 2).isSome
 
 private def push : Handle := ⟨{ route with delivery := .borrowed },cap,by decide⟩
 private def pushSender := ((Owned.allocate push {} bytes).map Prod.snd).getD {}
@@ -267,9 +326,9 @@ private def closedSend := submit loan swept key 23 .normal
 #guard read loan taken alice == some bytes && read loan taken bob == some bytes
 #guard read loan taken ⟨{ key with generation := 0 },0⟩ == none
 #guard read loan released alice == none && read loan released bob == some bytes
-#guard (readHeld loan released alice true some).calls == 0
-#guard (readHeld loan released bob true some).value == some bytes
-#guard (readHeld loan released bob false some).calls == 0
+#guard (readHeld loan released alice true .ok).calls == 0
+#guard (readHeld loan released bob true .ok).value == some bytes
+#guard (readHeld loan released bob false .ok).calls == 0
 #guard freeCount loan released == 1
 #guard freeCount loan ((drain released).foldl (advance loan) released) == 2
 #guard (advance loan published (.control .close none)).returns == 1
@@ -282,11 +341,30 @@ private def closedSend := submit loan swept key 23 .normal
 #guard (submit loan writer key 22 .normal).1 == .invalidArgument
 #guard (submit loan writer key 23 .ackLost).2.port.queued == [alice,bob]
 #guard (grant loan pool 65 bytes).toOption.isNone
-#guard (encode loan pool bytes 65 (fun _ => none)).1 == .outOfRange
-#guard (encode loan pool bytes 3 (fun _ => none)).2.returns == 1
+#guard (encode loan pool bytes 65 (fun _ => .error .invalidInput)).1 == .outOfRange
+#guard (encode loan pool bytes 3 (fun _ => .error .invalidInput)).2.returns == 1
 #guard (encode fixed { pool with bound := (fixed.route,lender) } bytes 3
-  (fun _ => some [2,4,6])).1 == .ok
-#guard (encode loan pool bytes 0 (fun _ => some [])).1 == .ok
+  (fun _ => .ok [2,4,6])).1 == .ok
+#guard (encode loan pool bytes 0 (fun _ => .ok [])).1 == .ok
+--  and on Zero-Copy encode.
+#guard (encode loan pool bytes 3 (fun _ => .error .allocationFailed)).1 == .resourceExhausted
+#guard (encode loan pool bytes 3 (fun _ => .error .allocationFailed)).2.returns == 1
+#guard (encode fixed pool bytes 65 (fun _ => .ok [])).1 == .notFound
+#guard (encode fixed pool bytes 3 (fun _ => .ok [1,2,3])).1 == .notFound
+-- A one-byte bounded attempt on a variable route: the grant is the whole slot, but the
+-- encoder's two-byte result exceeds the requested span, so OutOfRange, one return, no publish.
+#guard (encodeAttempt loan pool bytes 1 (fun _ => .ok [7,8])).1 == .outOfRange
+#guard (encodeAttempt loan pool bytes 1 (fun _ => .ok [7,8])).2.returns == pool.returns + 1
+#guard (encodeAttempt loan pool bytes 1 (fun _ => .ok [7,8])).2.port == pool.port
+#guard (encodeAttempt loan pool bytes 1 (fun n => .ok (List.replicate n 7))).1 == .ok
+#guard (encodeAttempt fixed { pool with bound := (fixed.route,lender) } bytes 1
+  (fun _ => .ok [7])).1 == .invalidArgument
+-- Logical offsets translate into the admitted backing.
+#guard offset loan.route 0 == loan.route.stride
+#guard physicalByte 4096 loan.route 0 0 == 4096
+#guard physicalByte 4096 loan.route 1 0 == 4096 + loan.route.stride
+#guard physicalByte 4096 loan.route (loan.route.slots - 1) (loan.route.stride - 1) <
+  4096 + loan.route.stride * loan.route.slots
 #guard plan loanRoute { queued := [alice] } == [1]
 #guard plan loanRoute { queued := [bob] } == [0]
 #guard plan { loanRoute with policy := .atomic } { queued := [bob] } == []
@@ -350,14 +428,14 @@ private def inCall := ([.control (.attach 2) none,.control .activate none,.grant
   { key with generation := 2 } .normal).port.queued.map (·.key.generation) == [2,2]
 
 end Loans
-/-! ## LoLa complete envelope and HU6 metadata hand-back -/
+/-! ## LoLa neutral sample envelope -/
 
 namespace Envelope
 open LoLa
 
 private def limits : Limits := { metadata := 12, payload := 64, alignment := 8 }
-private def cfg : Setup := ⟨loan,limits,0,[8,16],.neutral,by decide⟩
-private def rust : Setup := ⟨fixed,limits,0,[8,16],.rust,by decide⟩
+private def cfg : Setup := ⟨loan,limits,0,[8,16],by decide⟩
+private def fixedCfg : Setup := ⟨fixed,limits,0,[8,16],by decide⟩
 private def emit (c : Setup) (request : Option Nat) (raw : Bytes) : Option Bytes := do
   let a ← acquire c bytes request raw
   let b ← edit a (.write bytes.bytes)
@@ -372,37 +450,10 @@ private def oneByte (c : Setup) : Option Bytes := do
   let e ← edit d (.length (some 1))
   encode e
 
-#guard (oneByte cfg).isSome && (oneByte rust).isNone
+#guard (oneByte cfg).isSome && (oneByte fixedCfg).isNone
 
 private def envelope := (emit cfg (some 3) [3,4]).getD []
 private def corrupt := envelope.set 24 255
-private def attrs : Metadata.Decoded :=
-  { attributes := { bytes with payload := none }, present := some true }
-private def decodeAttrs (_ : Bytes) := some attrs
-private def bad (d : Metadata.Decoded) :=
-  match handBack loanRoute (fun _ => some d) ⟨[8],3⟩ with
-  | .error cause => some cause
-  | .ok _ => none
-#guard bad { attrs with attributes := { SomeIp.request with sink := none } } == some .required
-#guard bad { attrs with attributes := { attrs.attributes with encoding := some 65536 } } ==
-  some .required
-#guard bad { attrs with present := some false } == some .required
-#guard bad { attrs with attributes := { attrs.attributes with payload := some [] } } ==
-  some .required
-#guard bad { attrs with format := 1, present := none } == some .decode
-#guard bad { attrs with attributes := publication, present := some false, family := none } ==
-  some .required
-#guard bad { attrs with attributes := publication, present := some false, family := some 1 } ==
-  some .presence
-#guard bad { attrs with family := some 1 } == some .route
-#guard bad { attrs with layout := some 1 } == some .route
-#guard bad { attrs with wire := some (.native 1 3 1) } == some .route
-#guard bad { attrs with attributes := { attrs.attributes with source.authority := "else" } } ==
-  some .filter
-#guard bad attrs == none
-private def receiver : Receiver cfg := { queue := [corrupt,envelope] }
-private def receivedFrame := pull cfg 2 decodeAttrs false receiver 2
-private def retained := pull cfg 1 decodeAttrs true { queue := [envelope] } 1
 
 #guard envelope.length > 24
 #guard checkEnvelope limits 0 envelope == some (partsOf bytes [3,4])
@@ -414,35 +465,16 @@ private def retained := pull cfg 1 decodeAttrs true { queue := [envelope] } 1
 #guard !setupMaps limits 0 [1]
 #guard (emit cfg none [3]).isNone
 #guard (emit cfg (some 3) []).isNone
-#guard (emit rust (some 3) [3]).isSome && (emit rust (some 4) [3]).isNone
+#guard (emit fixedCfg (some 3) [3]).isSome && (emit fixedCfg (some 4) [3]).isNone
 #guard (emit cfg (some 4) [3]).isSome
-#guard (rustSetup loan limits 0 [8]).isNone
-#guard (rustSetup fixed { limits with alignment := 1 } 0 [8]).isNone
 #guard hintUri "//device1/03ba/01/03/9876".toUTF8.data.toList == some publication.source
 #guard (hintUri "up://device1/3BA/1/1/9876".toUTF8.data.toList).isNone
-#guard receivedFrame.1 == .frame 1 bytes && receivedFrame.2.counts == [(23,.envelope)]
-#guard ((complete receivedFrame.2 0).bind (complete · 0)).isNone
-#guard ((release receivedFrame.2 1).bind (release · 1)).isNone
-#guard (pull cfg 1 decodeAttrs false receiver 2).1 == .ownerLimit
-#guard (pull cfg 2 decodeAttrs false receiver 1).1 == .workLimit
-#guard (pull cfg 2 (fun _ => some { attrs with attributes := publication, present := some false })
-  false receiver 2).2.counts ==
-  [(23,.element .presence),(23,.envelope)]
-#guard retained.1 == .frame 0 bytes
-private def otherHint := envelope.set 26 97
-private def kept := (pull cfg 1 decodeAttrs true { queue := [otherHint] } 1).2
-#guard kept.retained == [(0,23,otherHint)]
-#guard (discard kept 0).map Receiver.counts == some [(23,.retainedLoss)]
-#guard ((discard kept 0).bind (discard · 0)).isNone
-#guard (revisit cfg decodeAttrs kept 0).map Prod.fst == some (.frame 0 bytes)
-#guard ((revisit cfg decodeAttrs kept 0).bind
-  (fun p => discard p.2 0)).isNone
 
 end Envelope
 
-/-! ## Native header vectors and independent return cells -/
+/-! ## iceoryx2 neutral native header vectors -/
 
-namespace BankTrace
+namespace HeaderTrace
 open Iceoryx2
 
 private def limits : Limits := { metadata := 32, payload := 64, alignment := 4 }
@@ -458,7 +490,9 @@ private def bigFrame := write big 8 8 [1,2,3] [5] 2
 #guard checkLayout limits 8 0 ⟨0,0,0,8⟩ == none
 #guard check limits physicalFrame == none
 #guard check limits wideGap == none
-#guard check limits { physicalFrame with region := List.replicate 100 0 } == some .extent
+#guard check limits { physicalFrame with region := List.replicate 100 0 } == none
+#guard check { limits with enclosingMax := some 99 }
+  { physicalFrame with region := List.replicate 100 0 } == some .extent
 #guard check limits { physicalFrame with base := 9 } == some .mappedAddress
 #guard check limits { physicalFrame with headerBytes := physicalFrame.headerBytes.set 2 1 } ==
   some .reserved
@@ -466,111 +500,9 @@ private def bigFrame := write big 8 8 [1,2,3] [5] 2
 #guard checkLayout limits 0 24 ⟨12,24,0,3⟩ == some .alignment
 #guard checkLayout { limits with addressMax := 255 } 0 24 ⟨12,24,0,256⟩ == some .width
 #guard bigFrame.map (fun f => f.region) == some [1,2,3,0,5,0,0]
-#guard (bigFrame.bind (fun f => (physical big f).toOption)) == some ⟨[1,2,3],1⟩
-#guard (library loan (fun _ => some ⟨0,publication,some false,none,none,none⟩)
-  ⟨[1],1⟩).toOption.isNone
-#guard (Iceoryx2.receive limits loan (fun _ => none) physicalFrame).toOption.isNone
+#guard (bigFrame.bind (fun f => (extract big f).toOption)) == some ([1,2,3],1)
 
-private def t (action : Action) (i := 0) : Event := { actor := .transport, action, cell := i }
-private def w (action : Action) (i := 0) (tenure := 1) : Event :=
-  { actor := .worker i tenure, action, cell := i }
-private def start := [t .arrive,t .debit,t .reserve,t .pin,t .pop]
-private def ready := start ++ [{ actor := .holder 0, action := .drop }]
-private def produce := [w .claim,w .request,w .arbitrate,w .grant,w .acquire]
-private def run (events : List Event) := events.foldl step (initial 2 1)
-private def producing := run (ready ++ produce)
-private def committed := step producing (w .commit)
-private def released := step (step committed (w .finish)) (w .release)
-private def quiescent := step (step released (w .disarm)) (w .decrement)
-private def retired := [t .retire,t .seal,t .detach,
-  { actor := .manager ⟨0,0⟩, action := .destroy },
-  { actor := .manager ⟨0,0⟩, action := .acknowledge },t .replace].foldl step quiescent
-private def done := step retired (w .done)
-private def paused := (ready ++ produce ++ [w .commit,t .arrive,t .debit 1,t .reserve 1,
-  t .pin 1,t .pop 1,{ actor := .holder 2, action := .drop, cell := 1 },
-  w .claim 1 3,w .request 1 3]).foldl step (initial 2 1)
-private def second := [w .finish,w .release,w .arbitrate 1 3,w .grant 1 3,w .acquire 1 3,
-  w .commit 1 3].foldl step paused
-
-private def fiveArrivals := (List.replicate 5 (t .arrive)).foldl step (initial 1 1)
-#guard fiveArrivals.endpoints[0]?.map Endpoint.incoming == some [0]
-#guard outcome fiveArrivals (t .arrive) == .disabled
-#guard (Iceoryx2.configure 1 2 ⟨3,5,4⟩ 6 10).isNone
-#guard (Iceoryx2.configure 1 2 ⟨3,5,5⟩ 5 10).isNone
-#guard (Iceoryx2.configure 1 2 ⟨3,5,5⟩ 6 10).map Bank.reserved == some (6,10)
-#guard (Iceoryx2.configure 2 6 ⟨4,8,8⟩ 24 48).map Bank.reserved == some (24,48)
-#guard (Iceoryx2.configure 2 6 ⟨4,8,8⟩ 24 47).isNone
-#guard (Iceoryx2.configure (2^63) 0 ⟨1,1,1⟩ 0 0).isNone
-#guard outcome producing (w .commit) == .applied && outcome committed (w .commit) == .disabled
-#guard (step committed (t .collect)).archived == [0]
-#guard (workerStep (initial 0 0) (w .commit 0 0)
-  { phase := .producing, sample := some 3, lease := some ⟨0,0⟩ }
-  { producer := .granted 0 }).isNone
-private def pinned := run [t .arrive,t .debit,t .reserve,t .pin]
-private def boundLimits := { limits with alignment := 8 }
-private def refused := receiveHead pinned 0 ⟨0,0⟩ loan boundLimits
-  (fun _ => { physicalFrame with headerBytes := physicalFrame.headerBytes.set 0 1 })
-  (fun _ => none)
-private def failed := (refused.map Prod.snd).getD (initial 0 0)
-#guard refused.isSome && (refused.bind Prod.fst).isNone
-#guard failed.refusals == [(0,23,.binding .version)] && failed.debits == 1
-#guard failed.cells[0]?.map Owner.phase == some .ready && pins failed ⟨0,0⟩ == 1
-#guard (receiveHead failed 0 ⟨0,0⟩ loan boundLimits (fun _ => physicalFrame)
-  (fun _ => none)).isNone
-#guard (receiveHead pinned 0 ⟨0,0⟩ loan boundLimits (fun _ => physicalFrame)
-  (fun _ => none)).map (·.2.refusals) == some [(0,23,.element .decode)]
-#guard (receiveHead pinned 0 ⟨0,0⟩ loan boundLimits (fun _ => physicalFrame)
-  (fun _ => some { attributes := publication, present := some false })).map (·.2.refusals) ==
-  some [(0,23,.element .presence)]
-#guard (receiveHead pinned 0 ⟨0,0⟩ loan boundLimits (fun _ => physicalFrame)
-  (fun _ => some { attributes := { publication with encoding := some 9 },
-                   present := some true })).bind Prod.fst ==
-    some { publication with encoding := some 9, payload := some [7] }
-private def returnedFailure := (produce ++ [w .commit,w .finish,w .release,w .disarm,
-  w .decrement,w .done]).foldl step failed
-#guard returnedFailure.refusals == failed.refusals && returnedFailure.repayments == [1]
-#guard returnedFailure.endpoints[0]?.map Endpoint.returned == some [0]
-#guard step (initial 0 1) (t .debit) == initial 0 1
-#guard step (initial 1 1) (t .reserve) == initial 1 1
-#guard used (run [t .debit,t .reserve,t .pin,t .pop]) == 0
-#guard (run [t .debit,t .reserve,t .pin,t .pop]).repayments.isEmpty
-#guard (run [t .debit,t .reserve,t .retire,t .seal,t .pin]).cells[0]?.map Owner.phase ==
-  some .reserved
-#guard (run ready).cells[0]?.map Owner.phase == some .ready
-#guard step (run ready) (w .claim 1) == run ready
-#guard committed.endpoints[0]?.map Endpoint.returned == some [0]
-#guard committed.endpoints[0]?.map Endpoint.producer == some (.granted 0)
-#guard step paused (w .arbitrate 1 3) == paused
-#guard second.endpoints[0]?.map Endpoint.returned == some [0,2]
-#guard pins released ⟨0,0⟩ == 1 && pins quiescent ⟨0,0⟩ == 0
-#guard used retired == 1 && retired.endpoints[0]?.map Endpoint.incarnation == some 1
-#guard done.repayments == [1] && used done == 0
-#guard committed.debits == 1 && quiescent.debits == 1 && done.debits == 0
-#guard retired.archived == [0] && retired.arrivals == [0] && conserved retired
-#guard !valid { committed with debits := 0 }
-#guard !valid { retired with archived := [] }
-#guard (step done (w .done)).repayments == [1]
-#guard (step done (t .reclaim)).cells[0]?.map Owner.tally == some 1
-#guard (step producing (w (.fault .uncertain))).endpoints[0]?.map Endpoint.producer ==
-  some (.granted 0)
-#guard (step producing (w (.fault .uncommittedQuiescent))).endpoints[0]?.map Endpoint.producer ==
-  some .free
-#guard used (step producing (w (.fault .uncertain))) == 1
-#guard (step producing (w (.fault .uncertain))).repayments.isEmpty
-
-private def overflow := { (quiescent.cells[0]?).getD ({} : Owner) with tally := 4294967295 }
-private def wrapped := step (setOwner quiescent 0 overflow) (w .done)
-private def stale := step (step done (t .reclaim)) (t .debit)
-
-#guard wrapped.cells[0]?.map Owner.tally == some 0 && wrapped.repayments == [1]
-#guard step stale (w .release) == stale
-#guard step stale (w .done) == stale
-#guard (step (step producing (w (.fault .uncertain))) (w (.fault .uncertain))).cells[0]?.map
-  Owner.faults == some [.uncertain]
-#guard (run [t .retire,t .seal,t .detach,t .replace]).endpoints[0]?.map Endpoint.membership ==
-  some .detached
-
-end BankTrace
+end HeaderTrace
 /-! ## SOME/IP protocol admission, settlement races and event delivery -/
 
 namespace WireTrace
@@ -591,7 +523,7 @@ private def active := activate incoming 0
 private def reconstructed := (byTenure active 0).map (·.draft.request)
 private def response := reply (reconstructed.getD request) ⟨0x44C7000,0x8000000000000012⟩ .ok
 private def claimed := (reverseClaim method active (runtime 1100) response).2
-private def reopened := (endOffer method claimed 0 1200 .refused).2
+private def reopened := (endOffer method claimed 0 1200 .refused .accepted).2
 private def pushService : SomeIp.Service :=
   { classic := service, mechanism := .push, bound := 1 }
 private def pullService := { pushService with mechanism := Mechanism.pull }
@@ -650,17 +582,18 @@ private def extra := { method with tables := [⟨.method,[],[(32767,1)]⟩] }
 #guard (expire method outgoing 0 1501).counts.isEmpty
 #guard (expire method outgoing 0 1501).due.map (·.2.requestId) == [some request.id]
 #guard (expire method inFlight 0 1501).due.isEmpty
-#guard (settle method inFlight 0 1501 .accepted).2.due.length == 1
-#guard (settle method inFlight 0 1501 .refused).2.due.isEmpty
-#guard (endOffer method atTie 0 1500 .refused).2 == atTie
-#guard (endOffer method atTie 0 1500 .indeterminate).2.counts == [.uncertain]
+#guard (settle method inFlight 0 1501 .accepted .accepted).2.due.length == 1
+#guard (settle method inFlight 0 1501 .refused .accepted).2.due.isEmpty
+#guard (endOffer method atTie 0 1500 .refused .accepted).2 == atTie
+#guard (endOffer method atTie 0 1500 .indeterminate .accepted).2.counts == [.uncertain]
 #guard (attemptsFor retried request.id).length == 2
 #guard (SomeIp.prepare (rpc 4 { indeterminate with capacity := 1 })
   (runtime 1001) request).toOption.isNone
 #guard (SomeIp.prepare (rpc 4 { wider := [bindKey] }) (runtime 1001) request).toOption.isNone
 #guard (restart { method with boundary := .bound 10 } outgoing 1490 false).blockedUntil ==
   some 1500
-#guard (settle method (restart method inFlight 1010 false) 0 1100 .accepted).2.cursor.isEmpty
+#guard (settle method (restart method inFlight 1010 false) 0 1100 .accepted .accepted).2
+  |>.cursor.isEmpty
 #guard (reverseClaim method {} (runtime 1100) response).2.counts == [.responseRefused]
 #guard (reverseClaim method active (runtime 1100)
   { response with source := { method.address with authority := "other" } }).2.counts ==
@@ -669,10 +602,49 @@ private def extra := { method with tables := [⟨.method,[],[(32767,1)]⟩] }
 #guard !reconstructed.any (providerReply · { response with ttl := some 1 })
 #guard (reverseClaim method active (runtime 1100) response).1.toOption ==
   some (generated stock 0)
-#guard (settle method reopened 0 1201 .refused).2 == reopened
-#guard (endOffer method claimed 0 1501 .refused).2.counts == [.expired]
-#guard (expire expiryMethod reopened 0 1501 .refused).counts == [.generatedFailed,.expired]
-#guard (expire expiryMethod reopened 0 1501).generatedOffers == [generated stock 1]
+#guard (settle method reopened 0 1201 .refused .accepted).2 == reopened
+#guard (endOffer method claimed 0 1501 .refused .refused).2.counts == [.expired]
+--  +. Immediate RV10 expiry uses the stored tenure contract's expiry
+-- (not caller's) and records the generated offer's own outcome exactly once.
+private def expiryIncoming := reserve expiryMethod {} (runtime 1000) stock .accepted
+private def expiryActive := activate expiryIncoming 0
+private def expiryClaimed := (reverseClaim expiryMethod expiryActive (runtime 1100) response).2
+private def expiryReopened := (endOffer expiryMethod expiryClaimed 0 1200 .refused .accepted).2
+#guard (endOffer expiryMethod claimed 0 1501 .refused .refused).2.counts == [.expired]
+#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .refused).2.counts ==
+  [.generatedFailed,.expired]
+#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .indeterminate).2.counts ==
+  [.generatedFailed,.expired]
+#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .accepted).2.counts == [.expired]
+#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .refused).2.generatedOffers.length == 1
+#guard (settle expiryMethod expiryActive 0 1501 .accepted .refused).2.counts ==
+  [.generatedFailed,.expired]
+#guard (settle expiryMethod expiryActive 0 1501 .accepted .accepted).2.counts == [.expired]
+#guard (expire expiryMethod expiryReopened 0 1501 .refused).counts == [.generatedFailed,.expired]
+#guard (expire expiryMethod expiryReopened 0 1501).generatedOffers == [generated stock 1]
+-- A separately valid contract cannot claim a tenure prepared under another one.
+private def altContract := { method with success := { encoding := some 13, limit := 1 } }
+private def answerWire := (parse (answerBytes 1)).getD stock
+#guard (forward altContract outgoing (runtime 1050) answerWire).counts == [.mismatched]
+#guard (forward altContract outgoing (runtime 1050) answerWire).journal == outgoing.journal
+#guard correlation (forward method outgoing (runtime 1050) answerWire) 0 == some request.id
+-- Deployment carries promises, route inventory and admitted encodings.
+private def deployError (c : Contract) (s : SomeIp.Service) (d : Declared) :
+    Option SetupError :=
+  match deploy c s d with
+  | .error e => some e
+  | .ok _ => none
+#guard deployError method pullService (declaredFor method) == none
+#guard deployError method pullService { declaredFor method with opaqueForward := true } ==
+  some .opaque
+#guard deployError method pullService { declaredFor method with endToEnd := true } ==
+  some .promise
+#guard deployError method pullService { declaredFor method with routes := [] } ==
+  some (.route method.address)
+#guard deployError altContract pullService { declaredFor method with encodings := [] } ==
+  some (.encoding method.address 13)
+#guard deployError { method with expiry := some 6 } pullService (declaredFor method) ==
+  some (.status method.address)
 #guard answerSlot method { stock with kind := 129 } == none
 #guard answerSlot { method with failure := some ⟨some 9,3⟩ }
   { stock with kind := 129, code := 1 } == some (some 9,some [])
@@ -689,18 +661,47 @@ private def extra := { method with tables := [⟨.method,[],[(32767,1)]⟩] }
 
 private def connection (n time : Nat) : Runtime :=
   { runtime time with ctx := { (runtime time).ctx with association := some n } }
+--  row 7 for an RpcResponse: a stored client association known closed refuses the
+-- response with Unavailable and one refusal count, leaving the journal unchanged. Otherwise the
+-- response proceeds to transfer (`dsn~up-transport-someip-result-row7-unavailable~3`).
+private def assocActive := activate (reserve method {} (connection 7 1000) stock .accepted) 0
+private def assocResponse := reply (((byTenure assocActive 0).map (·.draft.request)).getD request)
+  ⟨0x44C7000,0x8000000000000012⟩ .ok
+private def closedClient : Runtime := { connection 7 1100 with closedClients := [7] }
+#guard match (reverseClaim method assocActive closedClient assocResponse).1 with
+  | .error .unavailable => true
+  | _ => false
+#guard (reverseClaim method assocActive closedClient assocResponse).2.counts == [.responseRefused]
+#guard (reverseClaim method assocActive closedClient assocResponse).2.journal == assocActive.journal
+#guard (reverseClaim method assocActive (connection 7 1100) assocResponse).1.toOption.isSome
+#guard (reverseClaim method assocActive { connection 7 1100 with closedClients := [8] }
+  assocResponse).1.toOption.isSome
 private def affinity :=
   { method with affinity := true, connections := true, boundary := .association }
-private def secured : Deployment := ⟨affinity,pullService,by decide⟩
+private def secured : Deployment := ⟨affinity,pullService,declaredFor affinity,by decide,by decide⟩
+-- Express affinity cannot be paired with a conflicting explicit selection.
+#guard checkContract { affinity with boundary := .bound 100 } ==
+  some (.boundaryConflict method.address)
+#guard checkContract { affinity with boundary := .missing } == none
 private def connectionState :=
   (sendRequest secured (connection 5 1000) request .accepted 1000).2.cache
+-- A request on association 5 refused before exposure leaves no assignment, yet the
+-- registry still records 5; restart fences it and a new request on 5 is Unavailable.
+private def refusedOn5 := (sendRequest secured (connection 5 1000) request .refused 1000).2.cache
+#guard refusedOn5.assignments.isEmpty && refusedOn5.associations.contains 5
+private def restarted5 := restart affinity refusedOn5 1001 true
+#guard restarted5.lost.contains 5
+private def afterRestart : Deployment :=
+  ⟨affinity,{ pullService with cache := restarted5 },declaredFor affinity,by decide,by decide⟩
+#guard (sendRequest afterRestart (connection 5 1002) request .accepted 1002).1 == .unavailable
+#guard (restart affinity (connect {} 7) 1000 true).lost.contains 7
 private def timeoutService := { pullService with cache := outgoing }
 private def timedOut := tick method timeoutService 0 1501
 private def eventOnly := { event with kind := .notification, recipients := [SomeIp.request.source] }
 private def notification := { publication with kind := .notification, sink := some request.source }
 private def badRequest := { request with priority := .cs2 }
 private def deferred := answer inFlight 1100 (answerBytes 1)
-private def freshAttempt := (settle method deferred 0 1102 .refused).2
+private def freshAttempt := (settle method deferred 0 1102 .refused .accepted).2
 
 #guard (sendRequest (rpc 1) (runtime 1000) request .indeterminate 1000).1 == .unavailable
 #guard (sendRequest (rpc 1) (runtime 1000) badRequest .accepted 1000).1 == .invalidArgument
@@ -738,10 +739,24 @@ private def pubIn := ingest pubContract pullService (runtime 1000) eventWire.byt
 #guard { pubContract with priorityOverride := some .cs5 }.priority == .cs5
 #guard (sendEvent eventOnly {} (runtime 1000) notification []).toOption.isNone
 #guard (sendEvent eventOnly {} (runtime 1000) notification [request.source]).toOption.isSome
-#guard (reverseWire method stock
-  { response with status := some .dataLoss, encoding := some 9, payload := some [5] }).map
-    SomeIp.Wire.body ==
-  some []
+-- Two eligible sinks give the same SOME/IP wire but distinct singleton contexts.
+private def otherSink : Uri := { request.source with instanceId := 2 }
+private def twoSinks :=
+  { eventOnly with recipients := [request.source, otherSink], subsetSending := true }
+private def ctxOf (m : Message) : Option DeliveryContext :=
+  (sendEventCtx twoSinks {} (runtime 1000) m [request.source, otherSink]).toOption.map (·.2.1)
+#guard ctxOf notification == some (.single request.source)
+#guard ctxOf { notification with sink := some otherSink } == some (.single otherSink)
+#guard (sendEventCtx twoSinks {} (runtime 1000) notification []).toOption.isNone
+-- Delayed subscription state does not establish absence: the Notification proceeds singly.
+#guard ((sendEventCtx twoSinks {} (runtime 1000) notification [] true).toOption.map (·.2.1)) ==
+  some (.single request.source)
+#guard ((sendEventCtx event {} (runtime 1000) publication []).toOption.map (·.2.1)) ==
+  some .fanout
+private def dataLossResponse : Message :=
+  { response with status := some (statusOfCode UCode.dataLoss),
+                  encoding := some 9, payload := some [5] }
+#guard (reverseWire method stock dataLossResponse).map SomeIp.Wire.body == some []
 #guard (mqtt "client" false response).toOption.bind
   (fun p => p.properties.lookup "8") == some "0"
 
@@ -759,5 +774,242 @@ private def shortSlot : ZeroCopy.Slot :=
 #guard (ZeroCopy.shorten fixed.route shortSlot 3).isNone
 #guard !ZeroCopy.exactSize loanRoute { shortSlot with surrendered := [9] }
 #guard (ZeroCopy.giveBack fixed Loans.writer Loans.key).isNone
+
+/-! ## Neutral Transport Regression Proofs -/
+
+namespace TransportChecks
+
+open UPProtocol.Transport
+open UPProtocol.Transport.Classic
+open UPProtocol.Transport.SomeIp
+
+/--  (positive): MQTT 5 preserves explicit empty `token:= some ""` and restores it. -/
+theorem pos_empty_token_preserved :
+    let m := { SomeIp.request with token := some "" }
+    ((mqtt "local" false m).toOption.bind (·.properties.lookup "10")) = some "" ∧
+    restoreOptionalString [("10", "")] "10" = some (some "") := by decide +kernel
+
+/--  (negative): MQTT 5 distinguishes absent `token:= none` from empty `some ""`
+and non-empty `some "t"`, and rejects duplicate property entries. -/
+theorem neg_empty_vs_absent_distinct :
+    (mqtt "local" false SomeIp.request).toOption ≠
+      (mqtt "local" false { SomeIp.request with token := some "" }).toOption ∧
+    restoreOptionalString [] "10" = some none ∧
+    restoreOptionalString [("10", "a"), ("10", "b")] "10" = none := by decide +kernel
+
+/--  (positive): MQTT 5 distinguishes absent `trace:= none` from empty `some ""`
+and non-empty W3C traceparent. -/
+theorem three_way_trace :
+    restoreOptionalString [] "11" = some none ∧
+    restoreOptionalString [("11", "")] "11" = some (some "") ∧
+    restoreOptionalString [("11", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]
+      "11" = some (some "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ∧
+    ((mqtt "local" false publication).toOption.bind (·.properties.lookup "11")) = none := by
+  decide +kernel
+
+#guard ((mqtt "local" false { publication with trace := some "" }).toOption.bind
+  (·.properties.lookup "11")) == some ""
+#guard ((mqtt "local" false
+  { publication with trace := some "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" })
+  |>.toOption.bind (·.properties.lookup "11")) ==
+  some "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+/--  (negative): Remote D2D MQTT publication without sink fails with `OutOfRange`,
+never `InvalidArgument` by default. -/
+theorem neg_remote_sinkless_out_of_range :
+    (match mqtt "local" true publication with | .error .outOfRange => true | _ => false) = true ∧
+    gate { config with mapping := .mqttRemote } publication = some .domain := by
+  decide +kernel
+
+/--  (negative): Remote D2D MQTT request with empty-authority sink fails with
+`OutOfRange` without substituting local authority. -/
+theorem neg_remote_local_sink_out_of_range :
+    let m := { SomeIp.request with sink := some ⟨"", 3, 1, 1, 7⟩ }
+    m.valid = true ∧
+    (match mqtt "local" true m with | .error .outOfRange => true | _ => false) = true := by
+  decide +kernel
+
+/--  (positive): Remote D2D MQTT message with named non-empty sink succeeds. -/
+theorem pos_remote_named_sink_ok :
+    (mqtt "local" true localTopic).toOption.map Packet.target = some "device1/local" := by
+  decide +kernel
+
+/--  (positive): Negative raw `Int32` `commstatus` is preserved across MQTT and
+CloudEvents without clobbering to `UCode.unknown`. -/
+theorem pos_negative_raw_status_preserved :
+    let resp : Message :=
+      { reply SomeIp.request ⟨0x44C7000, 0x8000000000000012⟩ .ok with status := some (-5 : Int32) }
+    ((mqtt "local" false resp).toOption.bind (·.properties.lookup "8")) = some "-5" ∧
+    ((cloud resp).toOption.bind (·.integers.lookup "commstatus")) = some (-5) := by
+  decide +kernel
+
+/--  (positive): Non-canonical positive `Int32` `commstatus` (e.g. `42`) is
+preserved verbatim on wire bindings. -/
+theorem pos_unknown_raw_status_preserved :
+    let resp : Message :=
+      { reply SomeIp.request ⟨0x44C7000, 0x8000000000000012⟩ .ok with status := some (42 : Int32) }
+    ((mqtt "local" false resp).toOption.bind (·.properties.lookup "8")) = some "42" ∧
+    ((cloud resp).toOption.bind (·.integers.lookup "commstatus")) = some 42 := by
+  decide +kernel
+
+/--  (negative): Non-canonical raw status is valid for transport forwarding yet
+has `effectiveStatus = none`, `canonicalStatus = false`, and fails `providerReply`. -/
+theorem neg_raw_status_noncanonical :
+    let resp : Message :=
+      { reply SomeIp.request ⟨0x44C7000, 0x8000000000000012⟩ .ok with status := some (42 : Int32) }
+    resp.valid = true ∧ resp.effectiveStatus = none ∧
+    resp.canonicalStatus = false ∧ providerReply SomeIp.request resp = false := by
+  decide +kernel
+
+/--  (positive): Translator push unregistration preserves committed `owed`
+invocations until dispatched or expired, refusing early completion. -/
+theorem pos_push_unregister_preserves_owed :
+    let pushS : SomeIp.Service := { classic := service, mechanism := .push, bound := 1 }
+    let evW : SomeIp.Wire :=
+      { service := 0x3BA, resource := 0x9876, client := 0, session := 0, major := 3, kind := 2 }
+    let s1 := ingest { method with kind := .publish, address := publication.source } pushS
+      (runtime 1000) evW.bytes
+    let (res, s2) := unregisterPush s1 registration none
+    res = none ∧ s2.classic.owed.length = 1 := by decide +kernel
+
+/--  (negative): Translator push unregistration waits for another running
+invocation (`caller = none`) while allowing reentrant self-unregistration (`caller = some 0`). -/
+theorem neg_push_unregister_waits_for_running :
+    let pushS : SomeIp.Service := { classic := service, mechanism := .push, bound := 1 }
+    let evW : SomeIp.Wire :=
+      { service := 0x3BA, resource := 0x9876, client := 0, session := 0, major := 3, kind := 2 }
+    let s1 := ingest { method with kind := .publish, address := publication.source } pushS
+      (runtime 1000) evW.bytes
+    let (_, s2) := dispatchPush s1 1000
+    let (waitRes, _) := unregisterPush s2 registration none
+    let (selfRes, s3) := unregisterPush s2 registration (some 0)
+    let (doneRes, _) := unregisterPush (returnedPush s2 0) registration none
+    waitRes = none ∧ selfRes = some .ok ∧ s3.classic.listeners.isEmpty ∧
+      doneRes = some .ok := by decide +kernel
+
+/--  (negative): Reverse response claim under an alternate contract is refused
+with `.responseRefused`, never reusing a tenure created under a different contract. -/
+theorem neg_reverse_alternate_contract_refused :
+    let stock : SomeIp.Wire :=
+      { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
+    let act := activate (reserve method {} (runtime 1000) stock .accepted) 0
+    let req := ((byTenure act 0).map (·.draft.request)).getD request
+    let resp := reply req ⟨0x44C7000, 0x8000000000000012⟩ .ok
+    let alt := { method with success := { encoding := some 13, limit := 1 } }
+    let (out, c') := reverseClaim alt act (runtime 1100) resp
+    out.toOption = none ∧ c'.counts = [.responseRefused] := by decide +kernel
+
+/--  (positive): Incoming timeout uses the stored tenure's contract `expiry`, not
+the caller-supplied contract argument. -/
+theorem pos_timeout_uses_stored_contract :
+    let stock : SomeIp.Wire :=
+      { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
+    let expM := { method with expiry := some 1 }
+    let act := activate (reserve expM {} (runtime 1000) stock .accepted) 0
+    let settled := (settle method act 0 1501 .accepted .refused).2
+    settled.counts = [.generatedFailed, .expired] ∧
+      settled.generatedOffers = [generated stock 1] := by decide +kernel
+
+/--  (negative): On a lost affinity association, an answer wire under an alternate
+contract is counted as `.unmatched` (matchability before contract mismatch). -/
+theorem neg_unmatchable_lost_assoc_counts_unmatched :
+    let stock : SomeIp.Wire :=
+      { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
+    let aff := { method with affinity := true, connections := true, boundary := .association }
+    let altAff := { aff with success := { encoding := some 13, limit := 1 } }
+    let conn (n t : Nat) : Runtime :=
+      { runtime t with ctx := { (runtime t).ctx with association := some n } }
+    let pullS : SomeIp.Service := { classic := service, mechanism := .pull, bound := 1 }
+    let dep : Deployment := ⟨aff, pullS, declaredFor aff, by decide, by decide⟩
+    let st := (sendRequest dep (conn 5 1000) request .accepted 1000).2.cache
+    (forward altAff (lose st 5) (conn 6 1499) (generated stock 0)).counts = [.unmatched] ∧
+    (forward altAff (lose st 5) (conn 5 1499) (generated stock 0)).counts = [.unmatched] := by
+  decide +kernel
+
+/--  (positive): When a wire IS matchable, an alternate contract still counts
+`.mismatched`. -/
+theorem pos_matchable_alt_contract_counts_mismatched :
+    let stock : SomeIp.Wire :=
+      { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
+    let out := issue {} request 1000 .accepted
+    let alt := { method with success := { encoding := some 13, limit := 1 } }
+    let w := (parse (answerBytes 1)).getD stock
+    (forward alt out (runtime 1050) w).counts = [.mismatched] := by decide +kernel
+
+/--  (negative): When the connection is unavailable and the candidate is only in
+`assignments` (unsettled, not row-6 blocked), `assign` returns `.unavailable` (row 7),
+NOT `.resourceExhausted`. -/
+theorem neg_assigned_only_peer_returns_unavailable :
+    let k : SomeIp.Key := .outgoing ⟨17, method.server, none⟩ 1
+    let stock : SomeIp.Wire :=
+      { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
+    let dr : Draft := ⟨k, 0, request, stock, none, method⟩
+    let c : Cache := { capacity := 4, assignments := [dr] }
+    (match method.clients.head?, image method with
+     | some cli, some img =>
+       match assign method c { runtime 1000 with offered := false } request cli img with
+       | .error .unavailable => true | _ => false
+     | _, _ => false) = true := by decide +kernel
+
+/--  (negative): A row-6 `wider` hold still takes precedence over peer
+unavailability and returns `.resourceExhausted`. -/
+theorem neg_blocked_returns_resource_exhausted :
+    let k : SomeIp.Key := .outgoing ⟨17, method.server, none⟩ 1
+    let c : Cache := { capacity := 4, wider := [k] }
+    (match method.clients.head?, image method with
+     | some cli, some img =>
+       match assign method c { runtime 1000 with offered := false } request cli img with
+       | .error .resourceExhausted => true | _ => false
+     | _, _ => false) = true := by decide +kernel
+
+/--  (neutral): `Owned.revoke` revokes read authority while deferring cleanup
+until `Owned.completeDeferred`. -/
+theorem neutral_revoke_separates_cleanup :
+    (Owned.revoke own afterClose 2).any fun (t, a) =>
+      Owned.read a 2 == none && a.port.pending == [t] &&
+        (Owned.completeDeferred own a t).any fun b => b.port.pending.isEmpty := by
+  decide +kernel
+
+/--  (negative & positive): Owned native route uses `size` (not `maxBytes`) as
+producible extent, refusing `requiredExtent` index `≥ size` while admitting `< size`. -/
+theorem owned_native_producible_extent :
+    let nr := { nativeRoute with maxBytes := 64, wire := .native 7 8 8 }
+    let c := { cap with layouts := [7] }
+    let bad := { nr with paths := [⟨.send, [], none⟩, ⟨.inspect, [], some [8]⟩] }
+    let okR := { nr with paths := [⟨.send, [], none⟩, ⟨.inspect, [], some [7]⟩] }
+    nr.producibleExtent = 8 ∧
+    (setup bad c).map Diagnosis.setting = some (.requiredExtent .inspect) ∧
+    setup okR c = none := by decide +kernel
+
+/--  (neutral): Zero-size native route requires `zeroLength = true` at setup. -/
+theorem zero_size_native_setup :
+    let z := { route with wire := .native 7 0 8, zeroLength := false }
+    let c := { cap with layouts := [7] }
+    (setup z c).map Diagnosis.setting = some (.layout 7) ∧
+    setup { z with zeroLength := true } c = none := by decide +kernel
+
+/--  (neutral): Neutral `Iceoryx2.Limits` accepts long metadata-to-payload gaps
+while optional `enclosingMax` and `metadataRequired` enforce profile caps. -/
+theorem neutral_vs_capped_limits :
+    let lim : Iceoryx2.Limits := { metadata := 32, payload := 64, alignment := 4 }
+    let f : Iceoryx2.Frame :=
+      { headerBase := 8, headerBytes := Iceoryx2.header .littleEndian ⟨21, 24, 1, 8⟩
+        base := 8, region := List.replicate 100 0 }
+    let zeroMeta : Iceoryx2.Frame :=
+      { headerBase := 8, headerBytes := Iceoryx2.header .littleEndian ⟨0, 0, 1, 4⟩
+        base := 8, region := [0] }
+    Iceoryx2.check lim f = none ∧
+    Iceoryx2.check { lim with enclosingMax := some 99 } f = some .extent ∧
+    Iceoryx2.check { lim with metadataRequired := true } zeroMeta = some .extent := by
+  decide +kernel
+
+end TransportChecks
+
+section LateAckChecks
+--  (`up-l3/usubscription/v4/someip-sd.adoc`): shared-target late Ack exception.
+#guard SomeIp.sdLateAckDecision 1 1 1 [(2, 1, 1)] == ⟨1, 0⟩
+#guard SomeIp.sdLateAckDecision 1 1 1 [] == ⟨1, 1⟩
+#guard SomeIp.sdLateAckDecision 1 1 1 [(2, 2, 1)] == ⟨1, 1⟩
+end LateAckChecks
 
 end UPProtocol.Transport.Examples

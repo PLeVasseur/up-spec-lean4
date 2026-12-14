@@ -11,6 +11,7 @@ import UPProtocol.Spec.Transport.ZeroCopy
 * `Offer`, `Ledger`, `deposit`, `supports`, `reasons`, `cross`.
 * `Port`, `plan`, `publish`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`.
 * `Arena`, `allocate`, `send`, `receive`, `replacePayload`, `release`, `typedSend`, `readHeld`.
+* `releaseSender`, `routeKnown`, `CodecFailure.status`.
 
 ## Main theorems
 
@@ -22,12 +23,11 @@ import UPProtocol.Spec.Transport.ZeroCopy
 ## up-spec References
 
 * `up-l1/bindings/common.adoc`
-  * `req~binding-lending-initialized-extent~1`
-  * `req~binding-lending-handoff-waits-binding-fact~1`
+  * `req~binding-lending-initialized-extent~2`
+  * `req~binding-lending-handoff-waits-binding-fact~2`
 * `up-l1/utransport-owned/wire-formats-and-library-duties.adoc`
   * `req~sdk-owned-frame-wire-forward-no-decode~1`
-* `safety/requirements/up-rust/up-l1/bindings/interface/binding-scope-and-qos.adoc`
-  * `req~ssr-binding-setting-refused-in-preparation~1`
+  * `req~sdk-owned-frame-pull-admitted-frame-delivered~1`
 * `up-l1/payload-paths/classic-coexistence-and-crossings.adoc`
   * `req~sdk-owned-frame-adapter~1`
   * `req~sdk-owned-frame-adapter-crossing-ownership-stated~1`
@@ -68,12 +68,12 @@ theorem consumption_freezes (h : Handle) (s t : Sample) (p : Path)
   simp [Sample.write, Sample.fill]
 
 /-- Opaque forwarding cannot invoke the route decoder. -/
-theorem opaque_forward (h : Handle) (m : Message) (codec : Bytes → Option Bytes)
+theorem opaque_forward (h : Handle) (m : Message) (codec : Decoder)
     (ok : h.route.accepts m) : readFrame h m false codec = ⟨.ok,0,some m⟩ := by
   simp [readFrame, ok]
 
 /-- Absent payload is rejected before any codec invocation. -/
-theorem absent_read (h : Handle) (m : Message) (codec : Bytes → Option Bytes)
+theorem absent_read (h : Handle) (m : Message) (codec : Decoder)
     (empty : m.payload = none) : readFrame h m true codec = ⟨.invalidArgument,0,none⟩ := by
   simp [readFrame, empty]
 
@@ -90,7 +90,7 @@ theorem loss_preserved (h : Handle) (a : Adapter.Ledger) (id : Nat)
   simp [Adapter.cross, owner, ok, List.lookup_eq_none_iff]
   grind
 
-/-- Missing direct controls on a pull-only binding use the optional W637 convention. -/
+/-- Missing direct controls on a pull-only binding use the optional convention. -/
 theorem unsupported_controls :
     unknown .binding false .activate = .unimplemented ∧
     unknown .binding false .detach = .unimplemented := by decide
@@ -237,10 +237,289 @@ theorem private_index (h : Handle) (a b : Arena) (i j : Nat) (push : Bool)
 
 /-- Any attempt to decode a released private frame invokes the decoder zero times. -/
 theorem released_no_decode (h : Handle) (a b : Arena) (i : Nat)
-    (ok : release h a i = some b) (codec : Bytes → Option Bytes) :
+    (ok : release h a i = some b) (codec : Decoder) :
     (readHeld h b i true codec).calls = 0 := by
   simp [readHeld, (release_final h a b i ok).1]
   split <;> rfl
 
+/-- A typed read reports the exact status of the decoder's failure reason. -/
+theorem typed_read_status (h : Handle) (m : Message) (decode : Decoder) (f : CodecFailure)
+    (ok : h.route.accepts m) (enc : m.encoding = some h.route.encoding)
+    (present : m.payload ≠ none) (bad : decode m.bytes = .error f) :
+    readFrame h m true decode = ⟨f.status, 1, none⟩ := by
+  simp [readFrame, ok, enc, present, bad]
+
+/-- A missing or foreign route is NotFound before any size check or codec call. -/
+theorem typed_route_first (h : Handle) (a : Arena) (attrs : Message) (n : Nat) (codec : Encoder)
+    (e : Signal) (unknown : routeKnown h a = false) :
+    typedSend h a attrs n codec e = (.notFound,a) := by
+  simp [typedSend, unknown]
+
+/-- On a known route within bound, a codec failure reports its exact status and
+leaves the arena unchanged, with no live allocation or copy. -/
+theorem typed_codec_status (h : Handle) (a : Arena) (attrs : Message) (n : Nat) (codec : Encoder)
+    (e : Signal) (f : CodecFailure) (known : routeKnown h a) (small : n ≤ h.route.maxBytes)
+    (bad : codec n = .error f) : typedSend h a attrs n codec e = (f.status,a) := by
+  simp [typedSend, known, Nat.not_lt.mpr small, bad]
+
+/-- Erasing one index leaves the lookup of every other index unchanged. -/
+private theorem lookup_erase_other (xs : List (Nat × Block)) (id j : Nat) (ne : j ≠ id) :
+    (xs.filter (·.1 != id)).lookup j = xs.lookup j := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    obtain ⟨k, v⟩ := x
+    by_cases hk : k = id
+    · subst hk
+      have : (j == k) = false := by simpa using ne
+      simp [List.filter, List.lookup, this, ih]
+    · have keep : (k != id) = true := by simpa using hk
+      simp only [List.filter, keep, List.lookup]
+      split <;> simp_all
+
+/-- A route-checked sender release is final, single use and copy free, and it leaves
+every other block, the port and the index high-water mark unchanged. -/
+theorem sender_release_final (h : Handle) (a b : Arena) (id : Nat)
+    (ok : releaseSender h a id = some b) :
+    b.live.lookup id = none ∧ releaseSender h b id = none ∧ b.copies = a.copies ∧
+      b.next = a.next ∧ b.port = a.port ∧ ∀ j, j ≠ id → b.live.lookup j = a.live.lookup j := by
+  have dead : (erase a id).live.lookup id = none := by
+    simp [erase, List.lookup_eq_none_iff]
+    grind
+  unfold releaseSender at ok
+  split at ok <;> try contradiction
+  simp [Option.bind_eq_some_iff, guard] at ok
+  obtain ⟨_, rfl⟩ := ok
+  refine ⟨dead, by simp [releaseSender, dead], rfl, rfl, rfl, ?_⟩
+  intro j ne
+  exact lookup_erase_other a.live id j ne
+
+/-- A live sender on its own route can always be abandoned, including after a
+refused send attempt that left the arena unchanged. -/
+theorem sender_release_available (h : Handle) (a : Arena) (id : Nat) (s : Sample)
+    (live : a.live.lookup id = some (.sender s)) (bound : a.bound = some h.route) :
+    releaseSender h a id = some (erase a id) := by
+  simp [releaseSender, live, bound, guard]
+
+/-- The receiver-only release never applies to a sender block. -/
+theorem receiver_release_rejects_sender (h : Handle) (a : Arena) (id : Nat) (s : Sample)
+    (live : a.live.lookup id = some (.sender s)) : release h a id = none := by
+  simp [release, live]
+
+/-- Filtering with a predicate that keeps the found entry preserves the lookup. -/
+private theorem lookup_filter_keep (xs : List (Nat × Block)) (keep : Nat × Block → Bool)
+    (id : Nat) (b : Block) (found : xs.lookup id = some b) (kept : keep (id, b) = true) :
+    (xs.filter keep).lookup id = some b := by
+  induction xs with
+  | nil => cases found
+  | cons x xs ih =>
+    obtain ⟨k, v⟩ := x
+    by_cases hk : id = k
+    · subst hk
+      simp [List.lookup] at found
+      subst found
+      simp [List.filter, kept]
+    · have skip : (id == k) = false := by simpa using hk
+      simp only [List.lookup, skip] at found
+      simp only [List.filter]
+      split
+      · simp [List.lookup, skip, ih found]
+      · exact ih found
+
+/-- One binding control step leaves a held receiver block untouched. -/
+theorem manage_preserves_receiver (h : Handle) (a : Arena) (cmd : Control)
+    (caller : Option Callback) (id : Nat) (m : Message) (t : Ticket)
+    (owner : a.live.lookup id = some (.receiver m t)) :
+    (manage h a cmd caller).2.live.lookup id = some (.receiver m t) := by
+  unfold manage
+  split
+  · exact owner
+  · dsimp only
+    split
+    · exact lookup_filter_keep _ _ id _ owner rfl
+    · exact owner
+
+/-- Apply a history of binding control steps, including a self-close from the callback. -/
+def bindingHistory (h : Handle) : Arena → List (Control × Option Callback) → Arena
+  | a, [] => a
+  | a, (cmd, caller) :: rest => bindingHistory h (manage h a cmd caller).2 rest
+
+/-- Across every permitted binding history up to callback return, including the
+callback closing its own route, a borrowed receiver block keeps the same message and ticket.
+Only a client step such as `replacePayload` can change it. -/
+theorem borrowed_stable (h : Handle) (a : Arena) (steps : List (Control × Option Callback))
+    (id : Nat) (m : Message) (t : Ticket) (owner : a.live.lookup id = some (.receiver m t)) :
+    (bindingHistory h a steps).live.lookup id = some (.receiver m t) := by
+  induction steps generalizing a with
+  | nil => exact owner
+  | cons step rest ih =>
+    obtain ⟨cmd, caller⟩ := step
+    exact ih _ (manage_preserves_receiver h a cmd caller id m t owner)
+
 end Owned
+/-- A path whose Library subset names an index beyond the route's actual
+producible extent is refused in preparation with FailedPrecondition, naming that path. -/
+theorem unproducible_refused (r : Route) (c : Capability) (q : Requirement)
+    (ok : unsupported r c = none) (backed : r.stride * r.slots ≤ c.backingBytes)
+    (kept : r.paths.all fun p => p.complement.all c.complement.contains)
+    (first : r.paths.find?
+      (fun p => !(p.library.getD []).all (· < r.producibleExtent)) = some q) :
+    prepare r c = some ⟨r.number, .failedPrecondition, .requiredExtent q.path⟩ := by
+  have none_missing : r.paths.find? (fun p => !p.complement.all c.complement.contains) = none := by
+    rw [List.find?_eq_none]
+    intro p mem
+    have := List.all_eq_true.mp kept p mem
+    simp [this]
+  simp [prepare, ok, Nat.not_lt.mpr backed, none_missing, first]
+
+private theorem lookup_range (n i : Nat) (o : Origin) (lt : i < n) :
+    ((List.range n).map (·, o)).lookup i = some o := by
+  induction n with
+  | zero => omega
+  | succ k ih =>
+    rw [List.range_succ, List.map_append, List.lookup_append]
+    by_cases h : i < k
+    · simp [ih h]
+    · have : i = k := by omega
+      subst this
+      have none : ((List.range i).map (·, o)).lookup i = none := by
+        rw [List.lookup_eq_none_iff]
+        simp only [List.mem_map, List.mem_range]
+        intro a ha
+        obtain ⟨b, hb, rfl⟩ := ha
+        simp only [bne_iff_ne, ne_eq]
+        omega
+      simp [none]
+
+/-- Realizability: on an admitted route a fully written, filled, unconsumed
+sample of the route's producible extent is ready for every selected path. -/
+theorem admitted_realizable (h : Handle) (m : Message) (o : Origin) (ob : o ≠ .binding)
+    (full : m.bytes.length = h.route.producibleExtent) (p : Requirement)
+    (mem : p ∈ h.route.paths) :
+    ready h.route ⟨m, none, (List.range m.bytes.length).map (·, o), h.capability.complement, []⟩
+      p.path := by
+  have adm := h.admitted
+  simp only [setup] at adm
+  have prep : prepare h.route h.capability = none := by
+    cases hp : prepare h.route h.capability <;> simp_all
+  have ok : unsupported h.route h.capability = none := by
+    cases hu : unsupported h.route h.capability <;> simp_all [prepare]
+  have notBacking : ¬ h.capability.backingBytes < h.route.stride * h.route.slots := by
+    intro lt; simp [prepare, ok, lt] at prep
+  have hm : h.route.paths.find?
+      (fun p => !p.complement.all h.capability.complement.contains) = none := by
+    cases hf : h.route.paths.find?
+        (fun p => !p.complement.all h.capability.complement.contains) with
+    | none => rfl
+    | some q => simp [prepare, ok, notBacking, hf] at prep
+  have hu : h.route.paths.find?
+      (fun p => !(p.library.getD []).all (· < h.route.producibleExtent)) = none := by
+    cases hf : h.route.paths.find?
+        (fun p => !(p.library.getD []).all (· < h.route.producibleExtent)) with
+    | none => rfl
+    | some q => simp [prepare, ok, notBacking, hm, hf] at prep
+  have keep := List.find?_eq_none.mp hm
+  have inside := List.find?_eq_none.mp hu
+  have init : ∀ i, i < m.bytes.length →
+      initialized ⟨m, none, (List.range m.bytes.length).map (·, o), h.capability.complement, []⟩ i
+      := by
+    intro i lt
+    simp [initialized, lookup_range _ _ _ lt, ob]
+  simp only [ready, Bool.and_eq_true, List.all_eq_true]
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · simp only [bne_iff_ne, ne_eq, Bool.or_eq_true, List.all_eq_true]
+    right; intro i hi; simp at hi; exact init i (by simpa using hi)
+  · have hp : p ∈ h.route.paths.filter (·.path == p.path) := List.mem_filter.mpr ⟨mem, by simp⟩
+    cases hf : h.route.paths.filter (·.path == p.path) with
+    | nil => simp [hf] at hp
+    | cons _ _ => simp
+  · intro q hq
+    have qm := (List.mem_filter.mp hq).1
+    refine ⟨?_, ?_⟩
+    · intro i hi
+      have lt : i < m.bytes.length := by
+        cases hl : q.library with
+        | none => simp [hl] at hi; simpa using hi
+        | some l =>
+          have h1 := inside q qm
+          have h2 : l.all (· < h.route.producibleExtent) = true := by simpa [hl] using h1
+          have h3 := List.all_eq_true.mp h2 i (by simpa [hl] using hi)
+          rw [full]
+          simpa using h3
+      exact init i lt
+    · intro i hi
+      have h1 : q.complement.all h.capability.complement.contains = true := by
+        simpa using keep q qm
+      simpa using List.all_eq_true.mp h1 i hi
+
+/-- Operational reachability from `Owned.allocate`: on any admitted Owned native
+route, EVERY route-accepted message allocates a live sender sample that is ready for every
+selected path (including `.send`), so `consume h s.send` always succeeds. -/
+theorem owned_native_allocate_send_ready (h : Handle) (m : Message) (id size align : Nat)
+    (hOwn : h.route.storage = .owned) (hNat : h.route.wire = .native id size align)
+    (hAcc : h.route.accepts m = true) :
+    ∃ (n : Nat) (a : Owned.Arena) (s : Sample),
+      Owned.allocate h {} m = some (n, a) ∧
+      a.live.lookup n = some (.sender s) ∧
+      (∀ p ∈ h.route.paths, ready h.route s p.path = true) ∧
+      (consume h s .send).isSome = true := by
+  have hLen : m.bytes.length = h.route.producibleExtent := by
+    simp only [Route.accepts, hNat, Bool.and_eq_true, beq_iff_eq] at hAcc
+    simp [Route.producibleExtent, hOwn, hNat, hAcc.2.2]
+  have hFillAll : h.capability.complement.all h.capability.complement.contains = true := by
+    rw [List.all_eq_true]
+    intro x hx
+    exact List.contains_iff_mem.mpr hx
+  have hHasSend : ∃ p ∈ h.route.paths, p.path = .send := by
+    have adm := h.admitted
+    unfold setup at adm
+    cases hp : prepare h.route h.capability with
+    | some _ => simp [hp] at adm
+    | none =>
+      simp only [hp, Option.orElse_none] at adm
+      split at adm
+      · simp at adm
+      · rename_i hnot
+        simp only [Bool.or_eq_true, Bool.not_eq_true', not_or] at hnot
+        have hAny : h.route.paths.any (·.path == .send) = true := by
+          cases ha : h.route.paths.any (·.path == .send) <;> simp_all
+        obtain ⟨p, hpMem, hpEq⟩ := List.any_eq_true.mp hAny
+        exact ⟨p, hpMem, beq_iff_eq.mp hpEq⟩
+  let s : Sample := ⟨m, none, (List.range m.bytes.length).map (·, Origin.fields),
+    h.capability.complement, []⟩
+  have hReady : ∀ p ∈ h.route.paths, ready h.route s p.path = true :=
+    fun p hp => admitted_realizable h m Origin.fields (by decide) hLen p hp
+  have hSendReady : ready h.route s .send = true := by
+    obtain ⟨p, hpMem, hpEq⟩ := hHasSend
+    simpa [hpEq] using hReady p hpMem
+  refine ⟨0, { bound := some h.route, next := 1, live := [(0, .sender s)] }, s, ?_, rfl,
+    hReady, ?_⟩
+  · have hWireNe : (h.route.wire == .serialized) = false := by simp [hNat]
+    simp [Owned.allocate, guard, hOwn, hAcc, Sample.write, Sample.fill, hFillAll, hWireNe, s]
+  · simp [consume, hSendReady]
+
+/--  (`req~sdk-owned-frame-pull-admitted-frame-delivered~1`): when a nonblocking pull
+attempt dequeues a frame that passes Library receive checks (`accepts m = true`), the attempt
+ends with that frame as its frame outcome (`some id`), delivering `m` and never returning empty. -/
+theorem pull_admitted_delivered (h : Handle) (a a1 : Owned.Arena) (i id : Nat)
+    (accepts : Message → Bool) (m : Message) (fuel : Nat)
+    (hRecv : Owned.receive h a i false .normal = .ok (some id, a1))
+    (hRead : Owned.read a1 id = some m) (hAccepts : accepts m = true) :
+    Owned.pullFirstAdmitted h a i accepts .normal (fuel + 1) = .ok (some id, a1) := by
+  simp [Owned.pullFirstAdmitted, hRecv, hRead, hAccepts, bind, Except.bind, pure, Except.pure]
+
+/--  (`req~sdk-owned-frame-pull-admitted-frame-delivered~1`): if the head pull-dequeued
+frame fails Library receive checks (`accepts m1 = false`) and is followed by an admitted frame,
+`pullFirstAdmitted` releases the rejected head frame once and delivers the first admitted frame. -/
+theorem pull_skips_rejected_delivers_first_admitted (h : Handle) (a a1 a2 a3 : Owned.Arena)
+    (i id1 id2 : Nat) (accepts : Message → Bool) (m1 m2 : Message) (fuel : Nat)
+    (hRecv1 : Owned.receive h a i false .normal = .ok (some id1, a1))
+    (hRead1 : Owned.read a1 id1 = some m1) (hRej1 : accepts m1 = false)
+    (hRel1 : Owned.release h a1 id1 = some a2)
+    (hRecv2 : Owned.receive h a2 i false .normal = .ok (some id2, a3))
+    (hRead2 : Owned.read a3 id2 = some m2) (hAcc2 : accepts m2 = true) :
+    Owned.pullFirstAdmitted h a i accepts .normal (fuel + 2) = .ok (some id2, a3) := by
+  simp [Owned.pullFirstAdmitted, hRecv1, hRead1, hRej1, hRel1, hRecv2, hRead2, hAcc2,
+    bind, Except.bind, pure, Except.pure]
+
 end UPProtocol.Transport

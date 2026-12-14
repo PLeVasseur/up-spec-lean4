@@ -9,7 +9,7 @@ worker release. `account` executes the error attempt while recording a loss.
 The journal is proof instrumentation. Fixed counters are projections of its contents.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
 * up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
 * up-l2/streamer/workers-and-route-gates.adoc:431-455,628
 * up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
@@ -193,12 +193,26 @@ def drop (r : Route) (s : State) (id : Nat) (why : Cause) (rev : Reverse) : Stat
   | none => s
   | some t => account r s id (some t.frame) why .worker rev
 
-/-- Park a frame without consuming a retry attempt. Evictions use the same loss path. -/
-def park (r : Route) (s : State) (id : Nat) (t : Ticket) (rev : Reverse) : State :=
+/-- The eviction victim's own cause, classified with the current wall sample under full
+precedence: `expired` (`DeadlineExceeded`), then `clock` (`Internal`),
+then `gated` (`Unavailable`), otherwise `full` (`ResourceExhausted`). -/
+def victimCause (s : State) (x : Nat) (wall : Option Nat) : Cause :=
+  match s.pending x with
+  | some vt =>
+    match expiry vt.frame wall with
+    | some why => why
+    | none => if s.gate.isSome then .gated else .full
+  | none => .full
+
+/-- Park a frame without consuming a retry attempt. Evictions use the same loss path and the
+current sample. -/
+def park (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat) (rev : Reverse) :
+    State :=
   let kept := hold s id { t with stage := .parked }
   if s.parked.length < r.slots then { kept with parked := s.parked ++ [id] }
   else match r.overflow, s.parked with
-    | .oldest, x :: xs => { drop r kept x .full rev with parked := xs ++ [id] }
+    | .oldest, x :: xs =>
+      { drop r kept x (victimCause kept x wall) rev with parked := xs ++ [id] }
     | _, _ => account r s id (some t.frame) .full .worker rev
 
 /-- Admission samples capacity before take. Untaken values remain with ingress. -/
@@ -225,8 +239,13 @@ def takeSlot (s : State) (f : Option Frame) : State :=
     next := s.next + 1, occupied := s.next :: s.occupied,
     taken := fun i => if i == s.next then f else s.taken i }
 
-/-- A single ingress action after the capacity observation. -/
-def receiveFrame (r : Route) (s : State) (input : Ingress) (cap : Capacity) (wall : Option Nat)
+/-- Whether this route reserves the frame's source address. -/
+def reserves (r : Route) (f : Frame) : Bool := f.source == r.source
+
+/-- A single ingress action after the capacity observation. The reserved route is determined
+before any route capacity is taken or its gate is read: a frame whose source this route does
+not reserve leaves the route untouched ; it is counted Streamer-wide by `ingest`. -/
+def receiveCore (r : Route) (s : State) (input : Ingress) (cap : Capacity) (wall : Option Nat)
     (who : CounterOwner) (rev : Reverse) : State :=
   let id := s.next
   if cap == .leave || s.occupied.length ≥ r.capacity then s else match input with
@@ -237,7 +256,17 @@ def receiveFrame (r : Route) (s : State) (input : Ingress) (cap : Capacity) (wal
     match refusal r s.gate.isSome wall f with
     | some why => account r u id (some f) why who rev
     | none =>
-      if cap == .full then park r u id { t with fuel := r.retries + 1 } rev else u
+      if cap == .full then park r u id { t with fuel := r.retries + 1 } wall rev else u
+
+/-- Whether an ingress input belongs to another route's reserved address. -/
+def foreign (r : Route) : Ingress → Bool
+  | .message f => !reserves r f
+  | .malformed => false
+
+/-- Route-level ingress: a foreign frame is not this route's to take. -/
+def receiveFrame (r : Route) (s : State) (input : Ingress) (cap : Capacity) (wall : Option Nat)
+    (who : CounterOwner) (rev : Reverse) : State :=
+  if foreign r input then s else receiveCore r s input cap wall who rev
 
 /-- Transport result with explicit distinction between failure and a lost acknowledgment. -/
 inductive Return where
@@ -257,7 +286,7 @@ inductive Decision where
   | refuse (cause : Cause)
   deriving DecidableEq, Repr
 
-/-- W637 counts exhaustion, ineligibility and full retention as unparked send failures. -/
+/--  counts exhaustion, ineligibility and full retention as unparked send failures. -/
 def failed (r : Route) (status : UCode) (room : Bool) (fuel : Nat) : Decision :=
   if r.transient.any (fun x => decide (x = status)) && room &&
       r.eligible.any (fun x => decide (x = status)) && fuel > 0 then .retain
@@ -273,47 +302,49 @@ def submit (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat)
       let fuel := if t.stage == .parked then t.fuel - 1 else t.fuel
       hold { s with parked := s.parked.erase id } id ⟨t.frame, fuel, .invoked⟩
 
-/-- An expired failed send cannot park. Charge the send-failure counter, retaining
-DeadlineExceeded as the dispatcher's final loss reason (loss chapter 103, 440–443). -/
+/-- Single post-failure decision for both `.failure` and `.ackLost`:
+expiry -> unreadable clock -> closed-gate send failure -> retry eligibility. Both the counter
+bucket and the RPC error code follow this single selected cause. -/
+def postFailure (r : Route) (closed : Bool) (t : Ticket) (wall : Option Nat)
+    (status : UCode) (room : Bool) : Decision :=
+  match expiry t.frame wall with
+  | some why => .refuse why
+  | none =>
+    if closed then .refuse (.failed .unavailable)
+    else failed r status room t.fuel
+
+/-- Apply the unified post-failure decision. -/
 def onFailure (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat)
     (status : UCode) (rev : Reverse) : State :=
-  match expiry t.frame wall with
-  | some why =>
-    drop r s id (if why == .expired then .failed .deadlineExceeded else why) rev
-  | none =>
-    match failed r status (s.parked.length < r.slots) t.fuel with
-    | .refuse why => drop r s id why rev
-    | .retain => park r s id t rev
+  match postFailure r s.gate.isSome t wall status (s.parked.length < r.slots) with
+  | .refuse why => drop r s id why rev
+  | .retain => park r s id t wall rev
 
--- SPEC-GAP [A09-S03] The window is explicit, the TTL interlock during submit is a premise.
-/-- A gate change during submit leaves successful returns intact. Failures cannot repark.
-With the TTL interlock, success and lost-ack inputs are offers checked before physical
-commit. Without it they describe already completed transfers which cannot be recalled. -/
+/-- A completed `.success` is ALWAYS final (`per-frame-checks-and-filters.adoc:364-366`,
+): the last eligibility sample is at submit start, so late success commits as forwarded
+with zero loss, zero violation and zero RPC error. Only failed dispositions recheck time and
+gate via `onFailure`. -/
 def returned (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat)
-    (result : Return) (interlocked : Bool) (rev : Reverse) : State :=
-  let violations := if (expiry t.frame wall).isSome then id :: s.violations else s.violations
-  let sent := { s with physical := s.physical ++ [id], violations }
+    (result : Return) (rev : Reverse) : State :=
+  let sent := { s with physical := s.physical ++ [id] }
   if t.stage != .invoked then s
-  else if interlocked && (expiry t.frame wall).isSome &&
-      (result == .success || result == .ackLost) then
-    drop r s id ((expiry t.frame wall).getD .clock) rev
   else match result with
-    | .success => settle sent id (.forwarded (transfer r t.frame))
-    | .failure c =>
-      if s.gate.isSome then drop r s id (.failed .unavailable) rev
-      else onFailure r s id t wall c rev
-    | .ackLost =>
-      if s.gate.isSome then drop r sent id (.failed .unavailable) rev
-      else onFailure r sent id t wall .unavailable rev
+    | .success =>
+      if witnessed (transfer r t.frame) then settle sent id (.forwarded (transfer r t.frame))
+      else drop r sent id .metadata rev
+    | .failure c => onFailure r s id t wall c rev
+    | .ackLost => onFailure r sent id t wall .unavailable rev
 
-/-- Gate latch never frees storage. An invoked ticket remains owned until return. -/
+/-- Rescan or drain a non-invoked pending ticket under full precedence: expiry, then unreadable
+clock, then closed gate. Invoked tickets remain owned until return. -/
 def sweep (r : Route) (s : State) (id : Nat) (wall : Option Nat) (rev : Reverse) : State :=
   match s.pending id with
   | none => s
   | some t =>
-    if s.gate.isSome && t.stage != .invoked then
-      drop r s id ((refusal r true wall t.frame).getD .gated) rev
-    else s
+    if t.stage == .invoked then s
+    else match expiry t.frame wall with
+      | some why => drop r s id why rev
+      | none => if s.gate.isSome then drop r s id .gated rev else s
 
 /-- Events supplied in linearization order. A simultaneous gate and return uses gate-first. -/
 inductive Event where
@@ -323,9 +354,9 @@ inductive Event where
   | close (cause : Closure)
   /-- Start submit. -/
   | start (id : Nat)
-  /-- Return from submit. -/
-  | finish (id : Nat) (result : Return) (interlocked : Bool)
-  /-- One worker sweep unit. -/
+  /-- Return from submit (success is always final). -/
+  | finish (id : Nat) (result : Return)
+  /-- One worker rescan / drain unit. -/
   | drain (id : Nat)
   /-- Worker release of discarded storage. -/
   | release (id : Nat)
@@ -337,8 +368,8 @@ def step (r : Route) (s : State) (wall : Option Nat) (rev : Reverse) : Event →
   | .receiveFrame input cap owner => receiveFrame r s input cap wall owner rev
   | .close cause => { s with gate := s.gate <|> some cause, causes := s.causes ++ [cause] }
   | .start i => (s.pending i).elim s fun t => submit r s i t wall rev
-  | .finish i result locked =>
-    (s.pending i).elim s fun t => returned r s i t wall result locked rev
+  | .finish i result =>
+    (s.pending i).elim s fun t => returned r s i t wall result rev
   | .drain i => sweep r s i wall rev
   | .reverseDone i => if s.busy == some i then { s with busy := none } else s
   | .release i =>
@@ -387,7 +418,7 @@ def counter (s : State) (why : Cause) : UInt32 :=
 def opportunity (r : Route) (s : State) (id : Nat) (wall : Option Nat) (result : Return) :
     State :=
   let t := step r s wall {} (.start id)
-  step r t wall {} (.finish id result true)
+  step r t wall {} (.finish id result)
 
 /-- A per-route worker slice. No other route can spend this budget. -/
 def worker (r : Route) (s : State) (budget : Nat) (es : List Input) : State :=
@@ -427,5 +458,26 @@ def dispatch (r q : Route) (l k : Nat) (p : Pool) (a : Bool × Input) : Pool :=
 /-- A single shared pass over an arbitrary interleaving. -/
 def shared (r q : Route) (a b : State) (l k : Nat) (xs : List (Bool × Input)) : Pool :=
   xs.foldl (dispatch r q l k) { left := a, right := b }
+
+/-- Streamer-wide state over several locked routes: a frame no route reserves is
+counted once in the global unreserved counter, with a separate observation for an unsent RPC
+error reply, and leaves every route's capacity, gate and counters unchanged. -/
+structure Streamer where
+  /-- Routes with their states. -/
+  routes : List (Route × State)
+  /-- Frames whose source no route reserves. -/
+  unreserved : Nat := 0
+  /-- Recognizable requests among them, whose error reply is not sent (no reserved reverse). -/
+  unsentRpc : Nat := 0
+
+/-- One ingress message: find the reserving route first, then apply that route's transition. -/
+def ingest (st : Streamer) (f : Frame) (cap : Capacity) (wall : Option Nat) (who : CounterOwner)
+    (rev : Reverse) : Streamer :=
+  if st.routes.any (fun x => reserves x.1 f) then
+    { st with routes := st.routes.map fun x =>
+        if reserves x.1 f then (x.1, receiveFrame x.1 x.2 (.message f) cap wall who rev) else x }
+  else
+    { st with unreserved := st.unreserved + 1
+              unsentRpc := st.unsentRpc + (if f.kind = .request then 1 else 0) }
 
 end UPProtocol.Execution.Streamer

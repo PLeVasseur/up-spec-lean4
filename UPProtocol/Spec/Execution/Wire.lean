@@ -1,13 +1,19 @@
 import UPProtocol.Spec.Prelude
+import UPProtocol.Spec.Basics.Proto
 
 /-!
 # Shared execution projections
 
 ## Main definitions
-`Uri` uses decoded fields. `Proto` writes small protobuf field numbers and uint64 values.
+`Uri` uses decoded fields. `RawCode` and `ReceivedStatus` reuse the signed 32-bit wire status
+representation from `UPProtocol.Spec.Basics.Proto` so unrecognized signed codes (such as `17`
+or `-1`) reach callers intact while outbound `Status` codes remain canonical `UCode`.
+`Proto` writes small protobuf field numbers and uint64 values.
 
 ## up-spec References
-* basics/uri.adoc, req~uri-data-model-proto-read-width-version-major~1
+* basics/uri.adoc, req~uri-data-model-proto-read-width-version-major~2
+* basics/error_model.adoc:196,208-214, `dsn~service-error-model-failed-rpc~3`
+* basics/uattributes.adoc:750, `dsn~up-attributes-response-commstatus-unrecognized~1`
 * up-core-api/uprotocol/v1/uri.proto, ustatus.proto, uuid.proto
 -/
 
@@ -56,7 +62,20 @@ def Uri.accepts (p u : Uri) : Bool :=
 /-- Opaque payload or encoded submessage. -/
 abbrev Bytes := List UInt8
 
-/-- Decoded UStatus, preserving the encoded Any details. -/
+/-- Signed 32-bit wire commstatus code, retaining unrecognized codes. -/
+abbrev RawCode := Int32
+
+/-- Lift a canonical outbound `UCode` to its signed 32-bit wire number (`Basics.Proto.ofUCode`). -/
+def RawCode.ofUCode (c : UCode) : RawCode := UPProtocol.Basics.Proto.ofUCode c
+
+/-- Recover the canonical `UCode`, or `none` for any retained unrecognized signed number. -/
+def RawCode.toUCode? (c : RawCode) : Option UCode :=
+  if 0 ≤ c.toInt then UCode.ofNat? c.toInt.toNat else none
+
+/-- True iff the received signed status is effective `Ok` (`0`). -/
+def RawCode.isOk (c : RawCode) : Bool := c == 0
+
+/-- Outbound canonical UStatus, preserving the encoded Any details. -/
 structure Status where
   /-- Canonical code. -/
   code : UCode
@@ -65,6 +84,29 @@ structure Status where
   /-- Encoded Any values. -/
   details : List Bytes := []
   deriving DecidableEq, Repr
+
+/-- Received UStatus at the wire boundary, retaining unrecognized signed 32-bit codes,
+isomorphic to `UPProtocol.Basics.Proto.UStatus`. -/
+structure ReceivedStatus where
+  /-- Raw signed 32-bit code (`0..16` canonical; any other value retained verbatim). -/
+  code : RawCode
+  /-- Developer text. -/
+  message : Option String := none
+  /-- Encoded Any values. -/
+  details : List Bytes := []
+  deriving DecidableEq, Repr
+
+/-- Project a received status to `Basics.Proto.UStatus`. -/
+def ReceivedStatus.toBasics (s : ReceivedStatus) : UPProtocol.Basics.Proto.UStatus :=
+  ⟨s.code, s.message, s.details⟩
+
+/-- Import a `Basics.Proto.UStatus` into the execution layer. -/
+def ReceivedStatus.ofBasics (s : UPProtocol.Basics.Proto.UStatus) : ReceivedStatus :=
+  ⟨s.code, s.message, s.details⟩
+
+/-- Lift a canonical outbound `Status` to a `ReceivedStatus`. -/
+def Status.toReceived (s : Status) : ReceivedStatus :=
+  ⟨RawCode.ofUCode s.code, s.message, s.details⟩
 
 /-- Raw UUID halves. -/
 structure Id where
@@ -106,10 +148,14 @@ def uri (u : Uri) : Bytes :=
   blob 1 u.host.toUTF8.data.toList ++ scalar 2 u.service.toNat ++
     scalar 3 u.instanceId.toNat ++ scalar 4 u.major.toNat ++ scalar 5 u.resource.toNat
 
-/-- UStatus with optional message and repeated details. -/
+/-- Canonical outbound UStatus with optional message and repeated details. -/
 def status (s : Status) : Bytes :=
   scalar 1 s.code.toNat ++ s.message.toList.flatMap (fun m => blob 2 m.toUTF8.data.toList) ++
     s.details.flatMap (blob 3)
+
+/-- Wire-encoded signed `UStatus` delegating to `Basics.Proto.status`. -/
+def receivedStatus (s : ReceivedStatus) : Bytes :=
+  UPProtocol.Basics.Proto.status s.toBasics
 
 end Proto
 end UPProtocol.Execution

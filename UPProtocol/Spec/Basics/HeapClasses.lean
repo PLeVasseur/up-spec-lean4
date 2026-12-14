@@ -5,18 +5,21 @@ import UPProtocol.Spec.Basics.Permits
 
 ## Main definitions
 `inventory` lists both directions. `issues` collects causes. `startupReport` requires evidence.
+`allocators` must agree with the route allocation declaration. `survives` composes process
+survival over an explicit fault domain, separately from the four scoped guarantees.
 
 ## Main theorems
 `admitted_exact`, `permit_survives`, `reason_applies` and scoped establishment checks.
+`allocation_declared`, `undeclared_refused`, `survival_composed` and `survival_domain`.
 
 ## up-spec References
-basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-route-class-checked~1`,
+basics/resources/heap-classes-and-permits.adoc, `req~sdk-heap-route-class-checked~2`,
 basics/resources/heap-refusals-and-reports.adoc:383–473,583–585,
-`req~sdk-heap-missing-class-refused~1`, `req~sdk-heap-startup-report-class2-permit~1`,
-`req~sdk-heap-startup-report-guarantee-status~1`,
-basics/resources/resource-guarantees.adoc:29–76,107–207,257–347,
+`req~sdk-heap-missing-class-refused~3`, `req~sdk-heap-startup-report-class2-permit~2`,
+`req~sdk-heap-startup-report-guarantee-status~2`,
+basics/resources/resource-guarantees.adoc:29–77,108–208,258–348,
 `req~sdk-guarantee-destructor-nothing-else~1`, `req~sdk-guarantee-policy-mechanism-established~1`,
-basics/configurations.adoc, `req~sdk-owned-frame-extension-admitted-by-setup-checks~1`.
+basics/configurations.adoc, `req~sdk-owned-frame-extension-admitted-by-setup-checks~2`.
 -/
 
 namespace UPProtocol.Basics.Heap
@@ -50,6 +53,8 @@ structure Declaration where
   policy : Option Policy := none
   /-- Permit attached to this part. -/
   permit : Option Permit := none
+  /-- Shared named permit record referenced on the same route. -/
+  shared : Option Shared := none
   deriving DecidableEq
 
 /-- Whether ending a decoded value runs any code, independent of allocation. -/
@@ -150,8 +155,9 @@ def actual (e : Entry) : HeapClass :=
   if (reached e).isEmpty then .class1NoHeap
   else if e.middleware.isSome then .class2PermittedMiddleware else .class3SerializedAllocation
 
--- SPEC-GAP [A06-S06] Attachment is explicit for bindings. Other contributors are ambiguous.
-/-- Compare a literal binding-only requirement against a per-part attachment interpretation. -/
+/-- `req~sdk-heap-class2-permit~2` requires a permit from every Class 2 binding, used wire
+direction and used provider (`eachPart`). `bindingOnly` is a deliberate negative control that
+omits non-binding declarers; it never certifies a route. -/
 inductive Attachment where
   /-- Only the explicit binding attachment clauses. -/
   | bindingOnly
@@ -163,12 +169,21 @@ inductive Attachment where
 def needsPermit (choice : Attachment) (actor : Actor) (c : HeapClass) : Bool :=
   decide (c = .class2PermittedMiddleware) && (binding actor || decide (choice = .eachPart))
 
-/-- A complete permit is compared to the independently reached operations. -/
-def covered (route : Nat) (site : Site) : Bool :=
-  site.entry.middleware.any fun c =>
-    site.entry.declaration.permit.any (matchesScope ⟨route, site.actor, c, reached site.entry⟩)
+/-- The exact scope a permit must cover for one site: route, part and direction, admitted
+middleware, every reached operation and every reached dependency of the deployment. -/
+def siteScope (route : Nat) (site : Site) (c : Configuration) : Scope :=
+  ⟨route, site.actor, c, reached site.entry, site.entry.dependencies⟩
 
-/-- Four independent guarantees plus separately requested process survival. -/
+/-- An attached permit or a referenced shared permit covers this exact scope. -/
+def coveredBy (sc : Scope) (d : Declaration) : Bool :=
+  d.permit.any (matchesScope sc) || d.shared.any (Shared.covers sc)
+
+/-- A complete permit is compared to the independently reached operations and dependencies. -/
+def covered (route : Nat) (site : Site) : Bool :=
+  site.entry.middleware.any fun c => coveredBy (siteScope route site c) site.entry.declaration
+
+/-- The four closed resource guarantees. Process survival is not a scoped guarantee row. It is
+a separate composed result over a whole fault domain (`SurvivalClaim`, `survives`). -/
 inductive Guarantee where
   /-- No abnormal cleanup. -/
   | cleanup
@@ -178,8 +193,6 @@ inductive Guarantee where
   | release
   /-- Recoverable exhaustion. -/
   | recover
-  /-- Process survival for the named scope. -/
-  | survive
   deriving DecidableEq
 
 /-- Unknowns do not establish stronger guarantees. -/
@@ -191,9 +204,12 @@ def supports (p : Policy) : Guarantee → Bool
   | .recover =>
     p.exhaustion.any (fun c => decide (c ≠ .ok)) &&
       decide (p.processLoss = some false ∧ p.abnormalLoss = some false)
-  | .survive =>
-    decide (p.processLoss = some false) &&
-      [p.destruction, p.releasing, p.cleanup].all (fun e => decide (e.processExit = some false))
+
+/-- Local fact about one policy: none of its endings or losses terminates the process. This is
+never a process survival result by itself (resource-guarantees.adoc:364–368). -/
+def localNonTermination (p : Policy) : Bool :=
+  decide (p.processLoss = some false) &&
+    [p.destruction, p.releasing, p.cleanup].all (fun e => decide (e.processExit = some false))
 
 /-- Different scopes must never borrow evidence from each other. -/
 inductive CoverageScope where
@@ -232,6 +248,24 @@ structure SetupSite where
   /-- Optional isolated service for the disposition path. -/
   service : Option Service := none
 
+/-- Process survival is a composed claim over an explicit fault domain, never a scoped row. -/
+structure SurvivalClaim where
+  /-- Every actor whose faults the claim covers. It must include each used and setup part. -/
+  domain : List Actor
+  /-- Explicit demand, independent of whether the composition holds. -/
+  required : Bool
+  deriving DecidableEq
+
+/-- Reviewed enforcing mechanism evidence for one part and guarantee, independent of requests. -/
+structure Mechanism where
+  /-- Part and direction the mechanism covers. -/
+  actor : Actor
+  /-- Guarantee the mechanism enforces. -/
+  property : Guarantee
+  /-- Mechanism identity. -/
+  id : Nat
+  deriving DecidableEq
+
 /-- Setup data is separate from the route's own declaration. -/
 structure Route where
   /-- Stable input index used even for anonymous submissions. -/
@@ -258,6 +292,13 @@ structure Route where
   privateEndings : List Nat := []
   /-- Requested and optional guarantee scopes. -/
   guarantees : List Requirement := []
+  /-- Route-level allocation declaration keyed by part and direction. Every used part
+  whose prepared lifecycle allocates must be named here, independently of any class maximum. -/
+  allocating : List Actor
+  /-- Separately requested process survival results. -/
+  survival : List SurvivalClaim := []
+  /-- Reviewed enforcing mechanisms recorded at setup independently of any request. -/
+  mechanisms : List Mechanism := []
 
 /-- Build both directional records, even for a receive-only wire. -/
 def directions (w : Wire) : List Site :=
@@ -271,6 +312,63 @@ def inventory (r : Route) : List Site :=
 /-- The maximum omits unused directions. Both declarations remain mandatory. -/
 def derived (r : Route) : HeapClass :=
   highest (((inventory r).filter (·.used)).filterMap (·.entry.declaration.stated))
+
+/-- Used parts whose prepared lifecycle actually allocates, by part and direction. -/
+def allocators (r : Route) : List Actor :=
+  ((inventory r).filter fun s => s.used && decide (actual s.entry ≠ .class1NoHeap)).map (·.actor)
+
+/-- A used decoder's teardown is part of its exposure. Unaudited teardown might terminate. -/
+def teardownLocal (s : Site) : Bool :=
+  match s.actor with
+  | .decode _ =>
+    match s.entry.teardown with
+    | .unknown => false
+    | .absent => true
+    | .code p => localNonTermination p
+  | _ => true
+
+/-- A covered provider's stated and declared policies are both present and locally
+non-terminating, including cleanup, whether or not any of its paths allocate. Other
+parts have no provider-wide policy to check. -/
+def providerLocal (s : Site) : Bool :=
+  match s.actor with
+  | .provider _ =>
+    s.entry.providerPolicy.any localNonTermination &&
+      s.entry.declaration.policy.any localNonTermination
+  | _ => s.entry.providerPolicy.all localNonTermination
+
+/-- One operation in a survival claim's fault set that can end the process, or a part the
+claimed domain omits. -/
+inductive Exposed where
+  /-- A used or setup part outside the claimed domain. -/
+  | outside (actor : Actor)
+  /-- A reached allocation, growth, release or ending path. -/
+  | path (actor : Actor) (trigger : Nat)
+  /-- Decoded-value teardown that is unaudited or can end the process. -/
+  | teardown (actor : Actor)
+  /-- A provider-wide policy, including cleanup, that is absent or can end the process. -/
+  | provider (actor : Actor)
+  /-- Startup acquisition or failure disposition. -/
+  | setup (actor : Actor)
+  deriving DecidableEq
+
+/-- The fault set of a claim is every used part and setup site of the route, with every reached
+path, teardown, provider policy and setup policy. This lists each exposed operation. -/
+def exposures (r : Route) (c : SurvivalClaim) : List Exposed :=
+  ((inventory r).filter (·.used)).flatMap (fun s =>
+    (if c.domain.contains s.actor then [] else [.outside s.actor]) ++
+    ((reached s.entry).filter (fun p => !localNonTermination p.policy)).map
+      (fun p => .path s.actor p.trigger) ++
+    (if teardownLocal s then [] else [.teardown s.actor]) ++
+    (if providerLocal s then [] else [.provider s.actor])) ++
+  r.setup.flatMap (fun s =>
+    (if c.domain.contains s.actor then [] else [.outside s.actor]) ++
+    (if localNonTermination s.acquisition && localNonTermination s.disposition then []
+     else [.setup s.actor]))
+
+/-- Composition: the claimed domain covers the whole fault set and no operation in it can end
+the process. A binding-only local fact never suffices. -/
+def survives (r : Route) (c : SurvivalClaim) : Bool := (exposures r c).isEmpty
 
 /-- Alternative service proof for release alone. Its reviewer must name this service. -/
 def serviced (req : Requirement) (service : Option Service) : Bool :=
@@ -286,7 +384,6 @@ def setupSupports (req : Requirement) (s : SetupSite) : Bool :=
   match req.property with
   | .acquire | .recover => enforced req none s.acquisition
   | .cleanup | .release => enforced req s.service s.disposition
-  | .survive => enforced req none s.acquisition && enforced req none s.disposition
 
 /-- Only two destruction guarantees can follow from affirmative absence evidence alone. -/
 def destruction (req : Requirement) (e : Entry) : Bool :=
@@ -295,18 +392,13 @@ def destruction (req : Requirement) (e : Entry) : Bool :=
   | .unknown => false
   | .absent => ending && e.endings.isEmpty
   | .code p =>
-    (ending || decide (req.property = .survive)) && enforced req e.service p &&
+    ending && enforced req e.service p &&
       e.endings.all fun path => enforced req e.service path.policy
 
 /-- A whole decoder also covers its nonallocating destructor, whenever relevant. -/
 def teardownCovered (req : Requirement) (e : Entry) : Bool :=
   match req.actor, req.scope, req.property with
   | .decode _, .part, .cleanup | .decode _, .part, .release => destruction req e
-  | .decode _, .part, .survive =>
-    match e.teardown with
-    | .unknown => false
-    | .absent => e.endings.isEmpty
-    | .code p => enforced req none p
   | _, _, _ => true
 
 /-- A narrower operation never cancels an adverse provider-wide declaration here. -/
@@ -338,6 +430,89 @@ def established (r : Route) (req : Requirement) : Bool :=
   | .part | .trigger _ => (inventory r).any fun s =>
     s.used && decide (s.actor = req.actor) && runtimeSupports req s.entry
 
+/-- Exact reporting key for one guarantee in one scope (`def~sdk-guarantee-scope-status~2`).
+Demands are merged by this key, so one scope never receives two rows. -/
+structure ScopeKey where
+  /-- Part and direction. -/
+  actor : Actor
+  /-- Exact covered operations. -/
+  scope : CoverageScope
+  /-- Guarantee under review. -/
+  property : Guarantee
+  deriving DecidableEq
+
+/-- The key a request is merged under. -/
+def Requirement.key (q : Requirement) : ScopeKey := ⟨q.actor, q.scope, q.property⟩
+
+/-- Order-preserving duplicate removal. The last occurrence of each value is kept. -/
+def uniq {α : Type} [DecidableEq α] : List α → List α
+  | [] => []
+  | a :: as => if a ∈ uniq as then uniq as else a :: uniq as
+
+/-- The four guarantees, in a fixed order. -/
+def allGuarantees : List Guarantee := [.cleanup, .acquire, .release, .recover]
+
+/-- Runtime scopes that can apply to a used site: the whole part, each reached trigger, and the
+decoded-value scope of a decoder. -/
+def runtimeScopes (s : Site) : List CoverageScope :=
+  .part :: (reached s.entry).map (fun p => .trigger p.trigger) ++
+    match s.actor with
+    | .decode _ => [.decoded]
+    | _ => []
+
+/-- Every applicable scope key of a route, enumerated from the prepared inventory and the setup
+sites independently of any request, plus every requested key. -/
+def candidates (r : Route) : List ScopeKey :=
+  uniq (r.guarantees.map Requirement.key ++
+    ((inventory r).filter (·.used)).flatMap (fun s =>
+      (runtimeScopes s).flatMap fun sc => allGuarantees.map fun g => ⟨s.actor, sc, g⟩) ++
+    r.setup.flatMap (fun s => allGuarantees.map fun g => ⟨s.actor, .startup, g⟩))
+
+/-- Any request for this key states a demand. -/
+def keyRequired (r : Route) (k : ScopeKey) : Bool :=
+  r.guarantees.any fun q => decide (q.key = k) && q.required
+
+/-- Mechanism identities named by a request for this key. -/
+def requestedMechanisms (r : Route) (k : ScopeKey) : List (Option Nat) :=
+  (r.guarantees.filter (fun q => decide (q.key = k))).map (·.mechanism)
+
+/-- Reviewed mechanisms recorded at setup for this part and property, independent of requests. -/
+def recordedMechanisms (r : Route) (k : ScopeKey) : List (Option Nat) :=
+  (r.mechanisms.filter (fun m => decide (m.actor = k.actor ∧ m.property = k.property))).map
+    (fun m => some m.id)
+
+/-- Reviewed release services of this part. Only a valid service, and only for the release
+guarantee, is evidence; an unrelated or invalid service never changes any key. -/
+def serviceMechanisms (r : Route) (k : ScopeKey) : List (Option Nat) :=
+  if k.property = .release then
+    (((inventory r).filter (fun s => decide (s.actor = k.actor))).filterMap (·.entry.service) ++
+      ((r.setup.filter (fun s => decide (s.actor = k.actor))).filterMap (·.service))).filterMap
+      fun svc => if svc.valid then some (some svc.id) else none
+  else []
+
+/-- Mechanism evidence for one key, resolved once per part, scope and guarantee: no mechanism,
+each mechanism named by a request for the key, each recorded mechanism for the part and property,
+and each valid release service of the part. -/
+def mechanismsFor (r : Route) (k : ScopeKey) : List (Option Nat) :=
+  none :: requestedMechanisms r k ++ recordedMechanisms r k ++ serviceMechanisms r k
+
+/-- The request evaluated for a key with one candidate mechanism. -/
+def probe (r : Route) (k : ScopeKey) (m : Option Nat) : Requirement :=
+  ⟨k.actor, k.scope, k.property, keyRequired r k, m⟩
+
+/-- Established when some recorded mechanism establishes the key. -/
+def keyEstablished (r : Route) (k : ScopeKey) : Bool :=
+  (mechanismsFor r k).any fun m => established r (probe r k m)
+
+/-- The establishing mechanism, if any. -/
+def keyMechanism (r : Route) (k : ScopeKey) : Option Nat :=
+  ((mechanismsFor r k).find? fun m => established r (probe r k m)).getD none
+
+/-- Required keys left unestablished by the same per-key resolution the report uses: setup,
+refusal flags and the status rows never disagree. -/
+def conflicts (r : Route) : List ScopeKey :=
+  (uniq (r.guarantees.map Requirement.key)).filter fun k => keyRequired r k && !keyEstablished r k
+
 /-- A refusal identifies the precise field and affected component where applicable. -/
 inductive Cause where
   /-- No used wire or repeated actor. -/
@@ -362,8 +537,14 @@ inductive Cause where
   | lazyState (primitive : Nat)
   /-- No exclusive ending path. -/
   | ending (value : Nat)
-  /-- Required scoped property unestablished. -/
-  | conflict (req : Requirement)
+  /-- Required scope key whose shared evidence resolution is unestablished. -/
+  | conflict (key : ScopeKey)
+  /-- A used allocating part is absent from the route allocation declaration. -/
+  | undeclaredAllocation
+  /-- The route declares an allocation for a part that is unused or does not allocate. -/
+  | spuriousAllocation
+  /-- A required process survival composition does not hold, naming the exposed operations. -/
+  | survival (claim : SurvivalClaim) (exposed : List Exposed)
   deriving DecidableEq
 
 /-- Route, direction or part, and failing field. No universal order is presumed. -/
@@ -398,7 +579,8 @@ def faults (route : Nat) (native : Bool) (choice : Attachment) (site : Site) : L
     (if d.paths ≠ paths ∨ !providerOk then [.policy] else []) ++
     (if illegal then [.nativeAllocation] else []) ++
     (if site.used && e.sharedAllocation then [.shared] else []) ++
-    (if needsPermit choice site.actor level && !covered route site then [.permit] else [])
+    (if site.used && needsPermit choice site.actor level && !covered route site then [.permit]
+     else [])
 
 /-- Complete route and part findings. Inventory completeness precedes the used-direction fold. -/
 def issues (r : Route) (choice : Attachment) : List Issue :=
@@ -413,8 +595,13 @@ def issues (r : Route) (choice : Attachment) : List Issue :=
       (fun id => routeFault (.lazyState id)) ++
     (r.owned.filter (fun id => !r.native && !r.privateEndings.contains id)).map
       (fun id => routeFault (.ending id)) ++
-    (r.guarantees.filter (fun g => g.required && !established r g)).map
-      (fun g => ⟨r.id, some g.actor, .conflict g⟩)
+    (conflicts r).map (fun k => ⟨r.id, some k.actor, .conflict k⟩) ++
+    ((allocators r).filter (fun a => !r.allocating.contains a)).map
+      (fun a => ⟨r.id, some a, .undeclaredAllocation⟩) ++
+    (r.allocating.filter (fun a => !(allocators r).contains a)).map
+      (fun a => ⟨r.id, some a, .spuriousAllocation⟩) ++
+    (r.survival.filter (fun c => c.required && !survives r c)).map
+      (fun c => routeFault (.survival c (exposures r c)))
 
 /-- Only full coverage certifies a route. Binding-only output is a diagnostic comparison. -/
 structure Prepared (r : Route) : Type where
@@ -456,21 +643,23 @@ structure Report where
   exposure : List (Actor × Path)
   /-- Known exhaustion results, separate from possible process loss. -/
   failures : List (Actor × Path)
-  /-- Scope-specific guarantee results. -/
+  /-- Scope-specific guarantee results: one row per active key, never two for one key. -/
   scopes : List Coverage
+  /-- Route allocation declaration, by part and direction. -/
+  allocating : List Actor
+  /-- Composed survival results, separate from the four scoped guarantees. -/
+  survival : List (SurvivalClaim × Bool)
 
-/-- Type evidence also establishes unrequested destruction guarantees. Add each such scope
-once when it was not already included among the explicit checks. -/
-def assessed (r : Route) : List Requirement :=
-  let implicitScopes := r.wires.flatMap fun wire =>
-    [Guarantee.cleanup, .release].filterMap fun g =>
-      let req : Requirement := ⟨.decode wire.id, .decoded, g, false, none⟩
-      let present := r.guarantees.any fun other =>
-        decide (other.actor = req.actor ∧ other.scope = req.scope ∧ other.property = g)
-      if !present && established r req then some req else none
-  r.guarantees ++ implicitScopes
+/-- `def~sdk-guarantee-scope-status~2`: required, established and admitted for one key.
+Admitted holds exactly when required and established, and only once preparation has succeeded. -/
+def statusRow (r : Route) (k : ScopeKey) : Coverage :=
+  ⟨probe r k (keyMechanism r k), keyEstablished r k,
+    keyRequired r k && keyEstablished r k && (issues r .eachPart).isEmpty⟩
 
-/-- W637 retains binding permit details on mixed routes and separates exposure from failures. -/
+/-- A scope is active when it is required or established. Inactive scopes may be omitted. -/
+def active (r : Route) (k : ScopeKey) : Bool := keyRequired r k || keyEstablished r k
+
+/--  retains binding permit details on mixed routes and separates exposure from failures. -/
 def startupReport (r : Route) (_witness : Prepared r) : Report :=
   let sites := inventory r
   let paths := (sites.filter (·.used)).flatMap fun site =>
@@ -483,8 +672,8 @@ def startupReport (r : Route) (_witness : Prepared r) : Report :=
     setup := r.setup
     exposure := paths.filter (fun x => x.2.policy.processLoss != some false)
     failures := paths.filter (fun x => x.2.policy.exhaustion.isSome)
-    scopes := (assessed r).map fun g =>
-      let holds := established r g
-      ⟨g, holds, g.required && holds⟩ }
+    scopes := ((candidates r).filter (active r)).map (statusRow r)
+    allocating := r.allocating
+    survival := r.survival.map fun c => (c, survives r c) }
 
 end UPProtocol.Basics.Heap

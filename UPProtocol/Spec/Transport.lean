@@ -6,9 +6,7 @@ import UPProtocol.Spec.Transport.Delivery
 import UPProtocol.Spec.Transport.Iceoryx2
 import UPProtocol.Spec.Transport.LoLa
 import UPProtocol.Spec.Transport.Message
-import UPProtocol.Spec.Transport.Metadata
 import UPProtocol.Spec.Transport.Owned
-import UPProtocol.Spec.Transport.ReturnBank
 import UPProtocol.Spec.Transport.Routes
 import UPProtocol.Spec.Transport.SomeIp
 import UPProtocol.Spec.Transport.Translator
@@ -29,7 +27,7 @@ See `UPProtocol.Thm.Transport` for proofs of the following results.
 ## up-spec References
 
 * `basics/uattributes.adoc`
-  * `def~umessage-send-validation-set~1`
+  * `def~umessage-send-validation-set~2`
 * `up-l1/utransport.adoc`
   * `dsn~utransport-send-refusal-order~1`
 * `up-l1/utransport-owned/overview-and-send.adoc`

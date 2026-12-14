@@ -5,27 +5,29 @@ import UPProtocol.Spec.Transport.Classic
 
 ## Main definitions
 
-`serviceName`, `iceCompatible`, `zenoh`, `cloud`, `mqtt`, `restoreTtl`, `restoreBody`.
+`serviceName`, `iceCompatible`, `zenoh`, `cloud`, `mqtt`, `restoreTtl`, `restoreBody`,
+`restoreOptionalString`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
-`canonical_ttl`, `nonempty_round_trip`, `sink_property`.
+`canonical_ttl`, `mqtt_strings`, `mqtt_string_three_way_round_trip`, `sink_property`.
 
 ## up-spec References
 
 * `up-l1/bindings/mqtt_5.adoc`
-  * `dsn~up-transport-mqtt5-attributes-mapping~4`
+  * `dsn~up-transport-mqtt5-attributes-mapping~5`
+  * `dsn~up-transport-mqtt5-segment-authority-value~2`
   * `dsn~up-transport-mqtt5-ttl-receiver-expiry~1`
 * `up-l1/bindings/zenoh.adoc`
   * `dsn~up-transport-zenoh-key-expr~2`
-  * `dsn~up-transport-zenoh-attributes-version-order~1`
-  * `dsn~up-transport-zenoh-attributes-protobuf-encoding~1`
+  * `dsn~up-transport-zenoh-attributes-version-order~2`
+  * `dsn~up-transport-zenoh-attributes-protobuf-encoding~2`
 * `up-l1/bindings/cloudevents.adoc`
   * `dsn~ce-ttl-plevel-sender-range~1`
-  * `dsn~ce-payload-opaque-carriage-datacontenttype~1`
+  * `dsn~ce-payload-opaque-carriage-datacontenttype~2`
   * `dsn~ce-ttl-plevel-receiver-negative~1`
-  * `dsn~cloudevents-uattributes-mapping-table~1`
+  * `dsn~cloudevents-uattributes-mapping-table~2`
 * `up-l1/bindings/iceoryx2.adoc`
   * `dsn~up-transport-iceoryx2-service-name~2`
 -/
@@ -89,14 +91,24 @@ def iceCompatible (sender receiver : List Member) (pubSub : Bool) : Bool :=
     | .inlineBytes _ => true
     | _ => false
 
-/-- W637 also requires evidence against the deployed middleware release and shared memory ABI. -/
+/--  also requires evidence against the deployed middleware release and shared memory ABI. -/
 def iceAdmitted (sender receiver : List Member) (pubSub typeContract relocatable : Bool) : Bool :=
   iceCompatible sender receiver pubSub && typeContract && relocatable
 
-/-- Zenoh priority in ascending order, with the default class left to the deployment. -/
-def zenohPriority (p : UPriority) : Option String :=
-  ["BACKGROUND", "DATA_LOW", "DATA", "DATA_HIGH", "INTERACTIVE_LOW",
-    "INTERACTIVE_HIGH", "REAL_TIME"][p.rank - 1]?.filter (fun _ => p != .unspecified)
+/-- The effective class: an absent or unspecified priority is CS1 (upriority.adoc:67–69). -/
+def effectivePriority (p : UPriority) : UPriority := if p == .unspecified then .cs1 else p
+
+/-- Zenoh priority in ascending order, mapped from the effective class. An
+unspecified priority maps to DATA_LOW, exactly like explicit CS1. -/
+def zenohPriority (p : UPriority) : String :=
+  match effectivePriority p with
+  | .unspecified | .cs1 => "DATA_LOW"
+  | .cs0 => "BACKGROUND"
+  | .cs2 => "DATA"
+  | .cs3 => "DATA_HIGH"
+  | .cs4 => "INTERACTIVE_LOW"
+  | .cs5 => "INTERACTIVE_HIGH"
+  | .cs6 => "REAL_TIME"
 
 /-- Protocol version followed by protobuf metadata, then opaque body bytes. -/
 structure Resource where
@@ -104,8 +116,8 @@ structure Resource where
   key : String
   /-- One Zenoh v1 buffer, with no inner delimiter. -/
   attachment : Bytes
-  /-- Zenoh traffic class. -/
-  priority : Option String
+  /-- Zenoh traffic class of the effective priority. -/
+  priority : String
   /-- Opaque transport payload. -/
   body : Bytes
   deriving DecidableEq
@@ -136,15 +148,15 @@ def zenoh (encodeAttrs : Message → Bytes) (name : String) (m : Message) : Opti
 /-- Generated protobuf accessor for field 6. -/
 def ttlAccessor (x : Option Nat) : Nat := x.getD 0
 
-/-- A proto3 scalar has already lost presence. W637 omits zero at this boundary. -/
+/-- A proto3 scalar has already lost presence. omits zero at this boundary. -/
 def implicitTtl (n : Nat) : Option Nat := if n == 0 then none else some n
 
-/-- CloudEvent core strings, optional extension strings and typed CE Integer properties. -/
+/-- CloudEvent core strings, optional extension strings and signed CE Integer properties. -/
 structure CloudEvent where
   /-- Core and extension text attributes. -/
   strings : List (String × String)
-  /-- Presence-preserving CE Integer values. -/
-  integers : List (String × Nat)
+  /-- Presence-preserving signed 32-bit CE Integer values. -/
+  integers : List (String × Int)
   /-- Optional binary data. -/
   data : Option Bytes
   deriving DecidableEq
@@ -157,7 +169,8 @@ def property {α : Type} (k : String) (x : Option α) : List (String × α) :=
 def cloudUInt (n : Int) : Option UInt32 :=
   if n < 0 || n > 2147483647 then none else some (UInt32.ofNat n.toNat)
 
-/-- Convert a presence-aware input to a CloudEvent, checking signed bounds first. -/
+/-- Convert a presence-aware input to a CloudEvent, preserving signed `commstatus` verbatim
+and checking non-negative signed bounds on `ttl` and `permission`. -/
 def cloud (m : Message) : Except UCode CloudEvent :=
   if !m.valid then .error .invalidArgument
   else if !image .cloudEvents m then .error .outOfRange
@@ -168,17 +181,25 @@ def cloud (m : Message) : Except UCode CloudEvent :=
       ("source",m.source.render)] ++ property "sink" (m.sink.map Uri.render) ++
       property "priority" (priorityText m.priority) ++ property "token" m.token ++
       property "reqid" (m.requestId.map idText) ++ property "traceparent" m.trace
-    let ns := property "ttl" m.ttl ++ property "plevel" m.permission ++
-      property "commstatus" (m.status.map UCode.toNat) ++ property "pformat" m.encoding
+    let ns := property "ttl" (m.ttl.map Int.ofNat) ++
+      property "plevel" (m.permission.map Int.ofNat) ++
+      property "commstatus" (m.status.map Int32.toInt) ++
+      property "pformat" (m.encoding.map Int.ofNat)
     .ok ⟨ss, ns, m.payload⟩
 
 /-- Convert from an implicit-presence source, retaining all positive TTL scalars. -/
 def cloudProto (m : Message) : Except UCode CloudEvent :=
   cloud { m with ttl := implicitTtl (ttlAccessor m.ttl) }
 
--- SPEC-GAP [A07-U05]: MQTT omits even present empty optional strings.
-/-- MQTT's lossy string mapping. -/
-def nonempty (x : Option String) : Option String := x.filter (!·.isEmpty)
+/-- Reconstruct an optional MQTT 5 User Property string distinctly across absent (`none`),
+present-empty (`some ""`), and present-nonempty (`some s`), rejecting duplicate keys
+-/
+def restoreOptionalString (props : List (String × String)) (key : String) :
+    Option (Option String) :=
+  match props.filter (·.1 == key) with
+  | [] => some none
+  | [(_, v)] => some (some v)
+  | _ => none
 
 /-- MQTT 5 packet fields relevant to uProtocol. -/
 structure Packet where
@@ -196,23 +217,25 @@ structure Packet where
   body : Bytes
   deriving DecidableEq
 
-/-- Map attributes using the presence table as a guard on the formatting clauses. -/
+/-- Map attributes using literal presence for optional strings (`10`, `11`) and signed decimal
+formatting for `commstatus` (`8`). -/
 def properties (m : Message) : List (String × String) :=
   [("uP","1"), ("1",idText m.id), ("2",typeText m.kind), ("3",m.source.render)] ++
     property "4" (m.sink.map Uri.render) ++ property "5" (priorityText m.priority) ++
     property "6" ((m.ttl.filter (· > 0)).map toString) ++
     property "7" (m.permission.map toString) ++
-    property "8" (m.status.map (toString ∘ UCode.toNat)) ++
-    property "10" (nonempty m.token) ++ property "11" (nonempty m.trace)
+    property "8" (m.status.map fun n => toString n.toInt) ++
+    property "10" m.token ++ property "11" m.trace
 
-/-- Construct a packet after validation and the contractual remote destination check. -/
+/-- Construct a packet after validation and the shared intrinsic domain check (
+). Off-vehicle D2D evaluates original sink eligibility before any local substitution
+and substitutes only `source` after eligibility holds. -/
 def mqtt (name : String) (remote : Bool) (m : Message) : Except UCode Packet :=
-  if !m.valid || (remote && m.sink.isNone) then .error .invalidArgument
+  if !m.valid then .error .invalidArgument
+  else if !mqttDomain name remote m then .error .outOfRange
   else
     let target := if remote then
-        (if m.source.authority.isEmpty then name else m.source.authority) ++ "/" ++
-        (if let some u := m.sink then
-          if u.authority.isEmpty then name else u.authority else "")
+        emitted name m.source ++ "/" ++ (m.sink.map Uri.authority).getD ""
       else topic name m
     .ok { target, properties := properties m
           expiry := (m.ttl.filter (· > 0)).map fun n => (n + 999) / 1000

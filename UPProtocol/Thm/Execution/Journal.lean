@@ -8,7 +8,7 @@ import UPProtocol.Spec.Execution.Streamer
 `rpc_partition` and `attempt_partition` work on every occurrence of the executed trace.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-422
+* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
 * up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
 * up-l2/streamer/workers-and-route-gates.adoc:431-455,628
 * up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
@@ -81,8 +81,8 @@ private theorem drop_safe (r : Route) (s : State) (i : Nat) (why : Cause) (rev :
   · exact account_safe ..
 
 /-- An eviction replaces one ticket and a free-slot admission grows within capacity. -/
-private theorem park_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (rev : Reverse) :
-    Extends r s (park r s i t rev) := by
+private theorem park_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
+    (rev : Reverse) : Extends r s (park r s i t w rev) := by
   unfold park
   split
   · refine unchanged rfl rfl ?_ (Nat.le_refl _)
@@ -90,15 +90,16 @@ private theorem park_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (rev : 
     omega
   · split
     · rename_i x xs _ h
-      have d := drop_safe r (hold s i { t with stage := .parked }) x .full rev
+      have d := drop_safe r (hold s i { t with stage := .parked }) x
+        (victimCause (hold s i { t with stage := .parked }) x w) rev
       exact ⟨d.stable, d.gate, by simp [h], d.count⟩
     · exact account_safe ..
 
 /-- A fresh admission takes one ordinal before checking refusal or retention. -/
-private theorem admitted (r : Route) (s : State) (x : Ingress) (cap : Capacity)
+private theorem admittedCore (r : Route) (s : State) (x : Ingress) (cap : Capacity)
     (w : Option Nat) (who : CounterOwner) (v : Reverse) :
-    Extends r s (receiveFrame r s x cap w who v) := by
-  unfold receiveFrame
+    Extends r s (receiveCore r s x cap w who v) := by
+  unfold receiveCore
   split
   · exact same r s
   · split
@@ -112,36 +113,40 @@ private theorem admitted (r : Route) (s : State) (x : Ingress) (cap : Capacity)
           exact unchanged rfl rfl id (Nat.le_succ _)
         · exact unchanged rfl rfl id (Nat.le_succ _)
 
+/-- A foreign frame leaves the route unchanged; any other input is a core admission. -/
+private theorem admitted (r : Route) (s : State) (x : Ingress) (cap : Capacity)
+    (w : Option Nat) (who : CounterOwner) (v : Reverse) :
+    Extends r s (receiveFrame r s x cap w who v) := by
+  unfold receiveFrame
+  split
+  · exact same r s
+  · exact admittedCore ..
+
 /-- Failure processing preserves capacity and all prior dispositions. -/
 private theorem failure_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
     (c : UCode) (v : Reverse) : Extends r s (onFailure r s i t w c v) := by
   unfold onFailure
   split
   · exact drop_safe ..
-  · split
-    · exact drop_safe ..
-    · exact park_safe ..
+  · exact park_safe ..
 
-/-- Both interlocked and weak transport returns preserve journal safety. -/
+/-- All transport returns preserve journal safety. -/
 private theorem return_safe (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
-    (a : Return) (lock : Bool) (v : Reverse) : Extends r s (returned r s i t w a lock v) := by
-  let u := { s with
-    physical := s.physical ++ [i]
-    violations := if (expiry t.frame w).isSome then i :: s.violations else s.violations }
+    (a : Return) (v : Reverse) : Extends r s (returned r s i t w a v) := by
+  let u := { s with physical := s.physical ++ [i] }
   have physical : Extends r s u := unchanged rfl rfl id (Nat.le_refl _)
   unfold returned
   dsimp only
   split
   · exact same r s
-  · split
-    · exact drop_safe ..
-    · cases a with
-      | success => exact extends_trans physical (settle_safe ..)
-      | failure => dsimp only; split <;> first | exact drop_safe .. | exact failure_safe ..
-      | ackLost =>
-        dsimp only
-        apply extends_trans physical
-        split <;> first | exact drop_safe .. | exact failure_safe ..
+  · cases a with
+    | success =>
+      dsimp only
+      split
+      · exact extends_trans physical (settle_safe ..)
+      · exact extends_trans physical (drop_safe ..)
+    | failure => exact failure_safe ..
+    | ackLost => exact extends_trans physical (failure_safe ..)
 
 /-- Each worker primitive, gate change and return preserves earlier commitments and losses. -/
 theorem step_invariant (r : Route) (s : State) (w : Option Nat) (v : Reverse) (e : Event) :
@@ -165,18 +170,22 @@ theorem step_invariant (r : Route) (s : State) (w : Option Nat) (v : Reverse) (e
       · split
         · exact drop_safe ..
         · exact unchanged rfl rfl (Nat.le_trans List.length_erase_le) (Nat.le_refl _)
-  | finish i a lock =>
+  | finish i a =>
     simp only [step]
     cases s.pending i with
     | none => exact same r s
-    | some t => exact return_safe r s i t w a lock v
+    | some t => exact return_safe r s i t w a v
   | drain =>
     simp only [step, sweep]
     split
     · exact same r s
     · split
-      · exact drop_safe ..
       · exact same r s
+      · split
+        · exact drop_safe ..
+        · split
+          · exact drop_safe ..
+          · exact same r s
   | release | reverseDone =>
     simp only [step]
     split <;> exact unchanged rfl rfl id (Nat.le_refl _)

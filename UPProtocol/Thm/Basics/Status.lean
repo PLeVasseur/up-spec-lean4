@@ -7,7 +7,7 @@ import UPProtocol.Spec.Basics.Status
 `priority_table`, `refusal_rejects_success` and `deadline_past`.
 
 ## up-spec References
-basics/upriority.adoc:26–58, up-core-api/uprotocol/v1/ucode.proto:23–25,
+basics/upriority.adoc, `def~upriority-classes~1`, up-core-api/uprotocol/v1/ucode.proto,
 up-l2/api.adoc (invocation deadline).
 -/
 

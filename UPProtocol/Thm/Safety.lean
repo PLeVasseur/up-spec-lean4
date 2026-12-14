@@ -21,5 +21,5 @@ See `UPProtocol.Thm.Safety.EndToEndFFI` for `freedom_from_interference`.
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~1`
+  `req~ssr-element-configurations~2`
 -/

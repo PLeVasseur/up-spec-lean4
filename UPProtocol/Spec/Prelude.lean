@@ -2,8 +2,8 @@
 # Eclipse uProtocol — Executable Specification Prelude
 
 Shared foundational data types aligned with the Eclipse uProtocol core protobuf
-contracts (`up-core-api/uprotocol/v1/*.proto`) and the frozen `up-spec` baseline
-(`tree_oid: c3ac9583e4410d10fb414bd87de44a0c53325c8e`).
+contracts (`up-core-api/uprotocol/v1/*.proto`) and the sealed `up-spec`
+tree (`tree_oid: 1563402e7290b88b8e19908e86b6adb57441df1e`).
 
 Following the `cedar-spec` separation pattern, this file contains only computable
 specifications and core data definitions. Proofs of Prelude properties live in
@@ -15,17 +15,17 @@ specifications and core data definitions. Proofs of Prelude properties live in
 * `UPProtocol.UPriority` — canonical QoS priority classes (`CS0..CS6`).
 * `UPProtocol.MonotonicMs` & `UPProtocol.isWithinDeadline` — monotonic deadline predicate.
 * `UPProtocol.HeapClass` — post-startup allocation discipline classes.
-* `UPProtocol.SafetyLevel` — safety integrity modeling tag (`qm`, `asilB`).
 
 ## up-spec References
 * `up-core-api/uprotocol/v1/ucode.proto`
 * `up-core-api/uprotocol/v1/uattributes.proto`
+* basics/upriority.adoc, `def~upriority-classes~1`, `dsn~upriority-default-class~1`
 * `basics/resources/heap-classes-and-permits.adoc`
 -/
 
 namespace UPProtocol
 
-/-- Canonical uProtocol error and status codes (`uprotocol/v1/ucode.proto`). -/
+/-- Canonical uProtocol error and status codes (`up-core-api/uprotocol/v1/ucode.proto`). -/
 inductive UCode where
   /-- Success (`0`). -/
   | ok
@@ -63,7 +63,7 @@ inductive UCode where
   | unauthenticated
   deriving DecidableEq, Repr, BEq
 
-/-- Wire numeric tag for `UCode` matching `uprotocol/v1/ucode.proto`. -/
+/-- Wire numeric tag for `UCode` matching `up-core-api/uprotocol/v1/ucode.proto`. -/
 def UCode.toNat : UCode → Nat
   | .ok                 => 0
   | .cancelled          => 1
@@ -104,7 +104,7 @@ def UCode.ofNat? : Nat → Option UCode
   | 16 => some .unauthenticated
   | _  => none
 
-/-- Canonical message kinds (`uprotocol/v1/uattributes.proto`, `UMessageType`). -/
+/-- Canonical message kinds (`up-core-api/uprotocol/v1/uattributes.proto`, `UMessageType`). -/
 inductive UMessageType where
   /-- Unspecified (`0`). -/
   | unspecified
@@ -118,7 +118,9 @@ inductive UMessageType where
   | notification
   deriving DecidableEq, Repr, BEq
 
-/-- Canonical QoS priority classes (`uprotocol/v1/uattributes.proto`, `UPriority`). -/
+/-- Canonical QoS priority classes (`up-core-api/uprotocol/v1/uattributes.proto`, `UPriority`).
+The closed seven-class domain carries no scheduling or assurance guarantee
+(`def~upriority-classes~1`). -/
 inductive UPriority where
   /-- Unspecified (`0`). -/
   | unspecified
@@ -130,11 +132,13 @@ inductive UPriority where
   | cs2
   /-- Streaming of multimedia content, tag 4. -/
   | cs3
-  /-- Minimum priority floor for RPC requests and responses (`5`). -/
+  /-- Lowest class an RPC Request may carry (`5`). The floor binds the request and the
+  provider's copy into its response; isolated validation of a single response does not impose
+  it (`dsn~upriority-default-class~1`). -/
   | cs4
   /-- Important traffic, with signaling as a typical use, tag 6. -/
   | cs5
-  /-- Safety-critical / network control traffic (`7`). -/
+  /-- Highest priority class (`7`); network control is a usage guidance example only. -/
   | cs6
   deriving DecidableEq, Repr, BEq
 
@@ -155,7 +159,7 @@ instance : LE UPriority where
 instance : DecidableRel (α := UPriority) (· ≤ ·) :=
   fun a b => inferInstanceAs (Decidable (a.rank ≤ b.rank))
 
-/-- True iff `p` meets or exceeds the `CS4` priority floor required for RPC traffic. -/
+/-- True iff `p` meets or exceeds the `CS4` floor for an RPC Request and the response copying it. -/
 def UPriority.isRpcEligible (p : UPriority) : Bool :=
   decide (UPriority.cs4 ≤ p)
 
@@ -177,15 +181,6 @@ inductive HeapClass where
   | class2PermittedMiddleware
   /-- Class 3: serialized-route heap allocation by explicitly named actors. -/
   | class3SerializedAllocation
-  deriving DecidableEq, Repr, BEq
-
-/-- Modeling tag distinguishing QM and ASIL-B assurance scopes (profile-level model tag;
-    not a wire-level protobuf field). -/
-inductive SafetyLevel where
-  /-- Quality Management (`QM`) scope. -/
-  | qm
-  /-- Automotive Safety Integrity Level B (`ASIL-B`) scope. -/
-  | asilB
   deriving DecidableEq, Repr, BEq
 
 end UPProtocol

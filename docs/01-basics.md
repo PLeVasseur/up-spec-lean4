@@ -1,6 +1,7 @@
-# Basics at W637
+# Basics
 
-These modules target the sealed up-spec tree `92fa3d1590e9fcaf66719a35d1197ec89a2db983`.
+These modules target the sealed up-spec tree
+`1563402e7290b88b8e19908e86b6adb57441df1e` (v0.5.0).
 The [definitions](../UPProtocol/Spec/Basics.lean) run without a solver.
 The [proofs](../UPProtocol/Thm/Basics.lean) state their input assumptions.
 The [walkthrough](../UPProtocol/Examples/Basics.lean) exercises both outcomes with `#guard`.
@@ -25,38 +26,57 @@ Run `./scripts/verify.sh` at the project root. SDK credit is zero.
 * [Proto](../UPProtocol/Spec/Basics/Proto.lean) takes the descriptor before reading any bytes.
   [Wire proofs](../UPProtocol/Thm/Basics/Proto.lean) cover fixed64, unsigned varints,
   repeated scalars and ancestor presence. Recognized fields, bounded varints and strict UTF-8
-  define this codec's scope. The status reader treats each serialized Any envelope as opaque.
-  See `basics/uri.adoc:85–184` and `basics/error_model.adoc` at `req~ustatus-data-model-impl~3`.
+  define this codec's scope. The status reader checks that each serialized Any is a decodable
+  envelope and keeps its contents opaque: every field key names a field number in
+  `1 ..= 2^29 - 1`, unsigned varints stay below `2^64` and lengths are non-negative `int32`
+  values (`any_key_bound`, `readU64_bound`, `readBlock_bound`). An unknown type URL is accepted.
+  Unrecognized signed codes are retained as raw numbers.
+  See `basics/uri.adoc` at `dsn~uri-schema-generation-no-default~2` and
+  `basics/error_model.adoc` at `req~ustatus-data-model-impl~4`.
 * [UUID](../UPProtocol/Spec/Basics/UUID.lean) accepts any standalone word pair.
   Message and correlation identifiers require v7.
   [history_unique](../UPProtocol/Thm/Basics/UUID.lean)
   assumes an atomic, retained log, with time and entropy supplied by the caller.
-  See `basics/uuid.adoc:112–136` and `basics/uattributes.adoc:232–273`.
+  Freshness is scoped to one issuer's own history across restarts (`dsn~up-attributes-id~3`).
+  See `basics/uuid.adoc:112–136` and `basics/uattributes.adoc:232–289`.
 * [UAttributes](../UPProtocol/Spec/Basics/UAttributes.lean) starts with extracted descriptor
-  fields. Use `readEncoding?` before scalar merging if occurrences are available.
+  fields. A `Raw` header keeps every tag-12 occurrence; `decode?` fails the enclosing read if any
+  occurrence exceeds `0xFFFF`, before last-value-wins merging
+  (`req~uattributes-data-model-proto-read-width~2`, `encoding_occurrence`, `decode_checked`).
   `sendRaw` routes an unset or unknown kind to InvalidArgument. Payload presence distinguishes
-  empty bytes from absence. W637 rejects priorities outside 0–7 for every kind.
+  empty bytes from absence. Priorities outside 0–7 are rejected for every kind.
   Zero means unset and defaults to CS1 on non-requests. Request origination supplies CS4 only
   for API omission. Checked requests need a positive TTL and a class from CS4 through CS6.
   [validation_iff](../UPProtocol/Thm/Basics/UAttributes.lean) checks the 34 rows and additional
   send conditions, sharing the address, trace and v7 predicates. `success_iff_handed` equates
   Ok and handover. External refusal inputs must carry non-Ok codes.
-  See `basics/uattributes.adoc` at `def~umessage-send-validation-set~1`,
-  `dsn~up-attributes-traceparent~2` and `up-l1/utransport.adoc:252–310`.
-* [Status](../UPProtocol/Spec/Basics/Status.lean) gives the W637 class descriptions.
+  `valid_trace_chars` holds independently of the trace predicate's version interpretation.
+  A later version's extension fields are an explicit premise of `traceValueWith`.
+  See `basics/uattributes.adoc` at `def~umessage-send-validation-set~2`,
+  `dsn~up-attributes-traceparent~3` and `up-l1/utransport.adoc:252–310`.
+* [Status](../UPProtocol/Spec/Basics/Status.lean) gives the priority class descriptions.
   CS2 covers operations, administration and management. CS3 covers multimedia streaming.
   CS5 means important traffic, with signaling as the example. Typical use is guidance only.
   [priority_table and deadline_past](../UPProtocol/Thm/Basics/Status.lean) check wire ranks,
-  the request floor and arbitrary clock overruns. See `basics/upriority.adoc:26–58`.
-  The shared Prelude owns the numeric tags. Its older CS2, CS3 and CS5 comments conflict
-  with this table and are outside the Basics file set.
+  the request floor and arbitrary clock overruns. See `basics/upriority.adoc` at
+  `def~upriority-classes~1` and `dsn~upriority-default-class~1`. The CS4 floor binds the
+  request originator and the provider's copy into its response. Isolated validation of a
+  single response does not impose it. The Prelude owns the numeric tags and agrees with the
+  class table.
 * [Rpc](../UPProtocol/Spec/Basics/Rpc.lean) checks typed provider outcomes and example bytes.
   [reply_passes](../UPProtocol/Thm/Basics/Rpc.lean) covers message fields. Only `produce?`
   checks freshness against the request and history. Provider success sends a present payload,
   possibly empty. A consumer can accept an absent payload. An omitted status means Ok.
   A present nonzero status wins even if a decoded detail disagrees. Delivery rechecks message
   TTL against wall time, while invocation expiry uses its selected creation clock.
-  See `basics/error_model.adoc:125–183` and `up-l2/api.adoc:370–478`.
+  The provider copy duties (`providerCopies`, `providerReply`) and the client correlation key
+  (`clientKey`: response type, present matching `requestId`, reversed endpoints) belong to
+  different actors. `clientKey_iff` and `clientKey_ignores_copies` show that the response's own
+  ID, status, priority and TTL never affect correlation. Advisory, provisional and refused
+  arrivals keep the call pending (`nonterminal_pending`); a failed required clock read expires a
+  pending call (`clock_failure_expires`); a stop never commits success (`stop_not_ok`).
+  See `basics/error_model.adoc:125–217`, `basics/uattributes.adoc:721–766` and
+  `up-l2/api.adoc:410–532`.
 
 ## Resources over a trace
 
@@ -69,7 +89,7 @@ Run `./scripts/verify.sh` at the project root. SDK credit is zero.
 * [Startup](../UPProtocol/Spec/Basics/Startup.lean) checks each backing contract before linking
   and before placement. An exclusive lifetime grant and residency preparation are input evidence.
   [reachable_intake](../UPProtocol/Thm/Basics/Startup.lean) starts with backed reservations.
-  `budget_trace` preserves a supplied placement ceiling. The W637 worked layout computes
+  `budget_trace` preserves a supplied placement ceiling. The worked layout computes
   2,016 bytes, counting registrations, tables, headers, disjoint queued and retained frames,
   and deferred backlogs. Object extents include any padding charged to them. An unknown
   forecast factor yields no deployment upper bound. Per-run observations remain available.
@@ -86,57 +106,128 @@ Run `./scripts/verify.sh` at the project root. SDK credit is zero.
   live identities. The model assumes authenticated handles and makes no scheduling claim.
   See `modes-and-lifetimes.adoc:444–472` and `startup-sealing.adoc:242–257`.
 * [Permits](../UPProtocol/Spec/Basics/Permits.lean) bind each middleware allocation to the
-  build, operation, allocator, domain, contract and policy.
+  build, operation, allocator, domain, contract, policy and every reached dependency. A `Shared`
+  permit lists every participant's exact scope and justifies the combined live and peak demand
+  (`shared_member`, `shared_combined`).
   [configured_bounds](../UPProtocol/Thm/Basics/Permits.lean)
   requires live and peak derivations for the fixed-unit model. Measurement alone fails.
-  See `heap-classes-and-permits.adoc` at `req~sdk-heap-class2-permit~1`.
+  See `heap-classes-and-permits.adoc` at `req~sdk-heap-class2-permit~2`.
 * [HeapClasses](../UPProtocol/Spec/Basics/HeapClasses.lean) checks both wire declarations and
   computes the maximum over used directions, the binding and runtime providers.
   [class_two_witness and mixed_report](../UPProtocol/Thm/Basics/HeapClasses.lean) require a
   matching permit and retain its details on mixed Class 3 routes. A Class 3 provider alone
-  needs no Class 2 permit. Process exposure and known failures have distinct report fields.
+  needs no Class 2 permit, and neither does an unused direction (`unused_no_permit`), although
+  both directions still declare their class. Process exposure and known failures have distinct
+  report fields.
   See `heap-refusals-and-reports.adoc:383–473,583–585`.
 * The deployment supplies truthful inventories, reviewed policies and scoped mechanisms.
   Type evidence of absent teardown establishes only cleanup and non-waiting release for decoded
   destruction. A nonallocating destructor can still wait. A provider-wide wait defeats an
   acquisition claim. Startup acquisition and failure cleanup are separate from runtime class.
   An autonomous release service needs immediate handoff, continuing charge and all six
-  isolation checks. Required, established and admitted flags are distinct. Process survival
-  is a separate check alongside the four guarantees in `resource-guarantees.adoc:29–76,107–347`.
+  isolation checks. Required, established and admitted flags are distinct, and setup refusal,
+  refusal flags and report rows all use one per-key evidence resolution (`conflict_exact`,
+  `required_established`). Only a valid service is release evidence (`services_release_only`).
+  Admission is reported only after successful preparation (`row_flags`). The four
+  guarantees are closed. Process survival is not a scoped guarantee row: `SurvivalClaim` and
+  `survives` compose it over an explicit fault domain that covers every used and setup part,
+  so a binding-only `localNonTermination` fact never suffices. Every covered
+  provider's own policy, including cleanup, is checked even without an allocating path, and a
+  refusal names each exposed operation (`exposures`, `survival_domain`, `survival_refused`).
+  Each used allocating
+  part must also appear in the route-level `allocating` declaration, by part and direction.
+  Agreement of the class maxima alone never admits a route (`undeclared_refused`).
+  See `resource-guarantees.adoc:29–76,107–347`.
 * [Ledger](../UPProtocol/Spec/Basics/Ledger.lean) checks selection, context and conditions
   before dispatch. A provider refusal records the operation without changing any charge.
   [no_fallback](../UPProtocol/Thm/Basics/Ledger.lean) covers every finite suffix within the
   same route book. Operation IDs are stable in that book. Pending units remain charged.
   `operate` models one hold with one policy for resize and release. A move invalidates the old
-  revision. A refused release allows a fresh retry. The ledger takes successful physical
-  returns as observations. No provider capacity or implementation progress follows.
+  revision. A refused release allows a fresh retry with a new attempt ID. On its own, `operate`
+  assumes the hold came from a live grant. `Book.hold?` builds holds only from charges the book
+  currently holds and returns the book's current record once an action is recorded.
+  `operateIn` accepts only that current record, records every resolved attempt, and removes the
+  charge in the same transition as a completed release (`stale_refused`, `operate_in_records`).
+  `run_issued` proves every held charge came from one of the book's own grants.
+  The ledger takes successful physical returns as observations. No provider capacity or
+  implementation progress follows.
   See `memory-providers.adoc:81–238`, `memory-provider-usage.adoc:275–305,633–699` and
   `memory-provider-refusals.adoc:30–238`. Resource filenames above are under `basics/resources/`.
 
-## Source questions from audit A06
+## Settled specification semantics and negative controls
 
-The numbered entries match `SPEC-GAP` markers. Each pairs a witness with a conditional result.
-Different interpretations can give different results on the same input.
+Where a theorem shows an alternative reading, that reading is a deliberate negative control,
+never an open choice:
 
-1. **S01** — `repeated_widths` shows how merging hides overflow. `width_at_cursor` checks
-   each occurrence. `encoding_occurrence` covers extracted encoding IDs.
-2. **S02** — `ancestor_presence` distinguishes missing tags from explicit zero.
-   `packed_present` requires tags 2, 3 and 4. Tag 2 packs low type and high instance.
-   Absent authority means local in the example at `basics/uri.adoc:150`.
-3. **S03** — `option_edges` and `option_roles` distinguish the option comments in
-   `up-core-api/uprotocol/uoptions.proto:55–64,90–92,222–224` from usable endpoints.
-   W637 settles the registry ranges. A short service label alone lacks a category.
-4. **S04** — `version_exhaustion` and `version_available` place the last concrete major at
-   254. `basics/versioning.adoc:40,91` supplies no migration rule.
-5. **S05** — `ttl_presence_loss` and `ttl_semantics` show that wire tag 6 loses zero presence
-   without changing expiry. W637 clarifies priority zero separately.
-6. **S06** — `attachment_gap` compares the binding-only reading for a nonbinding provider.
-   Only per-part coverage can certify a route. W637 settles mixed binding reports.
-7. **S07** — `queued_after_failure` shows delivery can remain possible before any lease.
-   `failed_reuse` proves the repaired physical-return rule when queues have drained.
-8. **S08** — `wrong_method` and `consume_exact` expose the client policy of exact endpoints,
-   priority, TTL and echoed identifier. Provider copying rules are separate.
-9. **S09** — `unknown_status_loss` and `failure_preserved` retain unknown signed failures.
-   Mapping these to a closed application enum remains unspecified.
-10. **S10** — `issuer_collision` and `history_unique` distinguish independent issuers from
-    one retained serialized history. The latter gives no cross-issuer collision bound.
+1. **Pre-merge tag width checks** — Every tag occurrence is width-checked before merging
+   (`req~uri-data-model-proto-read-width-type-id~2` and siblings, uri.adoc:108–129;
+   `req~uattributes-data-model-proto-read-width~2`). `width_at_cursor` and
+   `encoding_occurrence` prove it; `repeated_widths` is the merge-first negative control.
+2. **Ancestor tag presence** — `dsn~uri-schema-generation-no-default~2`: an omitted ancestor
+   tag fails the conversion and an explicitly encoded empty authority is local
+   (`ancestor_presence`, `packed_present`, `ancestor_vectors`).
+3. **Assignable schema option ranges** — `uoptions.proto:55–62,104–110,240–244` give assignable
+   values: a registry-eligible service, a method in `0x0001 ..= 0x7FFF` and a topic in
+   `0x8000 ..= 0xFFFE`. `described` enforces them (`option_edges`, `option_roles`). A short
+   service label alone lacks a category.
+4. **Major version ceiling and successor identity** — The 8-bit field addresses majors
+   `0 ..= 254`; released majors are `1 ..= 254`. `dsn~versioning-successor-identity~1` releases
+   a breaking change at `254` under a new identity starting at `1` (`breakingSuccessor`,
+   `successor_identity`, `version_exhaustion`).
+5. **TTL proto3 implicit presence** — Tag 6 has implicit proto3 presence
+   (uattributes.adoc:28–32); `ttl_presence_loss` and `ttl_semantics` show expiry is unchanged.
+6. **Whole-route Class 2 permits** — `req~sdk-heap-class2-permit~2` requires a permit from
+   every used Class 2 binding, wire direction and provider. `attachment_gap` is the
+   binding-only negative control.
+7. **Zero-copy slot reuse guards** — Queued frames, leases and physical returns all block reuse
+   (`req~utransport-zerocopy-send-failure-slot-back~2`, `queued_after_failure`, `failed_reuse`).
+8. **Client correlation key** — `dsn~up-attributes-client-response-match~1` fixes the client
+   key; provider copies are separate duties (`clientKey_iff`, `wrong_method`, `consume_exact`).
+9. **Unrecognized signed response codes** — `dsn~up-attributes-response-commstatus-unrecognized~1`
+   and `dsn~service-error-model-failed-rpc~3` retain unknown signed failures
+   (`unknown_status_loss`, `failure_preserved`).
+10. **Per-issuer UUIDv7 freshness** — `dsn~up-attributes-id~3` scopes freshness to each issuer's
+    own history across restarts. `history_unique` covers one retained history;
+    `issuer_collision` shows that independent issuers are outside that scope.
+
+## Additional invariants and boundary checks
+
+* [Transition](../UPProtocol/Spec/Basics/Transition.lean) retires a consumed failed
+  setup in `Fleet.consumed`, and `register` checks every known identity. `retired_not_reused`
+  proves the failed setup number is never issued again, even on fresh memory.
+* `Memory.initial` starts empty, with the computed `placedBudget`.
+  `initial_reachable_separate` shows that distinct reachable objects have disjoint extents
+  and distinct identities, and `initial_budget` bounds the reserved bytes by the computed
+  budget. A start supplied by the caller still needs its own invariant.
+* `candidates` enumerates every applicable scope key from the inventory and setup
+  sites, independently of requests, and `Route.mechanisms` records mechanism evidence. Each
+  active key gets one merged row (`scope_status`, `scope_sound`, `scope_unique`,
+  `required_admitted`). See `def~sdk-guarantee-scope-status~2`,
+  `req~sdk-heap-startup-report-guarantee-status~2` and
+  `req~sdk-guarantee-setup-refusal-status~2`.
+* `Wait.unknown` keeps an independently established deadline, and `Wait.unsupported`
+  is inapplicable, never an established `no` (`def~sdk-heap-policy-evidence-state~1`).
+* `status?` refuses a detail that is not a decodable Any envelope. Production requires
+  a checked serialized-Any input (`reply_passes`, `malformed_detail_refused`).
+* `convert?` needs the authority tag on the ancestor descriptor (`ancestor_vectors`).
+* `valid_trace_chars` and `traceValueWith` separate the character domain from the
+  external extension premise.
+* `clientKey` matches responses on correlation identity; `Book.holds` records each hold's
+  owner, size, revision, spent attempts and release; permits are required only for used Class 2
+  parts; `conflicts` and the report share `keyEstablished`; `providerLocal` and `exposures`
+  cover provider policies; `keyValid`, `readU64` and the `int32` length bound check Any
+  envelopes; `Scope.dependencies` and `Shared` bind dependencies and shared participants;
+  `Pending`, `Stop` and `.clockFailed` model non-terminal arrivals, failure-only stops and
+  failed clock reads; `descriptor_ambiguity` uses one byte list for both descriptors;
+  `SafetyLevel` lives in the safety layer and the layering scan covers the prelude.
+  Executable boundary proofs live in [Examples/Basics.lean](../UPProtocol/Examples/Basics.lean)
+  under `UPProtocol.Basics.Examples.Checks`.
+* `dsn~up-attributes-ttl-timeout~3`. `UUID.expired` makes a message with a positive TTL and an
+  ID that is not a UUIDv7 ineligible for delivery, without reading a timestamp from non-v7 bits
+  (`non_v7_ineligible`). A zero or absent TTL still never expires.
+* `req~sdk-owned-frame-held-not-reused~3` and `req~sdk-owned-frame-held-not-ended~3` keep the
+  active-lease floor. `reusable` already also waits for queued holds and pending returns.
+* `req~sdk-heap-missing-class-refused~3` and `req~sdk-guarantee-setup-refusal-status~2` match
+  the exact-scope permit check and the rule that unknown evidence never establishes a guarantee.
+* All Basics SIDs and line citations resolve identically in
+  `1563402e7290b88b8e19908e86b6adb57441df1e`.

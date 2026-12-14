@@ -15,7 +15,11 @@ See `Thm.Safety.Timing` for admission, suspension and silence bounds.
 * safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
   `req~ssr-qos-deadline-resolution~1`, `req~ssr-qos-gap-counted-once~1`
 * safety/requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc
-  `req~ssr-qos-detection-bound-stated~1`, `req~ssr-qos-unestablished-j-counting-operates~1`
+  `req~ssr-qos-detection-bound-stated~3`, `req~ssr-qos-unestablished-j-counting-operates~1`
+* safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
+  `req~ssr-bound-work-iterations~2`, `req~ssr-wait-returns~3`,
+  `req~ssr-wait-returns-on-wake~2`, `req~ssr-wait-wake-pass-limit-time-only~1`,
+  `req~ssr-wait-time-only-unsupported-refused~1`, `req~ssr-wait-returns-on-peer-death~2`
 -/
 
 namespace UPProtocol.Safety
@@ -246,5 +250,152 @@ def serve (t : Timing) (limit : Nat) (s : Monitor) (p : Service) : Monitor :=
   let published := monitorStep t limit checked p.publish .publish
   let observed := monitorStep t limit published p.read .read
   monitorStep t limit observed p.react .react
+
+/-- Committed terminal outcome of a blocking non-idle wait (
+`req~ssr-bound-work-iterations~2`, `req~ssr-wait-returns~3`). -/
+inductive WaitOutcome where
+  /-- Awaited readiness observed at `t ≤ D`. -/
+  | ready
+  /-- Awaited peer death detected locally at `t ≤ D`. -/
+  | peerDead
+  /-- Explicit cancellation recorded at `t ≤ D`. -/
+  | cancelled
+  /-- Still pending strictly after `D` or on a failed required clock read. -/
+  | expired
+  deriving DecidableEq, Repr
+
+/-- Control phase of a blocking non-idle wait enforcing the whole-call `W + 3` recheck-pass bound
+( `req~ssr-bound-work-iterations~2`, `req~ssr-wait-wake-pass-limit-time-only~1`). -/
+inductive WaitStage where
+  /-- Before the initial check. -/
+  | initial
+  /-- Waiting on notifications after `reentries` (`≤ W`) wake-driven re-entries. -/
+  | notifying (reentries : Nat)
+  /-- Bounded interruption-absorbing time-only continuation after `W` re-entries and the
+  switching pass. Non-terminal OS interruptions are absorbed internally and consume no pass. -/
+  | timeOnly
+  /-- Still-false check observed at `t = D`: commits nothing and does not re-enter wait. -/
+  | atDeadline
+  /-- Committed terminal outcome (immutable). -/
+  | done (outcome : WaitOutcome)
+  deriving DecidableEq, Repr
+
+/-- Whole-call state of one blocking non-idle wait. -/
+structure WaitLoop where
+  /-- Logical deadline `D`. -/
+  deadline : Nat
+  /-- Setup-data wake-pass re-entry limit `W`. -/
+  wakeLimit : Nat
+  /-- Current control phase. -/
+  stage : WaitStage := .initial
+  /-- Recheck passes executed so far across the whole call. -/
+  passes : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- Events observed by a blocking non-idle wait. -/
+inductive WaitEvent where
+  /-- Initial or post-`t = D` state/time check. -/
+  | check (t : Nat) (ready : Bool)
+  /-- Backend notification wakeup followed by state/time recheck. -/
+  | wake (t : Nat) (ready : Bool)
+  /-- Locally detected peer death (`req~ssr-wait-returns-on-peer-death~2`). -/
+  | peerDeath (t : Nat)
+  /-- Explicit cancellation. -/
+  | cancel (t : Nat)
+  /-- Non-terminal OS interruption of the time-only backend timer; absorbed internally. -/
+  | timerInterrupt (t : Nat)
+  /-- Resumption check of the time-only continuation. -/
+  | timerResume (t : Nat) (ready : Bool)
+  /-- Failed required read of the deadline clock. -/
+  | clockFail
+  deriving DecidableEq, Repr
+
+/-- One step of the interruption-absorbing time-only continuation
+(`req~ssr-wait-wake-pass-limit-time-only~1`): spurious notifications and non-terminal OS
+interruptions are absorbed without a pass, qualifying terminal events are preserved, and only
+the resumption check consumes the final pass of the `W + 3` bound. -/
+def stepTimeOnly (s : WaitLoop) (e : WaitEvent) : WaitLoop :=
+  match e with
+  | .check _ _ | .wake _ _ | .timerInterrupt _ => s
+  | .peerDeath t =>
+    { s with stage := .done (if t > s.deadline then .expired else .peerDead) }
+  | .cancel t =>
+    { s with stage := .done (if t > s.deadline then .expired else .cancelled) }
+  | .clockFail => { s with stage := .done .expired }
+  | .timerResume t ready =>
+    let p := s.passes + 1
+    if t > s.deadline then { s with stage := .done .expired, passes := p }
+    else if ready then { s with stage := .done .ready, passes := p }
+    else if t == s.deadline then { s with stage := .atDeadline, passes := p }
+    else { s with stage := .done .expired, passes := p }
+
+/-- One serialized step of the blocking non-idle wait (`req~ssr-bound-work-iterations~2`,
+`req~ssr-wait-returns~3`, `req~ssr-wait-returns-on-wake~2`,
+`req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-returns-on-peer-death~2`). -/
+def stepWait (s : WaitLoop) (e : WaitEvent) : WaitLoop :=
+  match s.stage with
+  | .done _ => s
+  | .initial =>
+    match e with
+    | .check t ready =>
+      let p := s.passes + 1
+      if t > s.deadline then { s with stage := .done .expired, passes := p }
+      else if ready then { s with stage := .done .ready, passes := p }
+      else if t == s.deadline then { s with stage := .atDeadline, passes := p }
+      else { s with stage := .notifying 0, passes := p }
+    | .peerDeath t =>
+      { s with stage := .done (if t > s.deadline then .expired else .peerDead) }
+    | .cancel t =>
+      { s with stage := .done (if t > s.deadline then .expired else .cancelled) }
+    | .clockFail => { s with stage := .done .expired }
+    | _ => s
+  | .notifying r =>
+    match e with
+    | .wake t ready =>
+      let p := s.passes + 1
+      if t > s.deadline then { s with stage := .done .expired, passes := p }
+      else if ready then { s with stage := .done .ready, passes := p }
+      else if t == s.deadline then { s with stage := .atDeadline, passes := p }
+      else if r < s.wakeLimit then { s with stage := .notifying (r + 1), passes := p }
+      else { s with stage := .timeOnly, passes := p }
+    | .peerDeath t =>
+      { s with stage := .done (if t > s.deadline then .expired else .peerDead) }
+    | .cancel t =>
+      { s with stage := .done (if t > s.deadline then .expired else .cancelled) }
+    | .clockFail => { s with stage := .done .expired }
+    | _ => s
+  | .timeOnly => stepTimeOnly s e
+  | .atDeadline =>
+    match e with
+    | .check t ready =>
+      if t > s.deadline then { s with stage := .done .expired }
+      else if ready then { s with stage := .done .ready }
+      else s
+    | .peerDeath t =>
+      { s with stage := .done (if t > s.deadline then .expired else .peerDead) }
+    | .cancel t =>
+      { s with stage := .done (if t > s.deadline then .expired else .cancelled) }
+    | .clockFail => { s with stage := .done .expired }
+    | _ => s
+
+/-- Execute a finite sequence of wait events. -/
+def runWait (s : WaitLoop) (es : List WaitEvent) : WaitLoop :=
+  es.foldl stepWait s
+
+/-- Setup data for a blocking non-idle wait together with the platform backend capability
+( `req~ssr-wait-time-only-unsupported-refused~1`). -/
+structure WaitSetup where
+  /-- Setup-data wake-pass re-entry limit `W`. -/
+  wakeLimit : Nat
+  /-- The backend provides a bounded time-only continuation that absorbs non-terminal OS
+  interruptions internally against unchanged `D` while preserving qualifying terminal events. -/
+  absorbsInterruptions : Bool
+  deriving DecidableEq, Repr
+
+/-- Setup admission of a wait configuration (`req~ssr-wait-time-only-unsupported-refused~1`):
+a backend that cannot absorb interruptions in the time-only continuation is refused at setup,
+before runtime mode, so no wait loop is ever created for it. -/
+def admitWait (c : WaitSetup) (deadline : Nat) : Option WaitLoop :=
+  if c.absorbsInterruptions then some { deadline, wakeLimit := c.wakeLimit } else none
 
 end UPProtocol.Safety

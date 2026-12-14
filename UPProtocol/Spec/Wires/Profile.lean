@@ -17,8 +17,6 @@ Use `reserve` and `finish` for senders. `verifySerialized` covers all physical p
   req~wire-e2e-common-serialized-coverage~1, req~wire-e2e-common-corrupt-response-tuples~1).
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-length-crc-corrupt~1,
   req~wire-e2e-corrupt-first~1, req~wire-e2e-undeclared-before-mismatch~1).
-* safety/requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc
-  (req~ssr-e2e-counter-per-encode~1)
 -/
 
 namespace UPProtocol.Wires
@@ -99,14 +97,16 @@ structure Call where
   clientID : Nat
   /-- Stamp of the outstanding request. -/
   sent : Stamp
-  /-- Status in the outer response. -/
-  commstatus : UCode
+  /-- Effective outer `commstatus` as a lossless signed 32-bit value: absence is `0`, and an
+  unrecognized raw value such as `17`, `65536` or a negative number keeps its number. -/
+  commstatus : Int
   deriving Repr
 
-/-- RPC client echo check after common header verification. -/
+/-- RPC client echo check after common header verification. The protected status is compared
+with the effective outer status without narrowing either side. -/
 def echoes (call : Call) (f : Bytes) : Bool :=
   decide (field f 24 4 = call.clientID ∧ stamp f = call.sent ∧
-    field f 30 2 = call.commstatus.toNat)
+    (field f 30 2 : Int) = call.commstatus)
 
 /-- The four legal result, status and refusal-kind rows. -/
 def responseTuple (result status refusal : Nat) : Bool :=

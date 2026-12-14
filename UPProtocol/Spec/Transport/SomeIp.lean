@@ -17,11 +17,12 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
 * `up-l1/bindings/someip/stock-profile-and-identifiers.adoc`
   * `dsn~up-transport-someip-identifiers~1`
 * `up-l1/bindings/someip/message-type-and-status.adoc`
-  * `dsn~up-transport-someip-commstatus-mapping~1`
+  * `dsn~up-transport-someip-commstatus-mapping~2`
 * `up-l1/bindings/someip/inbound-admission.adoc`
   * `dsn~up-transport-someip-inbound-admission-stop-first~1`
   * `dsn~up-transport-someip-control-units~1`
   * `dsn~up-transport-someip-sd-path-check-order~1`
+* `up-l3/usubscription/v4/someip-sd.adoc`
 -/
 
 namespace UPProtocol.Transport.SomeIp
@@ -250,10 +251,16 @@ inductive SetupError where
   | affinity
   /-- The selected stack is connectionless. -/
   | connectionless
-  /-- Slot or request settings invalid. -/
-  | slot
-  /-- Status agreement invalid. -/
-  | status
+  /-- Slot or request settings invalid for the named scope. -/
+  | slot (scope : Uri)
+  /-- Status agreement invalid for the named scope. -/
+  | status (scope : Uri)
+  /-- Express affinity together with a conflicting explicit reuse selection. -/
+  | boundaryConflict (scope : Uri)
+  /-- The scope is absent from the declared forwarding route inventory. -/
+  | route (scope : Uri)
+  /-- A slot encoding outside the declared admitted encoding set. -/
+  | encoding (scope : Uri) (value : Nat)
   /-- Unrestricted opaque forwarding promise. -/
   | opaque
   /-- Unachievable end-to-end preservation. -/
@@ -284,16 +291,18 @@ def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
       (c.fieldNotifier && (c.subsetSending || c.recipients.length != 1)) ||
       !c.recipients.all (fun u => u.concrete && u.resource == 0)) then some (.address c.address)
   else if c.kind == .request && c.reuse == .missing then some (.boundary c.address)
+  else if c.affinity && !(c.boundary == .missing || c.boundary == .association) then
+    some (.boundaryConflict c.address)
   else if c.reuse == .association && !c.affinity then some .affinity
   else if c.reuse == .association && !c.connections then some .connectionless
-  else if c.priority == .unspecified then some .slot
+  else if c.priority == .unspecified then some (.slot c.address)
   else if c.ttl ≥ 2^32 || (c.kind == .request && (c.ttl == 0 || !c.priority.isRpcEligible)) ||
       (c.input :: c.success :: c.failure.toList).any (fun s => s.encoding.getD 0 > 65535) ||
-      c.failure.any (·.encoding.isNone) then some .slot
+      c.failure.any (·.encoding.isNone) then some (.slot c.address)
   else if c.expiry.any (fun x => x != 1 && (x < 32 || x ≥ 64)) ||
       c.codes.any (fun (k,v) =>
       v == .ok || !(k == 1 || (32 ≤ k && k < 64))) ||
-      !decide (c.codes.map Prod.fst).Nodup then some .status
+      !decide (c.codes.map Prod.fst).Nodup then some (.status c.address)
   else if opaqueForward then some .opaque
   else if endToEnd then some .promise
   else none
@@ -380,9 +389,11 @@ def answerSlot (c : Contract) (w : Wire) : Option (Option Nat × Option Bytes) :
     if let some s := c.failure then return (s.encoding, ← s.decode w.body)
   return (none,none)
 
-/-- Encode a provider answer, copying both wire identifiers and interface version. -/
+/-- Encode a provider answer, copying both wire identifiers and interface version.
+An absent status resolves to `.ok`; an unrecognized raw status has no outbound image
+-/
 def reverseWire (c : Contract) (request : Wire) (m : Message) : Option Wire := do
-  let status := m.status.getD .ok
+  let status ← m.effectiveStatus
   let code := encodeCode c status
   let modelled := status != .ok && c.failure.any (·.encoding == m.encoding)
   if status == .ok then guard (c.success.accepts m)
@@ -479,5 +490,24 @@ def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
       | .failed => .reassemblyFailed
       | .assembled body =>
         joint { w with kind := w.kind - 32, body, length := UInt32.ofNat (8 + body.length) }
+
+/-- Late SD Ack stop decision (`up-l3/usubscription/v4/someip-sd.adoc`): a late Ack
+tagged with an expired attempt discriminator is attributed to its originating request alone;
+whether `StopSubscribeEventGroup` (`TTL = 0`) is emitted depends solely on whether another
+currently subscribed request still uses the target (`0` stops if shared, `1` stop if unshared). -/
+structure SdLateAckOutcome where
+  /-- Originating request identity to which the late Ack is attributed. -/
+  attributedRequest : Nat
+  /-- Number of `StopSubscribeEventGroup` (`TTL = 0`) entries emitted (`0` or `1`). -/
+  stopsEmitted : Nat
+  deriving DecidableEq, Repr
+
+/-- Compute attribution and stop emission for a late SD Ack on target `(inst, major)` tagged with
+originating request `originReq`, given active subscribed `(requestId, inst, major)` tuples. -/
+def sdLateAckDecision (originReq inst major : Nat)
+    (activeSubscribed : List (Nat × Nat × Nat)) : SdLateAckOutcome :=
+  let sharedByOther := activeSubscribed.any fun (req, i, m) =>
+    req != originReq && i == inst && m == major
+  ⟨originReq, if sharedByOther then 0 else 1⟩
 
 end UPProtocol.Transport.SomeIp

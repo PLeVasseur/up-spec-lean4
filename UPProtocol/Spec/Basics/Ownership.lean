@@ -10,10 +10,10 @@ import UPProtocol.Spec.Basics.UAttributes
 `run_safe`, `lease_protects`, `release_revokes`, `other_slot` and `owned_failure`.
 
 ## up-spec References
-basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~1`,
-`req~sdk-owned-frame-held-not-ended~1`, up-l1/bindings/zerocopy.adoc,
+basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~3`,
+`req~sdk-owned-frame-held-not-ended~3`, up-l1/bindings/zerocopy.adoc,
 up-l1/utransport-zerocopy/overview-slots-and-send.adoc:815–826,
-`req~utransport-zerocopy-send-failure-slot-back~1`,
+`req~utransport-zerocopy-send-failure-slot-back~2`,
 up-l1/utransport-owned/overview-and-send.adoc, `req~utransport-owned-send-no-access-after~1`.
 -/
 
@@ -91,8 +91,11 @@ structure Slot where
   outcome : Option UCode := none
   deriving DecidableEq
 
--- SPEC-GAP [A06-S07] W637 names leases and completed returns but leaves queues implicit.
-/-- The current slot can be reused exactly when all three reference sources are drained. -/
+/-- The current slot can be reused exactly when all three reference sources are drained:
+queued frames, live leases and pending physical returns
+(`req~utransport-zerocopy-send-failure-slot-back~2`,
+`req~utransport-zerocopy-send-failure-no-early-regrant~1`,
+up-l1/utransport-zerocopy/overview-slots-and-send.adoc:865–878). -/
 def reusable (s : Slot) : Bool :=
   decide (s.phase = .idle ∧ s.queued = 0 ∧ s.live = [] ∧ s.pending = [])
 

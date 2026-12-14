@@ -10,7 +10,7 @@ import UPProtocol.Spec.Wires.Profile
 `membership_first` and `bound_id` separate raw admission from numeric declaration.
 
 ## up-spec References
-* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc (req~wire-e2e-data-id-profile-v1~1)
+* up-l1/wires/e2e-profile-v1/data-id-derivation.adoc (req~wire-e2e-data-id-profile-v1~2)
 * up-l1/wires/e2e-profile-v1/sender-membership.adoc (req~wire-e2e-data-id-membership-exact~1)
 -/
 
@@ -195,6 +195,28 @@ def context : Locality → Option String
   | .explicitNone => some ""
   | .named s => if s.isEmpty then none else authority s
 
+/-- The local authority configured for a role by deployment, kept separate from the mandatory
+locality declaration (`req~wire-e2e-data-id-setup-authority-context-checked~2`). -/
+inductive Configured where
+  /-- The role is genuinely configured with no local authority name; this maps to `none`. -/
+  | unconfigured
+  /-- A configured name, subject to validation; an invalid name is never treated as absence. -/
+  | name (value : String)
+  deriving DecidableEq, Repr
+
+/-- Configuration-side comparison value in the domain of `context`: the empty string is the
+distinguished `none`; an empty, invalid or uncanonicalizable configured name is `none` here,
+meaning invalid. -/
+def Configured.context : Configured → Option String
+  | .unconfigured => some ""
+  | .name s => if s.isEmpty then none else authority s
+
+/-- Read a legacy locality value as a configuration: absence and explicit none are both an
+unconfigured role, a name is a configured name. -/
+def Configured.ofLocality : Locality → Configured
+  | .missing | .explicitNone => .unconfigured
+  | .named s => .name s
+
 /-- Keep raw spelling and signed fields intact until admission and range checks. -/
 structure RawSource where
   /-- Authority component. -/
@@ -215,7 +237,10 @@ private def normalize (ctx : String) (s : RawSource) : Option Canonical := do
   return ⟨if name.isEmpty then ctx else name, s.typeId.toNat, s.instanceId.toNat,
     s.major.toNat, s.resource.toNat⟩
 
-/-- Route fields are constant for this method, including the applicable fixed sink only. -/
+/-- Route fields are constant for this method, including the applicable fixed sink only. A
+response key has no fixed sink or service identity, so two services sharing a resource number
+share one key. The key is a projection, never a receiving-route identity: refusal
+totals are stored per tied plan (`Rpc.Ledger`), not per key. -/
 structure RouteKey where
   /-- Profile message kind. -/
   kind : UMessageType
@@ -247,7 +272,7 @@ structure Relation where
   /-- Role-specific declaration. -/
   key : RouteKey
   /-- Independently configured authority at this sender. -/
-  configured : Locality
+  configured : Configured
   deriving DecidableEq, Repr
 
 /-- An empty source or applicable fixed sink requires exact pre-substitution membership. -/
@@ -261,7 +286,7 @@ structure Plan where
   /-- Relations for this route only. -/
   senders : List Relation
   /-- Configured receiver authority, independent of the route declaration. -/
-  configured : Locality
+  configured : Configured
   deriving Repr, DecidableEq
 
 /-- Named failures distinguish malformed declarations, conflicting roles and collisions. -/
@@ -270,6 +295,8 @@ inductive Problem where
   | missingLocality
   /-- Invalid locality spelling. -/
   | invalidLocality
+  /-- Invalid configured local authority, never read as intentional absence. -/
+  | invalidConfiguration
   /-- Configured and declared contexts disagree. -/
   | authorityMismatch
   /-- Canonical locality differs across roles. -/
@@ -278,7 +305,7 @@ inductive Problem where
   | routeMismatch
   /-- Wrong route resource. -/
   | incoherentResource
-  /-- Invalid derivation input. -/
+  /-- Invalid derivation input or route key. -/
   | invalidTuple
   /-- Duplicate raw source. -/
   | duplicateSender
@@ -298,8 +325,42 @@ structure Issue where
   problem : Problem
   deriving DecidableEq, Repr
 
-/-- Compare complete canonical authority values on exactly the empty-input relations.
-See req~ssr-e2e-authority-context-checked~1 and req~ssr-e2e-locality-agreement-checked~1. -/
+/-- Validate route kind, resource range and fixed-sink applicability independently of whether
+any sender relations are present. -/
+def validRouteKey (k : RouteKey) : Bool :=
+  let topic := fun n => decide (0x8000 ≤ n ∧ n < 0xffff)
+  let method := fun n => decide (1 ≤ n ∧ n ≤ 0x7fff)
+  match context k.locality with
+  | none => false
+  | some ctx =>
+    match k.kind, k.sink with
+    | .publish, none => topic k.resource
+    | .response, none => method k.resource
+    | .notification, some dest =>
+      topic k.resource &&
+      match normalize ctx dest with
+      | some c => (uriBytes c).isSome && decide (c.resource = 0)
+      | none => false
+    | .request, some dest =>
+      method k.resource &&
+      match normalize ctx dest with
+      | some c => (uriBytes c).isSome && method c.resource && decide (c.resource = k.resource)
+      | none => false
+    | _, _ => false
+
+/-- Setup authority-context check for one role
+(`req~wire-e2e-data-id-setup-authority-context-checked~2`).
+Declaration completeness and validity come first; then the configured value is validated; the
+two comparison values agree exactly when equal: `none` with explicit `none`, `N` with `N`. -/
+def authorityAgreement (c : Configured) (d : Locality) : Except Problem Bool :=
+  if d = .missing then .error .missingLocality
+  else match context d with
+    | none => .error .invalidLocality
+    | some declared => match c.context with
+      | none => .error .invalidConfiguration
+      | some configured => .ok (configured == declared)
+
+/-- Compare complete canonical authority values on exactly the empty-input relations. -/
 def checkRelation (p : Plan) (r : Relation) : Except Issue Nat := do
   let bad := fun why => Issue.mk p.key r.role (some r.sender) why
   let receiver := fun why => Issue.mk p.key "receiver" (some r.sender) why
@@ -308,8 +369,14 @@ def checkRelation (p : Plan) (r : Relation) : Except Issue Nat := do
   let some peer := context r.key.locality | throw (bad .invalidLocality)
   let some here := context p.key.locality | throw (receiver .invalidLocality)
   if required p.key r.sender then
-    if context p.configured ≠ some here then throw (receiver .authorityMismatch)
-    if context r.configured ≠ some peer then throw (bad .authorityMismatch)
+    match authorityAgreement p.configured p.key.locality with
+    | .error why => throw (receiver why)
+    | .ok false => throw (receiver .authorityMismatch)
+    | .ok true => pure ()
+    match authorityAgreement r.configured r.key.locality with
+    | .error why => throw (bad why)
+    | .ok false => throw (bad .authorityMismatch)
+    | .ok true => pure ()
     if peer ≠ here then throw (bad .localityConflict)
   let resource := if p.key.kind == .request then (p.key.sink.map RawSource.resource).getD 0
     else r.sender.resource
@@ -328,11 +395,14 @@ def collectIDs (p : Plan) (seen : List RawSource) (ids : List Nat) :
     if n ∈ ids then throw (bad .collision)
     collectIDs p (r.sender :: seen) (n :: ids) rs
 
-/-- Validate all inputs together, including missing receiver declarations on empty tables. -/
+/-- Validate receiver locality and route key (kind, range, fixed-sink applicability) BEFORE
+iterating sender relations, so empty sender lists cannot skip route validation. -/
 def validate (p : Plan) : Except Issue (List Nat) :=
-  let receiver := fun why => Issue.mk p.key "receiver" (p.senders.head?.map Relation.sender) why
+  let receiver := fun why =>
+    Issue.mk p.key "receiver" (p.senders.head?.map Relation.sender) why
   if p.key.locality = .missing then .error (receiver .missingLocality)
   else if (context p.key.locality).isNone then .error (receiver .invalidLocality)
+  else if !validRouteKey p.key then .error (receiver .invalidTuple)
   else collectIDs p [] [] p.senders
 
 /-- An enabled route binds the validated plan to its exact list of IDs. -/

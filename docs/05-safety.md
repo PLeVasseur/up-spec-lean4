@@ -1,7 +1,7 @@
 # 05 · A protected Publish route
 
-This v0.3.0 model targets the sealed W637 up-spec tree
-`92fa3d1590e9fcaf66719a35d1197ec89a2db983`. Start with the
+This v0.5.0 model targets the sealed up-spec tree
+`1563402e7290b88b8e19908e86b6adb57441df1e`. Start with the
 [executable scenarios](../UPProtocol/Examples/Safety.lean). In the push example a sample
 created at 10 with TTL 5 expires at wall time 16. A fresh sample then occupies the sole
 queue slot and the application receives 8. The pull example records a binding arrival
@@ -35,16 +35,27 @@ severity of a reached deviation. It cannot clear a known failure.
 * [Policy proofs](../UPProtocol/Thm/Safety/StrictMode.lean) cover RF2, RF3 and placement.
   Production denials arise on routes. Non-route denials are synthetic dispatcher inputs.
   See `safety/elements/up-rust/strict-mode/severities-and-refusals.adoc` and
-  `how-checks-run.adoc`, `req~ssr-strict-init-only~1`. This resolves A10-S01 and S04.
+  `how-checks-run.adoc`, `req~ssr-strict-init-only~1`.
 * [Lifecycle proofs](../UPProtocol/Thm/Safety/Startup.lean) show that every pair of
-  admitted endpoints on one route agrees on the shared settings. The caller receives
-  the whole logical report with sufficient rows. A short sink remains empty, entry fails and
-  the diagnostic report retains the findings. Each requested claim records its endpoint
-  result, phases, reset domain, fault sets, configuration and evidence. An absent record
-  differs from one marked missing, failed or unknown. Package disclosures include supplier
-  authority. See `report-claims-and-packages.adoc` in the same directory,
-  `req~ssr-strict-report-claims-evidence-state~1`. Counts are logical rows. Fixed Rust
-  layout, inline capacity, graph completeness and supplier authority need independent evidence.
+  admitted endpoints on one route agrees on the shared settings. Before any check runs,
+  `requiredCapacity` computes the complete-report capacity `C` from setup data alone.
+  Storage below `C` fails setup at once with only a storage cause, no builds and no report
+  (`capacity_shortage`, `shortage_entry`). Storage of `C` rows or more receives the one complete
+  report, even on refusal, and `report_fits` proves the report never exceeds `C`
+  (`capacity_boundary` covers `C − 1` and `C`). Each requested claim records its endpoint
+  result, phases, domain, fault sets, configuration and evidence. A missing value keeps its
+  actual absence state, `undeclared`, `missing` or `unavailable`, and a declared
+  `not applicable` domain differs from all three. A request is admitted only when its endpoint
+  build passed and no setup refusal names its route, the setup or the transport. Package
+  disclosures include supplier authority. Every route and covered helper scope gets four
+  guarantee rows with the full declaration and separate required, established and admitted
+  fields. A refused scope admits nothing, so `(true, true, false)` is reachable. Each acknowledgement has a current, stale or unmatched status, separate from its
+  validity. `ReportObligation` also requires every expected finding, refusal, build and record,
+  so erasing content cannot satisfy it (`erased_findings_fail`). See
+  `report-claims-and-packages.adoc` in the same directory,
+  `req~ssr-strict-report-claims-evidence-state~2`, and `how-checks-run.adoc`,
+  `req~ssr-strict-report-capacity-preflight~1`. Counts are logical rows. Fixed Rust layout,
+  inline capacity, graph completeness and supplier authority need independent evidence.
 
 ## Admission and wire checks
 
@@ -62,7 +73,7 @@ and checks explicit locality declarations. An empty source needs exact raw membe
 before substitution. Explicit none differs from missing. The element derives one numeric
 expected ID per wire invocation. ID14/15 and ID16/17 exercise equivalent IPv6 and IPvFuture
 names through delivery. The wire compares extent and CRC first, then declared and expected
-numbers. A colliding ID offers no authentication. See the W637 files under
+numbers. A colliding ID offers no authentication. See the E2E files under
 `safety/requirements/up-rust/up-l1/wires/e2e/` including `receiving-declarations.adoc`,
 `req~ssr-e2e-receiving-contexts-compared~1`, and `expected-data-id-and-setup.adoc`.
 
@@ -87,27 +98,29 @@ samples. The model does not enforce Rust ownership on arbitrary Lean terms.
 ## Replay and diagnostics
 
 [Replay](../UPProtocol/Spec/Safety/Replay.lean) and [its proofs][replay] implement the
-following W637 cases. A failed inner decode retains the accepted replay transition.
+following E2E replay cases. A failed inner decode retains the accepted replay transition.
 
-* A10-S05 and S06 use RR6 and RR7 in `up-l1/wires/e2e/incarnations-and-resync.adoc`.
+* Resynchronization (RR6 and RR7 in `up-l1/wires/e2e/incarnations-and-resync.adoc`).
   A declared increasing sender with a newer start is accepted immediately. For a sender
   without that declaration, let k be the configured limit. Start with an empty run or
   one for another incarnation and a different reference. Of k+1 uninterrupted qualifying
   arrivals with increasing counters, the first k are refused without finalizing any
   loss. The last is adopted. A run for the same incarnation needs only the remaining
   record highs. A finite reordered prefix need not adopt.
-* A10-S07 and S08 use the sender guidance and OI1. At limit two, 0, 2, 1 retains count
+* Incarnation retirement (sender guidance and OI1). At limit two, 0, 2, 1 retains count
   one and high 2. Counter 3 completes the run. Retirement blocks while retained. After
   A → B → C displaces A, a non-strict route can adopt A again. Without the declaration
   there is no retirement. Strict older-request refusal belongs to RPC.
-* A10-S09 follows SS11 in `sending-state-and-counters.adoc`. A failed encode at 5 between
+* Pending holes (SS11 in `sending-state-and-counters.adoc`). A failed encode at 5 between
   deliveries 4 and 6 opens one hole. Deliveries through 68 keep it pending. Counter 69
   finalizes it. A reference change also flushes holes. A late fill needs an actual copy.
-* A10-S10 follows FG7 in `arrival-history.adoc`. The pending gauge has at most 63 holes.
+* Arrival history (FG7 in `arrival-history.adoc`). The pending gauge has at most 63 holes.
   From 4 to 68, then a first 30, it goes from 0 to 63 to 62. A request delivers 30.
   Publish counts it late. Cumulative figures distinguish exact maximum from overflow.
-  Each adoption publishes a separate contribution. Eviction or contention can force
-  unknown for a nonempty prefix. An unknown cumulative contribution remains unknown.
+  Each run adoption, re-adoption included, publishes a separate contribution. A join and an
+  immediate restart are not adoptions and add nothing to either figure. Eviction or contention
+  can force unknown for a nonempty prefix. An unknown cumulative contribution remains unknown.
+  See `req~ssr-e2e-adoption-not-delivered~2`.
   See `req~ssr-e2e-saturation-not-exact~1` and `req~ssr-e2e-lost-history-safe~1`.
 
 ## What the installed trace proves
@@ -124,39 +137,137 @@ Functional lookup chains and Lean evaluation have no proved machine-time bound.
 
 [Isolation](../UPProtocol/Spec/Safety/Isolation.lean) checks the supplied dependency
 graph and protected-copy declarations. [Cleanup](../UPProtocol/Thm/Safety/PendingCleanup.lean)
-retains charges on blocked, failed or forgotten returns. The platform must allocate a
+retains charges on waiting, failed or forgotten returns. A wait must be labelled with the owner,
+slot and a policy-named dependency. Any other wait is a contract failure with the charge kept
+(`unapproved_recorded`, `nothing_approved`). The platform must allocate a
 fresh serial and exclusive backing for each installation. Same-backing restart requires
 quiescence and advances the serial. Foreign tokens cannot submit, forget or return a cell.
 See `safety/requirements/up-rust/up-l1/runtime/setup-refusal-and-restart.adoc`,
 `req~ssr-restart-backing-preserved~1`. Inventory completeness, actual snapshot stability,
 peer identity, atomic publication, physical completion and scheduling remain assumptions.
 
-Two W637 wording qualifications remain. The proofs mark them with `SPEC-GAP`.
+Two examples show the limits of weaker assumptions:
 
-* A10-S02 concerns `servicing-period-and-ttl-admission.adoc` in `route-observation/`,
-  `req~ssr-qos-detection-bound-stated~1`. [Timing](../UPProtocol/Thm/Safety/Timing.lean)
-  admits zero at the band end. Measuring J only from dispatch can omit one tick before
-  nine ticks of work. The sufficient contract includes scheduling from the band end
-  through visible publication. Detection then fits D + 2L + r + J. Reading and reaction
-  use separate allowances. `installed_reaction` requires an ordered service schedule after
-  a genuine reported arrival. Missing J still permits counting. The full-width monitor
-  and the separate [generation watchdog](../UPProtocol/Spec/Safety/Watchdog.lean) have
-  different assumptions. Neither proves a deployed scheduler meets its contract.
-* A10-S03 concerns `runtime/deferred-release-admission.adoc`,
-  `req~ssr-nonwaiting-release-service-destroys~1`. W637 acknowledges indefinite stalls.
-  Reading “destroy that value later” as unconditional completion fails for a non-returning
-  destructor. `no_eventual_return` covers an all-blocked execution. `fair_release` allows
-  arbitrary interference before a selected dispatch and requires a matched normal return.
+* Detection bound (`servicing-period-and-ttl-admission.adoc` in `route-observation/`,
+  `req~ssr-qos-detection-bound-stated~3`), starts J at the actual band edge and includes any
+  residual wait for the first eligible service, check or arrival-path opportunity.
+  [Timing](../UPProtocol/Thm/Safety/Timing.lean) admits zero at the band end.
+  `dispatch_counterexample` shows that a weaker J measured only from dispatch would omit one
+  tick before nine ticks of work. Under the stated contract detection fits the conservative
+  bound D + 2L + r + J. Reading and reaction use separate allowances. `installed_reaction`
+  requires an ordered service schedule after a genuine reported arrival. Missing J still
+  permits counting. A completed receive (`.received`) is an ordered service point. It
+  checks and publishes without recording an arrival (`service_point_publishes`). The
+  full-width monitor and the separate [generation watchdog](../UPProtocol/Spec/Safety/Watchdog.lean)
+  have different assumptions. Neither proves a deployed scheduler meets its contract.
+* Conditional release completion (`safety/requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc`,
+  `req~ssr-nonwaiting-release-service-destroys~3`), makes completion depend on service,
+  dependency progress and a normal return. `no_eventual_return` shows that a destructor stalled
+  on an approved wait never returns its credit, which is the stated conditional completion.
+  `fair_release` allows arbitrary interference before a selected dispatch and requires a
+  matched normal return.
 
 ## Verification boundary
 
-The CI workflow runs on pull requests and pushes to `main`. The shared verifier audits
-theorem names under the project namespace. The Safety examples additionally check
-dependencies by defining module, including generated and private declarations, and reject
-empty coverage. The isolated export also checks source width, forbidden constructs and
-the complete imported module set. Passing these checks establishes the stated Lean
-properties only. Other configurations and deployed Rust behavior need their own evidence.
+The verification script runs a full fresh `lake env leanchecker --fresh UPProtocol` kernel replay
+after `lake build`, verifies that the imported `UPProtocol.*` module set exactly matches the
+source files, and audits every declaration defined in those modules by kind. The Safety
+examples additionally check dependencies by defining module, including generated and private
+declarations, and reject empty coverage. The verifier also enforces source width (`<= 100`),
+forbidden soundness-bypass and metaprogramming constructs, and the complete imported module
+set. Passing these checks establishes the stated Lean properties only. Other configurations
+and deployed Rust behavior need their own evidence.
 
 [topic]: ../UPProtocol/Thm/Safety/ProtectedTopic.lean
 [replay]: ../UPProtocol/Thm/Safety/Replay.lean
 [ffi]: ../UPProtocol/Thm/Safety/EndToEndFFI.lean
+
+## Additional safety invariants and alignment
+
+* A required claim needs established support that names a revision the route uses.
+  Timing claims also need their phases, reset domain, fault sets and configuration.
+  `ordinary` refuses an unestablished claim in every mode, with the claim and the missing
+  condition. `admitted_claims_established` proves the converse of admission.
+* For a route that claims assurance, each exact package revision must have a
+  disclosure, an authority and a compatibility record. The findings cite
+  `req~ssr-strict-rule-package-unoffered~1`, `req~ssr-strict-rule-package-releaser-missing~1`
+  and `req~ssr-strict-rule-package-compat-missing~1`.
+* Declared and observed roles are checked independently for helpers and adapters.
+  An ASIL helper or adapter with no declared role is reported under
+  `req~ssr-strict-rule-helper-declaration~1` or `req~ssr-strict-rule-adapter-declaration~1`.
+* Reach uses every part the route uses. A used part missing from the sources or
+  members is reported as an inconsistent inventory, which is refused in Enforce and Locked,
+  citing `req~ssr-strict-known-failure-scope-no-unproved-exclusion~1`.
+* `requiredCapacity` is the capacity preflight. It reads setup data only, so a
+  shortage refuses with `(.setup, .storage)` before any route-build or transition check, with
+  no builds and no report. `report_fits` proves that the complete report fits `C`;
+  `capacity_boundary` proves the `C − 1` refusal and the `C` success. See
+  `req~ssr-strict-report-capacity-shortage-refused~1`.
+* The detection budget is a route check over every endpoint. `routeBudget` takes the
+  strictest budget any endpoint declares. `budgetFindings` emits one forbidden finding per route
+  that lists every failing deadline endpoint, sorted by key, with D, L, r, J, its bound or an
+  explicit absence, the clock units and the budget. `budget_no_escape`, `mem_failing` and
+  `budget_dispatch` cover escape, order independence and Report versus Enforce. See
+  `req~ssr-detection-bound-finding-names-endpoint~1`.
+* `ClaimSupport.missing` refuses a backing configuration that names a revision the
+  route did not install (`Missing.uninstalled`), in every mode. `admitted_claims_bound` proves
+  admission against the independent `SupportBound` relation. See
+  `req~ssr-claim-admitted-on-evidence~1`.
+* `AckRow` separates current, stale and unmatched status from validity. An
+  acknowledgement whose target is not unique is unmatched. Claim rows include shared refusals.
+  `GuaranteeRow` keeps the full declaration and the required, established and admitted fields
+  per route and helper scope. `ReportObligation` is quantified over every expected finding and
+  refusal. See `req~ssr-strict-report-ack-freshness~3` and `req~ssr-strict-report-rg-admitted~1`.
+* `remember` publishes an adoption and adds to both adoption figures only for a run
+  adoption. `no_adoption_unless_resync` and `join_not_adoption` cover joins and restarts.
+* `metadataWorkBytes` charges UTF-8 bytes. `text_bytes_charged` and
+  `admitted_text_within_bytes` bound each inspected text field by the charge and the limit.
+* Shared peer-death and peer-restart cleanup by release mode
+  (`req~ssr-allocating-drop-ends-value~3`, `req~ssr-allocating-drop-route-path~2`,
+  `req~ssr-destruction-on-route-path~2`, `req~ssr-destruction-on-later-route-op~2`,
+  `req~ssr-destruction-inline-permitted~2`, `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`,
+  `req~ssr-peer-failure-no-shared-work-release~1`, `req~ssr-peer-restart-no-shared-work-release~1`,
+  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`):
+  [PendingCleanup.lean](../UPProtocol/Spec/Safety/PendingCleanup.lean) models `PeerFailureKind`,
+  `ExecContext.peerFailureSharedHeapNone`, `EndingPathChoice`, `excludedForMode`,
+  `inlinePermitted`, `mustHandoffToReleaseService`, `selectEndingPath`, `AsyncCleanupTrigger`,
+  and `asyncCompositionAdmitted`. On a waiting-tolerant allocating route, every drop or ending
+  in peer-death or peer-restart work shared with a heap-class-`none` route is excluded
+  regardless of whether it frees heap storage and runs on an independent later eligible
+  operation of the same route (`waiting_route_peer_failure_always_later_op`,
+  `waiting_route_eligible_and_no_service`). On a non-waiting route, heap-releasing endings in
+  that shared work go to the release service while proven zero-heap endings remain eligible
+  inline (`peer_heap_none_forbids_inline_requires_handoff`,
+  `nonwaiting_route_peer_failure_heap_split`, `inline_and_handoff_disjoint`,
+  `trigger4_both_subruns_require_isolation`).
+* `req~ssr-strict-report-routes-ending-paths~2`: `Route.endingPath : Field EndingPath`,
+  `Report.endingPaths`, and `endingPathField` record the exact 3-way absence state
+  (`undeclared`, `missing`, `unavailable`) distinct from `inapplicable`, with `undeclared` >
+  `missing` > `unavailable` precedence (`ending_path_absence_states_distinct`,
+  `ending_path_absence_precedence`).
+* `req~ssr-strict-report-ack-target-resolution~1`: `resolveAckTarget` applies record-level
+  precedence (`multiTarget` > `missing` > active-match count across part and package records via
+  `ackMatches`: `0` `zeroTargets`, `1` `resolved`, `> 1` `sourceCollision`), proved in
+  `ack_target_resolution_precedence`, `ack_single_entry_count`, `ack_collision_unmatched`, and
+  `ack_resolution_order_independent`.
+* `req~ssr-qos-neither-asil-refusal-forbidden~1`: `neitherTriggers` emits a `Severity.forbidden`
+  finding for ASIL non-detector receive routes declaring neither a deadline nor `event_only()`
+  (`asil_neither_forbidden_refused`).
+* `req~ssr-bound-work-iterations~2`, `req~ssr-wait-returns~3`, `req~ssr-wait-returns-on-wake~2`,
+  `req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-time-only-unsupported-refused~1`,
+  and `req~ssr-wait-returns-on-peer-death~2`: `WaitLoop` / `stepTimeOnly` / `stepWait` /
+  `runWait` / `admitWait` in [Timing.lean](../UPProtocol/Spec/Safety/Timing.lean) prove the
+  `W + 3` recheck-pass ceiling with interruption-absorbing time-only continuation, setup refusal
+  for non-absorbing backends, prompt peer-death return, and `t = D` non-re-entry
+  (`wait_passes_bounded`, `time_only_absorbs_interruptions`, `wait_setup_refuses_unsupported`,
+  `time_only_filters_wakes_preserves_peer_death`, `exact_deadline_commits_nothing`).
+* `req~ssr-nonwaiting-release-service-starts-autonomously~1` and
+  `req~ssr-nonwaiting-release-service-destroys~3`: `autonomous_dispatch` shows the service
+  starts destruction with no further application call; `normal_completion` and `no_replay` show
+  single completion under normal return; `stalled_forever` / `no_eventual_return` keep
+  completion conditional on policy-named dependency progress.
+* Claim fields keep their exact 3-way absence state (`req~ssr-strict-report-claims-phases~2`,
+  `req~ssr-strict-report-claims-domain~3`, `req~ssr-strict-report-claims-fault-sets~2`,
+  `req~ssr-strict-report-claims-evidence-state~2`) and `req~ssr-qos-deadline~3` matches
+  `Timing.detection`.
+* Every cited SID resolves identically in `1563402e7290b88b8e19908e86b6adb57441df1e`.

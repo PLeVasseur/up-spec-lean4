@@ -11,10 +11,8 @@ acquire, commit and receive model try-lock contention and one committed transiti
 contention_preserves and epoch_replay distinguish acquisition from counter judgment.
 
 ## up-spec References
-* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~1)
+* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-first-frame-delivered~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-replay-window~1)
-* safety/requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc
-  (req~ssr-e2e-slot-under-lock~1, req~ssr-e2e-contended-refused~1)
 -/
 
 namespace UPProtocol.Wires.Replay
@@ -31,16 +29,20 @@ inductive Count where
   | unknown
   deriving Repr, DecidableEq
 
-/-- Never label a saturated count as exact. -/
-def reading (n : Nat) : Count := if n < 2^32 - 1 then .exact n else .saturated
+/-- Publication of a count under an optional ceiling. The neutral wire fixes no ceiling
+(`none` keeps exact counts); a deploying profile supplies its own publication width
+A saturated count is never labelled exact. -/
+def readingAt : Option Nat → Nat → Count
+  | none, n => .exact n
+  | some c, n => if n < c then .exact n else .saturated
 
 /-- An unknown contribution makes the cumulative result incomplete permanently. -/
-def accumulate : Count → Count → Count
+def accumulateAt (c : Option Nat) : Count → Count → Count
   | .unknown, _ | _, .unknown => .unknown
-  | .exact n, .exact m => reading (n + m)
+  | .exact n, .exact m => readingAt c (n + m)
   | _, _ => .saturated
 
-/-- Fixed budgets for distinct stamps and loss markers (req~ssr-e2e-lost-history-safe~1).
+/-- Fixed budgets for distinct stamps and loss markers.
 If even the marker budget is exhausted, conservatively distrust every nonempty prefix. -/
 structure Evidence where
   /-- Per-list bound chosen at initialization. -/
@@ -73,21 +75,24 @@ def remember (e : Evidence) (s : Stamp) : Evidence :=
 def before (s x : Stamp) : Bool :=
   decide (x.incarnation = s.incarnation ∧ x.counter < s.counter)
 
-/-- Subtract each evidenced prefix arrival once (req~ssr-e2e-never-arrived-unknown~1). -/
-def absent (e : Evidence) (s : Stamp) : Count :=
+/-- Subtract each evidenced prefix arrival once. -/
+def absent (c : Option Nat) (e : Evidence) (s : Stamp) : Count :=
   if s.counter = 0 then .exact 0
   else if e.overflow || e.uncertain.any (before s) then .unknown
-  else reading (s.counter - (e.seen.filter (before s)).length)
+  else readingAt c (s.counter - (e.seen.filter (before s)).length)
 
-/-- Separate saturating figures. The pending figure is a gauge. -/
+/-- Separate saturating figures. The pending figure is a gauge. The publication ceiling is a
+deployment parameter, absent in the neutral wire. -/
 structure Figures where
-  /-- Original join stamp, including the counter (req~ssr-e2e-join-counter-recorded~1). -/
+  /-- Publication ceiling for every figure, or `none` for exact neutral counts. -/
+  ceiling : Option Nat := none
+  /-- Original join stamp, including the counter. -/
   join : Option Stamp := none
   /-- Sum of adoption counters. Re-adoption can overcount actual nondelivery. -/
   notDelivered : Count := .exact 0
   /-- Latest adoption, distinct from having had no adoption. -/
   neverArrived : Option Count := none
-  /-- Sticky cumulative indication (req~ssr-e2e-cumulative-incomplete~1). -/
+  /-- Sticky cumulative indication. -/
   cumulative : Count := .exact 0
   /-- Posted losses. -/
   lost : Nat := 0
@@ -104,10 +109,15 @@ structure Figures where
   /-- Counts indexed by local cause. -/
   refused : Cause → Nat := fun _ => 0
 
-/-- The logical u32 diagnostic ceiling is independent of 48-bit counters. -/
+/-- The route-counter u32 ceiling is independent of 48-bit counters. -/
 def sat (n : Nat) : Nat := min n (2^32 - 1)
 
-/-- A held stamp belongs to the winner only. History supports Rust refusal classification. -/
+/-- Saturate at an optional publication ceiling; `none` keeps the exact value. -/
+def satAt : Option Nat → Nat → Nat
+  | none, n => n
+  | some c, n => min n c
+
+/-- A held stamp belongs to the winner only. History supports refusal classification. -/
 structure Slot where
   /-- Replay and run registers. -/
   state : State := .init
@@ -124,24 +134,28 @@ structure Slot where
 
 /-- Update one refusal count, leaving other causes alone. -/
 def charge (f : Figures) (why : Option Cause) : Figures :=
-  {f with refused := fun c => if why = some c then sat (f.refused c + 1) else f.refused c}
+  {f with refused := fun c =>
+    if why = some c then satAt f.ceiling (f.refused c + 1) else f.refused c}
 
 /-- A filled hole counts late on both topics and requests, even on request delivery. -/
 def lateArrival (st : State) (s : Stamp) : Bool :=
   (reference st).any fun r =>
     decide (s.incarnation = r.incarnation) && missing r.window s.counter
 
-/-- Initial join and every later adoption establish a new floor, including re-adoption. -/
+/-- The join records its coordinates independently. Only a run adoption (`.resync`, re-adoption
+included) contributes to the two adoption figures; a join and an immediate restart change neither
+figure. -/
 def observe (x : Slot) (s : Stamp) (j : Result) : Figures :=
   let f := charge x.figures j.refusal
-  if j.event = .ordinary then f
-  else
-    let n := absent x.evidence s
+  match j.event with
+  | .join => {f with join := some s}
+  | .resync =>
+    let n := absent f.ceiling x.evidence s
     {f with
-      join := if j.event = .join then some s else f.join
-      notDelivered := accumulate f.notDelivered (reading s.counter)
+      notDelivered := accumulateAt f.ceiling f.notDelivered (readingAt f.ceiling s.counter)
       neverArrived := some n
-      cumulative := accumulate f.cumulative n}
+      cumulative := accumulateAt f.ceiling f.cumulative n}
+  | _ => f
 
 /-- Apply all increments once in the same logical transaction as the replay decision. -/
 def account (x : Slot) (s : Stamp) (j : Result) : Slot :=
@@ -153,11 +167,11 @@ def account (x : Slot) (s : Stamp) (j : Result) : Slot :=
       else x.retiredHigh
     figures := { f with
       pending := pending j.next
-      lost := sat (f.lost + j.lost)
-      late := sat (f.late + (lateArrival x.state s).toNat)
-      gaps := sat (f.gaps + j.gap.toNat)
-      restarts := sat (f.restarts + (decide (j.event = .restart)).toNat)
-      resyncs := sat (f.resyncs + (decide (j.event = .resync)).toNat) } }
+      lost := satAt f.ceiling (f.lost + j.lost)
+      late := satAt f.ceiling (f.late + (lateArrival x.state s).toNat)
+      gaps := satAt f.ceiling (f.gaps + j.gap.toNat)
+      restarts := satAt f.ceiling (f.restarts + (decide (j.event = .restart)).toNat)
+      resyncs := satAt f.ceiling (f.resyncs + (decide (j.event = .resync)).toNat) } }
 
 /-- One route with fixed policies and one addressable slot per configured number. -/
 structure Table where

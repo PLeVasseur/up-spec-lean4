@@ -15,7 +15,7 @@ See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
 ## up-spec References
 
 * `basics/uattributes.adoc`
-  * `def~umessage-send-validation-set~1`
+  * `def~umessage-send-validation-set~2`
 * `basics/uri.adoc`
   * `dsn~uri-path-mapping~4`
 -/
@@ -160,6 +160,13 @@ def traceValid (s : String) : Bool :=
         t.toList.any (· != '0') && p.toList.any (· != '0') && (v != "00" || ext.isEmpty)
     | _ => false
 
+/-- Encode a canonical `UCode` (`0..16`) as its signed 32-bit wire status integer. -/
+def statusOfCode (c : UCode) : Int32 := Int32.ofNat c.toNat
+
+/-- Decode a signed 32-bit wire status integer to a canonical `UCode` (`0..16`), if any. -/
+def codeOfStatus (n : Int32) : Option UCode :=
+  if n < 0 then none else UCode.ofNat? n.toInt.toNat
+
 /-- Raw message after protobuf enum decoding. Missing id is the all-zero UUID. -/
 structure Message where
   /-- Message UUID. -/
@@ -176,8 +183,8 @@ structure Message where
   ttl : Option Nat := none
   /-- Optional claimed permission level. -/
   permission : Option Nat := none
-  /-- Response communication status. -/
-  status : Option UCode := none
+  /-- Response communication status, retaining any signed 32-bit wire integer. -/
+  status : Option Int32 := none
   /-- Original request UUID. -/
   requestId : Option Id := none
   /-- Optional request token. -/
@@ -189,6 +196,19 @@ structure Message where
   /-- Presence-aware raw bytes. -/
   payload : Option Bytes := none
   deriving DecidableEq
+
+/-- Canonical `UCode` view of a present status; `none` for absent or unrecognized values. -/
+def Message.statusCode (m : Message) : Option UCode := m.status.bind codeOfStatus
+
+/-- Effective `UCode` on receipt: absent defaults to `.ok`; unrecognized values have no code. -/
+def Message.effectiveStatus (m : Message) : Option UCode :=
+  match m.status with
+  | none => some .ok
+  | some n => codeOfStatus n
+
+/-- Whether any present status belongs to the 17 canonical `UCode` values (`0..16`). -/
+def Message.canonicalStatus (m : Message) : Bool :=
+  m.status.all fun n => (codeOfStatus n).isSome
 
 /-- Application bytes, leaving the separate presence bit untouched. -/
 def Message.bytes (m : Message) : Bytes := m.payload.getD []
@@ -231,10 +251,12 @@ def validate (m : Message) : Option ValidMessage :=
 def Message.fresh (m : Message) (now : Nat) : Bool :=
   m.ttl.getD 0 == 0 || isWithinDeadline now (m.id.unix + m.ttl.getD 0)
 
-/-- Provider-side response duties that cannot be inferred from the response alone. -/
+/-- Provider-side response duties that cannot be inferred from the response alone.
+A provider originates a canonical `UCode` (`0..16`), whereas transport validation retains
+unrecognized signed values on forwarded responses. -/
 def providerReply (q r : Message) : Bool :=
   q.valid && r.valid && q.kind == .request && r.kind == .response &&
     r.requestId == some q.id && r.priority == q.priority && r.ttl == q.ttl &&
-    r.source == q.sink.getD q.source && r.sink == some q.source && r.status.isSome
+    r.source == q.sink.getD q.source && r.sink == some q.source && r.statusCode.isSome
 
 end UPProtocol.Transport

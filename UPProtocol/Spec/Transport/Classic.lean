@@ -10,18 +10,22 @@ import UPProtocol.Spec.Transport.Message
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
-`validation_first`, `handover_exact`, `first_match`, `unregister_drains`.
+`validation_first`, `handover_exact`, `first_match`, `unregister_cancels`, `no_start_after`.
 
 ## up-spec References
 
 * `up-l1/utransport.adoc`
   * `dsn~utransport-send-refusal-order~1`
+* `up-l1/bindings/mqtt_5.adoc`
+  * `dsn~up-transport-mqtt5-segment-authority-value~2`
   * `dsn~utransport-unregisterlistener-error-notfound~2`
   * `dsn~utransport-unregisterlistener-error-invalid-parameter~2`
   * `dsn~utransport-send-handed-over~1`
   * `dsn~utransport-receive-least-recent~1`
   * `dsn~utransport-registerlistener-idempotent~2`
   * `dsn~utransport-unregisterlistener-no-self-wait~1`
+  * `dsn~utransport-unregisterlistener-stop-invoking-listeners~2`
+  * `dsn~utransport-unregisterlistener-completes-after-inflight~1`
 -/
 
 namespace UPProtocol.Transport.Classic
@@ -89,6 +93,9 @@ structure Config where
   push : Bool := true
   /-- Receive operation supported. -/
   pull : Bool := true
+  /-- Whether an earlier contractual pre-mapping check refuses missing remote MQTT sinks with
+  `InvalidArgument` before the intrinsic D2D domain check. -/
+  rejectMissingRemoteSink : Bool := false
   deriving DecidableEq
 
 /-- Setup rejects a transport with neither delivery method. -/
@@ -97,18 +104,51 @@ def configure (c : Config) : Option Config := Option.guard (fun s => s.push || s
 /-- Look up claimed uPL by authenticated principal, independently of message attributes. -/
 def claimedLevel (c : Config) (principal : Nat) : Option Nat := c.claims.lookup principal
 
-/-- CE Integer range and MQTT remote topic existence are intrinsic. -/
-def image (p : Mapping) (m : Message) : Bool :=
+/-- MQTT 5 topic-forbidden characters (`dsn~up-transport-mqtt5-segment-authority-value~2`). -/
+def mqttForbidden (c : Char) : Bool := c == '+' || c == '#' || c == '/' || c == '\x00'
+
+/-- Authority segment value emitted for one address, substituting the local name if empty. -/
+def emitted (name : String) (u : Uri) : String := if u.authority.isEmpty then name else u.authority
+
+/-- Off-vehicle D2D eligibility on the original `UMessage` BEFORE any local substitution:
+`sink` must be present with a non-empty, non-wildcard original `authority`. -/
+def mqttRemoteEligible (m : Message) : Bool :=
+  match m.sink with
+  | some u => !u.authority.isEmpty && u.authority != "*"
+  | none => false
+
+/-- Every authority segment an MQTT 5 topic for this message carries. Local substitution
+applies to `source` and to in-vehicle directed `sink`, never to an off-vehicle D2D `sink`
+-/
+def mqttAuthorities (name : String) (remote : Bool) (m : Message) : List String :=
+  emitted name m.source ::
+    if remote then (m.sink.map Uri.authority).toList
+    else if m.kind != .publish then (m.sink.map (emitted name)).toList
+    else []
+
+/-- One domain test shared by the gate, `image`, and `mqtt`.
+Off-vehicle D2D requires original sink eligibility before any substitution, and every
+emitted authority segment must avoid MQTT 5 topic-forbidden characters (`+`, `#`, `/`, NUL). -/
+def mqttDomain (name : String) (remote : Bool) (m : Message) : Bool :=
+  (!remote || mqttRemoteEligible m) &&
+    (mqttAuthorities name remote m).all fun a => !a.toList.any mqttForbidden
+
+/-- CE Integer range, MQTT remote D2D eligibility and MQTT authority characters are intrinsic.
+`name` is the local authority substituted into eligible MQTT segments. -/
+def image (p : Mapping) (m : Message) (name : String := "") : Bool :=
   match p with
   | .cloudEvents => m.ttl.getD 0 < 2^31 && m.permission.getD 0 < 2^31
-  | .mqttRemote => m.sink.isSome
+  | .mqttRemote => mqttDomain name true m
+  | .mqttLocal => mqttDomain name false m
   | _ => true
 
-/-- Apply the remote MQTT destination rule after validation, before mapping limits. -/
+/-- Apply send validation, optional earlier contractual refusal, intrinsic mapping domain,
+authority check and negotiated limits in Classic refusal order. -/
 def gate (c : Config) (m : Message) : Option Refusal :=
   if !m.valid then some .validation
-  else if c.mapping == .mqttRemote && m.sink.isNone then some .destination
-  else if !image c.mapping m then some .domain
+  else if c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone then
+    some .destination
+  else if !image c.mapping m (c.localName.getD "") then some .domain
   else if c.senders.any (fun names => !names.contains m.source.authority) then some .authority
   else if m.bytes.length > c.maxBytes then some .negotiated
   else none
@@ -198,6 +238,9 @@ structure Registration where
 structure Invocation where
   /-- Originating registration. -/
   key : Registration
+  /-- Registration generation of the tuple at commitment, distinct from the tuple key: a later
+  registration of the same tuple has a new generation. -/
+  generation : Nat
   /-- Message committed to this callback. -/
   message : Message
   /-- Unique invocation number. -/
@@ -218,7 +261,14 @@ structure Service where
   running : List Invocation := []
   /-- Next unused invocation identity. -/
   next : Nat := 0
+  /-- Current generation of each active registration. -/
+  generations : List (Registration × Nat) := []
+  /-- Next unused registration generation. -/
+  nextGeneration : Nat := 0
   deriving DecidableEq
+
+/-- Current generation of a tuple; an inactive tuple has none. -/
+def generation (s : Service) (k : Registration) : Option Nat := s.generations.lookup k
 
 /-- Registration repeats do not acquire another place or create duplicate obligations. -/
 def register (s : Service) (k : Registration) : UCode × Service :=
@@ -230,14 +280,17 @@ def register (s : Service) (k : Registration) : UCode × Service :=
   else if s.listeners.length ≥ c.limit || used.length ≥ c.perPattern then (.resourceExhausted, s)
   else if c.denied.contains k.pattern.source.authority ||
       k.pattern.sink.any (fun u => c.denied.contains u.authority) then (.permissionDenied, s)
-  else (.ok, { s with listeners := k :: s.listeners })
+  else (.ok, { s with listeners := k :: s.listeners
+                      generations := (k, s.nextGeneration) :: s.generations
+                      nextGeneration := s.nextGeneration + 1 })
 
 /-- Commit one invocation per matching registration and append to a supported pull queue. -/
 def arrive (s : Service) (pdu : Option Message) (now : Nat) : Service :=
   let c := s.config
   let listeners := s.listeners.filter fun k => pdu.any fun m =>
     m.valid && m.fresh now && k.pattern.accepts c.localName m
-  let calls := listeners.zipIdx s.next |>.filterMap fun (k,i) => pdu.map (⟨k, ·, i⟩)
+  let calls := listeners.zipIdx s.next |>.filterMap fun (k,i) =>
+    pdu.map (⟨k, ((generation s k).getD 0), ·, i⟩)
   { s with
     owed := s.owed ++ calls
     next := s.next + calls.length
@@ -250,12 +303,14 @@ def receive (s : Service) (p : Pattern) (now : Nat) : Except UCode Message × Se
     let (m, rest) := scan p s.config.localName now s.fifo
     (m.elim (.error .notFound) Except.ok, { s with fifo := rest })
 
-/-- Recheck expiry at invocation time, even for previously committed work. -/
+/-- Recheck expiry at invocation time, even for previously committed work. Only work committed
+under the tuple's current generation can start. -/
 def dispatch (s : Service) (now : Nat) : Option Invocation × Service :=
   match s.owed with
   | [] => (none, s)
   | call :: xs =>
-    if s.listeners.contains call.key && call.message.fresh now then
+    if s.listeners.contains call.key && generation s call.key == some call.generation &&
+        call.message.fresh now then
       (some call, { s with owed := xs, running := call :: s.running })
     else (none, { s with owed := xs })
 
@@ -263,15 +318,23 @@ def dispatch (s : Service) (now : Nat) : Option Invocation × Service :=
 def returned (s : Service) (i : Nat) : Service :=
   { s with running := s.running.filter (·.number != i) }
 
--- SPEC-GAP [A07-U02]: read the NotFound rule with its same-item invalid-filter exception.
-/-- A completed unregister drains commitments. None means completion must wait. -/
+/-- Unregistration of the current generation (R3-D1204/R3-D1207). Queued work committed
+to the ending generation is cancelled, never delivered to it or to a later registration of the
+tuple. Completion waits only for other running calls of that generation, never for the calling
+invocation or for calls of an earlier generation. None means completion must wait. The NotFound
+sentence applies to valid filter pairs only (`dsn~utransport-unregisterlistener-error-notfound~2`).
+-/
 def unregister (s : Service) (k : Registration) (caller : Option Nat)
     : Option UCode × Service :=
   if !s.config.push then (some .unimplemented, s)
   else if !k.pattern.valid then (some .invalidArgument, s)
   else if !s.listeners.contains k then (some .notFound, s)
-  else if s.running.any (fun i => i.key == k && some i.number != caller) ||
-      s.owed.any (·.key == k) then (none, s)
-  else (some .ok, { s with listeners := s.listeners.erase k })
+  else
+    let g := generation s k
+    let ending := fun (i : Invocation) => i.key == k && some i.generation == g
+    let cancelled := { s with owed := s.owed.filter (fun i => !ending i) }
+    if s.running.any (fun i => ending i && some i.number != caller) then (none, cancelled)
+    else (some .ok, { cancelled with listeners := s.listeners.erase k
+                                     generations := s.generations.filter (·.1 != k) })
 
 end UPProtocol.Transport.Classic
