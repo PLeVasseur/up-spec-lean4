@@ -10,11 +10,13 @@ import UPProtocol.Spec.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:86–123,189–214,267–284,394–528,693–757, `dsn~uri-path-mapping~4`,
-`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
-basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
-basics/versioning.adoc:34–56,158–167, `dsn~versioning-successor-identity~1`,
-up-core-api/uprotocol/uoptions.proto:55–78,104–110,240–244.
+basics/uri.adoc:429–431,614–622,711–715,995–1040, `dsn~uri-path-mapping~4`,
+`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`,
+`req~uri-entity-type-id-registry-assignment~1`.
+basics/name_number_registry.adoc:42–75, basics/namespace.adoc:64–66,
+`dsn~namespace-name-hierarchical~1`, basics/versioning.adoc:49–66,182–200,
+`dsn~versioning-major-incompatible~2`, `dsn~versioning-successor-identity~1`,
+up-core-api/uprotocol/uoptions.proto:55–63,104–110,240–245.
 -/
 
 namespace UPProtocol.Basics
@@ -56,15 +58,15 @@ def fromFields? (host : String) (t i v r : Nat) : Option UUri :=
     some ⟨host, ⟨t, h.1⟩, ⟨i, h.2.1⟩, ⟨v, h.2.2.1⟩, ⟨r, h.2.2.2⟩⟩
   else none
 
-private def hostChar (c : Char) : Bool :=
+/-- Allowed lowercase unreserved character in a non-literal authority. -/
+def hostChar (c : Char) : Bool :=
   c.isLower || c.isDigit || "-._~".toList.contains c
 
-/-- Four decimal octets without leading zeros. -/
+/-- Four ASCII decimal octets (`0..255`) without leading zeros or digit separators. -/
 def ipv4Tail (s : String) : Bool :=
   let octets := s.splitOn "."
   octets.length == 4 && octets.all fun x =>
-    x.length ≤ 3 && (x.length == 1 || !x.startsWith "0") &&
-    x.toNat?.any (· < 256)
+    x.toList.all Char.isDigit && x.toNat?.any fun n => n < 256 && toString n == x
 
 /-- A single hexadecimal group of an IP literal. -/
 def h16 (s : String) : Bool :=
@@ -182,8 +184,8 @@ def eligible (n : Id16) : Option Assignment :=
   else if n.val < 0x8000 ∨ n.val = 0xFFFF then none
   else some .vendor
 
-/-- Assignable option values (up-core-api/uprotocol/uoptions.proto:55–62,104–110,
-240–244): the service ID is registry-eligible (`req~uri-entity-type-id-registry-assignment~1`,
+/-- Assignable option values (up-core-api/uprotocol/uoptions.proto:55–63,104–110,
+240–245): the service ID is registry-eligible (`req~uri-entity-type-id-registry-assignment~1`,
 so neither reserved `0x1000..= 0x7FFF` nor wildcard `0xFFFF`), the method ID lies in
 `0x0001..= 0x7FFF` and the topic ID in `0x8000..= 0xFFFE`. -/
 def described (service methodId topicId : Nat) : Bool :=
@@ -212,8 +214,9 @@ inductive Successor where
   | newIdentity
   deriving DecidableEq
 
-/-- `dsn~versioning-major-incompatible~1` and `dsn~versioning-successor-identity~1`: a breaking
-change increments the major below `254` and moves to a new identity starting at `1` at `254`. -/
+/-- `dsn~versioning-major-incompatible~2` and `dsn~versioning-successor-identity~1`: on the same
+service artifact line a breaking change increments the major below `254`, while at `254` (`0xFE`)
+it moves to a distinct successor service identity starting at major `1`. -/
 def breakingSuccessor (major : Nat) : Successor :=
   if major < 254 then .bump (major + 1) else .newIdentity
 

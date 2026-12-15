@@ -11,7 +11,8 @@ wireTrace rejects out-of-range counters and ineligible policies.
 dispatch_preserves handles all reference changes. recovery needs representable record highs.
 
 ## up-spec References
-* up-l1/wires/e2e/incarnations-and-resync.adoc (req~wire-e2e-run-extended~1)
+* up-l1/wires/e2e/incarnations-and-resync.adoc (req~wire-e2e-run-extended~1,
+  req~wire-e2e-other-restart-cost~2, req~wire-e2e-run-adopted~2)
 * up-l1/wires/e2e/replay-window.adoc (req~wire-e2e-window-lost-counted~1)
 -/
 
@@ -223,15 +224,28 @@ private def known : Reference := ⟨8,start 100,8,none⟩
 private def observe (i : Nat) (cs : List Nat) :=
   (wireTrace requests i (.synced known) cs).map Prod.fst
 
--- SPEC-GAP []: requires arrivals but leaves "qualifying" undefined for duplicates.
-/-- An ordered duplicate adds a stale refusal even with three distinct qualifying arrivals. -/
+/-- Control for `req~wire-e2e-other-restart-cost~2` (`incarnations-and-resync.adoc`): at `R = 2`,
+only strictly increasing arrivals qualify. An ordered duplicate (`c = last`) is a non-qualifying
+extra stale refusal that leaves the active run unchanged, so `0,0,1,2` produces three raw stale
+refusals containing exactly two qualifying refusals before adoption on `2`, against misreading
+the rule as capping raw stale refusals. -/
 theorem restart_cost_counterexample :
     observe 9 [0,1,2] = some [some .stale,some .stale,none] ∧
     observe 9 [0,0,1,2] = some [some .stale,some .stale,some .stale,none] := by decide
 
--- SPEC-GAP []: the last old-reference arrival need not reset an already active run.
-/-- The old reference's duplicate at 100 does not reset the candidate. Even three strictly
-increasing new counters after that copy then cost only one further stale refusal. -/
+/-- Control for `req~wire-e2e-other-restart-cost~2` (`incarnations-and-resync.adoc`): both a
+duplicate (`0,0`) and a decrease (`2,1`) are non-qualifying stale refusals, so `0,0,2,1,3` at
+`R = 2` produces four raw stale refusals containing exactly two qualifying refusals (`0` and `2`)
+before adoption on `3`. -/
+theorem restart_cost_raw_vs_qualifying :
+    observe 9 [0,0,2,1,3] = some [some .stale,some .stale,some .stale,some .stale,none] := by
+  decide
+
+/-- Control for `req~wire-e2e-other-restart-cost~2` (`incarnations-and-resync.adoc`): a refused
+old-reference arrival (duplicate at `100`) leaves an already active run `(9, 0, 0)` intact rather
+than resetting it, so from that surviving partial run (`k = 0`) adoption takes `R - 0 = 2`
+further qualifying record highs (`1`, then `2`), costing `R - 0 - 1 = 1` further stale refusal
+(outside the fresh-run premise). -/
 theorem active_restart_counterexample :
     let active := (dispatch requests (.synced known) ⟨0,9⟩).next
     let old := dispatch requests active ⟨100,8⟩
@@ -359,5 +373,26 @@ theorem wire_restart_cost (p : Policy) (r : Reference) (i first last : Nat) (mid
         .synced {r with incarnation := i, window := start last}) := by
   rw [wireTrace, ite_eq_left ⟨pol,width,fits⟩, (bounded_resync p r i first last middle
     cand ordered count).2]
+
+/-- Under an eligible strict policy (`p.strict = true`), `classify` never yields `.candidate`, so
+no resync run or re-adoption can occur and every retired reference reflects a single monotone
+epoch (`req~wire-e2e-run-adopted~2`). -/
+theorem strict_no_candidate (p : Policy) (r : Reference) (i : Nat) (pol : eligible p = true)
+    (hStrict : p.strict = true) (ok : ReferenceOK p r) : classify p r i ≠ .candidate := by
+  simp only [eligible, hStrict, Bool.not_true, Bool.false_or, Bool.and_eq_true,
+    decide_eq_true_eq] at pol
+  have hEq := ok.strict hStrict
+  unfold classify
+  simp only [pol.1, pol.2, hStrict, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+    decide_true, Bool.and_self, Bool.true_and, decide_eq_true_eq]
+  split
+  · decide
+  split
+  · decide
+  split
+  · decide
+  split
+  · decide
+  · omega
 
 end UPProtocol.Wires.Replay

@@ -9,6 +9,10 @@ import UPProtocol.Spec.Execution.Wire
 ## up-spec References
 * up-l3/usubscription/v3/README.adoc:162-185,263-280
 * up-l3/usubscription/v4/topics-states-and-notifications.adoc:65-103,166-184
+* dsn~up-attributes-request-ttl~2
+* dsn~up-attributes-ttl-finer-unit-overflow~1
+* dsn~usubscription-v4-subscription-expiration-granularity~2
+* req~usubscription-v4-subscribe-expiration-off-grid-rejected~1
 * up-core-api/uprotocol/core/usubscription/{v3,v4}/usubscription.proto
 -/
 
@@ -75,7 +79,17 @@ def statusBytes (v : Version) (r : Relation) : Bytes :=
   | .v3 => Proto.blob 1 (Proto.scalar 1 (tag v r))
   | .v4 => Proto.scalar 2 (tag v r)
 
-/-- Encode a normalized Google Timestamp within the caller's supported calendar range. -/
+/-- Last whole millisecond of 9999-12-31 UTC in the nonnegative Timestamp domain. -/
+def maxTimestamp : Nat := 253402300799999
+
+/-- Only Subscribe carries an expiration. Check before constructing a relay. -/
+def Options.validFor (o : Options) (k : Kind) : Bool :=
+  k == .stop || o.expiry.all (· ≤ maxTimestamp)
+
+/-- Validate the full mathematical duration before any narrowing. -/
+def validTTL (ms : Nat) : Bool := 0 < ms && ms ≤ 4294967295
+
+/-- Primitive field projection. The checked producer is `relay`. -/
 def timestamp (ms : Nat) : Bytes :=
   Proto.scalar 1 (ms / 1000) ++ Proto.scalar 2 (ms % 1000 * 1000000)
 
@@ -83,9 +97,17 @@ def timestamp (ms : Nat) : Bytes :=
 rejects negative components, out-of-range nanos (`≥ 10^9`), and off-grid sub-millisecond
 nanoseconds (`nanos % 1000000 ≠ 0`). -/
 def decodeTimestamp (seconds nanos : Int) : Option Nat :=
-  if 0 ≤ seconds && 0 ≤ nanos && nanos < 1000000000 && nanos % 1000000 == 0 then
+  if 0 ≤ seconds && seconds ≤ 253402300799 && 0 ≤ nanos && nanos < 1000000000 &&
+      nanos % 1000000 == 0 then
     some (seconds.toNat * 1000 + nanos.toNat / 1000000)
   else none
+
+/-- Decode a present instant exactly. Absence and malformed input remain distinct. -/
+def decodeOptions (expiry : Option (Int × Int)) (period : Option UInt32) : Option Options :=
+  match expiry with
+  | none => some { period }
+  | some (seconds, nanos) => (decodeTimestamp seconds nanos).map fun ms =>
+    { expiry := some ms, period }
 
 /-- Nested v3 attributes. Any details are pre-encoded by the caller. -/
 structure V3Attributes where
@@ -122,6 +144,8 @@ structure Relay where
   source : Uri
   /-- Concrete service at the topic authority. -/
   sink : Uri
+  /-- Validated request TTL in milliseconds, carried outside the method payload. -/
+  ttl : Nat
   /-- Tagged protobuf fields, including each wire key. -/
   body : List (Nat × Bytes)
   deriving DecidableEq, Repr
@@ -131,13 +155,13 @@ def Relay.bytes (r : Relay) : Bytes := r.body.flatMap Prod.snd
 
 /-- Both endpoints use service type zero. Reject invalid endpoints before making a call. -/
 def relay (v : Version) (host : String) (src dst : UInt16) (u : Uri) (k : Kind)
-    (o : Options) : Option Relay :=
+    (o : Options) (ttl : Nat := 300000) : Option Relay :=
   let major := if v == .v3 then 3 else 4
   let a : Uri := ⟨host, 0, src, major, 0⟩
   let b : Uri := ⟨u.host, 0, dst, major, if k == .start then 1 else 2⟩
   if a.reply && b.method && validTopic v u && host != "" && u.host != "" &&
-      (host != u.host || src != dst) then
-    some ⟨a, b, fields v u k o⟩
+      (host != u.host || src != dst) && validTTL ttl && o.validFor k then
+    some ⟨a, b, ttl, fields v u k o⟩
   else none
 
 end UPProtocol.Execution.Subscription

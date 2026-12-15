@@ -13,8 +13,14 @@ single-use frame accounting.
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc
   (req~wire-e2e-data-id-undeclared-source-response-membership-after-tenure-tie~1)
+* up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc
+  (req~wire-e2e-refusal-without-proof-advisory~1)
+* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-refusal-named~1)
+* up-l1/wires/serialized/format-and-encoding.adoc (req~wire-serialized-identifier-originatable~1)
+* basics/payload_encoding_registry.adoc (aou~payload-encoding-origination-reserved~1,
+  aou~payload-encoding-contract-defined~2)
 * up-l1/wires/native/bounded-execution-and-deadlines.adoc
-  (req~wire-native-deadline-acceptance-events~3, req~wire-native-rpc-ttl-wall-clock~2,
+  (req~wire-native-deadline-acceptance-events~4, req~wire-native-rpc-ttl-wall-clock~2,
   req~wire-native-clock-failure-fail-closed~1)
 -/
 
@@ -35,7 +41,9 @@ inductive Failure where
   /-- The call's own deadline `D` passed before acceptance (call expiry). -/
   | ttl
   /-- A required wall-clock read failed; the affected call deadline counts as expired
-  (`req~wire-native-clock-failure-fail-closed~1`), charged separately from `ttl`. -/
+  (`req~wire-native-clock-failure-fail-closed~1`). This is call expiry, not a refusal of the
+  arriving frame: it ends the call and posts no frame debit (`chargesFrame` is `false`), unlike
+  the charged `ttl` refusal. -/
   | clockFailure
   /-- The response itself is older than its matched TTL at the observed wall time. Frame-only:
   the call stays pending for a later reply. -/
@@ -142,12 +150,76 @@ structure Deployment where
   serialized : List (Nat × Described)
   deriving DecidableEq, Repr
 
+/-- Whether an encoding identifier lies in the private-use range `0xF000..0xFFFE`. -/
+def isPrivateId (id : Nat) : Bool := decide (0xf000 ≤ id ∧ id ≤ 0xfffe)
+
+/-- Identifier-space class of a payload encoding identifier, following the registry partition of
+`0x0000..0xFFFF`; larger values lie outside the identifier space. -/
+inductive IdClass where
+  /-- `0x0000`: meaning delegated to a defining binding or contract. -/
+  | contract
+  /-- `0x0001..0xDFFF`: registry assignment space, including unassigned values. -/
+  | registry
+  /-- `0xE000..0xEFFF` and `0xFFFF`: never originated. -/
+  | reserved
+  /-- `0xF000..0xFFFE`: meaningful only under a deployment agreement. -/
+  | privateUse
+  /-- Above `0xFFFF`: not a payload encoding identifier. -/
+  | outOfRange
+  deriving DecidableEq, Repr
+
+/-- Classify an identifier into its identifier-space class. -/
+def idClass (id : Nat) : IdClass :=
+  if id = 0 then .contract
+  else if id < 0xe000 then .registry
+  else if id < 0xf000 ∨ id = 0xffff then .reserved
+  else if id ≤ 0xfffe then .privateUse
+  else .outOfRange
+
+/-- All inner and detail format grammar assignments referenced by one serialized description. -/
+def describedGrammars (desc : Described) : List Grammar :=
+  ⟨desc.inner, desc.grammar, desc.version⟩ ::
+    desc.errorDetail.toList ++ desc.controlDetail.toList
+
+/-- Every inner and detail grammar assignment appearing across a deployment's serialized entries:
+the inner success, ordinary error and refusal (control) grammars of every composition. -/
+def deploymentGrammars (dep : Deployment) : List Grammar :=
+  dep.serialized.flatMap (fun p => describedGrammars p.2)
+
+/-- Private-identifier exclusivity across one deployment
+(`req~wire-xcdr2-identifier-not-other-format~2`,
+`req~wire-e2e-serialized-distinct-encoding-id~1`): no inner, error or control private-use
+identifier reuses the deployment's native identifier, any outer serialized composition
+identifier, or a private identifier bound to another format or version in the same deployment.
+`extra` carries further standalone assignments checked by a deployment policy. Unrelated
+deployments remain independent. It sits below both the native and the serialized consumers.
+
+Origination scope (`req~wire-serialized-identifier-originatable~1`,
+`aou~payload-encoding-origination-reserved~1`): this registry model is restricted to agreed
+private-use inner and detail identifiers. Every inner, error and control identifier must be in
+class `privateUse`. Reserved and out-of-range values are never originated. Registry assignments
+and contract-defined `0` (`aou~payload-encoding-contract-defined~2`) need a registry snapshot or
+a defining contract that this model does not carry, so they are refused rather than admitted
+without evidence. -/
+def privateGrammarsConsistent (dep : Deployment) (extra : List Grammar := []) : Bool :=
+  let outerIds := dep.serialized.map (·.1)
+  let gs := deploymentGrammars dep ++ extra
+  gs.all fun g =>
+    idClass g.encoding == .privateUse &&
+      dep.native != some g.encoding &&
+      decide (g.encoding ∉ outerIds) &&
+      gs.all fun g' =>
+        decide (g'.encoding = g.encoding → g'.grammar = g.grammar ∧ g'.version = g.version)
+
 /-- Private-use scope. A colliding registry cannot enable either composition. Identifiers are
-unique, and no description is listed under two identifiers, so the assignment is a bijection. -/
+unique, no description is listed under two identifiers (so the assignment is a bijection), and
+every inner, error and control grammar of every composition keeps its private identifier
+exclusive of the native and outer identifiers (`privateGrammarsConsistent`), so one shared
+registry check gates the native and the serialized routes alike. -/
 def Deployment.valid (d : Deployment) : Bool :=
   let ids := d.native.toList ++ d.serialized.map (·.1)
   decide ids.Nodup && decide (d.serialized.map (·.2)).Nodup &&
-    ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe))
+    ids.all (fun n => decide (0xf000 ≤ n ∧ n ≤ 0xfffe)) && privateGrammarsConsistent d
 
 /-- Whether the deployment assigns this identifier to exactly this description. -/
 def Deployment.assigns (d : Deployment) (id : Nat) (c : Described) : Bool :=
@@ -196,6 +268,12 @@ structure Clocks where
   /-- Native operation outcome; `true` when no separate operation bound applies. -/
   operation : Bool := true
   deriving DecidableEq, Repr
+
+/-- Explicit response-age evidence: a matched TTL of zero (no age bound), or a matched positive
+TTL together with a validated creation time. Absent fields are not evidence, so a consumer that
+requires an age decision can refuse to treat missing inputs as a pass. -/
+def Clocks.ageDecided (k : Clocks) : Bool :=
+  k.ttl == some 0 || (k.ttl.any (0 < ·) && k.created.isSome)
 
 /-- Distinct time judgements that were previously collapsed into one. -/
 inductive Verdict where
@@ -310,13 +388,16 @@ inductive Owner where
   | returned
   deriving DecidableEq, Repr
 
-/-- No transfer is repeated. Only completion restores the credit. -/
+/-- No transfer is repeated. Only completion restores the credit: a deferred owner stays
+deferred until an immediate completion returns it, and a returned owner stays returned. -/
 def returnOwner (o : Owner) (immediate : Bool) : Owner :=
   match o with
   | .returned => .returned
   | _ => if immediate then .returned else .deferred
 
-/-- A single route counter is selected per debit. E2E bins use the exact error name. -/
+/-- The accounting bin selected for one debit. Several exact refusal names share a bin: every
+E2E refusal (`wire`, `replay`, echo and status) posts to the single `e2e` route total, while the
+exact name stays on `Charge.cause` (`req~wire-e2e-refusal-named~1`). -/
 inductive Counter where
   /-- Pre-substitution source refusal. -/
   | membership
@@ -332,9 +413,9 @@ inductive Counter where
 structure Charge where
   /-- Affected route. -/
   route : RouteKey
-  /-- Exact bin name. -/
+  /-- The precise refusal reported for this frame. -/
   cause : Failure
-  /-- Only one counter family. -/
+  /-- The selected accounting bin (`counterFor cause`); distinct causes may share it. -/
   counter : Counter
   /-- One increment. -/
   count : Nat
@@ -490,7 +571,10 @@ inductive Answer where
 
 /-- Shared replay fact, evaluated on the history just before judgment: the refused tag was never
 delivered by this slot and never will be. Which of these facts make an answer final is a
-profile decision supplied to `answer` as a `FinalityRule`. -/
+profile decision supplied to `answer` as a `FinalityRule`. In the `.retired` case
+`x.retiredHigh` is the displaced reference window high captured by `account` on the last
+immediate restart; reading it as the retired incarnation's lifetime high needs the strict
+history premise (no re-adoption, `Chain` and `StrictPast` in the theorem layer). -/
 def undeliverable (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Bool :=
   match reference x.state with
   | none => false
@@ -515,13 +599,15 @@ supplies a stronger rule over `undeliverable`. -/
 def advisoryOnly : FinalityRule := fun _ _ _ _ => false
 
 /-- Corruption and mismatch cannot be echoed. Undeclared numbers get ordinary error status.
-Finality is the supplied rule's decision. -/
+The supplied rule can only narrow finality: an answer is final only when the rule selects it and
+the shared `undeliverable` proof holds, so a refusal without proof of non-delivery stays advisory
+for every rule (`req~wire-e2e-refusal-without-proof-advisory~1`). -/
 def answer (final : FinalityRule) (p : Policy) (x : Slot) (s : Stamp) (why : Cause) : Answer :=
   if p.route ≠ .request then .silent
   else match refusalKind why with
     | none => .silent
     | some 0 => .invalidArgument
-    | some k => .control (final p x s why) k
+    | some k => .control (final p x s why && undeliverable p x s why) k
 
 /-- Map a server decision to its exact protected response fields. -/
 def toReply (server client : Nat) (sent : Stamp) : Answer → Option Reply

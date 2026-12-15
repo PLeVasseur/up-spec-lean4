@@ -70,6 +70,8 @@ inductive Reason where
   | unsupported (route : Nat) (kind : UMessageType) (encoding : Option Nat)
   /-- Native crossings are disallowed in either direction. -/
   | native (direction : Direction)
+  /-- Live frame owner belongs to a different route than the supplied crossing handle. -/
+  | routeMismatch (actual : Option Nat) (requested : Nat)
   /-- No copy budget. -/
   | undeclaredCopy
   /-- No allocation budget. -/
@@ -78,12 +80,31 @@ inductive Reason where
   | ended
   deriving DecidableEq
 
+/-- Checked origin side of a deposited value: Classic carries no route, whereas a frame-side
+value binds its admitted route handle (`req~sdk-owned-frame-adapter-crossing-routes-stated~1`). -/
+inductive Source where
+  /-- Value lives on the Classic side and may cross to a frame route. -/
+  | classic
+  /-- Value lives on the frame side of the admitted handle's route and may cross to Classic. -/
+  | frame (handle : Handle)
+
+/-- One live adapter-tracked value: its crossing direction, bound frame route (`some r` for a
+frame-side owner, `none` for Classic), and detached message. -/
+structure Entry where
+  /-- Next permitted crossing direction. -/
+  direction : Direction
+  /-- Checked route that owns this value on the frame side (`none` on Classic). -/
+  route : Option Route
+  /-- Detached message value. -/
+  message : Message
+  deriving DecidableEq
+
 /-- A detached copy has an independent lifetime and a fresh identity. -/
 structure Ledger where
   /-- First unissued value identity. -/
   next : Nat := 0
-  /-- Current origin direction and detached message per owner. -/
-  live : List (Nat × (Direction × Message)) := []
+  /-- Current origin direction, bound frame route and detached message per owner. -/
+  live : List (Nat × Entry) := []
   /-- Values whose lifetimes ended. -/
   ended : List Nat := []
   /-- Observed copies. -/
@@ -92,9 +113,12 @@ structure Ledger where
   allocations : Nat := 0
   deriving DecidableEq
 
-/-- Register the sole input owner at the origin end of the given direction. -/
-def deposit (a : Ledger) (d : Direction) (m : Message) : Ledger :=
-  { a with next := a.next + 1, live := (a.next,d,m) :: a.live }
+/-- Register the sole input owner at its checked origin side. -/
+def deposit (a : Ledger) (src : Source) (m : Message) : Ledger :=
+  let entry : Entry := match src with
+    | .classic => ⟨.toFrame, none, m⟩
+    | .frame h => ⟨.toClassic, some h.route, m⟩
+  { a with next := a.next + 1, live := (a.next, entry) :: a.live }
 
 /-- Explicit bypass leaves a Classic call independent of the frame configuration. -/
 inductive Result where
@@ -111,7 +135,11 @@ def supports (h : Handle) (d : Direction) (m : Message) (o : Offer) : Bool :=
   o.route == h.route && o.direction == d && o.kind == m.kind && o.encoding == m.encoding &&
     m.bytes.length ≤ o.maxBytes && h.route.accepts m
 
-/-- This copy-only adapter reports every conflict, including simultaneous triggers. -/
+/-- Local crossing refusal diagnostics (`def~sdk-owned-frame-adapter-refusal-reason-rule~1`):
+reports `.invalid` for an invalid message, `.native d` for a non-serialized route, and the first
+failing offer stage among `.unsupported` (no matching offer shape), `.undeclaredCopy` (no matching
+offer declares a copy), or `.undeclaredAllocation` (no copy-capable offer declares an allocation).
+Naming at least one actual trigger satisfies the rule even when copy and allocation both fail. -/
 def reasons (h : Handle) (d : Direction) (m : Message) (offers : List Offer) : List Reason :=
   let r := h.route
   let shape := offers.filter (supports h d m)
@@ -122,27 +150,32 @@ def reasons (h : Handle) (d : Direction) (m : Message) (offers : List Offer) : L
      else if copies.isEmpty then [.undeclaredCopy]
      else if !copies.any (·.allocations ≥ 1) then [.undeclaredAllocation] else [])
 
-/-- Local refusal preserves the input. After crossing, a failed downstream copy is ended
-by this adapter, which has already consumed the input. -/
+/-- Local refusal preserves the input (`req~sdk-owned-frame-adapter-refused-stays~1`). For a
+frame-side owner (`.toClassic`), the crossing handle must match the owner's bound route before
+matching offers or charging copies. After crossing, a failed downstream copy is ended by this
+adapter, which has already consumed the input. -/
 def cross (h : Handle) (a : Ledger) (id : Nat) (selected : Option (List Offer))
     (outcome : Outcome) : Result × Ledger :=
   match selected, a.live.lookup id with
-  | none, _ => (.bypass,a)
-  | some _, none => (.refused [.ended],a)
-  | some offers, some (d,m) =>
-    let failures := reasons h d m offers
-    if !failures.isEmpty then (.refused failures,a)
+  | none, _ => (.bypass, a)
+  | some _, none => (.refused [.ended], a)
+  | some offers, some ⟨d, bound, m⟩ =>
+    if d == .toClassic && bound != some h.route then
+      (.refused [.routeMismatch (bound.map Route.number) h.route.number], a)
     else
-      let charged := { a with copies := a.copies + 1, allocations := a.allocations + 1 }
-      let dest := if d == .toClassic then Direction.toFrame else .toClassic
-      let copied := deposit charged dest { m with payload := m.payload.map (·.map idByte) }
-      if outcome == .delivered then
-        (.downstream outcome (some a.next),
-          { copied with live := copied.live.filter (·.1 != id), ended := id :: a.ended })
+      let failures := reasons h d m offers
+      if !failures.isEmpty then (.refused failures, a)
       else
-        (.downstream outcome none,
-          { charged with next := a.next + 1, ended := a.next :: id :: a.ended
-                         live := a.live.filter (·.1 != id) })
+        let charged := { a with copies := a.copies + 1, allocations := a.allocations + 1 }
+        let dest : Source := if d == .toClassic then .classic else .frame h
+        let copied := deposit charged dest { m with payload := m.payload.map (·.map idByte) }
+        if outcome == .delivered then
+          (.downstream outcome (some a.next),
+            { copied with live := copied.live.filter (·.1 != id), ended := id :: a.ended })
+        else
+          (.downstream outcome none,
+            { charged with next := a.next + 1, ended := a.next :: id :: a.ended
+                           live := a.live.filter (·.1 != id) })
 where
   idByte (b : UInt8) := b
 

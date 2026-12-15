@@ -10,15 +10,22 @@ import UPProtocol.Spec.Transport.Delivery
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.ZeroCopy` for proofs of the following results.
-`ticket_pins`, `history_consistent`, `never_publish`, `cooperative_schedule`.
+`ticket_pins`, `history_consistent`, `never_publish`, `cooperative_schedule`,
+`set_length_over_capacity_refused`, `set_length_after_consume_refused`,
+`clear_after_consume_preserved`, `close_waits_outside`.
 
 ## up-spec References
 
 * `up-l1/utransport-zerocopy/overview-slots-and-send.adoc`
   * `req~utransport-zerocopy-loan-at-least-requested~1`
   * `req~utransport-zerocopy-loan-set-length-refusal-no-change~1`
+  * `req~utransport-zerocopy-loan-set-length-over-capacity-refused~1`
+  * `req~utransport-zerocopy-loan-set-length-after-consume-refused~1`
+  * `req~utransport-zerocopy-loan-clear-after-consume-preserved~1`
 * `up-l1/utransport-zerocopy/receive-and-teardown.adoc`
   * `req~utransport-zerocopy-teardown-held-loan-send-not-found~1`
+  * `req~utransport-zerocopy-teardown-waits-running~3`
+  * `req~utransport-zerocopy-teardown-repeat-noop~3`
 * `up-l1/bindings/zerocopy.adoc`
   * `req~binding-zerocopy-fixed-slot-present-length~1`
   * `def~p1-deferred-return~1`
@@ -58,9 +65,17 @@ structure Slot where
   sample : Sample
   /-- Binding-owned suffix, always initialized to zero in this realization. -/
   surrendered : Bytes := []
+  /-- Whether the single permitted in-place native field write has already occurred in this
+  writer tenure (`req~wire-native-in-place~1`). Reset only on a fresh grant. -/
+  nativeWritten : Bool := false
   deriving DecidableEq
 
-/-- A setter changes logical presence only. An error returns the original slot verbatim. -/
+/-- A setter changes logical presence only. An error returns the original slot verbatim. A length
+beyond the writable region is refused with InvalidArgument
+(`req~utransport-zerocopy-loan-set-length-over-capacity-refused~1`); an in-range update or a
+clear (`none`) after the earliest consuming operation is refused with FailedPrecondition
+(`req~utransport-zerocopy-loan-set-length-after-consume-refused~1`), so the frozen logical payload
+state is preserved (`req~utransport-zerocopy-loan-clear-after-consume-preserved~1`). -/
 def record (w : Slot) (n : Option Nat) : UCode × Slot :=
   if n.getD 0 > w.extent then (.invalidArgument,w)
   else if !w.sample.consumed.isEmpty then (.failedPrecondition,w)
@@ -185,10 +200,12 @@ def editSlot (h : Handle) (w : Slot) (op : Edit) : Option Slot := do
   | .shortenTo n => shorten h.route w n
   | .write bs =>
     guard (bs.length ≤ w.extent)
+    let isNative := h.route.wire != .serialized
+    guard (!isNative || !w.nativeWritten)
     let m := { w.sample.message with payload := some bs }
-    let origin := if h.route.wire == .serialized then Origin.wire else .fields
+    let origin := if isNative then Origin.fields else .wire
     let s ← w.sample.write m origin
-    return { w with sample := s }
+    return { w with sample := s, nativeWritten := w.nativeWritten || isNative }
   | .initializeTail =>
     guard w.sample.consumed.isEmpty
     let used := w.sample.message.bytes.length
@@ -253,7 +270,10 @@ def read (h : Handle) (p : Pool) (t : Ticket) : Option Message := do
   let some (.shared m) := lookup h p t.key | none
   return m
 
-/-- A local sweep is available only at quiescence or to the callback itself. -/
+/-- A local sweep is available only at quiescence or to the callback itself: an outside sweep
+waits (`none`) while another callback runs, even on an already closed pool
+(`req~utransport-zerocopy-teardown-waits-running~3`,
+`req~utransport-zerocopy-teardown-repeat-noop~3`). -/
 def close (p : Pool) (caller : Option Callback := none) : Option Pool :=
   if p.port.running.isSome && p.port.running != caller then none
   else some (reconcile p p.port.close)
@@ -374,7 +394,9 @@ def evolves (p q : Pool) : Bool :=
   (!p.port.closed || q.port.closed) && (p.cells.zip q.cells).all fun (a,b) =>
     a.generation < b.generation || (a.generation == b.generation &&
       match a.owner, b.owner with
-      | .free, .free | .writer _, _ | .shared _, .free => true
+      | .free, .free | .shared _, .free => true
+      | .writer w₁, .writer w₂ => !w₁.nativeWritten || w₂.nativeWritten
+      | .writer _, _ => true
       | .shared x, .shared y => x == y
       | _, _ => false)
 

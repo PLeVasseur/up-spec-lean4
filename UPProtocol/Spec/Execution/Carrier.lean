@@ -1,21 +1,51 @@
 import UPProtocol.Spec.Execution.Wire
+import UPProtocol.Spec.Basics.UAttributes
 
 /-!
 # Immutable Streamer admission and egress projections
 
 ## Main definitions
 An ingress either contains a message or is malformed. Header and payload data
-determine representation checks and carrier transfer.
+determine representation checks and carrier transfer. Traceparent validation is
+single-sourced from `UPProtocol.Basics.traceValueOptional`. Semantic metadata
+conversion soundness (`MetadataSemantics`, `conversionSound`, `limitsUnder`,
+`witnessedUnder`, `faithfulUnder`) relates ingress and egress meanings, layouts,
+protection contexts, and covered-input changes.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
-  (`dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
-  `dsn~dispatcher-rpc-error-commstatus-internal~3`)
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
-* up-l2/streamer/workers-and-route-gates.adoc:431-455,628
-* up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
-* up-l2/streamer/per-frame-checks-and-filters.adoc:52-70,143-255,315-334,376,831
-* up-l2/streamer/forwarding-and-payloads.adoc:19-43,115-288,664-715
+* `basics/uattributes.adoc`: `dsn~up-attributes-traceparent~3`
+* `up-l2/dispatchers/README.adoc`: `def~dispatcher-selected-cause-ucode-mapping~1`,
+  `dsn~dispatcher-rpc-error-commstatus-invalid-argument~3`,
+  `dsn~dispatcher-rpc-error-commstatus-resource-exhausted~3`,
+  `dsn~dispatcher-loss-cause-reported~2`,
+  `dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
+  `dsn~dispatcher-rpc-error-commstatus-internal~3`
+* `up-l2/streamer/loss-accounting-and-rpc-errors.adoc`:
+  `req~up-streamer-discard-cause-counted~1`, `req~up-streamer-dispatch-obligations~2`,
+  `req~up-streamer-discard-only-listed~2`,
+  `req~up-streamer-rpc-error-response~3`, `req~up-streamer-rpc-error-permission-denied~2`,
+  `req~up-streamer-rpc-error-other-cause-code~3`,
+  `req~up-streamer-rpc-response-not-sent-counted~1`
+* `up-l2/streamer/workers-and-route-gates.adoc`: `req~up-streamer-gate-reported~1`,
+  `req~up-streamer-gate-causes-reported~1`, `req~up-streamer-gate-trip-condition-reported~1`,
+  `def~up-streamer-gate-cause-record~1`, `req~up-streamer-gate-cause-presence-shown~1`,
+  `req~up-streamer-gate-cause-overflow-shown~1`
+* `up-l2/streamer/egress-metadata-and-invariants.adoc`:
+  `def~up-streamer-metadata-context-and-protection-claim~1`,
+  `req~up-streamer-carrier-metadata-egress-row~1`,
+  `req~up-streamer-carrier-metadata-convert-or-refuse~1`,
+  `req~up-streamer-carrier-metadata-conversion-meaning-preserved~1`,
+  `req~up-streamer-carrier-metadata-conversion-context-preserved~1`,
+  `req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`,
+  `req~up-streamer-carrier-metadata-rebuild-placement~1`
+* `up-l2/streamer/per-frame-checks-and-filters.adoc`:
+  `req~up-streamer-refusal-cause-precedence~2`,
+  `req~up-streamer-selection-order-documented~1`,
+  `req~up-streamer-frame-checked~1`, `req~up-streamer-frame-checked-positive-ttl~2`,
+  `req~up-streamer-frame-checked-positive-ttl-clock-refused~3`
+* `up-l2/streamer/forwarding-and-payloads.adoc`: `req~up-streamer-carrier-route~1`,
+  `req~up-streamer-byte-identity~1`, `req~up-streamer-carrier-one-payload-copy~2`,
+  `req~up-streamer-carrier-lending-copy-into-loan~1`, `req~up-streamer-carrier-lending-copy-once~2`
 -/
 
 namespace UPProtocol.Execution.Streamer
@@ -115,22 +145,22 @@ structure Frame where
   protection : Nat := 0
   deriving DecidableEq, Repr
 
-private def hexField (n : Nat) (xs : List Char) : Bool :=
-  xs.length == n && xs.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
-
-/-- Same W3C known-prefix profile as Basics.traceValue. Empty means no trace. -/
+/-- Single-sourced W3C traceparent validation delegating directly to
+`UPProtocol.Basics.traceValueOptional` (`dsn~up-attributes-traceparent~3`, known-prefix
+and visible-ASCII character domain check; empty means no trace). -/
 def traceValid (s : String) : Bool :=
-  s.isEmpty || match s.toList.splitOn '-' with
-    | v :: tid :: parent :: flags :: rest =>
-      hexField 2 v && v != ['f', 'f'] && (v != ['0', '0'] || rest.isEmpty) &&
-      hexField 32 tid && tid.any (· != '0') && hexField 16 parent &&
-      parent.any (· != '0') && hexField 2 flags
-    | _ => false
+  UPProtocol.Basics.traceValueOptional UPProtocol.Basics.knownPrefixPolicy s
 
-/-- A targeted Publish names only an authority. All four numeric fields are wildcards. -/
+/-- Parameterized W3C traceparent validation exposing the explicit future-version extension
+policy from `UPProtocol.Basics.traceValueOptional`. -/
+def traceValidWith (policy : UPProtocol.Basics.TraceExtensionPolicy) (s : String) : Bool :=
+  UPProtocol.Basics.traceValueOptional policy s
+
+/-- A targeted Publish names only a valid non-local, non-wildcard authority. All four numeric
+fields are wildcards. -/
 def authorityOnly (u : Uri) : Bool :=
-  u.host != "" && u.host != "*" && u.service == 65535 && u.instanceId == 65535 &&
-    u.major == 255 && u.resource == 65535
+  validHost u.host && u.host != "" && u.host != "*" && u.service == 65535 &&
+    u.instanceId == 65535 && u.major == 255 && u.resource == 65535
 
 /-- Decoded Classic shape. Payload constructors carry their required representation IDs. -/
 def shape (f : Frame) : Bool :=
@@ -161,9 +191,30 @@ inductive Overflow where
 inductive Closure where
   /-- Operator disable. -/
   | disabled
-  /-- Monitor condition id. -/
-  | tripped (condition : Nat)
+  /-- Setup index and its declared trip condition. -/
+  | tripped (monitor condition : Nat)
   deriving DecidableEq, Repr
+
+/-- Semantic egress wire-grammar contract relating ingress and egress metadata meanings,
+layouts, protection contexts, and protection-covered input changes
+(`req~up-streamer-carrier-metadata-conversion-meaning-preserved~1`,
+`req~up-streamer-carrier-metadata-conversion-context-preserved~1`,
+`req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`). -/
+structure MetadataSemantics where
+  /-- Decode egress metadata bytes under `egressLayout` into `(meaning, protectionContext)`. -/
+  decodeEgress : Nat → Bytes → Option (Bytes × Nat)
+  /-- Whether translating `(ingressLayout, ingressRaw)` to `(egressLayout, egressBytes)`
+  changed any input covered by the active protection profile. -/
+  coveredInputChanged : Nat → Bytes → Nat → Bytes → Bool
+
+instance : Repr MetadataSemantics where
+  reprPrec _ _ := "<MetadataSemantics>"
+
+/-- Default neutral metadata semantics for routes with empty meaning and zero protection
+context when no stricter wire-grammar decoder is configured. -/
+def MetadataSemantics.default : MetadataSemantics :=
+  { decodeEgress := fun _ _ => some ([], 0)
+    coveredInputChanged := fun _ _ _ _ => false }
 
 /-- Locked deployment projection. -/
 structure Route where
@@ -201,9 +252,10 @@ structure Route where
   overflow : Overflow := .newest
   /-- Total forward slots including active, parked and awaiting release. -/
   capacity : Nat := 8
-  /-- Route-level send authorization for this client/route (
-  `dsn~dispatcher-rpc-error-commstatus-permission-denied~3`). -/
-  routeAuthorized : Bool := true
+  /-- Setup-locked trip condition at each monitor index. Conditions may coincide. -/
+  monitors : List Nat := []
+  /-- Semantic evidence for the egress metadata decision. -/
+  semantics : MetadataSemantics := MetadataSemantics.default
   deriving Repr
 
 /-- Distinct counters including the full filter identity. -/
@@ -237,6 +289,13 @@ inductive Cause where
   | full
   /-- Unparked failure with reason preserved for the reverse response. -/
   | failed (reason : UCode)
+  /-- Retention alone prevented retry. Keep the next-hop detail for diagnostics. -/
+  | retentionFull (detail : UCode)
+  /-- Post-submit failure disposed while the route gate is disabled
+  (`req~up-streamer-refusal-cause-precedence~2`): deciding condition is the closed gate
+  (RPC status `Unavailable`), counted once under the egress send-failure bucket with no extra
+  gated count, while preserving the underlying next-hop failure `detail`. -/
+  | gatedFailed (detail : UCode)
   deriving DecidableEq, Repr
 
 /-- Only serialized carriers enter a deployment filter. -/
@@ -257,16 +316,48 @@ def width (f : Frame) : Nat :=
   5 + [f.sink.isSome, f.token.isSome, f.reqid.isSome, f.status.isSome, f.permission.isSome,
     f.trace.isSome, (match f.payload with | .serialized .. => true | _ => false)].count true
 
-/-- Static checks cannot change while a request is parked. -/
-def limits (r : Route) (f : Frame) : Option Cause :=
+/-- A supplied conversion output `out` is semantically sound under `sem` for `(r, f)` iff `out`
+decodes in `r.outputLayout` to the exact ingress `(f.meaning, f.protection)`, preserving both
+metadata meaning and protection context. Any covered-input change reported by `sem` suppresses
+the protection claim on the resulting `Transfer`. -/
+def conversionSound (sem : MetadataSemantics) (r : Route) (f : Frame) (out : Bytes) : Bool :=
+  sem.decodeEgress r.outputLayout out == some (f.meaning, f.protection)
+
+/-- Reused ingress metadata bytes are semantically sound under `sem` iff they decode in
+`r.outputLayout` to `(f.meaning, f.protection)` with no covered-input change. -/
+def reuseSound (sem : MetadataSemantics) (r : Route) (f : Frame) : Bool :=
+  sem.decodeEgress r.outputLayout f.metadata.raw == some (f.meaning, f.protection) &&
+    !sem.coveredInputChanged f.layout f.metadata.raw r.outputLayout f.metadata.raw
+
+/-- Single metadata decision shared by admission, transfer and the independent witness.
+Prefer unchanged covered inputs. When reuse would break the claim, prefer a sound conversion.
+With no such converter, eligible bytes that still decode correctly may be placed afresh with
+the claim cleared (`req~up-streamer-carrier-metadata-egress-row~1`,
+up-l2/streamer/egress-metadata-and-invariants.adoc:376, MD1). -/
+def useRaw (sem : MetadataSemantics) (r : Route) (f : Frame) : Bool :=
+  f.metadata.reusable && (reuseSound sem r f ||
+    (!f.metadata.conversion.any (conversionSound sem r f) &&
+      conversionSound sem r f f.metadata.raw))
+
+/-- A declined reuse must have a specified, meaning- and context-preserving alternative. -/
+def metadataOK (sem : MetadataSemantics) (r : Route) (f : Frame) : Bool :=
+  useRaw sem r f || f.metadata.conversion.any (conversionSound sem r f)
+
+/-- Static admission under `req~up-streamer-discard-only-listed~2`. Dispatcher authorization
+is a code mapping outside this exhaustive Streamer decision. -/
+def limitsUnder (sem : MetadataSemantics) (r : Route) (f : Frame) : Option Cause :=
   if f.source != r.source then some .unreserved
   else if !envelope f || width f > r.envelopeSlots then some .envelope
-  else if !f.metadata.reusable && f.metadata.conversion.isNone then some .metadata
+  else if !metadataOK sem r f then some .metadata
   else checkPayload r f.payload <|>
     if f.payload.size > r.maxPayload then some .payload
     else if (f.token.getD []).length > r.maxToken then some .token
-    else if !r.routeAuthorized then some .routeUnauthorized
     else none
+
+/-- Static checks cannot change while a request is parked. Uses the route's bound
+`r.semantics` to validate metadata reuse or conversion before payload checks. -/
+def limits (r : Route) (f : Frame) : Option Cause :=
+  limitsUnder r.semantics r f
 
 /-- Wall time comes from the sampling event. Creation comes only from the identifier. -/
 def expiry (f : Frame) (wall : Option Nat) : Option Cause :=
@@ -275,14 +366,15 @@ def expiry (f : Frame) (wall : Option Nat) : Option Cause :=
     | none => some .clock
     | some now => if now > f.id.created + f.ttl.toNat then some .expired else none
 
-/-- Precedence (`req~up-streamer-refusal-cause-precedence~1`):
-expiry first, then unreadable clock, then closed gate, then static limits. -/
+/-- Route-scoped refusal precedence (`req~up-streamer-refusal-cause-precedence~2`, evaluated
+after route identification): expiry first, then unreadable clock, then closed gate, then static
+`limits` (including semantic metadata reuse/conversion validation before payload checks). -/
 def refusal (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) : Option Cause :=
   match expiry f wall with
   | some why => some why
   | none => if closed then some .gated else limits r f
 
-/-- Carried data plus observable conversion, placement and copy effects. -/
+/-- Checked transfer plan. Only a successful submit decision executes its copy. -/
 structure Transfer where
   /-- Original logical message. -/
   frame : Frame
@@ -300,56 +392,77 @@ structure Transfer where
   readPath : Option NativePath
   /-- Address of direct handoff or destination slot. -/
   destination : Binding
-  /-- Direct payload copies. -/
+  /-- Planned direct copies per attempt. The worker records actual attempts separately. -/
   copies : Nat
   /-- Payload-reader invocation. -/
   decoded : Bool
   deriving DecidableEq, Repr
 
-/-- A byte leg receives the original bytes. A slot receives at most one direct copy. -/
-def transfer (r : Route) (f : Frame) : Transfer :=
+/-- A byte leg receives the original bytes. A slot receives at most one direct copy.
+Suppresses the protection claim whenever `m.changed` or `sem.coveredInputChanged` flags a
+covered-input change. -/
+def transferUnder (sem : MetadataSemantics) (r : Route) (f : Frame) : Transfer :=
   let copy := if r.egress == .slot && f.payload != .absent then 1 else 0
   let m := f.metadata
-  let data := if m.reusable then m.raw else m.conversion.getD []
+  let reuse := useRaw sem r f
+  let data := if reuse then m.raw else m.conversion.getD []
   let path := match f.payload with | .native .. => some r.nativePath | _ => none
-  ⟨f, r.outputLayout, !m.reusable, f.layout != r.outputLayout, data,
-    f.claimed && (m.reusable || !m.changed), path, r.egress, copy, false⟩
+  let coveredChanged := sem.coveredInputChanged f.layout m.raw r.outputLayout data
+  ⟨f, r.outputLayout, !reuse, f.layout != r.outputLayout, data,
+    f.claimed && (reuse || !m.changed) && !coveredChanged, path, r.egress, copy, false⟩
 
-/-- Admissible egress metadata: the original bytes are reused when eligible, and
-otherwise the output carries an actual specified conversion. An absent conversion has no
-default; such an input admits no transfer. -/
+/-- Construct the route's egress transfer under its bound `r.semantics`. -/
+def transfer (r : Route) (f : Frame) : Transfer :=
+  transferUnder r.semantics r f
+
+/-- Syntactic witness for the actual branch. A missing conversion has no default. -/
 def witnessed (x : Transfer) : Bool :=
-  if x.frame.metadata.reusable then x.metadata == x.frame.metadata.raw
-  else x.frame.metadata.conversion == some x.metadata
+  if x.converted then x.frame.metadata.conversion == some x.metadata
+  else x.frame.metadata.reusable && x.metadata == x.frame.metadata.raw
 
-/-- Check a separately observed egress against the binding and opaque identity contract. -/
-def faithful (r : Route) (f : Frame) (out : Transfer) : Bool :=
+/-- The observed branch must be the selected branch and its bytes must decode correctly. -/
+def witnessedUnder (sem : MetadataSemantics) (r : Route) (x : Transfer) : Bool :=
+  witnessed x && x.converted == !useRaw sem r x.frame &&
+    conversionSound sem r x.frame x.metadata
+
+/-- Check a separately observed egress against the binding, opaque identity, and covered-input
+claim suppression contract under `sem`. -/
+def faithfulUnder (sem : MetadataSemantics) (r : Route) (f : Frame) (out : Transfer) : Bool :=
+  let coveredChanged := sem.coveredInputChanged f.layout f.metadata.raw r.outputLayout out.metadata
   out.frame == f && out.layout == r.outputLayout && out.destination == r.egress &&
     out.rebuilt == (f.layout != r.outputLayout) && !out.decoded &&
-    out.converted == !f.metadata.reusable && witnessed out &&
-    out.claimed == (f.claimed && (f.metadata.reusable || !f.metadata.changed)) &&
+    witnessedUnder sem r out &&
+    out.claimed == (f.claimed && (!out.converted || !f.metadata.changed) && !coveredChanged) &&
+    (!coveredChanged || !out.claimed) &&
     out.readPath == (match f.payload with | .native .. => some r.nativePath | _ => none) &&
     out.copies == (if r.egress == .slot && f.payload != .absent then 1 else 0)
 
+/-- Check a separately observed egress against the route's bound `r.semantics` contract. -/
+def faithful (r : Route) (f : Frame) (out : Transfer) : Bool :=
+  faithfulUnder r.semantics r f out
+
 /-- Selected disposition's code for a recognizable request (route-only authorization
 denial maps to `PermissionDenied` under `dsn~dispatcher-rpc-error-commstatus-permission-denied~3`,
-and otherwise unmapped send failures such as `OutOfRange` map to `Internal` under
-`dsn~dispatcher-rpc-error-commstatus-internal~3`). -/
+and otherwise unmapped send failures map to `Internal` under
+`dsn~dispatcher-rpc-error-commstatus-internal~3`). A transport operation timeout
+(up-core-api/uprotocol/v1/ucode.proto:36-37) does not establish request TTL expiry
+(`def~dispatcher-selected-cause-ucode-mapping~1`, up-l2/dispatchers/README.adoc:557-570). -/
 def code : Cause → UCode
   | .expired => .deadlineExceeded
-  | .clock => .internal
-  | .gated => .unavailable
+  | .clock | .unreserved => .internal
+  | .gated | .gatedFailed _ => .unavailable
   | .failed reason => match reason with
     | .unavailable | .invalidArgument | .permissionDenied | .unauthenticated
-    | .resourceExhausted | .internal | .deadlineExceeded | .unknown => reason
+    | .resourceExhausted | .internal | .unknown => reason
     | _ => .internal
   | .encoding _ | .routeUnauthorized => .permissionDenied
-  | .full => .resourceExhausted
+  | .full | .retentionFull _ => .resourceExhausted
   | _ => .invalidArgument
 
-/-- Send failures share a counter even when their return codes differ. -/
+/-- Send failures (including post-submit failures disposed under a disabled gate) share the
+egress send-failure counter bucket even when their return codes or details differ. -/
 def bucket : Cause → Cause
-  | .failed _ => .failed .unknown
+  | .failed _ | .gatedFailed _ | .retentionFull _ => .failed .unknown
   | c => c
 
 end UPProtocol.Execution.Streamer

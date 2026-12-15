@@ -23,8 +23,10 @@ See `Thm.Safety.ProtectedTopic` for corruption, membership, decode and exhaustio
   `req~ssr-e2e-serialized-format-id-originatable~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/expected-data-id-and-setup.adoc
   `req~ssr-e2e-undeclared-id-refused~1`
+* safety/requirements/up-rust/up-l1/wires/e2e/data-id-derivation.adoc
+  `req~ssr-e2e-authority-context-checked~1`, `req~ssr-e2e-locality-agreement-checked~1`
 * safety/requirements/up-rust/up-l1/wires/e2e/receiving-declarations.adoc
-  `req~ssr-e2e-receiving-contexts-compared~1`
+  `req~ssr-e2e-receiving-contexts-compared~1`, `req~ssr-e2e-receiving-role-refusal-sender-named~2`
 * safety/requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc
   `req~ssr-e2e-unprotected-refusal-named~1`
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc `req~wire-e2e-decode-failure-advances~1`
@@ -83,6 +85,15 @@ structure Channel where
   limit : Nat
   /-- Setup bound on raw metadata/text bytes inspected before traversal. -/
   maxMetadataBytes : Nat := 128
+  /-- Independently configured receiver local authority, kept separate from `locality`
+  (`req~ssr-e2e-authority-context-checked~1`). -/
+  receiverConfigured : Wires.E2E.Configured := .unconfigured
+  /-- Independently configured publisher local authority, kept separate from `peer`
+  (`req~ssr-e2e-authority-context-checked~1`). -/
+  peerConfigured : Wires.E2E.Configured := .unconfigured
+  /-- Other declared relations presented at setup. Validate all before rejecting excess
+  publishers on this single-slot endpoint, preserving shared receiver diagnostics. -/
+  additionalSenders : List Wires.E2E.Relation := []
   deriving DecidableEq
 
 /-- Structural translation before substitution, preserving every raw authority octet. -/
@@ -92,14 +103,15 @@ def rawSource (u : Basics.UUri) : Wires.E2E.RawSource :=
 /-- The receiver fixes kind and resource. Publish has no fixed sink. -/
 def routeKey (c : Channel) : Wires.E2E.RouteKey := ⟨.publish, c.resource, none, c.locality⟩
 
-/-- The single relationship binds the sender's declaration to the configured tuple. -/
+/-- The single relationship binds the sender's declaration and its independently configured
+authority to the configured tuple (`req~ssr-e2e-authority-context-checked~1`). -/
 def publisherRelation (c : Channel) : Wires.E2E.Relation :=
-  ⟨"publisher", rawSource c.source, { routeKey c with locality := c.peer },
-    .ofLocality c.peer⟩
+  ⟨"publisher", rawSource c.source, { routeKey c with locality := c.peer }, c.peerConfigured⟩
 
-/-- Single-publisher route plan pairing the receiver declaration with the sender relation. -/
+/-- Setup route plan pairing the receiver declaration and its independently
+configured authority with the sender relation. -/
 def channelPlan (c : Channel) : Wires.E2E.Plan :=
-  ⟨routeKey c, [publisherRelation c], .ofLocality c.locality⟩
+  ⟨routeKey c, publisherRelation c :: c.additionalSenders, c.receiverConfigured⟩
 
 /-- Profile receiving plan binding an explicit receiving role to `channelPlan`. -/
 def channelReceivingPlan (c : Channel) : Profile.Wires.Identity.ReceivingPlan :=
@@ -114,6 +126,8 @@ inductive ChannelError where
   | invalidSourceEndpoint
   /-- Lower-layer receiving plan validation failed (carries role, sender and cause). -/
   | receivingPlanRefused (issue : Profile.Wires.Identity.ReceivingIssue)
+  /-- This dedicated receiver has exactly one replay slot. -/
+  | extraPublishers
   /-- Derived numerical Data-ID disagrees with declared `dataId`. -/
   | dataIdMismatch (expected : Nat) (derived : List Nat)
   /-- Resync limit outside `[1, 255]`. -/
@@ -131,7 +145,8 @@ def checkChannel (c : Channel) :
   else match Profile.Wires.Identity.validateReceiving (channelReceivingPlan c) with
     | .error iss => .error (.receivingPlanRefused iss)
     | .ok vp =>
-      if vp.ids ≠ [c.dataId.toNat] then .error (.dataIdMismatch c.dataId.toNat vp.ids)
+      if c.additionalSenders ≠ [] then .error .extraPublishers
+      else if vp.ids ≠ [c.dataId.toNat] then .error (.dataIdMismatch c.dataId.toNat vp.ids)
       else if !(1 ≤ c.limit ∧ c.limit ≤ 255) then .error (.invalidLimit c.limit)
       else if !(32 + c.maxInner < 2^32) then .error (.extentOverflow c.maxInner)
       else .ok vp
@@ -235,7 +250,8 @@ def preflight (c : Channel) (e : Envelope) : Option Fault :=
   else match e.attributes.source with
     | none => some .metadata
     | some u =>
-      if Wires.E2E.member (channelPlan c) (rawSource u) then none
+      if Wires.E2E.member (channelPlan { c with additionalSenders := [] }) (rawSource u) then
+        none
       else some .undeclaredSource
 
 /-- A positive TTL expires strictly past the ID-based deadline. -/
@@ -250,6 +266,10 @@ def expiry (e : Envelope) (wall : Option Nat) : Option Fault :=
 def protection (c : Channel) (e : Envelope) : Option Fault :=
   if e.payload.isSome ∧ e.attributes.encoding = some c.formats.outer then none
   else some .unprotected
+
+/-- The source authority that Data-ID derivation normalizes at decode, in UTF-8 bytes. -/
+def Envelope.idBytes (e : Envelope) : Nat :=
+  (e.attributes.source.map fun u => u.authorityName.utf8ByteSize).getD 0
 
 /-- The element derives the expected number exactly once, after preflight. -/
 def expectedId (c : Channel) (e : Envelope) : Option UInt32 := do
@@ -303,34 +323,68 @@ def deliver (c : Channel) (h : History) (b : Block) : Receipt :=
     | none => ⟨updated, some .inner, none, some b⟩
     | some x => ⟨updated, none, some x, some b⟩
 
+/-- Execute the E2E identity, framing, checksum, lock and delivery tail after TTL and
+protection checks have already succeeded once. -/
+def decodeSample (c : Channel) (h : History) (e : Envelope) (busy : Bool) : Receipt :=
+  match expectedId c e with
+  | none => ⟨h, some .metadata, none, none⟩
+  | some expected =>
+    match parseBlock e.outer with
+    | none => ⟨h, some .corrupt, none, none⟩
+    | some b =>
+      match checkBlock c.dataId expected e.outer.size b with
+      | some why => ⟨h, some why, none, none⟩
+      | none =>
+        if busy then
+          ⟨contend h (stampOf b), some .busy, none, none⟩
+        else deliver c h b
+
+/-- Exact per-stage execution counter threaded through a single take or receive transition,
+proving each admission stage executes at most once and refusals short-circuit cleanly. -/
+structure StageCounts where
+  /-- Number of `preflight` (metadata/size/membership) checks executed. -/
+  preflight : Nat := 0
+  /-- Number of wall-clock TTL (`expiry`) checks executed. -/
+  ttl : Nat := 0
+  /-- Number of outer protection-selector (`protection`) checks executed. -/
+  protection : Nat := 0
+  /-- Number of E2E decode tails (`decodeSample`) executed. -/
+  decode : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- Single-execution instrumented push-take core: runs `expiry`, then `protection`, then
+`decodeSample`, counting only the stages actually executed. -/
+def takeSampleCore (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
+    (busy : Bool) (counts : StageCounts := {}) : Receipt × StageCounts :=
+  let c1 := { counts with ttl := counts.ttl + 1 }
+  match expiry e wall with
+  | some why => (⟨h, some why, none, none⟩, c1)
+  | none =>
+    let c2 := { c1 with protection := c1.protection + 1 }
+    match protection c e with
+    | some why => (⟨h, some why, none, none⟩, c2)
+    | none =>
+      let c3 := { c2 with decode := c2.decode + 1 }
+      (decodeSample c h e busy, c3)
+
+/-- Single-execution instrumented pull-receive core: runs `preflight` once, then delegates to
+`takeSampleCore` with the threaded `StageCounts`. -/
+def receiveCore (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
+    (busy : Bool) (counts : StageCounts := {}) : Receipt × StageCounts :=
+  let c1 := { counts with preflight := counts.preflight + 1 }
+  match preflight c e with
+  | some why => (⟨h, some why, none, none⟩, c1)
+  | none => takeSampleCore c h e wall busy c1
+
 /-- Take a pre-admitted sample. Recheck TTL at take without repeating metadata admission. -/
 def takeSample (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
     (busy : Bool) : Receipt :=
-  match expiry e wall with
-  | some why => ⟨h, some why, none, none⟩
-  | none =>
-    match protection c e with
-    | some why => ⟨h, some why, none, none⟩
-    | none =>
-      match expectedId c e with
-      | none => ⟨h, some .metadata, none, none⟩
-      | some expected =>
-        match parseBlock e.outer with
-        | none => ⟨h, some .corrupt, none, none⟩
-        | some b =>
-          match checkBlock c.dataId expected e.outer.size b with
-          | some why => ⟨h, some why, none, none⟩
-          | none =>
-            if busy then
-              ⟨refuse { h with complete := false } .busy, some .busy, none, none⟩
-            else deliver c h b
+  (takeSampleCore c h e wall busy).1
 
 /-- Immediate delivery opportunity, composing preflight with take. -/
 def receive (c : Channel) (h : History) (e : Envelope) (wall : Option Nat)
     (busy : Bool) : Receipt :=
-  match preflight c e with
-  | some why => ⟨h, some why, none, none⟩
-  | none => takeSample c h e wall busy
+  (receiveCore c h e wall busy).1
 
 /-- Independent send event before a raw frame observation. -/
 structure Transit where

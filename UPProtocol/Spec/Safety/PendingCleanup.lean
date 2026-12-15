@@ -22,7 +22,7 @@ See `Thm.Safety.PendingCleanup` for conservation and conditional completion.
   `req~ssr-peer-failure-no-shared-work-release~1`,
   `req~ssr-peer-restart-no-shared-work-release~1`
 * safety/requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc
-  `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~1`,
+  `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~2`,
   `req~ssr-cleanup-wait-named-dependency-only-element~1`
 * safety/requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc
   `req~ssr-release-service-dispatch-per-value~1`,
@@ -30,7 +30,7 @@ See `Thm.Safety.PendingCleanup` for conservation and conditional completion.
   `req~ssr-nonwaiting-release-service-destroys~3`,
   `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`
 * safety/requirements/up-rust/up-l2/execution/pending-cleanup-isolation.adoc
-  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`
+  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~4`
 -/
 
 namespace UPProtocol.Safety
@@ -290,6 +290,12 @@ inductive EndingPathChoice where
   | releaseService
   deriving DecidableEq, Repr
 
+/-- A serialized ending declaration excludes all three native work origins independently
+of the existence of a deferred service (`req~ssr-strict-rule-ending-path~2`). -/
+def independentEnding : ExecContext → Bool
+  | .nativeWork | .nativeCaused | .nativeShared => false
+  | .eligible | .peerFailureSharedHeapNone _ => true
+
 /-- Mode-specific context exclusion (`req~ssr-destruction-on-route-path~2`,
 `req~ssr-destruction-on-later-route-op~2`, `req~ssr-allocating-drop-route-path~2`,
 `req~ssr-destruction-inline-permitted~2`,
@@ -338,7 +344,7 @@ def selectEndingPath (nonWaitingRoute provenNonWaiting releasesHeap : Bool)
     else .inlinePath
 
 /-- Four independent pending-cleanup triggers requiring scheduler isolation
-(`req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`). -/
+(`req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~4`). -/
 inductive AsyncCleanupTrigger where
   /-- Trigger (1): non-waiting release over a potentially waiting dependency. -/
   | waitingDependency
@@ -354,9 +360,42 @@ inductive AsyncCleanupTrigger where
   deriving DecidableEq, Repr
 
 /-- Setup admission of an asynchronous composition (`req~ssr-async-unisolatable-refused~3`,
-`req~ssr-async-unisolatable-refused-layer~3`): any trigger requires an isolating scheduler. -/
+`req~ssr-async-unisolatable-refused-layer~4`): any trigger requires an isolating scheduler. -/
 def asyncCompositionAdmitted (triggers : List AsyncCleanupTrigger)
     (schedulerIsolates : Bool) : Bool :=
   triggers.isEmpty || schedulerIsolates
+
+/-- Trigger (4) arising from one ending of a still-live value
+(`req~ssr-async-unisolatable-refused-layer~4`): a mandatory release-service submission on a
+non-waiting release route, by a lease drop or a non-drop transition, from native-related work
+(sub-run 4a) or, for a peer-death or peer-restart transition whose inline destruction would release
+heap storage, from work shared with a heap-class-`none` route (sub-run 4b). It does not depend on
+whether the release is proven non-waiting. -/
+def releaseServiceTrigger (nonWaitingRoute releasesHeap : Bool) (cause : DestructionCause)
+    (ctx : ExecContext) : Option AsyncCleanupTrigger :=
+  if mustHandoffToReleaseService nonWaitingRoute releasesHeap ctx then
+    some (.mandatoryReleaseService cause (match ctx with
+      | .peerFailureSharedHeapNone _ => true
+      | _ => false))
+  else none
+
+/-- Setup decision of an asynchronous layer's own implementation (its steps, registrations,
+notifications, completions and handles): it refuses exactly the compositions the element refuses
+(`req~ssr-async-unisolatable-refused-layer~4`). -/
+def asyncLayerRefuses (triggers : List AsyncCleanupTrigger) (schedulerIsolates : Bool) : Bool :=
+  !asyncCompositionAdmitted triggers schedulerIsolates
+
+/-- Who would wait without a finite logical deadline (`req~ssr-cleanup-wait-scoped~2`). -/
+inductive WaitSubject where
+  /-- One individual pending-cleanup item, from release submission until completion. -/
+  | cleanupItem
+  /-- The release-service worker loop itself (a non-idle wait). -/
+  | workerLoop
+  deriving DecidableEq, Repr
+
+/-- The unbounded-wait exception applies strictly to an individual pending-cleanup item waiting
+behind its policy-named dependency, never to the worker loop (`req~ssr-cleanup-wait-scoped~2`). -/
+def unboundedWaitPermitted (who : WaitSubject) (policyNamed : Bool) : Bool :=
+  who == .cleanupItem && policyNamed
 
 end UPProtocol.Safety

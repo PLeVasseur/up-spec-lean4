@@ -8,8 +8,10 @@ The cache represents arrival order. `keepNewest` is a separate consumer policy.
 `encode` projects to protobuf records. `bytes` serializes the modeled Publish profile.
 
 ## up-spec References
-* up-l3/utwin/v2/README.adoc:114-148,163-217,228-243
-* up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-70
+* up-l3/utwin/v2/README.adoc:146-157,224-226,256-280,331-359,387-398,452-506
+  (`req~utwin-store-last-published-event~2`, `req~utwin-replacement-failure-invalidates-prior~1`,
+  `dsn~utwin-getlastmessages-nonconcrete-topic-rejected~1`, `dsn~utwin-getlastmessages-notfound~2`)
+* up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-75
 * up-core-api/uprotocol/v1/{uri,umessage,uattributes,uuid,ustatus}.proto
 -/
 
@@ -52,10 +54,18 @@ def receive (c : Cache) (p : Publication) : Cache :=
 def last (k : Uri) (ps : List Publication) : Option Publication :=
   ps.reverse.find? (fun p => decide (k = p.topic))
 
+/-- Storage disposition of a received publication, distinct from a later eviction. -/
+inductive Storage where
+  /-- The new publication is retained. -/
+  | stored
+  /-- The new publication supersedes any prior value but cannot be retained. -/
+  | failed
+  deriving DecidableEq, Repr
+
 /-- Cache events include memory pressure and nonpersistent restart. -/
 inductive Event where
   /-- Local or Streamer-delivered publication. -/
-  | ingress (p : Publication)
+  | ingress (p : Publication) (storage : Storage)
   /-- Copy of an already received message. -/
   | egress (p : Publication)
   /-- Remove a managed entry. -/
@@ -65,16 +75,20 @@ inductive Event where
   /-- Empty volatile storage. -/
   | restart
 
-/-- Deliver only configured managed topics. -/
-def ingest (managed : List Uri) (c : Cache) (p : Publication) : Cache :=
-  if p.valid && managed.contains p.topic then receive c p else c
+/-- Only valid, managed arrivals supersede the old entry, even when storage fails. -/
+def ingest (managed : List Uri) (c : Cache) (p : Publication) (storage : Storage) : Cache :=
+  if p.valid && managed.contains p.topic then
+    match storage with
+    | .stored => receive c p
+    | .failed => fun k => if k = p.topic then none else c k
+  else c
 
 /-- Restore by source, never by an untrusted external map key. -/
 def step (managed : List Uri) (c : Cache) : Event → Cache
-  | .ingress p => ingest managed c p
+  | .ingress p result => ingest managed c p result
   | .egress _ => c
   | .evict k => fun u => if k = u then none else c u
-  | .restore saved => saved.foldl (ingest managed) empty
+  | .restore saved => saved.foldl (fun t p => ingest managed t p .stored) empty
   | .restart => empty
 
 /-- Opt-in consumer policy. Equal timestamps still use arrival order. -/
@@ -133,7 +147,7 @@ def get (a : Access) (c : Cache) (k : Uri) : Response :=
     | none => ⟨k, { code := .notFound }, none⟩
 
 /-- Validate EVERY requested key with `Uri.topic` BEFORE deduplication, permissions or lookups
-(`up-l3/utwin/v2/README.adoc:214-261`). Any invalid key (method URI, wildcard, zero
+(`up-l3/utwin/v2/README.adoc:256-280`). Any invalid key (method URI, wildcard, zero
 instance) fails the entire call with `InvalidArgument`. -/
 def batch (dedup : Bool) (a : Access) (c : Cache) (ks : List Uri)
     (rejectEmpty : Bool := true) : Except UCode (List Response) :=

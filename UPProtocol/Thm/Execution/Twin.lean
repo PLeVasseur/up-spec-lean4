@@ -8,8 +8,10 @@ import UPProtocol.Spec.Execution.Twin
 `key_integrity` covers restores. `get_key` also covers arbitrary external maps.
 
 ## up-spec References
-* up-l3/utwin/v2/README.adoc:114-148,163-217,228-243
-* up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-70
+* up-l3/utwin/v2/README.adoc:146-157,224-226,256-280,331-359,387-398,452-506
+  (`req~utwin-store-last-published-event~2`, `req~utwin-replacement-failure-invalidates-prior~1`,
+  `dsn~utwin-getlastmessages-nonconcrete-topic-rejected~1`, `dsn~utwin-getlastmessages-notfound~2`)
+* up-core-api/uprotocol/core/utwin/v2/utwin.proto:32-75
 * up-core-api/uprotocol/v1/{uri,umessage,uattributes,uuid,ustatus}.proto
 -/
 
@@ -19,24 +21,21 @@ namespace UPProtocol.Execution.Twin
 def consistent (c : Cache) : Prop := ∀ k p, c k = some p → p.topic = k
 
 /-- Managed delivery preserves the key invariant. -/
-theorem ingest_key (ms : List Uri) (c : Cache) (valid : consistent c) (p : Publication) :
-    consistent (ingest ms c p) := by
+theorem ingest_key (ms : List Uri) (c : Cache) (valid : consistent c) (p : Publication)
+    (result : Storage) : consistent (ingest ms c p result) := by
   intro k x hx
-  unfold ingest receive at hx
+  unfold ingest at hx
   split at hx
-  · dsimp only at hx
-    split at hx
-    · cases hx
-      exact Eq.symm (by assumption)
-    · exact valid k x hx
+  · cases result <;> by_cases same : k = p.topic <;>
+      simp [receive, same] at hx <;> first | exact valid k x hx | grind
   · exact valid k x hx
 
 /-- A persistent image restored from empty is indexed by source. -/
 theorem restore_key (ms : List Uri) (ps : List Publication) (c : Cache)
-    (valid : consistent c) : consistent (ps.foldl (ingest ms) c) := by
+    (valid : consistent c) : consistent (ps.foldl (fun t p => ingest ms t p .stored) c) := by
   induction ps generalizing c with
   | nil => exact valid
-  | cons p _ ih => exact ih _ (ingest_key ms c valid p)
+  | cons p _ ih => exact ih _ (ingest_key ms c valid p .stored)
 
 /-- All finite event histories, including restart and eviction, preserve source keys. -/
 theorem key_integrity (ms : List Uri) (es : List Event) :
@@ -51,7 +50,7 @@ theorem key_integrity (ms : List Uri) (es : List Event) :
     rw [List.reverse_cons]
     rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
     cases e with
-    | ingress p => exact ingest_key ms _ ih p
+    | ingress p result => exact ingest_key ms _ ih p result
     | egress => exact ih
     | restart => exact start
     | restore ps => exact restore_key ms ps _ start
@@ -75,6 +74,42 @@ theorem latest_arrival (ps : List Publication) (c : Cache) (k : Uri) :
     by_cases h : k = p.topic
     · simp [last, h]
     · simp [last, h]
+
+/-- A failed managed write invalidates exactly its own key in the ingress step. -/
+theorem failed_replacement (ms : List Uri) (c : Cache) (p : Publication)
+    (valid : p.valid) (managed : p.topic ∈ ms) :
+    let t := step ms c (.ingress p .failed)
+    t p.topic = none ∧ ∀ k, k ≠ p.topic → t k = c k := by
+  simp [step, ingest, valid, managed]
+  grind
+
+/-- A stale-serving policy cannot bring back the superseded value without a remote hit. -/
+theorem failed_replacement_miss (ms : List Uri) (c : Cache) (p : Publication) (a : Access)
+    (valid : p.valid) (managed : p.topic ∈ ms) (allowed : p.topic ∈ a.permitted)
+    (miss : fallback a p.topic = none) :
+    get a (step ms c (.ingress p .failed)) p.topic =
+      ⟨p.topic, { code := .notFound }, none⟩ := by
+  simp [get, allowed, choose, (failed_replacement ms c p valid managed).1, miss]
+
+/-- A failed attempt outside the valid managed scope cannot evict any key. -/
+theorem ignored_failure (ms : List Uri) (c : Cache) (p : Publication)
+    (skip : p.valid = false ∨ p.topic ∉ ms) : step ms c (.ingress p .failed) = c := by
+  rcases skip with h | h <;> simp [step, ingest, h]
+
+/-- Successful managed ingress has the same arrival ordering as the reverse scan. -/
+theorem stored_latest (ms : List Uri) (ps : List Publication) (c : Cache) (k : Uri)
+    (ok : ∀ p ∈ ps, p.valid ∧ p.topic ∈ ms) :
+    ps.foldl (fun t p => step ms t (.ingress p .stored)) c k = (last k ps <|> c k) := by
+  rw [← latest_arrival]
+  suffices ps.foldl (fun t p => step ms t (.ingress p .stored)) c = ps.foldl receive c by
+    rw [this]
+  induction ps generalizing c with
+  | nil => rfl
+  | cons p ps ih =>
+    obtain ⟨valid, managed⟩ := ok p (by simp)
+    simp only [List.foldl_cons, step, ingest, valid, List.contains_iff_mem.mpr managed,
+      Bool.and_self, ↓reduceIte]
+    exact ih _ (fun x hx => ok x (by simp [hx]))
 
 /-- A floor on arrivals bounds the final timestamp relative only to that initial floor. -/
 theorem initial_floor (n : Nat) (ps : List Publication) (c : Cache) (k : Uri)
@@ -106,7 +141,8 @@ theorem old_ignored (p q : Publication) (c : Cache) (same : p.topic = q.topic)
   simp [keepNewest, receive, same, old]
 
 private def event (t : Nat) : Publication :=
-  { topic := ⟨"b", 4, 1, 1, 32768⟩, id := ⟨(t * 65536 + 28672).toUInt64, 9223372036854775808⟩ }
+  { topic := ⟨"b", 4, 1, 1, 32768⟩,
+    id := ⟨(t * 65536 + 28672).toUInt64, 9223372036854775808⟩ }
 
 /-- An older event can arrive last, even when every arrival respects the initial lower bound. -/
 theorem delayed_overwrites :
@@ -116,6 +152,17 @@ theorem delayed_overwrites :
     [b, d].foldl receive empty a.topic = some d ∧
     [a, b, d].foldl receive empty a.topic = some d ∧
     a.id.created ≤ d.id.created ∧ d.id.created < b.id.created := by decide
+
+/-- Two valid arrivals for one topic diverge only in the disposition of the second write. -/
+theorem replacement_trace :
+    let p := event 12
+    let q := event 11
+    let put := step [p.topic]
+    let first := put empty (.ingress p .stored)
+    let a : Access := ⟨"a", [p.topic], 0, true, none⟩
+    first p.topic = some p ∧ put first (.ingress q .stored) p.topic = some q ∧
+    get a (put first (.ingress q .failed)) p.topic =
+      ⟨p.topic, { code := .notFound }, none⟩ := by decide
 
 /-- The validated fallback checks the publication's full topic too. -/
 theorem fallback_key (a : Access) (k : Uri) (p : Publication) (h : fallback a k = some p) :

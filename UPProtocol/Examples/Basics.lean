@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Basics
+import UPProtocol.Thm.Basics.UAttributes
 
 /-!
 # Executable Basics walkthrough
@@ -11,7 +12,12 @@ See `UPProtocol.Thm.Basics` for general laws. These guards exercise concrete dec
 
 ## up-spec References
 basics/uri.adoc `dsn~uri-path-mapping~4`, basics/uuid.adoc `dsn~uuid-spec~2`,
+basics/uri.adoc `req~uri-entity-type-id-registry-assignment~1`,
 basics/uattributes.adoc `def~umessage-send-validation-set~2`,
+`dsn~up-attributes-response-commstatus-default~1`, `dsn~up-attributes-ttl-timeout~3`,
+basics/error_model.adoc `dsn~service-error-model-success-commstatus~1`,
+`dsn~service-error-model-success-payload~2`,
+`dsn~service-error-model-failed-rpc-mismatch-diagnostic~1`,
 basics/ownership.adoc `req~sdk-owned-frame-held-not-reused~3`,
 basics/resources/startup-memory.adoc `req~sdk-memory-within-region~1`,
 basics/resources/heap-classes-and-permits.adoc `req~sdk-heap-route-class-checked~2`.
@@ -75,7 +81,8 @@ end Address
 section Registries
 open Registry
 
-#guard nameValid .core "Core.climate" && !nameValid .vendor "CoRe.climate"
+#guard nameValid .core "core.climate" && !nameValid .core "Core.climate" &&
+  !nameValid .vendor "CoRe.climate"
 #guard nameValid .vendor "corex.climate" && !nameValid .vendor "acme..climate"
 #guard !nameValid .vendor "acme.é" && !nameValid .vendor "acme.climate/"
 #guard nameAvailable [("Acme.Climate", 2)] .vendor "ACME.climate" 2
@@ -164,6 +171,20 @@ private def detail : UStatus := ⟨ofUCode .unavailable, some "offline", [[10, 1
 #guard status? [8, 14, 26, 1, 128] = none
 #guard !anyValid [128] && anyValid [10, 1, 97] && anyValid []
 #guard status? [8, 17] = some { code := 17 } && (UStatus.mk 17 none []).ucode? == none
+
+-- Round trips preserve optional defaults and unknown signed enums before kind validation.
+private def nested : DecodedAttributes :=
+  { id := some first.pack, kind := -1, source := some localMethod, sink := some localMethod,
+    priority := -2, permissionLevel := some 0, commstatus := some (-17), requestId := some ⟨0, 0⟩,
+    token := some "", traceparent := some "", encoding := some 0 }
+#guard (writeAttributes? nested).bind (uattributes? .current) = some nested
+#guard [none, some []].all fun payload =>
+  let m : WireMessage := ⟨nested, payload⟩
+  (writeMessage? m).any fun bs =>
+    umessage? .current bs == some m && sendBytes .current bs none true none == some .invalid
+#guard writeMessage? ⟨nested, none⟩ ≠ writeMessage? ⟨nested, some []⟩
+#guard (writeStatus? detail).bind status? = some detail
+#guard (writeStatus? { detail with details := [[128]] }).isNone
 
 end Encoding
 
@@ -254,11 +275,20 @@ private def down : RefusalCode := ⟨.unavailable, by decide⟩
 #guard sendRaw { encode request with kind := 99 } none none true none = .invalid
 #guard sendRaw { encode request with kind := 0 } none (some (aborted, 12)) false none = .invalid
 #guard sendRaw (encode request) none none true none = .handed call
+#guard (Proto.writeMessage? ⟨{ toDecoded request with kind := -1 }, none⟩).any fun bs =>
+  sendBytes .current bs none true none == some .invalid
 #guard send ⟨none, none⟩ (some (aborted, 12)) false (some (down, 13)) = .invalid
 #guard send call (some (aborted, 12)) false none = .earlier aborted 12
 #guard send call none false (some (down, 13)) = .outOfRange
 #guard send call none true (some (down, 13)) = .runtime down 13
 #guard send call none true none = .handed call
+
+-- Both observations come from the same valid request and the same runtime failure.
+#guard let failure := some (down, 13)
+       let before := executeSend call none true failure .preHandover
+       let after := executeSend call none true failure .postHandover
+       !before.handedOver && after.handedOver && before.decision == after.decision &&
+         after.decision == send call none true failure && after.decision == .runtime down 13
 
 private def alter (f : UAttributes → UAttributes) (m : UMessage) : UMessage :=
   { m with attributes := m.attributes.map f }
@@ -280,9 +310,16 @@ private def wrongId := alter (fun a => { a with requestId := some responseId }) 
 #guard (reply request responseId (.reading 42)).payload = some [8, 42]
 #guard conforms request (.offline none) (reply request responseId (.offline none))
 #guard consume request unavailable true =
-  some (.failed 14 (some { code := Proto.ofUCode .unavailable }))
-#guard consume request unavailable false = some (.failed 14 none)
-#guard consume request unknown true = some (.failed 99 (some { code := 0 }))
+  some (.failed 14 (.matched { code := Proto.ofUCode .unavailable }))
+#guard consume request unavailable false = some (.failed 14 .absent)
+#guard consume request unknown true = some (.failed 99 (.diagnosticOnly { code := 0 }))
+#guard consume request { unavailable with payload := some [8, 3] } true =
+  some (.failed 14 (.diagnosticOnly { code := 3 }))
+#guard consume request { unavailable with payload := some [8] } true = some (.failed 14 .absent)
+#guard consume request { unknown with payload := some [8, 99] } true =
+  some (.failed 99 (.matched { code := 99 }))
+#guard (produce? call offline [] 0 1005 7).any fun (out, _) =>
+  out == unavailable && out.payload.bind Proto.status? == some { code := 14 }
 #guard consume request missing true = some (.success (some []))
 #guard consume request wrongId true = none
 #guard canSend (alter (fun a => { a with ttl := 0, priority := 0 }) answer)
@@ -362,16 +399,22 @@ section Memory
 open Startup
 
 private def intake : Intake := ⟨32, 64, 8, true, true, true⟩
-private def region : Region := ⟨1, 64, 64, 8, intake⟩
+private def region : Region := ⟨1, 64, 64, 8, intake, .staticNonHeap⟩
 private def fragmented : Figures :=
-  { budget := 128, regions := [region, ⟨2, 256, 64, 0, intake⟩] }
-private def fitsOne : Object := ⟨1, 1, 72, 56, 8⟩
+  { budget := 128, regions := [region, ⟨2, 256, 64, 0, intake, .staticNonHeap⟩] }
+private def fitsOne : Object := ⟨1, 1, 72, 56, 8, .other⟩
 private def placed := { fragmented with objects := [fitsOne] }
-private def startMemory : Memory := { linked := fragmented }
+private def backingEnd : Heap.Ending := ⟨some false, some false⟩
+private def backingPolicy : Heap.Policy :=
+  ⟨some .resourceExhausted, some false, some false, .immediate, .immediate, .immediate,
+    backingEnd, backingEnd, backingEnd, some [1]⟩
+private def src2 : BackingSource := ⟨2, .staticNonHeap, backingPolicy, backingPolicy⟩
+private def startMemory : Memory := { linked := fragmented, sources := [src2] }
 private def walk (es : List Startup.Event) : Memory := es.foldl advance startMemory
 private def twoOps : List Startup.Event := [.beginOp 1, .beginOp 2, .startSeal, .observe 2]
 private def waiting : List Startup.Event := [.beginOp 1, .request 1 11 2, .startSeal]
-private def early := waiting ++ [.returned 11 2 (.region ⟨3, 320, 32, 0, intake⟩), .complete]
+private def early := waiting ++
+  [.returned 11 2 (.region ⟨3, 320, 32, 0, intake, .staticNonHeap⟩), .complete]
 private def late := early ++ [.finish 11 false]
 private def finalReport := report (walk late) 100
 
@@ -382,7 +425,7 @@ private def finalReport := report (walk late) 100
 #guard (reserve? fragmented { fitsOne with start := 73, size := 4 }).isNone
 #guard (reserve? placed { fitsOne with id := 2 }).isNone
 #guard (reserve? fragmented { fitsOne with align := 0 }).isNone
-#guard (reserve? { budget := 128, regions := [⟨1, 2^64 - 8, 16, 0, intake⟩] }
+#guard (reserve? { budget := 128, regions := [⟨1, 2^64 - 8, 16, 0, intake, .staticNonHeap⟩] }
   { fitsOne with start := 2^64 - 8, size := 16 }).isNone
 #guard !(reachable (walk [.beginOp 1, .place fitsOne]) 1)
 #guard reachable (walk [.beginOp 1, .place fitsOne, .startSeal, .complete, .initialize 1]) 1
@@ -399,20 +442,21 @@ private def finalReport := report (walk late) 100
 #guard (report (walk late) 32).lowerBound && (report (walk late) 16).bytes == 16
 #guard (walk (late ++ [.returned 11 2 (.region region), .finish 11 false])).retained.length = 1
 #guard (walk (waiting ++ [.returned 11 3 (.region region)])).pending.lookup 11 =
-  some ⟨1, 2, .outstanding⟩
+  some ⟨1, 2, .outstanding, src2.origin, some src2⟩
 #guard (walk (waiting ++ [.returned 11 2 (.refusal down), .finish 11 false])).stage 1 =
   some (.denied .unavailable)
 #guard (walk (waiting ++ [.finish 11 true, .complete])).stage 1 = some .abnormal
 #guard (walk [.beginOp 1, .place fitsOne, .interrupt 1, .startSeal, .complete]).linked = placed
-#guard (walk (waiting ++ [.returned 11 2 (.region ⟨3, 320, 32, 0, intake⟩), .finish 11 false,
+#guard (walk (waiting ++ [.returned 11 2 (.region ⟨3, 320, 32, 0, intake, .staticNonHeap⟩),
+  .finish 11 false,
   .observe 1, .place fitsOne])).linked.regions.length = 3
 #guard (walk [.beginOp 1, .request 1 11 2, .beginOp 2, .request 2 12 2, .startSeal, .complete,
   .returned 11 2 (.region region), .finish 11 false, .finish 11 false]).pending.length = 1
 
 private def intakeTrace (r : Region) (atByte : Nat) :=
-  (Startup.run { linked := { budget := 128 } } [
+  (Startup.run { linked := { budget := 128 }, sources := [src2] } [
   .beginOp 8, .request 8 11 2, .returned 11 2 (.region r), .finish 11 false,
-  .place ⟨8, 1, atByte, 8, 8⟩, .initialize 8]).1
+  .place ⟨8, 1, atByte, 8, 8, .other⟩, .initialize 8]).1
 
 #guard reachable (intakeTrace region 72) 8
 #guard !reachable (intakeTrace { region with base := 0, overhead := 0 } 0) 8
@@ -440,18 +484,20 @@ private def intakeTrace (r : Region) (atByte : Nat) :=
 private def layout : Load := ⟨1, 0, 0, 0, 0, 0, 0⟩
 #guard (Memory.initial layout).linked.budget = placedBudget layout
 #guard (Memory.initial layout).linked.objects = [] ∧ (Memory.initial layout).linked.regions = []
-private def fromInitial (es : List Startup.Event) := (Startup.run (Memory.initial layout) es).1
+private def fromInitial (es : List Startup.Event) :=
+  (Startup.run (Memory.initial layout {} [src2]) es).1
 private def linkThenPlace (o : Object) : List Startup.Event :=
   [.beginOp 8, .request 8 11 2, .returned 11 2 (.region region), .finish 11 false, .place o]
-#guard reachable (fromInitial (linkThenPlace ⟨8, 1, 72, 8, 8⟩ ++ [.initialize 8])) 8
+#guard reachable (fromInitial (linkThenPlace ⟨8, 1, 72, 8, 8, .other⟩ ++ [.initialize 8])) 8
 -- A second placement of the same interval from the initializer is refused by name.
-#guard (fromInitial (linkThenPlace ⟨8, 1, 72, 8, 8⟩ ++ [.initialize 8, .beginOp 9,
-  .place ⟨9, 1, 72, 8, 8⟩])).stage 9 = some .noSpace
+#guard (fromInitial (linkThenPlace ⟨8, 1, 72, 8, 8, .other⟩ ++ [.initialize 8, .beginOp 9,
+  .place ⟨9, 1, 72, 8, 8, .other⟩])).stage 9 = some .noSpace
 -- An arbitrary supplied start can already hold two reservations of one interval.
 private def doubled : Figures :=
-  { budget := 128, regions := [region], objects := [⟨8, 1, 72, 8, 8⟩, ⟨9, 1, 72, 8, 8⟩] }
+  { budget := 128, regions := [region], objects :=
+    [⟨8, 1, 72, 8, 8, .other⟩, ⟨9, 1, 72, 8, 8, .other⟩] }
 #guard doubled.objects.all fun o => doubled.regions.any fun r => decide (fits o r)
-#guard !decide (separate ⟨8, 1, 72, 8, 8⟩ ⟨9, 1, 72, 8, 8⟩)
+#guard !decide (separate ⟨8, 1, 72, 8, 8, .other⟩ ⟨9, 1, 72, 8, 8, .other⟩)
 
 #guard placedBudget ⟨4, 2, 3, 2, 2, 2, 0⟩ = 2016
 #guard placedBudget ⟨4, 2, 3, 2, 2, 2, 32⟩ = 2048
@@ -465,6 +511,7 @@ end Memory
 section Fleet
 open Transition
 
+-- Schedule-only controls. These never mint runtime handles or emit reports.
 private def a : Input := ⟨1, 10, 4⟩
 private def b : Input := ⟨2, 20, 4⟩
 private def c : Input := ⟨3, 30, 5⟩
@@ -477,11 +524,11 @@ private def part := start fleet stopAtB
 #guard (start? fleet { succeeded := [a, a] }).isNone
 #guard (start? fleet one).isSome
 #guard (start? fleet stopAtB).isSome
-#guard (prepare (start fleet one).fleet ⟨b⟩ 77).2 = .recorded
-#guard (prepare (start fleet one).fleet ⟨a⟩ 77).2 = .stale
+#guard (prepare (start fleet one).fleet (Handle.setup b) 77).2 = .recorded
+#guard (prepare (start fleet one).fleet (Handle.setup a) 77).2 = .stale
 #guard (part.fleet.memory 4).phase = .sealing
-#guard (return? part).isNone
-#guard (return? (complete part)).isSome
+#guard (scheduleReturn? part).isNone
+#guard (scheduleReturn? (complete part)).isSome
 #guard (complete part).fleet.entered = [a]
 #guard (complete part).fleet.live = [c]
 #guard ((complete part).fleet.memory 4).phase = .frozen
@@ -489,13 +536,103 @@ private def part := start fleet stopAtB
 #guard (register (complete part).fleet ⟨4, 40, 4⟩).2 = .sealed
 #guard (register fleet b).2 = .duplicate
 #guard (register fleet ⟨4, 40, 4⟩).2 = .recorded
-#guard (prepare (prepare fleet ⟨b⟩ 1).1 ⟨b⟩ 1).2 = .duplicate
-#guard (return? (complete (start fleet { succeeded := [a, b, c] }))).isSome
+#guard (prepare (prepare fleet (Handle.setup b) 1).1 (Handle.setup b) 1).2 = .duplicate
+#guard (scheduleReturn? (complete (start fleet { succeeded := [a, b, c] }))).isSome
 -- A consumed failed setup number cannot be recycled on fresh memory.
 #guard (complete part).fleet.consumed = [b]
 #guard (register (complete part).fleet ⟨9, 20, 6⟩).2 = .duplicate
 #guard (register (complete part).fleet ⟨2, 99, 6⟩).2 = .duplicate
 #guard (register (complete part).fleet ⟨9, 99, 6⟩).2 = .recorded
+
+-- Build an actual shared layout from empty memory. A named static bank supplies the
+-- region. Each frame and the single table header gets its own completed placement.
+open Startup
+
+private def frames (n : Nat) : Load := { Load.zero with queued := n }
+private def populate (n : Nat) (src : BackingSource := src2)
+    (origins : OriginPolicy := {}) : Memory :=
+  let size := placedBudget (frames n)
+  let bank : Region := ⟨1, 4096, size, 0, ⟨size, size, 16, true, false, true⟩, src.origin⟩
+  let head : List Startup.Event :=
+    [.beginOp 0, .request 0 1 src.id, .returned 1 src.id (.region bank), .finish 1 false,
+     .place ⟨0, 1, 4096 + 256 * n, 72, 16, .tableHeader⟩, .initialize 0]
+  let rest := (List.range n).flatMap fun i =>
+    [Startup.Event.beginOp (i+1), .place ⟨i+1, 1, 4096 + 256*i, 256, 16, .queuedFrame⟩,
+      .initialize (i+1)]
+  (Startup.run (Memory.initial (frames n) origins [src]) (head ++ rest)).1
+
+private def bankSite : Heap.SetupSite :=
+  { actor := .source 2, acquisition := backingPolicy, disposition := backingPolicy }
+private def fixedPart : Heap.Entry :=
+  { teardown := .absent, teardownAllocates := false,
+    declaration := { stated := some .class1NoHeap } }
+private def checkedRoute : Heap.Route :=
+  { id := 77, native := false, declared := some .class1NoHeap, transport := (4, fixedPart),
+    wires := [⟨1, fixedPart, fixedPart, false, true⟩], setup := [bankSite], allocating := [] }
+private def registerAll (m : Memory) : Fleet :=
+  [a, b, c].foldl (fun f x => (register f x).1) { live := [], memory := fun _ => m }
+private def planned (m : Memory) (route := checkedRoute) : Fleet :=
+  [a, b, c].foldl (fun f x => (prepareRoute f (Handle.setup x) route).1) (registerAll m)
+private def enter (f : Fleet) (p : Plan) : Option AdmittedReturn :=
+  (startAdmitted? f (fun _ => frames 4) p).bind (return? ∘ completeAdmitted)
+
+#guard placedBudget (frames 4) == 1104 && placedBudget (frames 8) == 2128
+#guard match startAdmitted (planned (Memory.initial (frames 4))) (fun _ => frames 4) one with
+  | .error (.insufficientBacking 4 required 1104) => required == frames 4
+  | _ => false
+#guard sufficient (populate 4) (frames 4)
+-- Alter one resource's count, extent or declared alignment while keeping the budget.
+#guard let f := (populate 4).linked
+       [ResourceKind.other, .queuedFrame].all fun kind =>
+         let changed := f.objects.map fun o =>
+           if o.id == 1 then { o with kind } else o
+         coversLoad { f with objects := changed } (frames 4) == (kind == .queuedFrame)
+#guard let f := (populate 4).linked
+       let weaken := fun size align => { f with objects := f.objects.map fun o =>
+         if o.id == 1 then { o with size, align } else o }
+       !coversLoad (weaken 255 16) (frames 4) && !coversLoad (weaken 256 8) (frames 4)
+#guard let f := registerAll (populate 4)
+       let bare := (prepare f (Handle.setup a) 77).1
+       ((start? bare one).bind (scheduleReturn? ∘ complete)).any (fun x => x.1 == [a]) &&
+         match startAdmitted bare (fun _ => frames 4) one with
+         | .error (.missingRouteRecord 10 77) => true
+         | _ => false
+
+-- An entry checks simultaneous peaks, including the previous owner's committed peak
+-- even when the second caller supplies zero for that previous setup.
+#guard [(a, b), (b, a)].all fun (x, y) =>
+  let p : Plan := { succeeded := [x, y] }
+  let small := planned (populate 4)
+  let short := fun result => match result with
+    | Except.error (TransitionError.insufficientBacking 4 required 1104) => required == frames 8
+    | _ => false
+  short (startAdmitted small (fun _ => frames 4) p) &&
+    (enter (planned (populate 8)) p).any (fun ret =>
+      ret.handles.map (·.input) == [x, y] && ret.reports.map (·.1) == [x, y]) &&
+    (startAdmitted? small (fun _ => frames 4) { succeeded := [x] }).any fun firstCall =>
+      short (startAdmitted (completeAdmitted firstCall).call.fleet
+        (fun id => if id == y.setup then frames 4 else Load.zero) { succeeded := [y] })
+
+-- Only the successful prefix receives runtime handles and transport reports.
+#guard (startAdmitted? (planned (populate 4)) (fun _ => frames 4) stopAtB).any fun st =>
+  (return? st).isNone && (return? (completeAdmitted st)).any fun ret =>
+    ret.failed == some b && ret.later == [c] && ret.handles.map (·.input) == [a] &&
+      ret.reports.map (·.1) == [a] && ret.reports.all fun (_, report) =>
+        report.setup == [bankSite] && report.routes.length == 1
+#guard (enter (planned (populate 4) { checkedRoute with setup := [] }) one).isNone
+#guard (enter (planned (populate 4) { checkedRoute with setup :=
+  [{ bankSite with disposition := { backingPolicy with processLoss := none } }] }) one).isNone
+-- The same supplier ID under a different origin needs both authorization and disclosure.
+private def provider2 : BackingSource := { src2 with origin := .declaredProvider 2 }
+#guard (populate 4 provider2).linked.regions.isEmpty
+#guard let m := populate 4 provider2 { staticOnly := false, declaredProviders := [2] }
+       let site := { bankSite with actor := .provider 2 }
+       sufficient m (frames 4) && m.history.any (fun record =>
+         record.provider == 2 && record.contract == some provider2 &&
+           record.outcome == .linked 1) &&
+         (enter (planned m) one).isNone &&
+         (enter (planned m { checkedRoute with setup := [site] }) one).any fun ret =>
+           ret.reports.any fun (_, report) => report.setup == [site]
 
 end Fleet
 
@@ -514,14 +651,15 @@ private def scope : Scope := ⟨9, .binding 8, peers, [path], []⟩
 private def permit : Permit := ⟨"lock-record", scope, .derived 1024, .derived 1280⟩
 private def wrongBuild : Permit :=
   { permit with scope := { scope with config := { peers with build := "other" } } }
-private def emptyEntry : Entry := { declaration := { stated := some .class1NoHeap } }
+private def emptyEntry : Entry :=
+  { teardownAllocates := false, declaration := { stated := some .class1NoHeap } }
 private def bindingEntry : Entry :=
   { middleware := some peers, paths := [path]
     declaration :=
       { stated := some .class2PermittedMiddleware, paths := [path], permit := some permit,
         domains := [(12, 4)] } }
 private def destroying : Entry :=
-  { endings := [releasePath]
+  { teardownAllocates := false, endings := [⟨releasePath, .ending⟩]
     declaration :=
       { stated := some .class3SerializedAllocation, paths := [releasePath], domains := [(15, 7)] } }
 private def wire : Wire := ⟨7, emptyEntry, emptyEntry, false, true⟩
@@ -539,12 +677,13 @@ private def mixed : Route :=
   { nativeRoute with
     native := false, declared := some .class3SerializedAllocation,
     wires := [{ wire with decoder := destroying }],
-    setup := [⟨.source 35, waitingPolicy, waitingPolicy, none⟩],
+    setup := [{actor := .source 35, acquisition := waitingPolicy, disposition := waitingPolicy}],
     owned := [2], privateEndings := [2], allocating := [.binding 8, .decode 7] }
 private def withPermit (r : Route) (p : Option Permit) : Route :=
   let e := r.transport.2
   { r with transport := (8, { e with declaration := { e.declaration with permit := p } }) }
 private def allowed (r : Route) : Bool := (Heap.prepare r).toOption.isSome
+-- Pure preview of report content. Only checked entry emits a transport report.
 private def summary? (r : Route) : Option Heap.Report :=
   (Heap.prepare r).toOption.map (fun cert => startupReport r cert)
 private def obligation : Requirement := ⟨.decode 7, .trigger 32, .acquire, true, some 1⟩
@@ -563,11 +702,11 @@ private def obligation : Requirement := ⟨.decode 7, .trigger 32, .acquire, tru
 #guard !allowed (withPermit nativeRoute (some { permit with live := .absent }))
 #guard !matchesScope scope { permit with scope := { scope with paths := [] } }
 #guard !matchesScope scope
-  { permit with scope := { scope with paths := [{ path with domain := 3 }] } }
+  { permit with scope := { scope with paths := [⟨{ path with domain := 3 }, .both⟩] } }
 #guard !matchesScope scope
-  { permit with scope := { scope with paths := [{ path with trigger := 2 }] } }
+  { permit with scope := { scope with paths := [⟨{ path with trigger := 2 }, .both⟩] } }
 #guard !matchesScope scope
-  { permit with scope := { scope with paths := [{ path with contract := 9 }] } }
+  { permit with scope := { scope with paths := [⟨{ path with contract := 9 }, .both⟩] } }
 #guard !matchesScope scope
   { permit with scope := { scope with config := { peers with patch := "3" } } }
 #guard !matchesScope scope
@@ -600,7 +739,7 @@ private def missingHalf := { nativeRoute with wires := [{ wire with encoder := a
 #guard !localNonTermination waitingPolicy && !supports waitingPolicy .recover
 #guard localNonTermination policy
 
--- Unknown wait capability with a contract-backed finite deadline keeps both facts;
+-- Unknown wait capability with a contract-backed finite deadline keeps both facts.
 -- an unsupported operation is inapplicable, never `no` (`def~sdk-heap-policy-evidence-state~1`).
 private def unknownButBounded : Policy := { policy with release := .unknown none (some true) }
 #guard unknownButBounded.release.canWait == .unknown
@@ -611,7 +750,7 @@ private def unknownButBounded : Policy := { policy with release := .unknown none
 #guard !supports { policy with release := .unsupported } .release
 
 -- Scope status is enumerated from evidence, not from requests
--- (`def~sdk-guarantee-scope-status~2`, `req~sdk-heap-startup-report-guarantee-status~2`).
+-- (`def~sdk-guarantee-scope-status~3`, `req~sdk-heap-startup-report-guarantee-status~3`).
 private def releaseWaits : Policy := { policy with release := .waits (some 42) (some true) }
 private def bindingWith (p : Policy) (svc : Option Service := none) : Entry :=
   let q := { path with policy := p }
@@ -634,7 +773,7 @@ private def isolatedService : Service :=
 #guard allowed (evidenced)
 #guard (summary? (evidenced)).any fun r =>
   rowFor r bindAcq == [(false, true, false)] && rowFor r bindRel == []
--- A valid isolated release service establishes release; the report no longer omits it.
+-- A valid isolated release service establishes release and appears in the report.
 #guard (summary? (evidenced (some isolatedService))).any fun r =>
   rowFor r bindRel == [(false, true, false)]
 -- The same key requested twice with opposite required bits yields one merged admitted row.
@@ -674,6 +813,18 @@ private def wholeDomain : SurvivalClaim := ⟨[.binding 8, .decode 7], true⟩
 #guard !survives { mixed with survival := [] } ⟨[.binding 8, .decode 7, .source 35], true⟩
 #guard !allowed { nativeRoute with wires := [wire], survival := [wholeDomain] }
 
+-- A claim can explicitly cover another decoder in the same process. Check the
+-- deployment, including a resolved but adverse peer and a missing peer.
+private def extended : SurvivalClaim := ⟨.decode 17 :: wholeDomain.domain, true⟩
+private def peerDecoder (p : Policy) : Route :=
+  { checkedRoute with id := 78, setup := [], wires :=
+      [⟨17, fixedPart, { fixedPart with teardown := .code p }, false, true⟩] }
+#guard let r := survivalRoute extended
+       let adverse := peerDecoder { policy with processLoss := some true }
+       !survives r extended && survivesIn r [(peerDecoder policy).peer] extended &&
+         !survivesIn r [adverse.peer] extended &&
+         survivesIn (survivalRoute wholeDomain) [adverse.peer] wholeDomain
+
 private def provider : Entry :=
   { bindingEntry with
     providerPolicy := some policy,
@@ -712,6 +863,17 @@ private def decoderRoute (td : Teardown) (req : Requirement) : Route :=
 #guard (summary? (decoderRoute .absent { decodedReq with required := false })).any fun r =>
   r.scopes.any fun g => !g.request.required && g.established && !g.admitted
 
+-- A separate waiting frame return leaves absent decoded destruction alone.
+private def separateReturn : Route :=
+  let dec := { destroying with
+    teardown := .absent, endings := []
+    independentEndings := [⟨releasePath, .ending⟩] }
+  { mixed with wires := [{ wire with decoder := dec }] }
+#guard allowed { separateReturn with guarantees :=
+  [decodedReq, { decodedReq with property := .cleanup }] }
+#guard !allowed { separateReturn with guarantees :=
+  [{ decodedReq with scope := .trigger 32, mechanism := some 13 }] }
+
 -- An immediate path cannot erase an adverse declaration on provider 9.
 private def acquiring : Requirement := ⟨.provider 9, .part, .acquire, true, some 13⟩
 private def slow := { policy with acquisition := .waits (some 7) none }
@@ -737,7 +899,13 @@ private def declared9 (contract : Policy) :=
 -- Startup backing is reviewed but does not lift the runtime maximum.
 private def setupReq : Requirement := ⟨.source 35, .startup, .acquire, true, some 13⟩
 private def sourceRoute (get dispose : Policy) (req : Requirement) : Route :=
-  { nativeRoute with setup := [⟨.source 35, get, dispose, none⟩], guarantees := [req] }
+  { nativeRoute with
+    setup := [{actor := .source 35, acquisition := get, disposition := dispose,
+               dispositionAllocates := false}],
+    guarantees := [req] }
+
+#guard let r := sourceRoute policy waitingPolicy setupReq
+       !allowed { r with setup := r.setup.map fun s => { s with dispositionAllocates := true } }
 
 #guard allowed (sourceRoute policy waitingPolicy setupReq)
 #guard !allowed (sourceRoute slow policy setupReq)
@@ -747,6 +915,11 @@ private def sourceRoute (get dispose : Policy) (req : Requirement) : Route :=
 #guard derived (sourceRoute slow policy setupReq) = derived nativeRoute
 #guard (summary? (sourceRoute policy waitingPolicy setupReq)).any fun r =>
   r.scopes.any fun g => g.request.required && g.established && g.admitted
+
+-- The very same failure policy only defeats recovery if it can allocate.
+#guard let r := sourceRoute policy waitingPolicy { setupReq with property := .recover }
+       allowed r && !allowed { r with setup := r.setup.map fun site =>
+         { site with dispositionAllocates := true } }
 
 -- A release service must protect all six categories and retain every pending charge.
 private def service : Service :=
@@ -807,7 +980,7 @@ private def requestFor (obj : Lifecycle) : Heap.Request :=
   let id := match obj with
     | .active i => 2 * i
     | .transition i => 2 * i + 1
-  ⟨21, id, path, obj, [42, 7], ⟨(12, 4), 1, true, true⟩⟩
+  ⟨21, id, path, obj, [42, 7], ⟨(12, 4), 1, true, true, false⟩, 9⟩
 private def add (obj : Lifecycle) : Heap.Event := .reserve (requestFor obj) none
 private def steady : List Heap.Event := (List.range 8).map fun i => add (.active i)
 private def peak := steady ++ [add (.transition 1), add (.transition 2)]
@@ -870,7 +1043,7 @@ private def refusedBook := run? both { permit with scope := both }
 #guard outcome [] (.reserve { deniedRequest with
   call := { deniedRequest.call with selected := (12, 5) } } none) = some (.refused .outside)
 #guard [none, some []].all fun contexts =>
-  let impossible := { path with policy := { policy with contexts } }
+  let impossible : Path := { path with policy := { policy with contexts } }
   let listed := { scope with paths := [impossible] }
   (initial? listed { permit with scope := listed }).any fun b =>
     let r := { deniedRequest with path := impossible }
@@ -893,7 +1066,7 @@ private def released := (operate refusedRelease { release with operation := 3 } 
 #guard outcome [add (.active 0), .release released.ticket] (.release released.ticket) =
   some (.refused .invalidTicket)
 
--- Holds come only from live book grants; release discharges in one transition.
+-- The book checks a live grant before use. Release discharges it in one transition.
 private def granted := held [add (.active 0)]
 private def forged : Ticket := { grant with scope := { scope with route := 10 } }
 #guard granted.any fun b => (b.hold? 9 grant).isSome && (b.hold? 9 forged).isNone
@@ -905,13 +1078,37 @@ private def forged : Ticket := { grant with scope := { scope with route := 10 } 
 #guard (held pending).any fun b => (b.hold? 9 grant).isNone
 #guard refusedBook.any fun b => (b.hold? 9 ⟨both, permit.name, 0, deniedRequest⟩).isNone
 
+-- Resize only the book's authenticated record. A denied second resize preserves the
+-- initialized extension as well as the original prefix, even after reconstruction.
+#guard granted.any fun book =>
+  let grow := { moving with action := .resize 5 true (fun i => UInt8.ofNat (i + 10)) }
+  let (next, h, ok) := operateIn book original grow none
+  let retry := { moving with operation := 2, revision := 1 }
+  let (kept, same, err) := operateIn next h retry (some down)
+  ok.isNone && h.revision == 1 && h.contents == [42, 7, 10, 11, 12] &&
+    (match err with | some (.provider _ _) => true | _ => false) &&
+    same.contents == h.contents && same.size == 5 && same.revision == 1 &&
+    (kept.hold? 9 grant) == some same && kept.held == [grant]
+-- Zero size requires affirmative support and still leaves exactly one final release.
+#guard granted.any fun book =>
+  let zero := { moving with action := .resize 0 true }
+  let supported := { zero with evidence := { zero.evidence with zeroResizeSupported := true } }
+  let (unchanged, old, refused) := operateIn book original zero none
+  let (next, h, ok) := operateIn book original supported none
+  let (done, ended, result) := operateIn next h release none
+  refused == some .precheck && old == original && unchanged.held == [grant] &&
+    ok.isNone && h.size == 0 && h.contents.isEmpty && next.held == [grant] &&
+    next.hold? 9 grant == some h && result.isNone && ended.released && done.held.isEmpty &&
+    (operateIn done h release none).2.2 == some .invalidTicket
+
 end Accounting
 end UPProtocol.Basics.Examples
 
 /-! ## Additional Basics checks
 
-Each counterexample is replayed against the repaired model, with positive controls. Names
-follow `m<NN>_<case>` and are listed in the closure matrix. -/
+After Encoding, Messaging, Slots, Memory, Fleet, HeapAdmission and Accounting,
+`Checks` covers correlation, timing and byte boundaries. `Checks.Funds` exercises permits
+and ledger operations. `Checks.Lease` isolates each reason to block a new grant. -/
 
 namespace UPProtocol.Basics.Examples.Checks
 
@@ -922,7 +1119,7 @@ def q : UAttributes :=
   { kind := .request, id := some (V7.mk 1000 0 1).pack,
     source := some ⟨"app.example", 0x8002, 1, 1, 0⟩,
     sink := some ⟨"hvac.example", 0x8000, 1, 1, 1⟩, priority := 5, ttl := 500 }
-/-- The provider's exact reply. -/
+/-- Receiver input with omitted status. The receiver defaults it to Ok. -/
 def r : UAttributes :=
   { kind := .response, id := some (V7.mk 1001 0 2).pack,
     source := q.sink, sink := q.source, requestId := q.id, priority := 5, ttl := 500 }
@@ -936,9 +1133,20 @@ def callTrace (a : UAttributes) (e : UMessage → Rpc.Event := Rpc.Event.receive
   | .done x => some x
   | _ => none
 
-/--  positive control: the exact reply commits success. -/
+/-- Receiver defaulting preserves the absence of a payload. -/
 theorem clientKey_control : canSend (msg r) ∧ callTrace r = some (.success none) := by
   decide +kernel
+
+/-- The provider sends explicit Ok and a present empty Protobuf body. Removing only the
+status breaks conformance while leaving the client's observed success unchanged. -/
+theorem clientKey_providerOk :
+    let ok := reply q (V7.mk 1001 0 2).pack .empty
+    let omitted : UMessage := ⟨some { r with encoding := some 2 }, some []⟩
+    ok.attributes = some { r with commstatus := some 0, encoding := some 2 } ∧
+    ok.payload = some [] ∧ conforms q .empty ok ∧ conforms q .empty omitted = false ∧
+    consume q ok true = some (.success (some [])) ∧
+    consume q omitted true = some (.success (some [])) ∧
+    conforms q .empty (msg r) = false := by decide +kernel
 
 /-- a zero-TTL reply violates the provider copy duty yet is correlated and accepted. -/
 theorem clientKey_zeroTTL : let t := { r with ttl := 0 }
@@ -947,12 +1155,25 @@ theorem clientKey_zeroTTL : let t := { r with ttl := 0 }
 
 /-- a changed priority with raw status −1 is correlated and fails with that code. -/
 theorem clientKey_changedPriority : let t := { r with priority := 6, commstatus := some (-1) }
-    canSend (msg t) ∧ clientKey q t ∧ callTrace t = some (.failed (-1) none) := by decide +kernel
+    canSend (msg t) ∧ clientKey q t ∧ callTrace t = some (.failed (-1) .absent) := by decide +kernel
 
-/-- the response's own ID is not part of the key; a missing own ID still fails
-independent single-message validation, so the call stays pending until it expires. -/
+/-- Correlation ignores the response ID. Positive TTL needs a v7 timestamp for delivery,
+so neutral `advance` leaves this call pending until expiry. `canSend` is a separate check. -/
 theorem clientKey_noOwnId : let t := { r with id := none }
     clientKey q t ∧ canSend (msg t) = false ∧ callTrace t = some .timeout := by decide +kernel
+
+/-- At the call deadline a zero TTL bypasses the ID lookup. A positive TTL needs a
+timestamp. The v7 control is also at its own inclusive delivery limit. -/
+theorem clientKey_deadline :
+    let v4 : UUID := ⟨0x4000, 2^63⟩
+    let v7 := (V7.mk 1000 0 2).pack
+    let active := Call.active q .wall 1500
+    let receive := fun id ttl =>
+      advance 1500 0 (.received (msg { r with id, ttl })) active
+    [none, some v4, some v7].all (fun id => receive id 0 == .done (.success none)) ∧
+    receive none 500 = active ∧ receive (some v4) 500 = active ∧
+    receive (some v7) 500 = .done (.success none) ∧ receive (some v7) 499 = active := by
+  decide +kernel
 
 /--  negative controls: a wrong source, a different authority or a wrong `requestId`
 passes isolated send validation but is uncorrelated, so the call expires. -/
@@ -966,10 +1187,27 @@ theorem clientKey_uncorrelated :
 /-- an admitted advisory with status 10 keeps the call pending until expiry, while an
 admitted final response with identical fields commits `Aborted`. -/
 theorem rpcState_advisory : let t := { r with commstatus := some 10 }
-    callTrace t (fun m => .held m .advisory) = some .timeout ∧
-    callTrace t (fun m => .held m .provisional) = some .timeout ∧
-    callTrace t (fun m => .held m .refused) = some .timeout ∧
-    callTrace t = some (.failed 10 none) := by decide +kernel
+    classifyArrival canSend .advisory 1100 (msg t) = .held (msg t) .advisory ∧
+    classifyArrival canSend .provisional 1100 (msg t) = .held (msg t) .provisional ∧
+    classifyArrival (fun _ => false) (.terminal true) 1100 (msg t) = .held (msg t) .refused ∧
+    callTrace t (classifyArrival canSend .advisory 1100) = some .timeout ∧
+    callTrace t (classifyArrival canSend .provisional 1100) = some .timeout ∧
+    callTrace t (classifyArrival canSend (.terminal false) 1100) = some .timeout ∧
+    callTrace t (classifyArrival (fun _ => false) (.terminal true) 1100) = some .timeout ∧
+    callTrace t (classifyArrival canSend (.terminal true) 1100) =
+      some (.failed 10 .absent) := by decide +kernel
+
+/-- Cancellation between arrival and acceptance wins. No later acceptance changes it. -/
+theorem rpcState_cancelBeforeAcceptance :
+    let m := msg { r with commstatus := some 10 }
+    let offer := classifyArrival canSend (.terminal false) 1100 m
+    let accept := classifyArrival canSend (.terminal true) 1102 m
+    let active := Call.active q .wall 1500
+    let pending := advance 1100 0 offer active
+    offer = .held m .provisional ∧ accept = .received m ∧ pending = active ∧
+    advance 1102 0 accept pending = .done (.failed 10 .absent) ∧
+    advance 1102 0 accept (advance 1101 0 (.stop .cancel) pending) =
+      .done (.stopped .cancelled) := by decide +kernel
 
 /-- A call that committed expiry. -/
 def timedOut : Call → Bool
@@ -1023,9 +1261,10 @@ theorem protoAny_controls :
     (produce? (msg q) (.offline (some (none, [[128]]))) [] 0 1002 1).isNone := by
   decide +kernel
 
-/-- wildcard, reserved and zero assignments are refused; each range edge is accepted;
-a breaking change at major 254 moves to a new identity. -/
+/-- Service type zero is core-eligible. Zero is outside method and released-major ranges.
+The reserved service range and wildcard endpoints are unavailable for assignment. -/
 theorem option_options :
+    UUri.described 0 1 32768 ∧ UUri.described 65535 1 32768 = false ∧
     UUri.described 65535 0 65535 = false ∧ UUri.described 4096 1 32768 = false ∧
     UUri.described 1 0 32768 = false ∧ UUri.described 1 1 0xFFFF = false ∧
     UUri.described 1 0x7FFF 0x8000 ∧ UUri.described 0x8000 1 0xFFFE ∧
@@ -1043,14 +1282,29 @@ theorem m10_twoMeanings :
     Proto.uri? .current sameBytes ≠ Proto.uri? .packedAdapter sameBytes ∧
     Proto.uri? .packedAdapter [16, 1, 24, 1, 32, 1] = none := by decide +kernel
 
-/-- a raw header keeps every tag-12 occurrence, so an over-wide earlier occurrence
-fails the enclosing read and checked submission; a valid sequence takes the last value. -/
+/-- Raw input retains all tag-12 values. Overflow rejects submission, and the same
+overflow in bytes rejects the enclosing read. A valid sequence takes its last value. -/
 theorem m11_mergeBoundary :
+    sendBytes .current [10, 4, 96, 128, 128, 4, 10, 2, 96, 1] none true none = none ∧
     decode? (withEncoding (encode q) [65536, 1]) = none ∧
     decode? (withEncoding (encode q) [1, 65536]) = none ∧
     sendRaw (withEncoding (encode q) [65536, 1]) (some []) none true none = .invalid ∧
     sendRaw (withEncoding (encode q) [2, 1]) (some []) none true none =
       .handed ⟨some { q with encoding := some 1 }, some []⟩ := by decide +kernel
+
+-- Real byte fragments exercise enclosing rejection before validation. Both endpoint tags
+-- carry the same overflowing major, even though a later fragment supplies a valid major.
+#guard [26, 34].all fun tag =>
+  let fragment := fun n => Proto.block 10 (Proto.block tag (Proto.scalar 32 n))
+  let bad := fragment 256
+  let good := fragment 1
+  (sendBytes .current (bad ++ good) none true none).isNone &&
+    (sendBytes .current (good ++ bad) none true none).isNone
+#guard sendBytes .current [10, 1] none true none = none
+#guard [none, some []].all fun payload =>
+  let a := { q with encoding := payload.map fun _ => 0 }
+  (Proto.writeMessage? ⟨toDecoded a, payload⟩).any fun bs =>
+    sendBytes .current bs none true none == some (.handed ⟨some a, payload⟩)
 
 -- the assurance tag is no longer exported by the shared prelude.
 /-- error: Unknown identifier `UPProtocol.SafetyLevel` -/
@@ -1065,7 +1319,7 @@ open Heap
 
 /-- Safe ending. -/
 def ending : Ending := ⟨some false, some false⟩
-/-- A fully non-terminating, non-waiting policy. -/
+/-- A policy excluding process loss and waiting. -/
 def pol : Policy :=
   ⟨some .resourceExhausted, some false, some false, .immediate, .immediate, .immediate,
     ending, ending, ending, some [3]⟩
@@ -1076,9 +1330,9 @@ def sc : Scope := ⟨1, .binding 1, peers, [path], []⟩
 /-- Its named permit. -/
 def license : Permit := ⟨"P", sc, .derived 1024, .derived 1280⟩
 /-- Supported call evidence. -/
-def evidence : CallEvidence := ⟨(5, 7), 3, true, true⟩
+def evidence : CallEvidence := ⟨(5, 7), 3, true, true, false⟩
 /-- One reservation. -/
-def req : Heap.Request := ⟨0, 0, path, .active 1, [42], evidence⟩
+def req : Heap.Request := ⟨0, 0, path, .active 1, [42], evidence, 9⟩
 /-- A moving resize at revision 0. -/
 def move : Attempt := ⟨1, 9, 0, evidence, .resize 64 true⟩
 /-- A release presenting the original revision 0. -/
@@ -1237,17 +1491,23 @@ def equipped : Route :=
 def demanded : Route := { equipped with guarantees := [acq] }
 
 theorem bindingCovered : covered 1 ⟨.binding 1, true, mw (some license)⟩ = true := by
-  simp only [covered, mw, Option.any_some, coveredBy, siteScope, reached, List.append_nil,
+  simp only [covered, mw, Option.any_some, coveredBy, siteScope, operations,
     Option.any_none, Bool.or_false]
   exact good
+private theorem bindingValid :
+    attachmentsValid 1 ⟨.binding 1, true, mw (some license)⟩ = true := by
+  simp only [attachmentsValid, mw, Option.isNone_some, Bool.false_and, Bool.false_eq_true,
+    ↓reduceIte, suppliedJustified, Option.all_some, Option.all_none, siteScope, operations,
+    Bool.and_true]
+  exact (Bool.and_eq_true _ _).mpr ⟨by decide, good⟩
 
 /-- setup, refusal flags and the report share one per-key resolution, so the
 recorded mechanism satisfies the demand and the row is admitted. -/
 theorem evidence_evidenceUnified :
     issues demanded .eachPart = [] ∧ keyEstablished demanded acq.key ∧
     (statusRow demanded acq.key).admitted ∧ conflicts demanded = [] := by
-  simp only [issues, conflicts, statusRow, inventory, demanded, equipped, base, List.flatMap_cons,
-    faults, bindingCovered]
+  simp only [issues, issuesIn, conflicts, statusRow, statusRowIn, inventory, demanded, equipped,
+    base, List.flatMap_cons, faults, bindingCovered, bindingValid]
   decide +kernel
 
 /--  negative control: without any mechanism the required key is one named conflict,
@@ -1256,8 +1516,8 @@ theorem evidence_unestablished :
     let bare := { demanded with mechanisms := [] }
     issues bare .eachPart = [⟨1, some (.binding 1), .conflict acq.key⟩] ∧
       (statusRow bare acq.key).admitted = false := by
-  simp only [issues, conflicts, statusRow, inventory, demanded, equipped, base, List.flatMap_cons,
-    faults, bindingCovered]
+  simp only [issues, issuesIn, conflicts, statusRow, statusRowIn, inventory, demanded, equipped,
+    base, List.flatMap_cons, faults, bindingCovered, bindingValid]
   decide +kernel
 
 /-- An invalid service with ID 9. -/
@@ -1281,19 +1541,30 @@ def addDep (e : Entry) : Entry :=
 def needsDep : Route := { equipped with transport := (1, addDep (mw (some license))) }
 
 theorem depUncovered : covered 1 ⟨.binding 1, true, addDep (mw (some license))⟩ = false := by
-  simp only [covered, addDep, mw, Option.any_some, coveredBy, siteScope, reached, List.append_nil,
+  simp only [covered, addDep, mw, Option.any_some, coveredBy, siteScope, operations,
     Option.any_none, Bool.or_false]
   simp [matchesScope, license, sc]
+private theorem depInvalid :
+    attachmentsValid 1 ⟨.binding 1, true, addDep (mw (some license))⟩ = false := by
+  simp [attachmentsValid, addDep, mw, suppliedJustified, siteScope, operations, matchesScope,
+    license, sc]
 
 /-- the permit no longer covers a dependency it does not name. -/
 theorem scope_dependencyBound :
     issues needsDep .eachPart = [⟨1, some (.binding 1), .permit⟩] := by
-  simp only [issues, conflicts, inventory, needsDep, equipped, base, List.flatMap_cons, faults,
-    depUncovered]
+  simp only [issues, issuesIn, conflicts, inventory, needsDep, equipped, base, List.flatMap_cons,
+    faults, depUncovered, depInvalid]
   decide +kernel
 
 /-- The encoder's exact scope on the same route. -/
 def scEnc : Scope := ⟨1, .encode 2, peers, [path], []⟩
+-- An unused encoder may omit a permit. Attaching the binding's permit instead fails,
+-- while changing only the scope to the encoder's own scope succeeds.
+private def withEncoderPermit (p : Permit) : Route :=
+  { unused with wires := [⟨2, mw (some p), plain, false, true⟩] }
+#guard issues (withEncoderPermit license) .eachPart = [⟨1, some (.encode 2), .permit⟩]
+#guard (prepare (withEncoderPermit { license with scope := scEnc })).toOption.isSome
+
 /-- One shared record covering both participants with combined demand. -/
 def shared : Shared := ⟨"S", [sc, scEnc], .derived 2048, .derived 2560⟩
 /-- A Class 2 part referencing a shared permit. -/
@@ -1312,13 +1583,45 @@ def sharedRoute (sh : Shared) : Route :=
 --  negative controls: an omitted participant, a single participant's demand or a
 -- duplicated participant is refused.
 #guard issues (sharedRoute ⟨"S", [sc], .derived 1024, .derived 1280⟩) .eachPart =
-  [⟨1, some (.encode 2), .permit⟩]
+  [⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 #guard issues (sharedRoute { shared with live := .derived 1024 }) .eachPart =
-  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩]
+  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 #guard issues (sharedRoute { shared with members := [sc, scEnc, sc] }) .eachPart =
-  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩]
+  [⟨1, some (.binding 1), .permit⟩, ⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 #guard issues (sharedRoute { shared with members := [sc, { scEnc with dependencies := [44] }] })
-  .eachPart = [⟨1, some (.encode 2), .permit⟩]
+  .eachPart = [⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
+
+-- Tier-1B regression (L01): differing shared permit records under one name produce a route-level
+-- `.sharedRecord` fault even if each participant's own record lists that participant.
+#guard (issues { sharedRoute shared with
+    wires := [⟨2, mwShared { shared with live := .derived 4096 }, plain, true, true⟩] }
+  .eachPart).contains ⟨1, none, .sharedRecord "S"⟩
+
+-- Tier-1B regression (L04 / `def~sdk-guarantee-scope-status~3` /
+-- `req~sdk-heap-startup-report-guarantee-status~3`): a route with an established required scope
+-- and an unestablished required scope is refused at setup with no startup report and marks neither
+-- scope admitted.
+private def partialFailRoute : Route :=
+  { demanded with
+    guarantees := [acq, ⟨.binding 1, .part, .release, true, none⟩] }
+#guard (summary? partialFailRoute).isNone &&
+  !(statusRow partialFailRoute acq.key).admitted &&
+  !(statusRow partialFailRoute ⟨.binding 1, .part, .release⟩).admitted
+
+-- Distinguish a missing permit from an unestablished release on the checked setup path.
+#guard let f := registerAll (populate 4)
+       let h := Transition.Handle.setup a
+       let invalid := { sending with id := 12 }
+       match Transition.prepareRoute f h invalid, Transition.prepareRoute f h partialFailRoute with
+       | (x, .refused left), (y, .refused right) =>
+         x.prepared == f.prepared && y.prepared == f.prepared &&
+         x.routes.isEmpty && y.routes.isEmpty && left.route == 12 && right.route == 1 &&
+         left.issues == [⟨12, some (.encode 2), .permit⟩] && left.diagnostic.isEmpty &&
+         right.issues == [⟨1, some (.binding 1), .conflict ⟨.binding 1, .part, .release⟩⟩] &&
+         right.diagnostic.length == 1 && right.diagnostic.all fun row =>
+           row.request.key == ⟨.binding 1, .part, .release⟩ &&
+             row.request.required && !row.established && !row.admitted
+       | _, _ => false
 
 end UPProtocol.Basics.Examples.Checks.Funds
 
@@ -1330,15 +1633,37 @@ open Ownership
 def k : Key := ⟨2, 3⟩
 /-- A receiver token. -/
 def t : Token := ⟨k, 1, 0, 4⟩
-/-- A failed send whose frame is delivered and leased. -/
-def es : List Ownership.Event := [.grant 1, .write 1 1 (msg q), .expose 1 1 2,
-  .finish 1 .unavailable, .deliver 4, .release 4 t true]
+private def leased : List Ownership.Event := [.grant 1, .write 1 1 (msg q), .expose 1 1 2,
+  .finish 1 .unavailable, .deliver 4]
+/-- A failed send after deferred release, with one queued hold and one pending return. -/
+def es : List Ownership.Event := leased ++ [.release 4 t true]
 
-/--  control: queued frames, leases and physical returns each block reuse. -/
+/-- Discard the only queued hold. The live lease alone blocks regrant until release.
+In the deferred branch, the queue and the pending return independently block reuse. -/
 theorem m11_queue :
+    let drained := leased ++ [.discard]
+    (run k {} drained).any (fun s =>
+      s.queued == 0 && s.live == [t] && s.pending.isEmpty && read? s 4 t == some (msg q)) ∧
+    (run k {} (drained ++ [.grant 3])).isNone ∧
+    (run k {} (drained ++ [.release 4 t false, .grant 3])).isSome ∧
+    (run k {} es).any (fun s => s.live.isEmpty && s.queued == 1 && s.pending == [t]) ∧
     (run k {} (es ++ [.grant 3])).isNone ∧ (run k {} (es ++ [.complete t, .grant 3])).isNone ∧
     (run k {} (es ++ [.discard, .grant 3])).isNone ∧
     (run k {} (es ++ [.complete t, .discard, .grant 3])).isSome := by decide +kernel
+
+/-- Async eviction exchanges the queued hold for another return. Completing the released
+lease cannot also retire the eviction token. A synchronous discard creates no debt. -/
+theorem m11_eviction :
+    let debt : Token := ⟨k, 1, 1, 0⟩
+    let pending := es ++ [.evict, .complete t]
+    (run k {} pending).any (fun s =>
+      s.queued == 0 && s.live.isEmpty && s.pending == [debt]) ∧
+    (run k {} (pending ++ [.grant 3])).isNone ∧
+    (run k {} (pending ++ [.complete t])).isNone ∧
+    (run k {} (pending ++ [.evict])).isNone ∧
+    (run k {} (pending ++ [.complete debt, .grant 3])).isSome ∧
+    (run k {} (pending ++ [.complete debt, .complete debt])).isNone ∧
+    (run k {} (es ++ [.discard, .complete t, .grant 3])).isSome := by decide +kernel
 
 end UPProtocol.Basics.Examples.Checks.Lease
 
@@ -1346,3 +1671,75 @@ end UPProtocol.Basics.Examples.Checks.Lease
 -- with no timestamp read from non-v7 bits. A zero TTL never expires.
 #guard UPProtocol.Basics.UUID.expired ⟨0, 0⟩ (some 5) 0
 #guard !UPProtocol.Basics.UUID.expired ⟨0, 0⟩ (some 0) 0
+
+-- Tier-1B regression (LB-X1): unified W3C traceparent validation rejects all-zero trace/parent
+-- IDs and uppercase hex, accepts valid version 00, and routes version > 00 extensions through
+-- `TraceExtensionPolicy`.
+#guard UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" &&
+  !UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01" &&
+  !UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01" &&
+  !UPProtocol.Basics.traceValueWithPolicy (fun _ _ => false)
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" &&
+  UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext"
+
+/-! ## Traceparent regressions relocated from `Spec/Basics/UAttributes.lean` (B20)
+
+Concrete regression guards for `01:L12` / `LB-X1` (`dsn~up-attributes-traceparent~3`), moved
+verbatim out of the Spec module so `Spec/` carries no executable tests. They exercise the
+policy-parameterized validator `traceValueWithPolicy` (absent suffix `none` versus empty suffix
+`some ""`), the known-prefix default `traceValueKnownPrefix`, and the optional-field wrapper. -/
+
+namespace UPProtocol.Basics
+
+#guard traceValueWithPolicy (fun _ ext => ext.isNone)
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
+#guard traceValueWithPolicy (fun _ ext => ext.isNone)
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = false
+#guard traceValueWithPolicy (fun v ext => v == ['0', '1'] && ext == some "")
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = true
+#guard traceValueWithPolicy (fun v ext => v == ['0', '1'] && ext == some "extra")
+  "02-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra" = false
+#guard traceValueKnownPrefix "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
+#guard traceValueKnownPrefix "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = false
+#guard traceValueKnownPrefix "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = false
+#guard traceValueKnownPrefix
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\x00b" = false
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\nb" = false
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a b" = false
+#guard traceValueOptional knownPrefixPolicy "" = true
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = true
+
+/-! ## Shared cross-layer authority and IPv4-tail regressions (`M1` / `S4-1`, `S4-2`) -/
+
+#guard !UUri.ipv4Tail "1_2.0.0.1"
+#guard !UUri.ipv4Tail "01.0.0.1"
+#guard !UUri.ipv4Tail ""
+#guard UUri.ipv4Tail "192.0.2.1" && UUri.ipv4Tail "0.0.0.0"
+#guard !UUri.hostOnly "[::1_2.0.0.1]"
+#guard UUri.parse? "//[::1_2.0.0.1]/1/1/1/1" = none
+#guard UUri.parse? "//[::2_5.0.0.1]/1/1/1/8000" = none
+#guard UUri.parse? "//[::ffff:192.0.2.1]/1/1/1/8000" =
+  some ⟨"[::ffff:192.0.2.1]", 1, 1, 1, 0x8000⟩
+
+private def sharedAuthorityCases : List (String × Bool) :=
+  [ ("", true), ("*", true), ("a*b", false), ("**", false),
+    ("vcu.example", true), ("192.0.2.1", true), ("VCU.example", false),
+    ("host:80", false), ("a/b", false), ("é", false),
+    ("[::1_2.0.0.1]", false), ("[::2_5.0.0.1]", false), ("[::01.0.0.1]", false),
+    ("[::ffff:192.0.2.1]", true), ("[::ffff:0.0.0.0]", true),
+    ("[::ffff:256.0.0.1]", false), ("[::ffff:.1.1.1]", false),
+    ("[2001:db8::1]", true), ("[2001:DB8::1]", true),
+    ("[1:2:3:4:5:6:7:8]", true), ("[1::2::3]", false),
+    ("[1:2:3:4:5:6:7:8::]", false), ("[::1]:80", false), ("[::1%25en0]", false),
+    ("[v1.a:b]", true), ("[V1.fe80:1]", true), ("[v.a]", false), ("[v1.]", false),
+    ("[v1.a/b]", false),
+    (String.ofList (List.replicate 128 'a'), true),
+    (String.ofList (List.replicate 129 'a'), false) ]
+
+#guard sharedAuthorityCases.all fun (s, ok) => (UUri.mk s 1 1 1 1).wellFormed == ok
+
+end UPProtocol.Basics

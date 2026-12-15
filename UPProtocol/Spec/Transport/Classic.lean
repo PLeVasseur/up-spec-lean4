@@ -5,27 +5,50 @@ import UPProtocol.Spec.Transport.Message
 
 ## Main definitions
 
-`gate`, `send`, `complete`, `Pattern.valid`, `register`, `scan`, `dispatch`, `unregister`.
+`gate`, `send`, `complete`, `Pattern.valid`, `register`, `scan`, `dispatch`, `PendingUnregister`,
+`UnregisterResult`, `resumeUnregister`, `startUnregister`, `unregister`, `hostNameOk`, `mqttHostOk`,
+`hostNameOkFor`, `configure`, `substitutedAddresses`, `substitutionOk`, `mqttStringOk`,
+`mqttTarget`, `mqttRemainingLength`, `mqttPacketSize`, `mqttWireOk`, `mqttDomain`,
+`exceedsMqttPacketLimit`, `segments`, `topic`, `properties`, `mqttFilterAuthority`, `mqttFilterUri`,
+`mqttLocalFilters`, `mqttRemoteFilter`, `captureUnregister`, `PendingUnregister.blocked`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
-`validation_first`, `handover_exact`, `first_match`, `unregister_cancels`, `no_start_after`.
+`validation_first`, `handover_exact`, `first_match`, `unregister_cancels`, `no_start_after`,
+`no_start_while_unregistered`, `outside_waits_for_marked`, `mutual_self_unregister_completes`,
+`resume_removed_not_found`, `configured_host_nonempty`, `configured_host_checked`,
+`checked_segments_nonempty`, `checked_segments_nonwildcard`, `mqtt_wire_limits_out_of_range`,
+`mqtt_packet_limit_step4`.
 
 ## up-spec References
 
+* `basics/uri.adoc`
+  * `def~uri-text-grammar~1`
 * `up-l1/utransport.adoc`
   * `dsn~utransport-send-refusal-order~1`
-* `up-l1/bindings/mqtt_5.adoc`
-  * `dsn~up-transport-mqtt5-segment-authority-value~2`
-  * `dsn~utransport-unregisterlistener-error-notfound~2`
-  * `dsn~utransport-unregisterlistener-error-invalid-parameter~2`
+  * `dsn~utransport-send-refusal-order-in-domain-not-unrepresentable~1`
+  * `dsn~utransport-send-error-unrepresentable~1`
   * `dsn~utransport-send-handed-over~1`
   * `dsn~utransport-receive-least-recent~1`
   * `dsn~utransport-registerlistener-idempotent~2`
-  * `dsn~utransport-unregisterlistener-no-self-wait~1`
+  * `dsn~utransport-unregisterlistener-error-notfound~2`
+  * `dsn~utransport-unregisterlistener-error-invalid-parameter~2`
+  * `dsn~utransport-unregisterlistener-no-self-wait~2`
   * `dsn~utransport-unregisterlistener-stop-invoking-listeners~2`
-  * `dsn~utransport-unregisterlistener-completes-after-inflight~1`
+  * `dsn~utransport-unregisterlistener-completes-after-inflight~2`
+* `up-l1/bindings/mqtt_5.adoc`
+  * `dsn~up-transport-mqtt5-segment-authority-value~2`
+  * `dsn~up-transport-mqtt5-segment-authority-wildcard~1`
+  * `dsn~up-transport-mqtt5-segment-resource-wildcard~1`
+  * `dsn~up-transport-mqtt5-e2e-topic-filter-publish~2`
+  * `dsn~up-transport-mqtt5-e2e-topic-filter-directed~2`
+  * `dsn~up-transport-mqtt5-d2d-topic-filter~1`
+  * `dsn~up-transport-mqtt5-attributes-mapping~6`
+* `up-l1/bindings/zenoh.adoc`
+  * `dsn~up-transport-zenoh-segment-authority-empty~1`
+* `up-l1/bindings/iceoryx2.adoc`
+  * `dsn~up-transport-iceoryx2-uuri-encoding-authority~1`
 -/
 
 namespace UPProtocol.Transport.Classic
@@ -75,16 +98,25 @@ def Refusal.code : Refusal → UCode
 structure Config where
   /-- Selected transport encoding. -/
   mapping : Mapping
-  /-- Local authority for omitted-sink matching. -/
+  /-- Local authority for OPTIONAL omitted-sink matching only. -/
   localName : Option String := none
+  /-- Checked local host/authority name substituted for an empty `authority_name` when emitting
+  MQTT topic, Zenoh key-expression and iceoryx2 ServiceName segments
+  (`dsn~up-transport-zenoh-segment-authority-empty~1`,
+  `dsn~up-transport-iceoryx2-uuri-encoding-authority~1`). Distinct from `localName`. -/
+  hostName : Option String := none
   /-- Known authorized source names, if available. -/
   senders : Option (List String) := none
   /-- Authorities barred at registration. -/
   denied : List String := []
   /-- Authenticated principal to claimed permission level. -/
   claims : List (Nat × Nat) := []
-  /-- Negotiated payload ceiling. -/
+  /-- Negotiated payload ceiling (payload bytes only, distinct from `maxPacketBytes`). -/
   maxBytes : Nat := 65536
+  /-- Optional broker-negotiated MQTT 5 Maximum Packet Size in total encoded packet bytes
+  (CONNACK Maximum Packet Size), enforced at step 4 independently of payload `maxBytes`
+  (`dsn~up-transport-mqtt5-attributes-mapping~6`, `dsn~utransport-send-refusal-order~1`). -/
+  maxPacketBytes : Option Nat := none
   /-- Total simultaneous registrations. -/
   limit : Nat := 8
   /-- Registrations per exact pattern. -/
@@ -98,17 +130,74 @@ structure Config where
   rejectMissingRemoteSink : Bool := false
   deriving DecidableEq
 
-/-- Setup rejects a transport with neither delivery method. -/
-def configure (c : Config) : Option Config := Option.guard (fun s => s.push || s.pull) c
+/-- MQTT 5 topic-forbidden characters (`dsn~up-transport-mqtt5-segment-authority-value~2`). -/
+def mqttForbidden (c : Char) : Bool := c == '+' || c == '#' || c == '/' || c == '\x00'
+
+/-- MQTT 5 UTF-8 Encoded String domain (`dsn~up-transport-mqtt5-attributes-mapping~6`): at most
+`65,535` encoded bytes and no `U+0000`. Lean strings are always well-formed UTF-8. -/
+def mqttStringOk (s : String) : Bool := s.utf8ByteSize ≤ 65535 && !s.toList.contains '\x00'
+
+/-- A usable concrete local authority name: non-empty, not the wildcard `*`, and valid under the
+UUri authority grammar (`def~uri-text-grammar~1`), admitting RFC 3986 IPvFuture literals such as
+`[v1.a+b]`. -/
+def hostNameOk (s : String) : Bool :=
+  !s.isEmpty && s != "*" && host s
+
+/-- An MQTT 5 emission authority: a usable concrete local authority that also avoids MQTT 5
+topic-forbidden characters (`+`, `#`, `/`, `NUL`) and fits the MQTT 5 UTF-8 Encoded String domain
+(`dsn~up-transport-mqtt5-segment-authority-value~2`). -/
+def mqttHostOk (s : String) : Bool :=
+  hostNameOk s && !s.toList.any mqttForbidden && mqttStringOk s
+
+/-- Binding-specific checked emission host predicate: MQTT 5 mappings enforce `mqttHostOk`, while
+Zenoh and iceoryx2 enforce concrete UUri authority validity (`hostNameOk`)
+(`dsn~up-transport-zenoh-segment-authority-empty~1`,
+`dsn~up-transport-iceoryx2-uuri-encoding-authority~1`). -/
+def hostNameOkFor (p : Mapping) (s : String) : Bool :=
+  match p with
+  | .mqttLocal | .mqttRemote => mqttHostOk s
+  | .zenoh | .iceoryx => hostNameOk s
+  | .cloudEvents => true
+
+/-- Mappings that encode address segments and therefore need the local host name for an empty
+`authority_name`. -/
+def Mapping.segmented : Mapping → Bool
+  | .cloudEvents => false
+  | _ => true
+
+/-- Emission host name used for empty-authority substitution. -/
+def Config.emissionName (c : Config) : String := c.hostName.getD ""
+
+/-- Setup rejects a transport with neither delivery method, and a segmented mapping without a
+binding-checked emission host resolver (`hostNameOkFor`), so emission never produces an empty
+authority segment. Optional omitted-sink matching (`localName`) stays optional. -/
+def configure (c : Config) : Option Config :=
+  Option.guard (fun s => (s.push || s.pull) &&
+    (!s.mapping.segmented || s.hostName.any (hostNameOkFor s.mapping))) c
 
 /-- Look up claimed uPL by authenticated principal, independently of message attributes. -/
 def claimedLevel (c : Config) (principal : Nat) : Option Nat := c.claims.lookup principal
 
-/-- MQTT 5 topic-forbidden characters (`dsn~up-transport-mqtt5-segment-authority-value~2`). -/
-def mqttForbidden (c : Char) : Bool := c == '+' || c == '#' || c == '/' || c == '\x00'
-
 /-- Authority segment value emitted for one address, substituting the local name if empty. -/
 def emitted (name : String) (u : Uri) : String := if u.authority.isEmpty then name else u.authority
+
+/-- Addresses whose authority segment is emitted (and may require local host substitution) by
+mapping `p` for message `m`. Off-vehicle MQTT substitutes only `source` (its `sink` is checked
+un-substituted by `mqttRemoteEligible`); Classic iceoryx2 requests emit only the method address. -/
+def substitutedAddresses (p : Mapping) (m : Message) : List Uri :=
+  match p with
+  | .cloudEvents => []
+  | .mqttRemote => [m.source]
+  | .mqttLocal | .zenoh =>
+    m.source :: if m.kind == .publish then [] else m.sink.toList
+  | .iceoryx =>
+    if m.kind == .request then [m.sink.getD m.source]
+    else m.source :: if m.kind == .publish then [] else m.sink.toList
+
+/-- Whether every emitted address of `m` under mapping `p` that requires local host substitution
+receives a binding-checked `hostNameOkFor p` substitute. -/
+def substitutionOk (p : Mapping) (name : String) (m : Message) : Bool :=
+  (substitutedAddresses p m).all fun u => !u.authority.isEmpty || hostNameOkFor p name
 
 /-- Off-vehicle D2D eligibility on the original `UMessage` BEFORE any local substitution:
 `sink` must be present with a non-empty, non-wildcard original `authority`. -/
@@ -126,31 +215,141 @@ def mqttAuthorities (name : String) (remote : Bool) (m : Message) : List String 
     else if m.kind != .publish then (m.sink.map (emitted name)).toList
     else []
 
-/-- One domain test shared by the gate, `image`, and `mqtt`.
-Off-vehicle D2D requires original sink eligibility before any substitution, and every
-emitted authority segment must avoid MQTT 5 topic-forbidden characters (`+`, `#`, `/`, NUL). -/
-def mqttDomain (name : String) (remote : Bool) (m : Message) : Bool :=
-  (!remote || mqttRemoteEligible m) &&
-    (mqttAuthorities name remote m).all fun a => !a.toList.any mqttForbidden
+/-- RFC 9562 network byte order. -/
+def idBytes (id : Id) : Bytes :=
+  (little 8 id.high.toNat).reverse ++ (little 8 id.low.toNat).reverse
 
-/-- CE Integer range, MQTT remote D2D eligibility and MQTT authority characters are intrinsic.
-`name` is the local authority substituted into eligible MQTT segments. -/
+/-- Lower-case, hyphenated UUID independent of machine word order. -/
+def idText (id : Id) : String :=
+  let chars := (idBytes id).flatMap fun b =>
+    let ds := (hex b.toNat).toLower.toList
+    if ds.length == 1 then '0' :: ds else ds
+  String.intercalate "-" ([(0,8),(8,4),(12,4),(16,4),(20,12)].map fun (i,n) =>
+    String.ofList ((chars.drop i).take n))
+
+/-- Names from the protobuf ce_name options. -/
+def typeText : UMessageType → String
+  | .unspecified => ""
+  | .publish => "up-pub.v1"
+  | .notification => "up-not.v1"
+  | .request => "up-req.v1"
+  | .response => "up-res.v1"
+
+/-- Absent priority produces no property. -/
+def priorityText (p : UPriority) : Option String :=
+  if p == .unspecified then none else some ("CS" ++ toString (p.rank - 1))
+
+/-- All three segmented middleware bindings substitute the local host when needed. -/
+def segments (name : String) (u : Uri) : String :=
+  (if u.authority.isEmpty then name else u.authority) ++ "/" ++ u.path
+
+/-- In-vehicle MQTT topic. A Publish sink never adds another five segments. -/
+def topic (name : String) (m : Message) : String :=
+  segments name m.source ++
+    if m.kind == .publish then "" else (m.sink.map ("/" ++ segments name ·)).getD ""
+
+/-- Retain explicit zero for every present integer property. -/
+def property {α : Type} (k : String) (x : Option α) : List (String × α) :=
+  x.toList.map (k, ·)
+
+/-- Map attributes using literal presence for optional strings (`10`, `11`) and signed decimal
+formatting for `commstatus` (`8`). -/
+def properties (m : Message) : List (String × String) :=
+  [("uP","1"), ("1",idText m.id), ("2",typeText m.kind), ("3",m.source.render)] ++
+    property "4" (m.sink.map Uri.render) ++ property "5" (priorityText m.priority) ++
+    property "6" ((m.ttl.filter (· > 0)).map toString) ++
+    property "7" (m.permission.map toString) ++
+    property "8" (m.status.map fun n => toString n.toInt) ++
+    property "10" m.token ++ property "11" m.trace
+
+/-- MQTT Topic Name: the two-segment D2D topic off-vehicle, the in-vehicle topic otherwise. -/
+def mqttTarget (name : String) (remote : Bool) (m : Message) : String :=
+  if remote then emitted name m.source ++ "/" ++ (m.sink.map Uri.authority).getD ""
+  else topic name m
+
+/-- Message Expiry Interval in seconds, rounded up, omitted for an absent or zero TTL. -/
+def mqttExpiry (m : Message) : Option Nat := (m.ttl.filter (· > 0)).map fun n => (n + 999) / 1000
+
+/-- Encoded size of an MQTT 5 UTF-8 Encoded String (two-byte length prefix). -/
+def mqttStringSize (s : String) : Nat := 2 + s.utf8ByteSize
+
+/-- Encoded size of an MQTT 5 Variable Byte Integer (MQTT 5 §1.5.5). -/
+def varIntSize (n : Nat) : Nat :=
+  if n < 128 then 1 else if n < 16384 then 2 else if n < 2097152 then 3 else 4
+
+/-- Encoded PUBLISH property bytes: User Properties, Message Expiry Interval, Correlation Data
+(16 bytes) and Content Type. -/
+def mqttPropertyBytes (m : Message) : Nat :=
+  (properties m).foldl (fun acc p => acc + 1 + mqttStringSize p.1 + mqttStringSize p.2) 0 +
+    (if (mqttExpiry m).isSome then 5 else 0) + (if m.requestId.isSome then 19 else 0) +
+    (m.encoding.map fun e => 1 + mqttStringSize (toString e)).getD 0
+
+/-- Remaining Length of the encoded QoS 0 PUBLISH packet: Topic Name, property length, properties
+and payload (MQTT 5 §3.3). -/
+def mqttRemainingLength (name : String) (remote : Bool) (m : Message) : Nat :=
+  let props := mqttPropertyBytes m
+  mqttStringSize (mqttTarget name remote m) + varIntSize props + props + m.bytes.length
+
+/-- Total encoded byte size of the QoS 0 MQTT 5 PUBLISH packet: fixed header byte, Variable Byte
+Integer size of Remaining Length, and Remaining Length itself (MQTT 5 §2.1, §3.3). -/
+def mqttPacketSize (name : String) (remote : Bool) (m : Message) : Nat :=
+  let rem := mqttRemainingLength name remote m
+  1 + varIntSize rem + rem
+
+/-- Whole-PUBLISH fixed wire limits (`dsn~up-transport-mqtt5-attributes-mapping~6`): the Topic
+Name and every mapped UTF-8 string property (including Content Type) is an MQTT 5 UTF-8 Encoded
+String, the Message Expiry Interval fits four bytes, and the Remaining Length stays within the
+Variable Byte Integer maximum `268,435,455`. Broker-negotiated limits stay out of this test. -/
+def mqttWireOk (name : String) (remote : Bool) (m : Message) : Bool :=
+  mqttStringOk (mqttTarget name remote m) &&
+    (properties m).all (fun p => mqttStringOk p.1 && mqttStringOk p.2) &&
+    m.encoding.all (fun e => mqttStringOk (toString e)) &&
+    (mqttExpiry m).all (· < 2^32) &&
+    mqttRemainingLength name remote m ≤ 268435455
+
+/-- One domain test shared by the gate, `image`, and `mqtt`.
+Off-vehicle D2D requires original sink eligibility before any substitution, every emitted segment
+needing substitution requires a `hostNameOk` local host, every emitted authority segment must avoid
+MQTT 5 topic-forbidden characters (`+`, `#`, `/`, NUL), and the whole PUBLISH must respect MQTT 5's
+fixed wire limits (`dsn~up-transport-mqtt5-attributes-mapping~6`). -/
+def mqttDomain (name : String) (remote : Bool) (m : Message) : Bool :=
+  let mapping := if remote then Mapping.mqttRemote else .mqttLocal
+  (!remote || mqttRemoteEligible m) &&
+    substitutionOk mapping name m &&
+    (mqttAuthorities name remote m).all (fun a => !a.toList.any mqttForbidden) &&
+    mqttWireOk name remote m
+
+/-- CE Integer range, checked local-host substitution for segmented mappings, MQTT remote D2D
+eligibility, MQTT authority characters and MQTT 5 fixed wire limits are intrinsic. `name` is the
+emission host substituted into eligible empty-authority segments. -/
 def image (p : Mapping) (m : Message) (name : String := "") : Bool :=
   match p with
   | .cloudEvents => m.ttl.getD 0 < 2^31 && m.permission.getD 0 < 2^31
   | .mqttRemote => mqttDomain name true m
   | .mqttLocal => mqttDomain name false m
-  | _ => true
+  | .zenoh => substitutionOk .zenoh name m
+  | .iceoryx => substitutionOk .iceoryx name m
+
+/-- Whether `m` exceeds the optional broker-negotiated MQTT 5 Maximum Packet Size (`maxPacketBytes`)
+for `c`'s selected MQTT mapping at Classic step 4. -/
+def exceedsMqttPacketLimit (c : Config) (m : Message) : Bool :=
+  match c.mapping, c.maxPacketBytes with
+  | .mqttLocal, some lim => mqttPacketSize c.emissionName false m > lim
+  | .mqttRemote, some lim => mqttPacketSize c.emissionName true m > lim
+  | _, _ => false
 
 /-- Apply send validation, optional earlier contractual refusal, intrinsic mapping domain,
-authority check and negotiated limits in Classic refusal order. -/
+authority check and negotiated limits (payload `maxBytes` and optional broker-negotiated MQTT
+`maxPacketBytes`) in Classic refusal order (`dsn~utransport-send-refusal-order~1`,
+`dsn~utransport-send-error-unrepresentable~1`). Emission uses the checked host resolver
+`hostName`, never the optional omitted-sink matching name. -/
 def gate (c : Config) (m : Message) : Option Refusal :=
   if !m.valid then some .validation
   else if c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone then
     some .destination
-  else if !image c.mapping m (c.localName.getD "") then some .domain
+  else if !image c.mapping m c.emissionName then some .domain
   else if c.senders.any (fun names => !names.contains m.source.authority) then some .authority
-  else if m.bytes.length > c.maxBytes then some .negotiated
+  else if m.bytes.length > c.maxBytes || exceedsMqttPacketLimit c m then some .negotiated
   else none
 
 /-- An invocation returns immediately. Communication completion requires a later event. -/
@@ -265,12 +464,76 @@ structure Service where
   generations : List (Registration × Nat) := []
   /-- Next unused registration generation. -/
   nextGeneration : Nat := 0
+  /-- Running invocations from within which `unregisterListener` for their own registration
+  has been called (`dsn~utransport-unregisterlistener-no-self-wait~2`). -/
+  unregistering : List Nat := []
   deriving DecidableEq
 
 /-- Current generation of a tuple; an inactive tuple has none. -/
 def generation (s : Service) (k : Registration) : Option Nat := s.generations.lookup k
 
-/-- Registration repeats do not acquire another place or create duplicate obligations. -/
+/-- Checked MQTT 5 Topic Filter authority segment: `*` maps to `+`, empty authority substitutes a
+checked `mqttHostOk` local host, and concrete authorities with MQTT 5 topic-forbidden characters
+are rejected without escaping or broadening (`dsn~up-transport-mqtt5-segment-authority-wildcard~1`,
+`dsn~up-transport-mqtt5-segment-authority-value~2`). -/
+def mqttFilterAuthority (name a : String) : Option String :=
+  if a == "*" then some "+"
+  else if a.isEmpty then if mqttHostOk name then some name else none
+  else if host a && !a.toList.any mqttForbidden && mqttStringOk a then some a
+  else none
+
+/-- Checked 5-level MQTT 5 Topic Filter projection of one `Uri` filter, encoding wildcard fields as
+`+` (`dsn~up-transport-mqtt5-segment-resource-wildcard~1`). -/
+def mqttFilterUri (name : String) (u : Uri) : Option String := do
+  guard u.valid
+  let auth ← mqttFilterAuthority name u.authority
+  let t := if u.service == 65535 then "+" else hex u.service
+  let i := if u.instanceId == 65535 then "+" else hex u.instanceId
+  let v := if u.major == 255 then "+" else hex u.major
+  let r := if u.resource == 65535 then "+" else hex u.resource
+  let out := auth ++ "/" ++ t ++ "/" ++ i ++ "/" ++ v ++ "/" ++ r
+  guard (mqttStringOk out)
+  return out
+
+/-- Whether all four numeric path components of `u` are wildcards (able to match authority-only
+Publish sinks). -/
+def allPathWildcard (u : Uri) : Bool :=
+  u.service == 65535 && u.instanceId == 65535 && u.major == 255 && u.resource == 65535
+
+/-- Exact local filters. Publish uses only the source. A sink with wildcard path fields
+can match Publish even when its literal authority is forbidden in a directed Topic Name.
+In that case only the five-level filter exists. The sink still constrains local matching
+(`dsn~up-transport-mqtt5-e2e-topic-filter-publish~2`,
+`dsn~up-transport-mqtt5-e2e-topic-filter-directed~2`). -/
+def mqttLocalFilters (name : String) (p : Pattern) : Option (List String) := do
+  guard p.valid
+  let src ← mqttFilterUri name p.source
+  match p.sink with
+  | none => return [src]
+  | some u =>
+    if allPathWildcard u && u.authority.toList.any mqttForbidden then return [src]
+    let snk ← mqttFilterUri name u
+    let dir := src ++ "/" ++ snk
+    guard (mqttStringOk dir)
+    if allPathWildcard u then return [src, dir] else return [dir]
+
+/-- Exact checked off-vehicle D2D MQTT 5 Topic Filter `+/{local.authority}`
+(`dsn~up-transport-mqtt5-d2d-topic-filter~1`). -/
+def mqttRemoteFilter (name : String) : Option String :=
+  if mqttHostOk name then
+    let out := "+/" ++ name
+    if mqttStringOk out then some out else none
+  else none
+
+/-- Check the same exact filters used by session synchronization before adding a listener. -/
+def Config.supportsPattern (c : Config) (p : Pattern) : Bool :=
+  match c.mapping with
+  | .mqttLocal => (mqttLocalFilters c.emissionName p).isSome
+  | .mqttRemote => (mqttRemoteFilter c.emissionName).isSome
+  | _ => true
+
+/-- Repeats are idempotent. Refuse a new unsupported MQTT projection atomically, after
+the ordinary validity, capacity and access checks, before allocating a generation. -/
 def register (s : Service) (k : Registration) : UCode × Service :=
   let c := s.config
   let used := s.listeners.filter (·.pattern == k.pattern)
@@ -280,6 +543,7 @@ def register (s : Service) (k : Registration) : UCode × Service :=
   else if s.listeners.length ≥ c.limit || used.length ≥ c.perPattern then (.resourceExhausted, s)
   else if c.denied.contains k.pattern.source.authority ||
       k.pattern.sink.any (fun u => c.denied.contains u.authority) then (.permissionDenied, s)
+  else if !c.supportsPattern k.pattern then (.outOfRange, s)
   else (.ok, { s with listeners := k :: s.listeners
                       generations := (k, s.nextGeneration) :: s.generations
                       nextGeneration := s.nextGeneration + 1 })
@@ -316,25 +580,90 @@ def dispatch (s : Service) (now : Nat) : Option Invocation × Service :=
 
 /-- Returning a callback releases only that invocation. -/
 def returned (s : Service) (i : Nat) : Service :=
-  { s with running := s.running.filter (·.number != i) }
+  { s with running := s.running.filter (·.number != i)
+           unregistering := s.unregistering.filter (· != i) }
 
-/-- Unregistration of the current generation (R3-D1204/R3-D1207). Queued work committed
-to the ending generation is cancelled, never delivered to it or to a later registration of the
-tuple. Completion waits only for other running calls of that generation, never for the calling
-invocation or for calls of an earlier generation. None means completion must wait. The NotFound
-sentence applies to valid filter pairs only (`dsn~utransport-unregisterlistener-error-notfound~2`).
--/
-def unregister (s : Service) (k : Registration) (caller : Option Nat)
-    : Option UCode × Service :=
-  if !s.config.push then (some .unimplemented, s)
-  else if !k.pattern.valid then (some .invalidArgument, s)
-  else if !s.listeners.contains k then (some .notFound, s)
-  else
-    let g := generation s k
-    let ending := fun (i : Invocation) => i.key == k && some i.generation == g
-    let cancelled := { s with owed := s.owed.filter (fun i => !ending i) }
-    if s.running.any (fun i => ending i && some i.number != caller) then (none, cancelled)
-    else (some .ok, { cancelled with listeners := s.listeners.erase k
-                                     generations := s.generations.filter (·.1 != k) })
+/-- A waiting `unregisterListener` invocation bound to the exact registration generation it started
+removing (`dsn~utransport-unregisterlistener-error-notfound~2`,
+`dsn~utransport-unregisterlistener-completes-after-inflight~2`,
+`dsn~utransport-unregisterlistener-no-self-wait~2`). -/
+structure PendingUnregister where
+  /-- Targeted registration tuple. -/
+  key : Registration
+  /-- Registration generation captured when unregistration began. -/
+  generation : Nat
+  /-- Validated inside identity at start. Outside and unmatched callers retain `none`. -/
+  caller : Option Nat
+  deriving DecidableEq
+
+/-- Outcome of starting or resuming a generation-bound `unregisterListener` call. -/
+inductive UnregisterResult where
+  /-- Unregistration completed with a status code. -/
+  | done (code : UCode)
+  /-- Unregistration must wait on in-flight callbacks of `pending.generation`. -/
+  | waiting (pending : PendingUnregister)
+  deriving DecidableEq
+
+/-- Classify the caller once, against the running callbacks of the target tuple and generation. -/
+def captureUnregister (s : Service) (k : Registration) (g : Nat) (caller : Option Nat) :
+    PendingUnregister :=
+  let inside := s.running.any fun i =>
+    i.key == k && i.generation == g && some i.number == caller
+  ⟨k, g, if inside then caller else none⟩
+
+/-- Only an inside origin may skip self and marked peers. Marks are live, origin is fixed. -/
+def PendingUnregister.blocked (p : PendingUnregister) (s : Service) : Bool :=
+  s.running.any fun i =>
+    i.key == p.key && i.generation == p.generation &&
+      (p.caller.isNone || (some i.number != p.caller && !s.unregistering.contains i.number))
+
+/-- Resume with the exact token returned by `startUnregister`. A caller's return clears its
+live mark without changing its origin. Cancel queued work only for the active target generation.
+After its barrier clears, remove that generation or return `NotFound` with no state change. -/
+def resumeUnregister (s : Service) (p : PendingUnregister) : UnregisterResult × Service :=
+  let ending := fun (i : Invocation) => i.key == p.key && i.generation == p.generation
+  let active := s.listeners.contains p.key && generation s p.key == some p.generation
+  let marks := if active then
+    ((s.running.filter fun i =>
+      ending i && some i.number == p.caller && !s.unregistering.contains i.number).map
+      (·.number)).eraseDups
+    else []
+  let cancelled := if active then
+    { s with owed := s.owed.filter (fun i => !ending i)
+             unregistering := marks ++ s.unregistering }
+    else s
+  if p.blocked s then
+    (.waiting p, cancelled)
+  else if active then
+    (.done .ok, { cancelled with listeners := cancelled.listeners.erase p.key
+                                 generations := cancelled.generations.filter (·.1 != p.key) })
+  else (.done .notFound, s)
+
+/-- Start a generation-bound unregistration for the tuple's current generation. Returns `.waiting p`
+with the captured generation token when completion must wait on in-flight callbacks, and `.done c`
+when unregistration resolves immediately. -/
+def startUnregister (s : Service) (k : Registration) (caller : Option Nat) :
+    UnregisterResult × Service :=
+  if !s.config.push then (.done .unimplemented, s)
+  else if !k.pattern.valid then (.done .invalidArgument, s)
+  else if !s.listeners.contains k then (.done .notFound, s)
+  else match generation s k with
+  | some g => resumeUnregister s (captureUnregister s k g caller)
+  | none => (.done .ok, { s with listeners := s.listeners.erase k
+                                 generations := s.generations.filter (·.1 != k) })
+
+/-- Unregistration of the current generation via `startUnregister`. Queued work committed to the
+ending generation is cancelled at the first call. Outside callers wait for every running call of
+that generation, including marked ones
+(`dsn~utransport-unregisterlistener-completes-after-inflight~2`). Inside callers exclude self and
+already-marked peers (`dsn~utransport-unregisterlistener-no-self-wait~2`). This compatibility
+wrapper discards the waiting token on `none`. Asynchronous callers must begin with
+`startUnregister` and pass the exact returned token to `resumeUnregister`. Starting again targets
+the then-current generation, which may be a replacement. `NotFound` applies to
+valid filter pairs only (`dsn~utransport-unregisterlistener-error-notfound~2`). -/
+def unregister (s : Service) (k : Registration) (caller : Option Nat) : Option UCode × Service :=
+  match startUnregister s k caller with
+  | (.done code, s') => (some code, s')
+  | (.waiting _, s') => (none, s')
 
 end UPProtocol.Transport.Classic

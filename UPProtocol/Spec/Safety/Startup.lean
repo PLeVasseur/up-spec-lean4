@@ -12,23 +12,63 @@ See `Thm.Safety.Startup` for consumed handles, refusal reports and one-way trace
 ## up-spec References
 * safety/elements/up-rust/strict-mode/report-claims-and-packages.adoc
   `req~ssr-strict-report-claims-phases~2`, `req~ssr-strict-report-claims-domain~3`,
-  `req~ssr-strict-report-claims-fault-sets~2`, `req~ssr-strict-report-claims-evidence-state~2`
+  `req~ssr-strict-report-claims-fault-sets~2`, `req~ssr-strict-report-claims-evidence-state~2`,
+  `req~ssr-strict-report-composition-package-authority~2`,
+  `req~ssr-strict-report-composition-package-version~2`,
+  `req~ssr-strict-report-composition-package~2`,
+  `req~ssr-strict-report-status-words-adoption~1`,
+  `req~ssr-strict-report-status-words~1`,
+  `req~ssr-strict-report-unassessed-scope~1`
 * safety/elements/up-rust/strict-mode/how-checks-run.adoc
-  `req~ssr-strict-reports-caller-storage~2`, `req~ssr-strict-report-capacity-preflight~1`,
-  `req~ssr-strict-report-capacity-shortage-refused~1`
+  `req~ssr-strict-reports-caller-storage~2`, `req~ssr-strict-report-capacity-preflight~2`,
+  `req~ssr-strict-report-capacity-shortage-refused~1`,
+  `req~ssr-strict-init-only-transition~2`
 * safety/elements/up-rust/strict-mode/report-guarantees.adoc
-  `req~ssr-strict-report-resource-guarantees~1`, `req~ssr-strict-report-rg-admitted~1`
+  `req~ssr-strict-report-resource-guarantees~1`, `req~ssr-strict-report-rg-covered-ops~1`,
+  `req~ssr-strict-report-rg-transitive-closure~2`, `req~ssr-strict-report-rg-contexts~1`,
+  `req~ssr-strict-report-rg-phases~1`, `req~ssr-strict-report-rg-domain~2`,
+  `req~ssr-strict-report-rg-failure-causes~1`, `req~ssr-strict-report-rg-scope-kind~1`,
+  `req~ssr-strict-report-rg-admitted~1`, `req~ssr-strict-report-rg-required~1`,
+  `req~ssr-strict-report-rg-established~1`,
+  `req~ssr-strict-report-guarantee-admitted-gate-established~1`
+* safety/elements/up-rust/strict-mode/report-duties-and-warnings.adoc
+  `req~ssr-strict-report-skipped-checks~1`, `req~ssr-strict-report-observation-limits~1`,
+  `req~ssr-strict-report-duties-overflow-checks~1`,
+  `req~ssr-strict-report-ran-check-findings~1`,
+  `req~ssr-strict-report-warning-early-clock~2`
+* basics/resources/resource-guarantees.adoc `def~sdk-guarantee-scope-status~3`,
+  `req~sdk-guarantee-setup-refusal-status~4`
+* safety/requirements/up-rust/basics/resources/heap-invariants-and-guarantees.adoc
+  `req~ssr-guarantee-ambiguous-refused~1`, `req~ssr-guarantee-ambiguous-scope-refused~1`,
+  `req~ssr-guarantee-missing-scope-no-claim~1`, `req~ssr-guarantee-ambiguous-scope-no-claim~1`,
+  `req~ssr-guarantee-full-route-scope-retained~1`,
+  `req~ssr-guarantee-helper-dependency-recorded~1`
+* safety/requirements/up-rust/basics/resources/resource-guarantees-admission.adoc
+  `req~ssr-guarantee-unestablished-refused~1`
+* safety/requirements/up-rust/basics/resources/resource-guarantees-established.adoc
+  `req~ssr-guarantee-when-established~1`, `req~ssr-guarantee-when-established-build~1`,
+  `req~ssr-guarantee-when-established-context~1`, `req~ssr-guarantee-unevidenced-not-established~1`,
+  `req~ssr-guarantee-evidence-transitive~1`
 * safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc
   `req~ssr-strict-report-refused-request-admission~1`
 * safety/elements/up-rust/strict-mode/report-routes-and-deployment.adoc
   `req~ssr-strict-report-routes-ending-paths~2`
 * safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`
 * safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
-  `req~ssr-mode-one-way~1`, `req~ssr-mode-fresh-checks-again~1`
+  `req~ssr-mode-one-way~2`, `req~ssr-mode-fresh-checks-again~1`
 * safety/elements/up-rust/build/build-checks-and-classic-routes.adoc
   `req~ssr-asil-build-check-refuses-unwind~1`
 * safety/elements/up-rust/assumptions-of-use/build-configuration.adoc
   `aou~seooc-asil-profile-overflow-checks~1`
+* safety/elements/up-rust/strict-mode/enforce-admissions-and-conflicts.adoc
+  `req~ssr-strict-rule-policy-conflict~2`,
+  `req~ssr-strict-rule-policy-conflict-ambiguous-scope-guarantee~2`
+* safety/elements/up-rust/strict-mode/enforce-capability-and-selections.adoc
+  `req~ssr-strict-rule-setup-alive~3`
+* safety/requirements/up-rust/basics/resources/resource-guarantees-composition.adoc
+  `req~ssr-assured-helper-admission~1`,
+  `req~ssr-assured-helper-refusal-named~1`,
+  `req~ssr-assured-helper-refused~1`
 -/
 
 namespace UPProtocol.Safety
@@ -115,29 +155,6 @@ structure ClockCheck where
   passed : Bool
   deriving DecidableEq
 
-/-- The four closed resource guarantees reported per route scope. -/
-inductive ResourceGuarantee where
-  /-- No abnormal cleanup. -/
-  | cleanup
-  /-- No waiting acquisition. -/
-  | acquire
-  /-- No waiting release. -/
-  | release
-  /-- Recoverable exhaustion. -/
-  | recover
-  deriving DecidableEq
-
-/-- All four guarantees, in report order. -/
-def ResourceGuarantee.all : List ResourceGuarantee := [.cleanup, .acquire, .release, .recover]
-
-/-- A reported guarantee scope: a route or a covered assured helper scope. -/
-inductive GuaranteeScope where
-  /-- One shared route. -/
-  | route (id : Nat)
-  /-- One covered assured helper scope. -/
-  | helper (id : Nat)
-  deriving DecidableEq
-
 /-- Declared breadth of a guarantee's evidence. -/
 inductive ScopeKind where
   /-- Local to one helper. -/
@@ -148,6 +165,16 @@ inductive ScopeKind where
   | processWide
   deriving DecidableEq
 
+/-- Promised failure causes of a guarantee scope, or the explicit `not applicable` marker for
+a guarantee that promises no survival or recovery; distinct from a blank or omitted field
+(`req~ssr-guarantee-ambiguous-refused~1`). -/
+inductive Causes where
+  /-- Named failure causes. -/
+  | named (ids : List Nat)
+  /-- No survival or recovery is promised. -/
+  | notApplicable
+  deriving DecidableEq
+
 /-- One supplied guarantee declaration. Every optional field keeps explicit absence, never a
 synthesized value (`req~ssr-strict-report-rg-covered-ops~1`). -/
 structure GuaranteeDecl where
@@ -156,7 +183,9 @@ structure GuaranteeDecl where
   /-- Guarantee kind. -/
   guarantee : ResourceGuarantee
   /-- Declared breadth of the evidence. -/
-  kind : ScopeKind
+  kind : Option ScopeKind := none
+  /-- Exact message type for which the guarantee is claimed. -/
+  message : Option Nat := none
   /-- Exact declared covered operations. -/
   covered : Option (List Nat) := none
   /-- Declared transitive closure, verbatim. -/
@@ -165,10 +194,10 @@ structure GuaranteeDecl where
   contexts : Option (List Nat) := none
   /-- Execution phases. -/
   phases : Option (List Nat) := none
-  /-- Protected survival or recovery domain. -/
-  domain : Option Nat := none
-  /-- Failure causes. -/
-  causes : Option (List Nat) := none
+  /-- Protected survival or recovery domain, or the explicit `not applicable` marker. -/
+  domain : Option Domain := none
+  /-- Failure causes, or the explicit `not applicable` marker. -/
+  causes : Option Causes := none
   /-- Required by the integrator. -/
   required : Bool := false
   /-- Verbatim evidence state. -/
@@ -179,13 +208,70 @@ structure GuaranteeDecl where
   evidence : Option Source := none
   deriving DecidableEq
 
-/-- Established for its exact declared scope: positive state, a configuration and evidence, and
-never narrower helper evidence reported as a route-wide guarantee. -/
+/-- A supplied, nonblank list field. -/
+def present (x : Option (List Nat)) : Bool := x.any fun l => !l.isEmpty
+
+/-- Every one of the seven scope fields is present and nonblank; domain and failure causes may
+carry `not applicable` but are never blank or omitted (`req~ssr-guarantee-ambiguous-refused~1`,
+`req~ssr-guarantee-missing-scope-no-claim~1`). Scope kind is checked independently. -/
+def GuaranteeDecl.complete (d : GuaranteeDecl) : Bool :=
+  d.kind.isSome && present d.covered && present d.closure && present d.contexts &&
+    present d.phases &&
+    d.domain.isSome &&
+    d.causes.any fun | .named ids => !ids.isEmpty | .notApplicable => true
+
+/-- Established for its exact declared scope as far as the declaration itself shows: positive
+state, all scope fields, a configuration and evidence, and never narrower helper evidence reported
+as a route-wide guarantee. Binding to the installed build is checked by `establishedIn`. -/
 def GuaranteeDecl.established (d : GuaranteeDecl) : Bool :=
-  d.state == .established && d.configuration.isSome && d.evidence.isSome &&
+  d.state == .established && d.complete && d.configuration.isSome && d.evidence.isSome &&
     match d.scope, d.kind with
-    | .route _, .helperLocal => false
+    | .route _, some .helperLocal | _, none => false
     | _, _ => true
+
+/-- Independent build analysis of the operations reached by a configured scope. -/
+structure Reachability where
+  /-- An actual route or helper. -/
+  scope : GuaranteeScope
+  /-- Guarantee whose defined paths were traversed. -/
+  guarantee : ResourceGuarantee
+  /-- Actual message identity. -/
+  message : Nat
+  /-- Roots, including applicable setup work. -/
+  roots : List Nat
+  /-- Actual reachable operations including roots, dependencies and release. -/
+  reached : List Nat
+  deriving DecidableEq
+
+/-- A package releaser's evidence for one actual operation, separate from compatibility. -/
+structure OperationEvidence where
+  /-- Exact build configuration. -/
+  configuration : Source
+  /-- Exact release authority. -/
+  releaser : Authority
+  /-- Installed evidence record. -/
+  record : Source
+  /-- Affected scope. -/
+  scope : GuaranteeScope
+  /-- Exact guarantee. -/
+  guarantee : ResourceGuarantee
+  /-- Exact message identity. -/
+  message : Nat
+  /-- Operation or dependency identity. -/
+  operation : Nat
+  deriving DecidableEq
+
+/-- A repository status entry keyed by repository revision and complete cited SID. -/
+structure ItemStatus where
+  /-- Revision of the repository, independent of the deployment. -/
+  repository : String
+  /-- Complete cited item identifier. -/
+  sid : String
+  /-- Recorded revision of the item. -/
+  revision : Nat
+  /-- Recorded status word. Absent adoption defaults to Draft. -/
+  adoption : Option String
+  deriving DecidableEq
 
 /-- A single setup attempt. Capacity is measured in report rows. -/
 structure Setup where
@@ -199,8 +285,10 @@ structure Setup where
   capacity : Nat
   /-- Clock provider identity. -/
   provider : Nat
-  /-- Synchronized wall clock readable. -/
-  readable : Bool
+  /-- Observed UTC nanoseconds since the Unix epoch. Absence is unreadability. -/
+  utcNs : Option Nat
+  /-- Documented Gregorian release date in days since the same epoch. -/
+  releaseDay : Nat
   /-- Selected versioned clock contract. -/
   contract : Source
   /-- Evidence must name this provider and contract. -/
@@ -211,9 +299,46 @@ structure Setup where
   guarantees : List GuaranteeDecl := []
   /-- Covered assured helper scopes that each receive four guarantee rows. -/
   helperScopes : List Nat := []
+  /-- Actual runnable execution contexts for each covered assured helper scope
+  (`req~ssr-guarantee-when-established-context~1`). -/
+  helperContexts : List (Nat × List Nat) := []
+  /-- Guarantees the integrator requires per scope, by name or through a declared dependency,
+  independently of any declaration being supplied. -/
+  requires : List (GuaranteeScope × ResourceGuarantee) := []
+  /-- Actual components of each helper, independent of the global disclosure list. -/
+  helperParts : List (Nat × List Source) := []
+  /-- Composition package selected for each helper, independent of the clock contract. -/
+  helperPackages : List (Nat × Source) := []
+  /-- Direct dependencies by affected route, helper identity and guarantee. -/
+  routeDependencies : List (Nat × Nat × ResourceGuarantee) := []
+  /-- Claim dependencies in the exact composition contract. -/
+  contractDependencies : List (Source × Nat × ResourceGuarantee) := []
+  /-- Independently stated claim dependencies in the released package. -/
+  packageDependencies : List (Source × Nat × ResourceGuarantee) := []
+  /-- Build observations distinct from declared guarantee scopes. -/
+  reachability : List Reachability := []
+  /-- Individually bound operation evidence. -/
+  operations : List OperationEvidence := []
+  /-- Repository revision declared by the element. -/
+  repository : String := "44d43ce34f28020c1a7d0ea400c6d661fe86c2ba"
+  /-- Versioned repository status records, independent of integrator choices. -/
+  statuses : List ItemStatus := []
+  /-- Multi-core target. -/
+  multicore : Bool := false
+  /-- Custom initialization platform. -/
+  customPlatform : Bool := false
   /-- Cited requirement identifiers adopted by the integrator. -/
   adopted : List String := []
   deriving DecidableEq
+
+/-- Installation of an owned serialized receiver requires actual independent path evidence
+in all modes. Bind its transport declaration to the memory-side reader level. -/
+def receiverReady (s : Setup) (r : Route) (a : Access) : Bool :=
+  decide (transportLevel s.evidence.level = reader a) &&
+    (effectiveRoute r s.evidence).owns && r.hasIndependentEnding
+
+/-- The same UTC observation feeds both the clock gate and any early warning. -/
+def Setup.readable (s : Setup) : Bool := s.utcNs.isSome
 
 /-- Each claim carries independent scope and evidence, including refused requests. -/
 inductive Request where
@@ -265,15 +390,77 @@ structure ScopeRow where
   unassessed : Bool
   deriving DecidableEq
 
-/-- One of the four guarantees on one scope. It retains the complete declaration, or none when
-unassessed, with separate required, established and admitted fields. -/
+/-- Reported state of one guarantee scope field across matching submissions: unanimously absent
+(`missing`), unanimously agreed verbatim (`verbatim`), or disagreeing (`ambiguous`, including
+mixed presence and absence) (`req~ssr-strict-report-rg-covered-ops~1`,
+`req~ssr-strict-report-rg-transitive-closure~2`, `req~ssr-strict-report-rg-contexts~1`,
+`req~ssr-strict-report-rg-phases~1`, `req~ssr-strict-report-rg-domain~2`,
+`req~ssr-strict-report-rg-failure-causes~1`, `req~ssr-strict-report-rg-scope-kind~1`). -/
+inductive ScopeField (α : Type) where
+  /-- No matching submission supplied a value for this field. -/
+  | missing
+  /-- Every matching submission supplied this exact value, even a blank. -/
+  | verbatim (value : α)
+  /-- Matching submissions disagreed on this field. -/
+  | ambiguous
+  deriving DecidableEq
+
+/-- Independent fieldwise report projection of all seven scope fields for one scope and
+guarantee (`req~ssr-strict-report-rg-transitive-closure~2`). -/
+structure GuaranteeFields where
+  /-- Exact declared covered operations, verbatim, missing or ambiguous. -/
+  covered : ScopeField (List Nat) := .missing
+  /-- Declared transitive closure, verbatim even when other fields are missing or ambiguous. -/
+  closure : ScopeField (List Nat) := .missing
+  /-- Declared execution contexts. -/
+  contexts : ScopeField (List Nat) := .missing
+  /-- Declared execution phases. -/
+  phases : ScopeField (List Nat) := .missing
+  /-- Protected survival or recovery domain, preserving explicit `notApplicable`. -/
+  domain : ScopeField Domain := .missing
+  /-- Failure causes, preserving explicit `notApplicable`. -/
+  causes : ScopeField Causes := .missing
+  /-- Scope kind (`helperLocal`, `routeScoped` or `processWide`). -/
+  kind : ScopeField ScopeKind := .missing
+  deriving DecidableEq
+
+/-- Project one scope field across matching submissions independently of declaration order:
+zero or unanimously absent entries yield `missing`; unanimously agreed values yield `verbatim`;
+any disagreement (including mixed presence and absence) yields `ambiguous`. -/
+def projectField {α : Type} [BEq α] (vals : List (Option α)) : ScopeField α :=
+  match vals with
+  | [] => .missing
+  | x :: rest =>
+    if rest.all (· == x) then
+      match x with
+      | none => .missing
+      | some v => .verbatim v
+    else .ambiguous
+
+/-- Project all seven scope fields independently from the matching submissions for `(sc, g)`. -/
+def projectScopeFields (ds : List GuaranteeDecl) (sc : GuaranteeScope)
+    (g : ResourceGuarantee) : GuaranteeFields :=
+  let ms := ds.filter fun x => x.scope == sc && x.guarantee == g
+  { covered := projectField (ms.map GuaranteeDecl.covered),
+    closure := projectField (ms.map GuaranteeDecl.closure),
+    contexts := projectField (ms.map GuaranteeDecl.contexts),
+    phases := projectField (ms.map GuaranteeDecl.phases),
+    domain := projectField (ms.map GuaranteeDecl.domain),
+    causes := projectField (ms.map GuaranteeDecl.causes),
+    kind := projectField (ms.map GuaranteeDecl.kind) }
+
+/-- One of the four guarantees on one scope. Retains the unique declaration for admission (or
+none when omitted/ambiguous), independent fieldwise projections of all seven scope fields, and
+separate required, established and admitted flags. -/
 structure GuaranteeRow where
   /-- Route or helper scope. -/
   scope : GuaranteeScope
   /-- Guarantee. -/
   guarantee : ResourceGuarantee
-  /-- Complete supplied declaration, or none when unassessed. -/
+  /-- Complete unique supplied declaration for admission, or none when omitted or ambiguous. -/
   declared : Option GuaranteeDecl
+  /-- Independent fieldwise projection of all seven scope fields. -/
+  fields : GuaranteeFields := {}
   /-- Required. -/
   required : Bool
   /-- Established for its exact declared scope. -/
@@ -290,6 +477,8 @@ inductive PackageClass where
   | extension (composer : String)
   /-- An unoffered combination. -/
   | gap
+  /-- No helper package selected. No conclusion about availability follows. -/
+  | missing
   /-- No authority supplied. -/
   | unauthorized
   deriving DecidableEq
@@ -298,7 +487,7 @@ inductive PackageClass where
 def PackageRow.classify (p : PackageRow) : PackageClass :=
   match p.authority with
   | some .supported => .supported
-  | some (.extension c) => .extension c
+  | some (.extension c) => if c.isEmpty then .unauthorized else .extension c
   | some .gap => .gap
   | none => .unauthorized
 
@@ -308,6 +497,79 @@ inductive Skipped where
   | graphMembership
   /-- No build inventory for member enumeration. -/
   | buildEnumeration
+  deriving DecidableEq
+
+/-- One combination selected by a route or helper. Absent identity and version mean
+explicit inapplicability, never a synthesized package. -/
+structure Combination where
+  /-- Distinguishes helper and transport selections from route claims. -/
+  scope : GuaranteeScope
+  /-- Requested identity and version, retained even when unoffered. -/
+  requested : Option (Nat × Nat)
+  /-- Applicable package identity and version, or explicitly inapplicable. -/
+  offered : Option (Nat × Nat)
+  /-- Resolved supplier authority or gap. -/
+  authority : PackageClass
+  deriving DecidableEq
+
+/-- A subject can run one rule for several independent inputs. -/
+structure CheckTarget where
+  /-- The subject affected by a refusal. -/
+  subject : Subject
+  /-- Input identity is present for clean, failed and skipped invocations alike. -/
+  input : CheckInput
+  deriving DecidableEq
+
+/-- A single decision over the whole setup. -/
+def CheckTarget.setup : CheckTarget := ⟨.setup, .whole⟩
+
+/-- A single decision over the whole transport. -/
+def CheckTarget.transport : CheckTarget := ⟨.transport, .whole⟩
+
+/-- A single decision over a shared route. -/
+def CheckTarget.route (id : Nat) : CheckTarget := ⟨.route id, .whole⟩
+
+/-- Placement, discriminating inputs and decision SID form the execution identity. -/
+abbrev CheckKey := CheckTarget × String
+
+/-- Outcome of an executed rule, distinct from a prerequisite skip. -/
+inductive CheckOutcome where
+  /-- Ran with zero findings. -/
+  | passed
+  /-- Ran and emitted at least one finding. -/
+  | failed
+  deriving DecidableEq
+
+/-- Status entry with references to the corresponding findings in the report. -/
+structure CheckRow where
+  /-- Placement and decision identity. -/
+  key : CheckKey
+  /-- A clean check is recorded explicitly. -/
+  outcome : CheckOutcome
+  /-- All findings of this check, in report order. -/
+  findings : List Finding
+  deriving DecidableEq
+
+/-- Exact supplier edge. A missing revision records an unresolved explicit dependency. -/
+structure HelperEdge where
+  /-- No route means the whole transport uses the helper without a current endpoint. -/
+  route : Option Nat
+  /-- Stable identity, retained even if the explicit dependency cannot be resolved. -/
+  helper : Nat
+  /-- Exact participating part revision. -/
+  part : Option Source
+  /-- This dependency is local to the helper. -/
+  guarantee : ResourceGuarantee
+  deriving DecidableEq
+
+/-- Dependency status for the particular containing route or composition. -/
+structure DependencyRow where
+  /-- Observed edge. -/
+  edge : HelperEdge
+  /-- Actual composition choice, absent on missing or conflicting selections. -/
+  package : Option Source
+  /-- Admission of this edge, separate from the aggregate helper status. -/
+  admitted : Bool
   deriving DecidableEq
 
 /-- All reports are logical values. A finite sink must reserve enough rows before entry. -/
@@ -341,11 +603,23 @@ structure Report where
   /-- Four-guarantee rows per route and covered helper scope. -/
   guarantees : List GuaranteeRow
   /-- Package classification by authority. -/
-  classes : List (PackageRow × PackageClass)
+  classes : List Combination
   /-- Coexistence duty: in an ASIL process, whether a QM transport shares it. -/
   coexistence : Option Bool
   /-- Adoption status of each cited requirement. -/
-  items : List (String × Bool)
+  items : List ItemStatus
+  /-- Exact dependency edges with route-specific admission. -/
+  dependencies : List DependencyRow
+  /-- Skipped identities in the same key space as executed checks. -/
+  unrun : List CheckKey
+  /-- Limit on what the reported predicates establish. -/
+  observation : String
+  /-- Every applicable setup policy check, including clean outcomes. -/
+  checks : List CheckRow
+  /-- Mandatory reminders and applicable deployment duties. -/
+  duties : List String
+  /-- Route admission does not imply process coverage without an explicit certificate. -/
+  processUnassessed : Bool
   /-- Per-route declared ending path or exact 3-way absence state
   ( `req~ssr-strict-report-routes-ending-paths~2`). -/
   endingPaths : List (Nat × Field EndingPath)
@@ -353,7 +627,9 @@ structure Report where
 
 /-- Rows of caller storage, counting each route, finding, refusal and reference separately. -/
 def rows (r : Report) : Nat :=
-  1 + r.packages.length + r.records.length + r.scopes.length + r.guarantees.length +
+  3 + r.dependencies.length + r.unrun.length + r.checks.length + r.duties.length +
+    r.packages.length + r.records.length + r.scopes.length +
+    r.guarantees.length +
     r.classes.length + r.coexistence.toList.length + r.items.length + r.endingPaths.length +
     (r.deviations.map fun d => 1 + d.2.2.length).sum +
     r.builds.length + r.claims.length + r.skipped.length +
@@ -376,6 +652,40 @@ structure Attempt where
 /-- A successful write means the caller has the report, including on setup refusal. -/
 def Attempt.written (a : Attempt) : Bool := a.stored.isSome
 
+/-- Shared identifier for a role and its component inventory. -/
+def helperId : Source → Nat
+  | .part id _ | .package id _ => id
+
+/-- Explicit selection remains independent of physical participation. -/
+def selectedSite (u : UseSite) : Bool :=
+  u.selected && (u.kind == .helper || u.kind == .adapter)
+
+/-- Keep each exact selection, independently of whether it resolves uniquely. -/
+def choicesFor (s : Setup) (id : Nat) : List Source :=
+  ((s.helperPackages.filter (·.1 == id)).map Prod.snd).eraseDups
+
+/-- All actual components of this role, including the observed transitive closure. -/
+def helperInventory (s : Setup) (id : Nat) : List Source :=
+  ((s.helperParts.filter (·.1 == id)).flatMap Prod.snd).eraseDups
+
+/-- Resolve physical work before inspecting claims or issues. Retain the original declarations
+for the caller and keep supplier identities separate from the route's own package citations. -/
+def Setup.resolve (s : Setup) (r : Route) : Route :=
+  let sites := (effectiveRoute r s.evidence).uses.filter UseSite.participates
+  let ids := (sites.map fun u => helperId u.part).eraseDups
+  let work := ids.flatMap fun id => helperInventory s id ++ choicesFor s id
+  let contexts := (s.helperContexts.filter fun x => ids.contains x.1).flatMap Prod.snd
+  { r with dependencies := (r.dependencies ++ work).eraseDups,
+           contexts := (r.contexts ++ contexts).eraseDups }
+
+/-- The complete peer set under the same resolution as the endpoint under test. -/
+def Setup.resolvedRoutes (s : Setup) : List Route := s.routes.map s.resolve
+
+/-- A serialized adapter needs a real route and an eligible wire or provider role. -/
+def unboundAdapter (s : Setup) : Option UseSite :=
+  (s.evidence.uses ++ s.routes.flatMap Route.uses).find? fun u =>
+    u.serialized && (s.routes.isEmpty || u.wrongBinding)
+
 /-- Route resolution names both the shared setting and the route when declarations clash. -/
 def coreErrors (s : Setup) : List (Subject × Cause) :=
   (conflicts s.routes).map (fun x => (.route x.1, .conflict x.2)) ++
@@ -383,119 +693,950 @@ def coreErrors (s : Setup) : List (Subject × Cause) :=
   (if !s.readable then [(.transport, .clocks)]
    else if s.check ≠ ⟨s.provider, s.contract, true⟩ then [(.transport, .providerFailed)]
    else []) ++
-  (if s.placed then [] else [(.transport, .storage)])
+  (if s.placed then [] else [(.transport, .storage)]) ++
+  ((unboundAdapter s).map fun u => (Subject.setup, Cause.unboundAdapter u.part)).toList
 
 /-- Evaluate endpoints independently even if another endpoint already failed. -/
 def buildsFor (s : Setup) : List RouteResult :=
-  s.routes.map fun r => buildRoute s.mode r s.evidence
+  s.routes.map fun r =>
+    { buildRoute s.mode (s.resolve r) s.evidence s.resolvedRoutes with route := r }
 
 /-- Enforced findings become policy refusals of their subject. -/
 def policyErrors (m : Mode) (fs : List Finding) : List (Subject × Cause) :=
   fs.filterMap fun f => (dispatch m f).map fun sub => (sub, Cause.policy f)
 
-/-- Core conflicts, endpoint failures, route detection-budget refusals and transition refusals
-all survive. -/
-def setupErrors (s : Setup) : List (Subject × Cause) :=
-  let routeErrors := (buildsFor s).filterMap fun b =>
-    b.error.map fun c => (Subject.route b.route.routeId, c)
-  coreErrors s ++ routeErrors ++ policyErrors s.mode (budgetFindings s.mode s.routes) ++
-    policyErrors s.mode (transition s.mode s.evidence)
+/-- Whether `sc` is an actually configured route or covered assured helper scope in `s`. -/
+def configuredScope (s : Setup) : GuaranteeScope → Bool
+  | .route id => s.routes.any (·.routeId == id)
+  | .helper id => s.helperScopes.contains id
 
-/-- Every active finding: endpoint checks, route detection-budget checks and transition. -/
-def allFindings (s : Setup) : List Finding :=
-  (buildsFor s).flatMap RouteResult.findings ++ budgetFindings s.mode s.routes ++
-    transition s.mode s.evidence
+/-- Resolve all participating roles, retaining exact revisions and consumer identity.
+Transport-wide selections also apply when there are no routes yet. -/
+def roleConsumers (s : Setup) (assuredOnly : Bool) (usesRole : UseSite → Bool) :
+    List (Option Nat × Source) :=
+  let selected := fun (id : Option Nat) (sites : List UseSite) =>
+    sites.filterMap fun u =>
+      if usesRole u then some (id, u.part)
+      else none
+  let active := !assuredOnly || transportLevel s.evidence.level != .qm
+  if s.routes.isEmpty && active then selected none s.evidence.uses else
+    (s.routes.flatMap fun r =>
+      if active || routeClaimsAsil s.routes r.routeId then
+        selected (some r.routeId) (effectiveRoute r s.evidence).uses
+      else []).eraseDups
+
+/-- Physical reach does not confer authorization or select an assured admission. -/
+def participants (s : Setup) := roleConsumers s false UseSite.participates
+
+/-- Explicit selections alone activate the supplier's assurance contract. -/
+def selections (s : Setup) (assuredOnly : Bool) := roleConsumers s assuredOnly selectedSite
+
+/-- ASIL selections impose recovery and cleanup without a separate request. -/
+def helperSelections (s : Setup) := selections s true
+
+/-- A named dependency must resolve to exactly one participating helper revision. -/
+def explicitEdge (s : Setup) (dep : Nat × Nat × ResourceGuarantee) : HelperEdge :=
+  let (route, id, g) := dep
+  let candidates := (participants s).filterMap fun (rid, p) =>
+    if rid == some route && helperId p == id then some p else none
+  ⟨some route, id, (match candidates.eraseDups with | [p] => some p | _ => none), g⟩
+
+/-- Supplier declarations affect only a live admission or the exact configuration of a
+requested timing or assurance claim (`req~ssr-guarantee-when-required~2`). -/
+def supplierEdges (s : Setup) : List HelperEdge :=
+  let paired := s.contractDependencies.filter s.packageDependencies.contains
+  let admissions := (helperSelections s).flatMap fun (rid, p) =>
+    paired.filterMap fun (cfg, id, g) =>
+      if id == helperId p && (choicesFor s id).contains cfg then
+        some (HelperEdge.mk rid id (some p) g)
+      else none
+  let claims := s.routes.flatMap fun r =>
+    let targets := r.claimConfigurations
+    paired.filterMap fun (cfg, id, g) =>
+      if targets.contains cfg then some (explicitEdge s (r.routeId, id, g)) else none
+  admissions ++ claims
+
+/-- Union of actual claim, explicit and mandatory edges. Keep unresolved consumers. -/
+def helperEdges (s : Setup) : List HelperEdge :=
+  ((s.routeDependencies.map (explicitEdge s)) ++ (supplierEdges s ++
+    (helperSelections s).flatMap fun (rid, p) =>
+      [ResourceGuarantee.recover, .cleanup].map fun g =>
+        HelperEdge.mk rid (helperId p) (some p) g)).eraseDups
+
+/-- Mandatory scopes are discovered before considering submitted guarantee flags. -/
+def selectedScopes (s : Setup) : List GuaranteeScope :=
+  (helperEdges s).map fun edge => .helper edge.helper
+
+/-- Every actual or required route and helper contributes exactly four rows. -/
+def guaranteeScopes (s : Setup) : List GuaranteeScope :=
+  (selectedScopes s ++ (s.routes.map (fun r => GuaranteeScope.route r.routeId)) ++
+    (s.helperScopes.map GuaranteeScope.helper) ++
+    (s.requires.map Prod.fst) ++
+    ((s.guarantees.filter GuaranteeDecl.required).map GuaranteeDecl.scope)).eraseDups
+
+/-- A helper cannot borrow credentials from the global declaration inventory. -/
+def scopeParts (s : Setup) : GuaranteeScope → List Source
+  | .route id => ((s.routes.filter (·.routeId == id)).flatMap fun r =>
+      participatingParts (s.resolve r) s.evidence).eraseDups
+  | .helper id => helperInventory s id
+
+/-- Every referenced component must occur both in the scope and the actual build. -/
+def installedIn (s : Setup) (sc : GuaranteeScope) (src : Source) : Bool :=
+  s.evidence.members.any (fun ms => decide (src ∈ ms)) &&
+    decide (src ∈ scopeParts s sc) &&
+    match sc with
+    | .route id =>
+      let eps := s.routes.filter (·.routeId == id)
+      !eps.isEmpty && eps.all fun r => decide (src ∈ participatingParts (s.resolve r) s.evidence)
+    | .helper id => s.helperScopes.contains id
+
+/-- Actual runnable execution contexts of a guarantee scope
+(`req~ssr-guarantee-when-established-context~1`). -/
+def scopeContexts (s : Setup) : GuaranteeScope → List Nat
+  | .route id => ((s.resolvedRoutes.filter (·.routeId == id)).flatMap Route.contexts).eraseDups
+  | .helper id => ((s.helperContexts.filter (·.1 == id)).flatMap Prod.snd).eraseDups
+
+/-- The configuration is a uniquely resolved composition-package revision with a validated
+releaser, sharing `resolvePackage` with `packageTriggers`
+(`req~ssr-guarantee-when-established~1`). -/
+def releaserBound (e : Evidence) : Source → Bool
+  | .package id rev =>
+    match resolvePackage e id rev with
+    | .unique p => p.authority.any Authority.valid
+    | _ => false
+  | .part .. => false
+
+/-- Require a helper-local guarantee exactly when it is a resolved or requested dependency. -/
+def mandatoryHelper (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Bool :=
+  (helperEdges s).any fun edge => sc == .helper edge.helper && edge.guarantee == g
+
+/-- Conflicting or absent configuration choices cannot name a helper's releaser. -/
+def helperPackage (s : Setup) (id : Nat) : Option Source :=
+  match choicesFor s id with
+  | [pkg] => some pkg
+  | _ => none
+
+/-- Check route naming (direct or inherited) and the two independent supplier declarations. -/
+def dependencyGap (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) :
+    Option GuaranteeGap :=
+  if !mandatoryHelper s sc g then none else
+    match sc with
+    | .route _ => none
+    | .helper id =>
+      let cfg := helperPackage s id
+      let package := cfg.any fun p => s.packageDependencies.contains (p, id, g)
+      let missing := (helperEdges s).findSome? fun edge =>
+        edge.route.bind fun r =>
+          if edge.helper == id && edge.guarantee == g &&
+              (edge.part.isNone || !(s.routeDependencies.contains (r, id, g) || package))
+          then some r else none
+      if let some r := missing then some (.dependency r)
+      else if !(cfg.any fun p => s.contractDependencies.contains (p, id, g)) then
+        some .contract
+      else if !package then some .package
+      else none
+
+/-- Each participating revision must occur in the helper’s local component list. -/
+def selectionParts (s : Setup) (sc : GuaranteeScope) : List Source :=
+  (participants s).filterMap fun (_, src) =>
+    if sc == .helper (helperId src) then some src else none
+
+/-- Name the first missing build or scope component, including configuration and record. -/
+def componentGap (s : Setup) (d : GuaranteeDecl) : Option Source :=
+  let parts := scopeParts s d.scope
+  let used := selectionParts s d.scope ++ d.configuration.toList ++ d.evidence.toList
+  (used.find? fun p => !installedIn s d.scope p).orElse fun _ =>
+    parts.find? fun p => !(s.evidence.members.any (fun ms => decide (p ∈ ms)))
+
+/-- Bind each operation to this declaration's configuration, actual message and releaser. -/
+def operationBound (s : Setup) (d : GuaranteeDecl) (msg op : Nat) : Bool :=
+  s.operations.any fun w =>
+    w.scope == d.scope && w.guarantee == d.guarantee && w.operation == op &&
+    w.message == msg && some w.configuration == d.configuration &&
+    some w.record == d.evidence &&
+      match w.configuration with
+      | .part .. => false
+      | .package id rev =>
+        match resolvePackage s.evidence id rev with
+        | .unique row => row.authority == some w.releaser && w.releaser.valid
+        | _ => false
+
+/-- A complete reachability witness must agree with the declared scope. Check every actual
+operation, including setup roots, against the independently supplied releaser records. -/
+def coverageGap (s : Setup) (d : GuaranteeDecl) : Option GuaranteeGap :=
+  match s.reachability.filter (fun x => x.scope == d.scope && x.guarantee == d.guarantee) with
+  | [x] =>
+    let roots := d.covered.getD []
+    let closure := d.closure.getD []
+    let missing := (x.roots ++ x.reached ++ roots ++ closure).find? fun op =>
+      !x.reached.contains op || !closure.contains op ||
+        (roots.contains op != x.roots.contains op) || !operationBound s d x.message op
+    if x.roots.isEmpty then some .roots
+    else if d.message != some x.message then some (.message x.message d.message)
+    else missing.map GuaranteeGap.operation
+  | [] => some .reachability
+  | _ => some .competingAnalyses
+
+/-- Check actual selection for every helper guarantee, including independent requests. -/
+def choiceGap (s : Setup) (d : GuaranteeDecl) : Option GuaranteeGap :=
+  match d.scope with
+  | .route _ => none
+  | .helper id =>
+    let actual := helperPackage s id
+    if actual.isSome && d.configuration == actual then none
+    else some (.choice actual d.configuration)
+
+/-- Keep supplier, package, context, operation and compatibility failures distinguishable. -/
+def evidenceGap (s : Setup) (d : GuaranteeDecl) : Option GuaranteeGap :=
+  (choiceGap s d).orElse fun _ =>
+  (dependencyGap s d.scope d.guarantee).orElse fun _ =>
+  ((componentGap s d).map GuaranteeGap.component).orElse fun _ =>
+  if d.evidence.isNone || d.configuration.isNone then some .record else
+  (coverageGap s d).orElse fun _ =>
+    let runnable := scopeContexts s d.scope
+    let declared := d.contexts.getD []
+    if runnable.isEmpty || !(runnable.all declared.contains) then some .context
+    else if !(d.configuration.any fun cfg =>
+      packageCompatCovered s.evidence cfg (scopeParts s d.scope) (runnable ++ declared))
+    then some .compatibility
+    else none
+
+/-- Established against this setup: the scope is configured, the declaration is established for
+its exact scope, its configuration and evidence are installed for that scope, every runnable
+context of the scope is in the declaration, and the uniquely resolved package revision's
+compatibility statement covers the scope's components, every runnable context and every context
+claimed established (`req~ssr-guarantee-when-established-context~1`,
+`req~ssr-package-compatibility-contexts~1`, `req~ssr-guarantee-unevidenced-not-established~1`). -/
+def establishedIn (s : Setup) (d : GuaranteeDecl) : Bool :=
+  configuredScope s d.scope && (d.established && (evidenceGap s d).isNone &&
+    !(scopeContexts s d.scope).isEmpty) &&
+    d.evidence.any (installedIn s d.scope) &&
+    d.configuration.any fun cfg =>
+      releaserBound s.evidence cfg && installedIn s d.scope cfg &&
+      d.contexts.any fun declCtxs =>
+        let runnable := scopeContexts s d.scope
+        runnable.all (fun ctx => decide (ctx ∈ declCtxs)) &&
+        packageCompatCovered s.evidence cfg (scopeParts s d.scope) (runnable ++ declCtxs)
+
+/-- How the supplied declarations resolve for one scope and guarantee. -/
+inductive DeclResolution where
+  /-- No declaration. -/
+  | omitted
+  /-- Every matching declaration is this one. -/
+  | unique (d : GuaranteeDecl)
+  /-- Distinct declarations disagree (`req~ssr-guarantee-ambiguous-scope-refused~1`). -/
+  | ambiguous
+  deriving DecidableEq
+
+/-- Resolve the declarations for a scope and guarantee independently of their order: identical
+repeats collapse, distinct ones are ambiguous. -/
+def resolveDecl (ds : List GuaranteeDecl) (sc : GuaranteeScope) (g : ResourceGuarantee) :
+    DeclResolution :=
+  match ds.filter (fun x => x.scope == sc && x.guarantee == g) with
+  | [] => .omitted
+  | d :: rest => if rest.all (· == d) then .unique d else .ambiguous
+
+/-- The unique declaration, if any. -/
+def DeclResolution.decl : DeclResolution → Option GuaranteeDecl
+  | .unique d => some d
+  | _ => none
+
+/-- Required: named in the setup requirements or declared required by any matching declaration
+(`def~sdk-guarantee-scope-status~3`). -/
+def requiredFor (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Bool :=
+  (mandatoryHelper s sc g || s.requires.contains (sc, g)) ||
+    s.guarantees.any fun x => x.scope == sc && x.guarantee == g && x.required
+
+/-- Established: a unique declaration established against this setup. Missing, unconfigured or
+ambiguous scopes establish nothing (`req~ssr-guarantee-missing-scope-no-claim~1`,
+`req~ssr-guarantee-ambiguous-scope-no-claim~1`). -/
+def establishedFor (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Bool :=
+  (resolveDecl s.guarantees sc g).decl.any (establishedIn s)
+
+/-- The refusal reason of a required but unestablished guarantee, or none. Unconfigured required
+scopes are rejected by name before establishment. -/
+def gapFor (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Option GuaranteeGap :=
+  if !requiredFor s sc g then none else
+  if !configuredScope s sc then some .unconfigured else
+  match resolveDecl s.guarantees sc g with
+  | .omitted => some ((dependencyGap s sc g).getD .omitted)
+  | .ambiguous => some .ambiguous
+  | .unique d =>
+    if !d.complete then some .missingField
+    else if !establishedIn s d then some ((evidenceGap s d).getD .unestablished)
+    else none
+
+/-- The subject a guarantee refusal names: the route, or the composition for a helper scope. -/
+def GuaranteeScope.subject : GuaranteeScope → Subject
+  | .route id => .route id
+  | .helper _ => .setup
+
+/-- Every required but unestablished guarantee scope is refused by name, in every mode, before
+entry (`req~sdk-guarantee-setup-refusal-status~4`, `req~ssr-guarantee-ambiguous-refused~1`,
+`req~ssr-guarantee-ambiguous-scope-refused~1`). -/
+def guaranteeErrors (s : Setup) : List (Subject × Cause) :=
+  (guaranteeScopes s).flatMap fun sc => ResourceGuarantee.all.filterMap fun g =>
+    (gapFor s sc g).map fun gap => (sc.subject, .guarantee sc g gap)
+
+/-- Active package requests use scope identity, never a synthetic route number. -/
+abbrev PackageRequest := GuaranteeScope × Option (Nat × Nat)
+
+/-- Include active setup-wide and explicit helper selections. Bare package disclosures
+and the clock provider's contract alone do not constitute a support claim. -/
+def helperRequests (s : Setup) : List PackageRequest :=
+  let used := (participants s).map (fun p => helperId p.2)
+  let active := (selections s false).map (fun p => helperId p.2) ++
+    used.filter (fun id => !(choicesFor s id).isEmpty) ++
+    s.routeDependencies.map (fun d => d.2.1) ++ s.helperScopes.filter fun id =>
+      ResourceGuarantee.all.any (requiredFor s (.helper id))
+  active.eraseDups.flatMap fun id =>
+    match choicesFor s id with
+    | [] => [(.helper id, none)]
+    | choices => choices.map fun src =>
+      (.helper id, match src with
+        | .part .. => none
+        | .package i rev => some (i, rev))
+
+/-- A route and all its active claims use the same exact request inventory. -/
+def routeRequests (r : Route) : List PackageRequest :=
+  match citedPackages r with
+  | [] => [(.route r.routeId, none)]
+  | ps => ps.map fun p => (.route r.routeId, some p)
+
+/-- Actual combinations separately from raw disclosures. -/
+def combinations (s : Setup) : List PackageRequest :=
+  (s.routes.flatMap routeRequests).eraseDups ++ helperRequests s
+
+/-- Missing or explicitly unoffered combinations have no applicable package identity. -/
+def classifyCombination (e : Evidence) (request : PackageRequest) : Combination :=
+  let (scope, requested) := request
+  let resolution := match requested with
+    | none => PackageResolution.missing
+    | some (id, rev) => resolvePackage e id rev
+  if requested.isNone && (match scope with | .helper _ => true | _ => false) then
+    ⟨scope, requested, none, .missing⟩
+  else if resolution.unoffered then ⟨scope, requested, none, .gap⟩ else
+    let authority := match resolution with
+      | .unique row => row.classify
+      | _ => .unauthorized
+    ⟨scope, requested, requested, authority⟩
+
+/-- Credential checks need a resolved record. A genuine gap is already reported by name. -/
+def helperRecord (s : Setup) (request : PackageRequest) : Bool :=
+  let c := classifyCombination s.evidence request
+  c.authority != .gap && c.authority != .missing
+
+/-- Independent authority and compatibility checks for an active helper package. -/
+def helperCredentials (s : Setup) (request : PackageRequest) : List Finding :=
+  let fail := fun (rule fix : String) =>
+    { subject := Subject.setup, severity := .forbidden, rule, fix,
+      combination := some request, input := .package none request.1 request.2 : Finding }
+  let authority := "req~ssr-strict-rule-package-releaser-missing~1"
+  let compatibility := "req~ssr-strict-rule-package-compat-missing~1"
+  let c := classifyCombination s.evidence request
+  if c.authority == .missing then [fail authority "Select a specific package revision"]
+  else if !helperRecord s request then []
+  else
+    let parts := scopeParts s c.scope
+    let contexts := scopeContexts s c.scope
+    let valid := c.requested.any fun (id, rev) =>
+      let cfg := Source.package id rev
+      !contexts.isEmpty && parts.contains cfg &&
+        (selectionParts s c.scope).all parts.contains &&
+        s.evidence.members.any (fun ms => parts.all ms.contains) &&
+        packageCompatCovered s.evidence cfg parts contexts
+    (if c.authority == .unauthorized then [fail authority "Name the package releaser"]
+      else []) ++
+    (if valid then [] else [fail compatibility "Cover the installed parts and contexts"])
+
+/-- Conflicting selections remain visible as separate package rows and a named conflict. -/
+def choiceConflicts (s : Setup) : List Nat :=
+  ((helperRequests s).filterMap fun
+    | (.helper id, _) => if (choicesFor s id).length > 1 then some id else none
+    | _ => none).eraseDups
+
+/-- A helper combination is a composition decision, even on a transport without routes. -/
+def helperFinding (s : Setup) (request : PackageRequest) : Option Finding :=
+  let c := classifyCombination s.evidence request
+  if c.authority != .gap then none else
+    some { subject := c.scope.subject, combination := some request
+           input := .package none request.1 request.2
+           rule := "req~ssr-strict-rule-package-unoffered~1",
+           severity := .forbidden, fix := "Supply the selected helper's offered package" }
+
+/-- Distinguish raw disagreement from a uniformly blank or omitted required dimension. -/
+def ScopeField.ambiguousValue {α : Type} : ScopeField α → Bool
+  | .ambiguous => true
+  | _ => false
+
+/-- A blank list is a supplied value, but cannot satisfy a required dimension. -/
+def ScopeField.missingValue {α : Type} (blank : α → Bool) : ScopeField α → Bool
+  | .verbatim x => blank x
+  | .missing => true
+  | .ambiguous => false
+
+/-- Validate all seven dimensions separately from the verbatim projection. -/
+def GuaranteeFields.missing (f : GuaranteeFields) : Bool :=
+  f.covered.missingValue List.isEmpty || f.closure.missingValue List.isEmpty ||
+    f.contexts.missingValue List.isEmpty || f.phases.missingValue List.isEmpty ||
+    f.domain.missingValue (fun _ => false) || f.kind.missingValue (fun _ => false) ||
+    f.causes.missingValue (fun | .named ids => ids.isEmpty | .notApplicable => false)
+
+/-- Any mixed presence or unequal values constitute a scope disagreement. -/
+def GuaranteeFields.ambiguous (f : GuaranteeFields) : Bool :=
+  f.covered.ambiguousValue || f.closure.ambiguousValue || f.contexts.ambiguousValue ||
+    f.phases.ambiguousValue || f.domain.ambiguousValue || f.kind.ambiguousValue ||
+    f.causes.ambiguousValue
+
+/-- Mandatory resource checks are derived before running the evidence checks. -/
+def requiredChecks (s : Setup) : List (GuaranteeScope × ResourceGuarantee) :=
+  (guaranteeScopes s).flatMap fun sc =>
+    (ResourceGuarantee.all.filter (requiredFor s sc)).map (Prod.mk sc)
+
+/-- Missing and ambiguous dimensions have distinct policy identities. -/
+def scopeRules : List String :=
+  ["req~ssr-strict-rule-policy-conflict~2",
+   "req~ssr-strict-rule-policy-conflict-ambiguous-scope-guarantee~2"]
+
+/-- Fail both checks if different dimensions independently warrant them. -/
+def scopeFindings (s : Setup) (k : GuaranteeScope × ResourceGuarantee) : List Finding :=
+  let f := projectScopeFields s.guarantees k.1 k.2
+  let fail := fun (rule : String) (fix : String) =>
+    { subject := k.1.subject, severity := .forbidden, rule, fix, resource := some k,
+      input := .resource k.1 k.2 : Finding }
+  (if f.missing then [fail "req~ssr-strict-rule-policy-conflict~2"
+    "Supply every required scope dimension"] else []) ++
+  (if f.ambiguous then [fail "req~ssr-strict-rule-policy-conflict-ambiguous-scope-guarantee~2"
+    "Resolve disagreeing scope dimensions"] else [])
+
+/-- A check carries its decision identity even on success. -/
+abbrev AdmissionCheck := CheckKey × (Unit → Bool) × (Unit → Option Finding)
+
+/-- Only the binding of operation evidence needs an actual releaser. A missing or
+unoffered revision leaves the naming checks runnable. -/
+def evidenceReady (s : Setup) (id : Nat) : Bool :=
+  (helperPackage s id).any (releaserBound s.evidence)
+
+/-- Execute a scheduled check only after its prerequisites are available. -/
+def runAdmission (task : AdmissionCheck) : Option Finding :=
+  if task.2.1 () then task.2.2 () else none
+
+/-- Evaluate naming and transitive evidence separately. A missing contract cannot suppress an
+operation failure. The route check accepts explicit package coverage or direct naming. -/
+def admissionChecks (s : Setup) (selection : Option Nat × Source)
+    (g : ResourceGuarantee) : List AdmissionCheck :=
+  let (route, p) := selection
+  let id := helperId p
+  let sc := GuaranteeScope.helper id
+  let cfg := fun (_ : Unit) => helperPackage s id
+  let supplied := fun (_ : Unit) => (cfg ()).any fun c => s.packageDependencies.contains (c, id, g)
+  let contract := fun (_ : Unit) => (cfg ()).any fun c => s.contractDependencies.contains (c, id, g)
+  let evidence := fun (_ : Unit) => (resolveDecl s.guarantees sc g).decl.any fun d =>
+    let actual := scopeContexts s sc
+    d.established && (choiceGap s d).isNone && (componentGap s d).isNone &&
+      (coverageGap s d).isNone && !actual.isEmpty &&
+      d.contexts.any fun declared => actual.all declared.contains
+  let input := CheckInput.admission route p g (choicesFor s id)
+  let check := fun (subject : Subject) (rule fix : String) (ok : Unit → Bool) =>
+    let ready := fun (_ : Unit) =>
+      if rule == "req~ssr-strict-rule-assured-helper-exhaustion-evidence~2" ||
+          rule == "req~ssr-strict-rule-assured-helper-cleanup-evidence~2"
+        then evidenceReady s id else true
+    (((⟨subject, input⟩, rule), ready, fun _ => if ok () then none else some
+      { subject, severity := .forbidden, rule, fix, input,
+        resource := some (sc, g) }) : AdmissionCheck)
+  let recover := g == .recover
+  [check .setup (if recover then "req~ssr-strict-rule-assured-helper~1"
+      else "req~ssr-strict-rule-assured-helper-cleanup-named-contract~1")
+      "Name the guarantee in the contract" contract,
+    check .setup (if recover then "req~ssr-strict-rule-assured-helper-exhaustion-named-package~1"
+      else "req~ssr-strict-rule-assured-helper-cleanup-named-package~1")
+      "Name the guarantee in the package" supplied,
+    check .setup (if recover then "req~ssr-strict-rule-assured-helper-exhaustion-evidence~2"
+      else "req~ssr-strict-rule-assured-helper-cleanup-evidence~2")
+      "Bind every actual operation to the selected releaser" evidence] ++
+    route.toList.map fun rid =>
+      check (.route rid)
+        (if recover then "req~ssr-strict-rule-assured-helper-exhaustion-named-route~1"
+        else "req~ssr-strict-rule-assured-helper-cleanup-named-route~1")
+        "Name the dependency directly or in the package"
+        (fun _ => supplied () || s.routeDependencies.contains (rid, id, g))
+
+/-- Selection determines the schedule. The results are demanded only after preflight. -/
+def admissionPlan (s : Setup) : List AdmissionCheck :=
+  (helperSelections s).flatMap fun site =>
+    [ResourceGuarantee.recover, .cleanup].flatMap (admissionChecks s site)
+
+/-- Resolve process scope before any checks. An explicit ASIL-B extension of an active
+supplier record is a process claim even when the flag is clear. Unused offers, timing
+records and route assurance by itself do not bring a QM process into scope. -/
+def Setup.processAsil (s : Setup) : Bool :=
+  s.evidence.asil || s.evidence.processCertificates.any fun w =>
+    w.target == .assurance .asilB && s.evidence.certificates.contains w &&
+      s.routes.any fun r =>
+        r.claimsAsil && w.route == r.routeId && w.support == r.assuranceSupport
+
+/-- Reconcile observed dependencies with the claimed graph, including outside claims. -/
+def observedGraph (s : Setup) : Evidence :=
+  let parts := (participants s).flatMap fun (_, p) => helperInventory s (helperId p)
+  let actual := parts ++ s.routes.flatMap Route.dependencies
+  let sites := actual.eraseDups.filterMap fun
+    | .part i v => some { part := Source.part i v, kind := PartKind.component, role := 0 : UseSite }
+    | .package .. => none
+  { s.evidence with asil := s.processAsil, uses := s.evidence.uses ++ sites }
+
+/-- A participating orphan has no serialized endpoint at which to check its ending path. -/
+def orphanFindings (s : Setup) : List Finding :=
+  if s.routes.isEmpty then
+    ((unboundAdapter s).map fun site =>
+      { subject := Subject.setup, severity := Severity.forbidden, site := some site,
+        rule := "req~ssr-strict-rule-ending-path~2",
+        fix := "Bind the adapter to a serialized route with an independent ending" :
+        Finding }).toList
+  else []
+
+/-- Additional composition decisions. The mandatory guarantee gate remains active in Off. -/
+def compositionFindings (s : Setup) : List Finding :=
+  if s.mode = .off then [] else
+    (requiredChecks s).flatMap (scopeFindings s) ++
+      ((helperRequests s).filterMap (helperFinding s) ++
+        ((helperRequests s).flatMap (helperCredentials s) ++
+          ((admissionPlan s).filterMap runAdmission ++ orphanFindings s)))
+
+/-- Findings from the actual route builds, shared results stored once. -/
+def buildFindings (s : Setup) : List Finding :=
+  ((buildsFor s).flatMap RouteResult.findings).eraseDups
+
+/-- The transition uses the identical wall reading tested by the core clock gate. -/
+def transitionFindings (s : Setup) : List Finding :=
+  transition s.mode (observedGraph s) s.utcNs s.releaseDay (s.routes.any Route.claimsAsil) ++
+    compositionFindings s
+
+/-- All findings in placement order, including those accompanying an ordinary refusal. -/
+def allFindings (s : Setup) : List Finding := buildFindings s ++ transitionFindings s
+
+/-- When the mandatory path failure and its enforcing finding coincide, use the named
+finding once in the refusal list. The ordinary cause stays in the individual build. -/
+def namedRefusal (s : Setup) (error : Subject × Cause) : Subject × Cause :=
+  match error.2 with
+  | .endingPath .. =>
+    let same := (buildFindings s).find? fun f =>
+      f.rule == "req~ssr-strict-rule-ending-path~2" && dispatch s.mode f == some error.1
+    (same.map fun f => (error.1, Cause.policy f)).getD error
+  | _ => error
+
+/-- Named build refusals include every enforcing policy failure alongside ordinary causes. -/
+def buildErrors (s : Setup) : List (Subject × Cause) :=
+  let primary := (buildsFor s).filterMap fun b =>
+    b.error.map fun c => (Subject.route b.route.routeId, c)
+  (primary.map (namedRefusal s) ++ policyErrors s.mode (buildFindings s)).eraseDups
+
+/-- No first-error projection can suppress a named shared-route refusal. -/
+def setupErrors (s : Setup) : List (Subject × Cause) :=
+  coreErrors s ++ buildErrors s ++ policyErrors s.mode (transitionFindings s) ++
+    deadlineChoiceRefusals s.routes ++ detectorRefusals s.routes ++ guaranteeErrors s ++
+    (choiceConflicts s).map (fun id => (.setup, .packageChoice id (choicesFor s id)))
 
 /-- A setup refusal applies to a route when it names that route, the setup or the transport. -/
 def refusedRoute (errors : List (Subject × Cause)) (id : Nat) : Bool :=
   errors.any fun e => e.1 == .route id || e.1 == .setup || e.1 == .transport
 
 /-- Scope row for one route. -/
-def scopeRow (r : Route) : ScopeRow := ⟨r.routeId, r.assurance, r.assessed, r.assessed.isNone⟩
+def admittedAssurance (s : Setup) (id : Nat) : Bool :=
+  ((buildsFor s).flatMap (claimRows (refusedRoute (setupErrors s)))).any fun c =>
+    c.route == id && c.admitted && match c.request with
+      | .assurance _ => true
+      | _ => false
 
-/-- Every reported guarantee scope: each distinct route and each covered helper scope. -/
-def guaranteeScopes (s : Setup) : List GuaranteeScope :=
-  (s.routes.map Route.routeId).eraseDups.map .route ++ s.helperScopes.map .helper
+/-- A process scope must be explicit in a certified, admitted assurance record. -/
+def processUnassessed (s : Setup) : Bool :=
+  let claims := (buildsFor s).flatMap (claimRows (refusedRoute (setupErrors s)))
+  !s.processAsil || !(claims.any fun c =>
+    c.admitted && match c.request with
+      | .assurance .asilB => s.evidence.processCertificates.any fun w =>
+        s.evidence.certificates.contains w && w.target == .assurance .asilB &&
+          w.route == c.route && w.support == c.support &&
+          (s.resolvedRoutes.filter (·.routeId == c.route)).all fun r =>
+            r.contexts.all fun ctx => w.contexts.contains ctx
+      | _ => false)
 
-/-- A setup refusal applies to a guarantee scope when it names the scope's route, the setup or
-the transport. -/
-def refusedScope (errors : List (Subject × Cause)) : GuaranteeScope → Bool
+/-- Assessment evidence survives refusals. Only admitted assurance removes the marker. -/
+def scopeRow (s : Setup) (r : Route) : ScopeRow :=
+  ⟨r.routeId, r.assurance, r.assessed, !admittedAssurance s r.routeId⟩
+
+/-- A dependency can be admitted only for its own accepted route or composition. -/
+def edgeRefused (errors : List (Subject × Cause)) (edge : HelperEdge) : Bool :=
+  match edge.route with
+  | some id => refusedRoute errors id
+  | none => errors.any fun e => e.1 == .setup || e.1 == .transport
+
+/-- Shared helper credit requires at least one accepted consumer. Independent requests
+without a route are scoped to the composition. -/
+def refusedScope (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee) : Bool :=
+  let errors := setupErrors s
+  match sc with
   | .route id => refusedRoute errors id
-  | .helper _ => errors.any fun e => e.1 == .setup || e.1 == .transport
+  | .helper id =>
+    let uses := (helperEdges s).filter fun edge => edge.helper == id && edge.guarantee == g
+    if uses.isEmpty then errors.any fun e => e.1 == .setup || e.1 == .transport
+    else uses.all (edgeRefused errors)
 
-/-- Guarantee row from the supplied declaration, unassessed when absent. A required and
-established guarantee on a refused scope is not admitted, the reachable `(true, true, false)`
-status of `def~sdk-guarantee-scope-status~2`. -/
+/-- Keep each dependency visible, including refused consumers of an otherwise admitted helper. -/
+def dependencyRow (s : Setup) (edge : HelperEdge) : DependencyRow :=
+  ⟨edge, helperPackage s edge.helper, establishedFor s (.helper edge.helper) edge.guarantee &&
+    !edgeRefused (setupErrors s) edge⟩
+
+/-- Guarantee row from the supplied declarations, unassessed when absent or ambiguous. A required
+and established guarantee on a refused scope is not admitted, the reachable `(true, true, false)`
+status of `def~sdk-guarantee-scope-status~3`; a required unestablished one is `(true, false,
+false)` and its scope is refused by `guaranteeErrors`. -/
 def guaranteeRow (s : Setup) (scope : GuaranteeScope) (g : ResourceGuarantee) : GuaranteeRow :=
-  let d := s.guarantees.find? fun x => x.scope == scope && x.guarantee == g
-  let required := d.any (·.required)
-  let established := d.any GuaranteeDecl.established
-  ⟨scope, g, d, required, established,
-    required && established && !refusedScope (setupErrors s) scope⟩
+  let required := requiredFor s scope g
+  let established := establishedFor s scope g
+  ⟨scope, g, (resolveDecl s.guarantees scope g).decl,
+    projectScopeFields s.guarantees scope g, required, established,
+    required && established && !refusedScope s scope g⟩
 
-/-- One adoption status row per distinct cited rule. -/
-def itemRows (s : Setup) (fs : List Finding) : List (String × Bool) :=
-  (fs.map Finding.rule).eraseDups.map fun rule => (rule, s.adopted.contains rule)
+/-- Each independent limit has both a repository citation and a statement in the report. -/
+def boundaries : List (String × String) :=
+  [("req~ssr-strict-report-observation-limits-no-part-qualification~1",
+    "Passing checks and producing this report qualifies no part."),
+   ("req~ssr-strict-report-observation-limits-no-composition-qualification~1",
+    "Passing checks and producing this report qualifies no composition."),
+   ("req~ssr-strict-report-observation-limits-not-safety-qualification~1",
+    "Passing checks and producing this report provides no safety qualification."),
+   ("req~ssr-strict-report-observation-limits-not-assessment~1",
+    "Passing checks and producing this report provides no assessment."),
+   ("req~ssr-strict-report-observation-limits-no-aou-discharge~1",
+    "This report discharges no assumption of use."),
+   ("req~ssr-strict-report-observation-limits-aou-remain~1",
+    "The integrator must validate every applicable assumption of use for the item."),
+   ("req~ssr-strict-report-observation-limits-states-not-image-classification~1",
+    "Off, Report, Enforce and Locked remain separate from complete-image classification."),
+   ("req~ssr-strict-report-observation-limits-states-not-build-profile~1",
+    "Off, Report, Enforce and Locked remain separate from Cargo's ASIL build profile."),
+   ("req~ssr-strict-report-observation-limits-states-not-assurance-scope~1",
+    "Off, Report, Enforce and Locked remain separate from the selected assurance scope."),
+   ("req~ssr-strict-report-observation-limits-states-not-qualification~1",
+    "Off, Report, Enforce and Locked remain separate from actual qualification."),
+   ("req~ssr-strict-report-observation-limits-states-no-stronger-guarantees~1",
+    "Off, Report, Enforce and Locked never confer stronger resource guarantees.")]
 
-/-- Report obligation over setup facts, stated independently of `reportFor`. It is
-quantified over the inputs: every expected finding, refusal, build, record, acknowledgement,
-failure, deviation and requested claim must be present, so erasing nonempty content cannot
-satisfy it. -/
+/-- Every active report, including a group with no attempted members, carries these duties. -/
+def basicDuties : List String :=
+  ["req~ssr-strict-report-duties-overflow-checks~1",
+   "req~ssr-strict-report-duties-stack-sizing~1", "req~ssr-strict-report-observation-limits~1"] ++
+    boundaries.map Prod.fst
+
+/-- The meaning of positive credit is part of the report itself. -/
+def observationLimits : String :=
+  "Only predicates of named checks that executed and passed are established. " ++
+  "Skipped, unexecuted and failed checks establish nothing. " ++
+  String.intercalate " " (boundaries.map Prod.snd)
+
+/-- Checklist obligations are derived without running policy checks. -/
+def checklist (s : Setup) : List String :=
+  basicDuties ++
+  (if s.multicore then ["req~ssr-strict-report-duties-coherence~1"] else []) ++
+  (if s.customPlatform then ["req~ssr-strict-report-duties-custom-platform~1",
+     "req~ssr-strict-report-duties-custom-platform-contract-test~1"] else []) ++
+  (if (transportLevel s.evidence.level == .c || transportLevel s.evidence.level == .d) then
+     ["req~ssr-strict-report-duties-above-asil-b~1",
+      "req~ssr-strict-report-duties-above-asil-b-decomposition~1"] else [])
+
+/-- Identity of the prerequisite-dependent graph comparison. -/
+def membershipRule := "req~ssr-strict-declared-graph-finding-unadmitted~1"
+
+/-- Direct use validation (roles, selection and known outside status) can run without
+enumerating the linked graph. -/
+def useRule := "req~ssr-strict-graph-not-by-name~2"
+
+/-- Checks applicable to all setup-observable component selections at a placement. -/
+def siteRules : List String :=
+  [membershipRule, useRule,
+   "req~ssr-strict-declared-graph-finding-forbidden-crate~1",
+   "req~ssr-strict-declared-graph-finding-misused-helper~1",
+   "req~ssr-strict-declared-graph-finding-helper-out-of-phase~1",
+   "req~ssr-strict-declared-graph-finding-adapter-declared-out-of-role~1",
+   "req~ssr-strict-declared-graph-finding-adapter-used-out-of-role~1",
+   "req~ssr-strict-rule-helper-declaration~1", "req~ssr-strict-rule-adapter-declaration~1"]
+
+/-- Package decisions for a route or a helper with an active package request. -/
+def packageRules : List String :=
+  ["req~ssr-strict-rule-package-unoffered~1", "req~ssr-strict-rule-package-releaser-missing~1",
+   "req~ssr-strict-rule-package-compat-missing~1"]
+
+/-- One applicable rule set per shared route. Preconditions are declaration facts. -/
+def routeRules (s : Setup) (r : Route) : List String :=
+  ["req~ssr-strict-known-failure-refused~1", "req~ssr-strict-deviation-refused~2",
+   "req~ssr-strict-known-failure-scope-no-unproved-exclusion~1"] ++
+  (if r.uses.isEmpty then [membershipRule, useRule] else siteRules) ++
+  (if (effectiveRoute r s.evidence).owns then ["req~ssr-strict-rule-ending-path~2"] else []) ++
+  (if r.budget.isSome then [budgetRule s.mode] else []) ++
+  (if transportLevel s.evidence.level != .qm && !isDetector s.routes r.routeId then
+    [if s.mode == .report then "req~ssr-qos-neither-asil-reported~2"
+     else "req~ssr-qos-neither-asil-refused~2"] else [])
+
+/-- Retain the exact package request, including the absence of a selected revision. -/
+def packageTarget (endpoint : Option Nat) (req : PackageRequest) : CheckTarget :=
+  ⟨req.1.subject, .package endpoint req.1 req.2⟩
+
+/-- Selection is independent of record availability. Prerequisites are tested after preflight. -/
+def packageTargets (s : Setup) : List CheckTarget :=
+  (helperRequests s).map (packageTarget none) ++ s.routes.flatMap fun r =>
+    if r.assurance.isNone && (citedPackages r).isEmpty then []
+    else (routeRequests r).map (packageTarget (some r.key))
+
+/-- Both the setup and endpoint placements compare actual roles to their declarations. -/
+def bindingKeys (s : Setup) : List CheckKey :=
+  let keys := fun (subject : Subject) (uses : List UseSite) (claimed : Bool) =>
+    (uses.filter fun u => bindingApplies s.evidence u claimed).map fun u =>
+      ((⟨subject, .binding u⟩, adapterRoleRule) : CheckKey)
+  keys .setup s.evidence.uses (s.routes.any Route.claimsAsil) ++
+    s.routes.flatMap fun r =>
+      keys (.route r.routeId) r.uses (routeClaimsAsil s.routes r.routeId)
+
+/-- Independent execution schedule, computed from declared inputs before any check runs.
+Missing graph and member inputs skip the corresponding comparisons only. -/
+def plannedKeys (s : Setup) : List CheckKey :=
+  let uses := (observedGraph s).uses
+  -- Dependencies and helper inventory contribute components, never role declarations.
+  let sites := if uses.isEmpty then [membershipRule]
+    else if uses.all (·.kind == .component) then [membershipRule, useRule] else siteRules
+  let setup :=
+    (if s.mode == .locked then ["req~ssr-strict-declared-graph-finding-missing-decl~1",
+       "req~ssr-strict-declared-graph-finding-missing-members-strict-build~1"] else []) ++
+    (if s.processAsil then ["req~ssr-strict-declared-graph-finding-missing-graph-asil~1",
+       "req~ssr-strict-declared-graph-finding-missing-members-asil~1",
+       "req~ssr-strict-rule-unwinding~1"] else []) ++
+    sites ++
+    (if s.routes.isEmpty && s.evidence.uses.any UseSite.serialized then
+       ["req~ssr-strict-rule-ending-path~2"] else [])
+  let transport := ["req~ssr-strict-rule-capability-ceiling~1",
+    "req~ssr-strict-report-warning-unclassified-transport~1",
+    "req~ssr-strict-report-warning-no-restart-path~1",
+    "req~ssr-strict-report-warnings~1", "req~ssr-strict-report-warning-early-clock~2"]
+  if s.mode == .off then [] else
+    (s.routes.flatMap fun r =>
+      (routeRules s r).map (Prod.mk (CheckTarget.route r.routeId))).eraseDups ++
+      setup.map (Prod.mk CheckTarget.setup) ++ transport.map (Prod.mk CheckTarget.transport) ++
+      bindingKeys s ++ ((packageTargets s).flatMap fun t => packageRules.map (Prod.mk t)) ++
+      (admissionPlan s).map Prod.fst ++ (requiredChecks s).flatMap fun k =>
+        scopeRules.map (Prod.mk (CheckTarget.mk k.1.subject (.resource k.1 k.2)))
+
+/-- Comparing linked members requires both lists. Comparing a route's own sources
+requires the graph alone and must run even on a missing inventory. -/
+def readyFor (e : Evidence) (k : CheckKey) : Bool :=
+  k.2 != membershipRule || (if k.1 == .setup then e.compareMembers else e.graph.isSome)
+
+/-- Each credential check sees only the actual request of this invocation. -/
+def packageInputs (s : Setup) (t : CheckTarget) : List PackageRequest :=
+  if !(packageTargets s).contains t then [] else
+    match t.input with
+    | .package _ sc req => [(sc, req)]
+    | _ => []
+
+/-- A missing prerequisite skips this invocation, independently of its peers. -/
+def packageReady (s : Setup) (k : CheckKey) : Bool :=
+  if !(packageRules.contains k.2) then true else
+    let inputs := packageInputs s k.1
+    !inputs.isEmpty && ((k.2 == "req~ssr-strict-rule-package-unoffered~1" &&
+      (k.1.subject != .setup || inputs.all (·.2.isSome))) ||
+      inputs.all fun req => req.2.any fun (id, rev) =>
+        match resolvePackage s.evidence id rev with
+        | .unique _ => k.1.subject != .setup || helperRecord s req
+        | _ => false)
+
+/-- A clean comparison requires the declaration. An independently observable violation
+still records a failed check through its finding (`req~ssr-strict-report-skipped-checks~1`). -/
+def bindingReady (t : CheckTarget) : Bool :=
+  match t.input with
+  | .binding u => u.declaredRole.isSome
+  | _ => true
+
+/-- Each successful execution requires its own inputs. -/
+def executed (s : Setup) (k : CheckKey) : Bool :=
+  readyFor s.evidence k && (packageReady s k && (bindingReady k.1 &&
+    (admissionPlan s).all fun task => task.1 != k || task.2.1 ()))
+
+/-- Each ready invocation is recorded even if a peer cannot run. -/
+def checkKeys (s : Setup) : List CheckKey :=
+  ((plannedKeys s).filter (executed s)).eraseDups
+
+/-- Match the exact consumer scope used at trigger generation. -/
+def Setup.claimedAt (s : Setup) : Subject → Bool
+  | .route id => routeClaimsAsil s.routes id
+  | .setup => s.routes.any Route.claimsAsil
+  | .transport => false
+
+/-- An unadmitted use can be observed independently of a skipped comparison. Keep the
+classification SID on the finding, linking it to the runnable use check. -/
+def findingKey (s : Setup) (f : Finding) : CheckKey :=
+  let e := s.evidence
+  let key : CheckKey := (⟨f.subject, f.input⟩, f.rule)
+  if f.rule == membershipRule && f.site.any (fun u => invalidUse e u (s.claimedAt f.subject))
+    then (⟨f.subject, .whole⟩, useRule)
+  else if readyFor e key then key else (⟨f.subject, .whole⟩, useRule)
+
+/-- A finding is also evidence of execution. Merge by identity with clean scheduled checks. -/
+def recordedKeys (s : Setup) : List CheckKey :=
+  (checkKeys s ++ (allFindings s).map (findingKey s)).eraseDups
+
+/-- Never label the same invocation both failed and skipped. -/
+def skippedKeys (s : Setup) : List CheckKey :=
+  let done := recordedKeys s
+  ((plannedKeys s).filter fun k => !done.contains k).eraseDups
+
+/-- If a role violation also fails an executed membership comparison, it defeats positive
+credit on both predicates. Store the finding once and link both outcomes to it. -/
+def checkEmitted (s : Setup) (f : Finding) (key : CheckKey) : Bool :=
+  let e := s.evidence
+  findingKey s f == key || (key == (⟨f.subject, .whole⟩, membershipRule) &&
+    f.rule == membershipRule && readyFor e key &&
+    f.site.any fun u => (e.graph.any fun parts => u.part ∉ parts) ||
+      e.members.any fun parts => u.part ∉ parts)
+
+/-- Link a status to exactly the findings of the same invocation. -/
+def checkRow (s : Setup) (fs : List Finding) (key : CheckKey) : CheckRow :=
+  let emitted := fs.filter fun f => checkEmitted s f key
+  ⟨key, if emitted.isEmpty then .passed else .failed, emitted⟩
+
+/-- Repository snapshot lookup. The sealed SID supplies the revision for an unlisted draft.
+No deployment adoption list is consulted. -/
+def statusAt (repository : String) (statuses : List ItemStatus) (sid : String) : ItemStatus :=
+  let revision := ((sid.splitOn "~").getLast?.bind String.toNat?).getD 0
+  let matching := statuses.filter fun x =>
+    x.repository == repository && x.sid == sid && x.revision == revision
+  match matching.eraseDups with
+  | [row] => { row with adoption := some (row.adoption.getD "Draft") }
+  | _ => ⟨repository, sid, revision, some "Draft"⟩
+
+/-- Every cited decision, served requirement and checklist item gets a status row. -/
+def itemRows (s : Setup) (fs : List Finding) : List ItemStatus :=
+  ((checkKeys s ++ skippedKeys s).map Prod.snd ++ checklist s ++
+    fs.flatMap (fun f => (findingKey s f).2 :: f.requirements)).eraseDups.map
+    (statusAt s.repository s.statuses)
+
+/-- Checks skipped for a missing prerequisite, stated from the setup inputs alone
+(`req~ssr-strict-report-skipped-checks~1`). -/
+def expectedSkipped (e : Evidence) : List Skipped :=
+  (if e.graph.isNone then [Skipped.graphMembership] else []) ++
+    (if e.members.isNone then [Skipped.buildEnumeration] else [])
+
+/-- Independent credit and coverage conditions. A failed prerequisite rules out execution,
+including a purported clean row, even if a schedule erroneously lists it. Conversely, a
+resolved use requires an executed setup row even if membership cannot run or the schedule
+omits the check (`req~ssr-strict-report-ran-check-findings~1`). -/
+def CheckCoverage (s : Setup) (r : Report) : Prop :=
+  (∀ k ∈ plannedKeys s, k ∈ r.checks.map CheckRow.key ∨ k ∈ r.unrun) ∧
+  (∀ c ∈ r.checks, c.outcome = .passed →
+    c.key ∈ plannedKeys s ∧ executed s c.key ∧ c.findings = []) ∧
+  (∀ c ∈ r.checks, c.outcome = .passed →
+    ∀ u, c.key.1.input = .binding u → u.declaredRole.isSome) ∧
+  (∀ c ∈ r.checks, c.key ∉ r.unrun ∧
+    (c.key.2 = membershipRule → s.evidence.graph.isSome ∧
+      (c.key.1 = .setup → s.evidence.members.isSome))) ∧
+  (∀ f ∈ r.findings, ∃ c ∈ r.checks, c.key = findingKey s f ∧
+    f ∈ c.findings ∧ c.outcome = .failed) ∧
+  (s.mode ≠ .off → s.evidence.graph = none → (.setup, membershipRule) ∈ r.unrun) ∧
+  (s.mode ≠ .off → (observedGraph s).uses ≠ [] →
+    (CheckTarget.setup, useRule) ∈ r.checks.map CheckRow.key) ∧
+  "req~ssr-strict-report-observation-limits~1" ∈ r.duties
+
+/-- Report obligation over setup facts, stated independently of `reportFor`. Every section is
+pinned to the setup inputs: package provenance, skipped checks, the provider under test, the
+issue-inventory diagnostic, one scope row per route with its actual requested and assessed scopes,
+exactly one guarantee row per reported scope and guarantee whose declaration, required,
+established and admitted fields follow the declaration-level status definitions
+(`req~ssr-strict-report-rg-required~1`, `req~ssr-strict-report-rg-established~1`,
+`req~ssr-strict-report-rg-admitted~1`), and every expected finding, refusal, build, record,
+acknowledgement, failure, deviation, claim, class, item and ending path. Erasing or altering any
+field therefore fails it (`report_obligation_unique`). -/
 def ReportObligation (s : Setup) (r : Report) : Prop :=
-  (∀ rt ∈ s.routes, ∃ row ∈ r.scopes, row.route = rt.routeId ∧
-    row.requested = rt.assurance ∧ (row.unassessed ↔ rt.assessed = none)) ∧
-  (∀ sc ∈ guaranteeScopes s, ∀ g : ResourceGuarantee, ∃ row ∈ r.guarantees,
-    row.scope = sc ∧ row.guarantee = g ∧
-      row.admitted = (row.required && row.established && !refusedScope (setupErrors s) sc)) ∧
-  (∀ p ∈ s.evidence.packages, (p, p.classify) ∈ r.classes) ∧
-  r.coexistence = (if s.evidence.asil then some s.evidence.sharedQM else none) ∧
-  (∀ f ∈ r.findings, (f.rule, s.adopted.contains f.rule) ∈ r.items) ∧
+  r.packages = s.evidence.packages ∧ r.skipped = expectedSkipped s.evidence ∧
+  r.provider = s.provider ∧ r.duplicateIssues = !uniqueIssues s.evidence ∧
+  r.scopes = s.routes.map (fun rt =>
+    ⟨rt.routeId, rt.assurance, rt.assessed, !admittedAssurance s rt.routeId⟩) ∧
+  r.guarantees.map (fun row => (row.scope, row.guarantee)) =
+    (guaranteeScopes s).flatMap (fun sc => ResourceGuarantee.all.map fun g => (sc, g)) ∧
+  (∀ row ∈ r.guarantees,
+    row.declared = (resolveDecl s.guarantees row.scope row.guarantee).decl ∧
+    row.fields = projectScopeFields s.guarantees row.scope row.guarantee ∧
+    row.required = requiredFor s row.scope row.guarantee ∧
+    row.established = establishedFor s row.scope row.guarantee ∧
+    row.admitted = (row.required && row.established &&
+      !refusedScope s row.scope row.guarantee)) ∧
+  r.classes = (combinations s).map (classifyCombination s.evidence) ∧
+  r.coexistence = (if s.processAsil then some (qmPresent s.evidence) else none) ∧
+  r.items = itemRows s (allFindings s) ∧
   r.findings = allFindings s ∧ r.refusals = setupErrors s ∧ r.builds = buildsFor s ∧
-  r.records = s.evidence.issues ∧ r.acknowledgements = ackRows s.routes s.evidence ∧
-  r.failures = failureRows s.routes s.evidence ∧
-  r.deviations = deviationRows s.routes s.evidence ∧
-  (∀ b ∈ buildsFor s, ∀ c ∈ claimRows (refusedRoute (setupErrors s)) b, c ∈ r.claims) ∧
-  r.endingPaths = s.routes.map fun rt => (rt.routeId, rt.endingPath)
+  r.records = s.evidence.issues ∧ r.acknowledgements = ackRows s.resolvedRoutes s.evidence ∧
+  r.failures = failureRows s.resolvedRoutes s.evidence ∧
+  r.deviations = deviationRows s.resolvedRoutes s.evidence ∧
+  r.claims = (buildsFor s).flatMap (claimRows (refusedRoute (setupErrors s))) ∧
+  r.endingPaths = s.routes.map (fun rt => (rt.routeId, (effectiveRoute rt s.evidence).endingPath)) ∧
+  r.processUnassessed = processUnassessed s ∧
+  r.checks.map CheckRow.key = recordedKeys s ∧
+  (∀ c ∈ r.checks, c.findings = r.findings.filter (fun f => checkEmitted s f c.key) ∧
+    c.outcome = if c.findings.isEmpty then .passed else .failed) ∧
+  r.dependencies = (helperEdges s).map (dependencyRow s) ∧
+  r.unrun = skippedKeys s ∧ r.observation = observationLimits ∧
+  r.duties = checklist s ∧ "req~ssr-strict-report-duties-overflow-checks~1" ∈ r.duties ∧
+  "req~ssr-strict-report-duties-stack-sizing~1" ∈ r.duties ∧ CheckCoverage s r
 
 /-- Complete logical content for an active mode. -/
 def reportFor (s : Setup) : Report :=
   let builds := buildsFor s
-  let skipped := (if s.evidence.graph.isNone then [Skipped.graphMembership] else []) ++
-    (if s.evidence.members.isNone then [Skipped.buildEnumeration] else [])
+  let skipped := expectedSkipped s.evidence
   { packages := s.evidence.packages, records := s.evidence.issues,
-    deviations := deviationRows s.routes s.evidence,
+    deviations := deviationRows s.resolvedRoutes s.evidence,
     builds, claims := builds.flatMap (claimRows (refusedRoute (setupErrors s))), skipped,
     duplicateIssues := !uniqueIssues s.evidence,
     findings := allFindings s,
-    acknowledgements := ackRows s.routes s.evidence, failures := failureRows s.routes s.evidence,
+    acknowledgements := ackRows s.resolvedRoutes s.evidence,
+    failures := failureRows s.resolvedRoutes s.evidence,
     refusals := setupErrors s, provider := s.provider
-    scopes := s.routes.map scopeRow
+    scopes := s.routes.map (scopeRow s)
+    processUnassessed := processUnassessed s
+    checks := (recordedKeys s).map (checkRow s (allFindings s))
+    dependencies := (helperEdges s).map (dependencyRow s)
+    unrun := skippedKeys s, observation := observationLimits
+    duties := checklist s
     guarantees := (guaranteeScopes s).flatMap fun sc =>
       ResourceGuarantee.all.map (guaranteeRow s sc)
-    classes := s.evidence.packages.map fun p => (p, p.classify)
-    coexistence := if s.evidence.asil then some s.evidence.sharedQM else none
+    classes := (combinations s).map (classifyCombination s.evidence)
+    coexistence := if s.processAsil then some (qmPresent s.evidence) else none
     items := itemRows s (allFindings s)
-    endingPaths := s.routes.map fun rt => (rt.routeId, rt.endingPath) }
+    endingPaths := s.routes.map fun rt => (rt.routeId, (effectiveRoute rt s.evidence).endingPath) }
 
 /-- Worst-case transition findings, from setup data alone. -/
 def transitionBound (e : Evidence) : Nat :=
-  10 + 8 * ((e.members.getD []).length + e.uses.length)
+  10 + 9 * ((e.members.getD []).length + e.uses.length)
 
 /-- Worst-case active findings, from setup data alone, before any check runs. -/
 def findingBound (s : Setup) : Nat :=
   (s.routes.map fun r =>
-      s.evidence.issues.length + 8 * r.uses.length + 2 * r.sources.length + 2).sum +
-    s.routes.length + transitionBound s.evidence
+      s.evidence.issues.length + 9 * r.uses.length + r.sources.length +
+        3 * (citedPackages r).length + 5).sum +
+    (transitionBound (observedGraph s) +
+      (2 * (requiredChecks s).length + (3 * (helperRequests s).length +
+        (admissionPlan s).length + 1)))
 
 /-- Capacity preflight: the complete-report capacity `C` required for this setup
 configuration, computed from setup data alone before any route-build or transition policy check
-runs. It covers every section, finding, named refusal, prerequisite skip and refusal path. -/
+runs. It covers every section, finding, named refusal, prerequisite skip and refusal path,
+enumerating the deduplicated `guaranteeScopes` union in both row and refusal terms. -/
 def requiredCapacity (s : Setup) : Nat :=
   let routes := s.routes.length
   let issues := s.evidence.issues.length
-  4 + 2 * s.evidence.packages.length + issues + 4 * (routes + s.helperScopes.length) +
-    2 * findingBound s + (2 * issues + s.evidence.acks.length) * (1 + routes) + 7 * routes +
-    (3 * routes * routes + 3 + 2 * routes + transitionBound s.evidence)
+  let gScopes := (guaranteeScopes s).length
+  6 + (helperEdges s).length +
+    s.evidence.packages.length + (combinations s).length + issues + 4 * gScopes +
+    2 * (2 * (plannedKeys s).length + (checklist s).length) +
+    7 * findingBound s +
+    (2 * issues + s.evidence.acks.length) * (1 + routes) + 7 * routes +
+    (3 * routes * routes + 4 + 3 * routes + findingBound s + 4 * gScopes +
+      (helperRequests s).length)
 
 /-- Off runs only core checks and emits no report. In active modes the capacity preflight runs
 first: a shortage fails setup immediately with a distinct storage failure, running zero checks
@@ -539,12 +1680,150 @@ def advance (phase : Phase) (action : Action) : Phase × Option Cause :=
   | .running _, .traffic => (phase, none)
   | .safeStop _, _ => (phase, some .stopped)
 
-/-- Ordered group entry retains earlier successes when a subsequent transport fails. -/
-def enterGroup : List (Phase × Action) → List Phase
-  | [] => []
-  | (p, a) :: rest =>
-    let (next, error) := advance p a
-    next :: (if error.isSome then rest.map Prod.fst else enterGroup rest)
+/-- A live setup in the ordered group call. A failed attempt returns to initialization. -/
+structure GroupMember where
+  /-- Unique application setup identity. -/
+  id : Nat
+  /-- Current initialization handle. -/
+  next : Nat
+  /-- Handle submitted for entry. -/
+  token : Nat
+  /-- Individual setup with its reserved slice of report storage. -/
+  setup : Setup
+  deriving DecidableEq
+
+/-- Bounded inventory of initially live unentered setups, partitioned by participation.
+Already ended or running setups cannot be survivors. No memory filter is applied. -/
+structure GroupCall where
+  /-- Shared policy across all members. -/
+  mode : Mode
+  /-- Setups to attempt in order. -/
+  members : List GroupMember
+  /-- All other live unentered setup identities, including those on untouched memories. -/
+  omitted : List Nat
+  /-- Total application storage for all member reports and finalization. -/
+  capacity : Nat
+  /-- Repository snapshot for finalization, independent of member order and participation. -/
+  repository : String
+  /-- Status words for the finalization snapshot. -/
+  statuses : List ItemStatus
+  deriving DecidableEq
+
+/-- The complete inventory, including every member even on partial returns. -/
+def GroupCall.inventory (g : GroupCall) : List Nat := g.members.map GroupMember.id ++ g.omitted
+
+/-- Individual immutable result. Unattempted members retain their original handle. -/
+structure GroupOutcome where
+  /-- Setup identity. -/
+  id : Nat
+  /-- Entry was attempted. -/
+  attempted : Bool
+  /-- Return phase. -/
+  phase : Phase
+  /-- All individual causes, including failures distinct from finalization. -/
+  errors : List (Subject × Cause)
+  /-- Complete individual report if checks began. -/
+  stored : Option Report
+  deriving DecidableEq
+
+/-- Finalization covers every survivor by setup identity. -/
+structure GroupReport where
+  /-- Complete per-member results including any individual reports. -/
+  members : List GroupOutcome
+  /-- Group-level checklist independent of whether any member ran. -/
+  duties : List String
+  /-- Group check and duty citations in the finalization snapshot. -/
+  items : List ItemStatus
+  /-- What the group report establishes. -/
+  observation : String
+  /-- One check status for group finalization. -/
+  finalCheck : CheckOutcome
+  /-- Transition findings by setup identity. -/
+  findings : List (Nat × Finding)
+  /-- Named enforcing refusals, separate from member errors. -/
+  refusals : List (Nat × Cause)
+  deriving DecidableEq
+
+/-- Group entry distinguishes a preflight failure from a completed partial result. -/
+structure GroupResult where
+  /-- Individual phases and errors. -/
+  outcomes : List GroupOutcome
+  /-- True exactly when the call entered all members and has no strict refusal. -/
+  success : Bool
+  /-- Distinct failure before any check. -/
+  preflight : Option Cause
+  /-- Off and preflight failures have no report. -/
+  report : Option GroupReport
+  deriving DecidableEq
+
+/-- Finalization always cites the survivor check, even for a clean return. -/
+def groupCitations : List String := "req~ssr-strict-rule-setup-alive~3" :: basicDuties
+
+/-- Reserve all citations, the checklist, observation limits, one final status, one finding
+and one refusal for each potential survivor, regardless of memory overlap. -/
+def requiredGroupCapacity (g : GroupCall) : Nat :=
+  (g.members.map fun m => 1 + requiredCapacity m.setup).sum + 2 +
+    basicDuties.length + groupCitations.length + 2 * g.inventory.length
+
+/-- A group independently carries all boundary statements and binds their citations to
+the group repository, even if no member was attempted. -/
+def GroupReportObligation (g : GroupCall) (r : GroupReport) : Prop :=
+  r.duties = basicDuties ∧ r.observation = observationLimits ∧
+    r.items = groupCitations.map (statusAt g.repository g.statuses)
+
+/-- Actual total in the same row units as single-setup preflight. -/
+def groupRows (r : GroupReport) : Nat :=
+  (r.members.map fun o => 1 + ((o.stored.map rows).getD 0)).sum +
+    2 + r.duties.length + r.items.length + r.findings.length + r.refusals.length
+
+/-- A member is checked at most once. A stale handle starts no check. -/
+def attemptMember (m : GroupMember) : GroupOutcome :=
+  if m.token ≠ m.next then ⟨m.id, true, .init m.next, [(.setup, .consumed)], none⟩ else
+    let a := prepare m.setup
+    let phase := if a.errors.isEmpty then Phase.running m.setup.routes else .init (m.next + 1)
+    ⟨m.id, true, phase, a.errors, a.stored⟩
+
+/-- Retain the successful prefix, the failing member and each untouched suffix entry. -/
+def runMembers : Bool → List GroupMember → List GroupOutcome
+  | _, [] => []
+  | proceed, m :: rest =>
+    let o := if proceed then attemptMember m else ⟨m.id, false, .init m.next, [], none⟩
+    o :: runMembers (proceed && o.errors.isEmpty) rest
+
+/-- Finalize from the return inventory, including live failed and unattempted setups. -/
+def survivors (g : GroupCall) (os : List GroupOutcome) : List Nat :=
+  g.inventory.filter fun id => !(os.any fun o => o.id == id && match o.phase with
+    | .running _ | .safeStop _ => true
+    | .init _ => false)
+
+/-- The check is transition-scoped. The containing row names the specific survivor. -/
+def survivorFinding : Finding :=
+  { subject := .transport, severity := .forbidden, rule := "req~ssr-strict-rule-setup-alive~3",
+    fix := "Enter or end this setup before group return" }
+
+/-- Publish once, after all individual outcomes are fixed. -/
+def finalizeGroup (g : GroupCall) (os : List GroupOutcome) : GroupResult :=
+  let entered := os.all fun o => o.attempted && o.errors.isEmpty
+  if g.mode = .off then ⟨os, entered, none, none⟩ else
+    let live := survivors g os
+    let findings := live.map fun id => (id, survivorFinding)
+    let refusals := if g.mode = .report then [] else
+      live.map fun id => (id, Cause.policy survivorFinding)
+    let status := if live.isEmpty then CheckOutcome.passed else .failed
+    ⟨os, entered && refusals.isEmpty, none, some ⟨os, basicDuties,
+      groupCitations.map (statusAt g.repository g.statuses), observationLimits,
+      status, findings, refusals⟩⟩
+
+/-- Check total and member storage before running even the first build. Inconsistent mode
+or duplicate identities invalidate the call before dispatch. -/
+def enterGroup (g : GroupCall) : GroupResult :=
+  if g.mode != .off && (g.capacity < requiredGroupCapacity g ||
+      g.members.any fun m => m.setup.capacity < requiredCapacity m.setup) then
+    ⟨[], false, some .storage, none⟩
+  else if !decide g.inventory.Nodup then ⟨[], false, some .duplicateKey, none⟩
+  else if g.members.any (fun m => m.setup.mode != g.mode) then
+    ⟨[], false, some .capability, none⟩
+  else finalizeGroup g (runMembers true g.members)
 
 /-- Instance end creates fresh setup values for the entire supervised group together. -/
 def restartGroup (group : List Phase) (freshToken : Nat) : List Phase :=

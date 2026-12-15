@@ -16,6 +16,7 @@ See `UPProtocol.Thm.Transport.Iceoryx2` for proofs of the following results.
 
 * `up-l1/bindings/iceoryx2.adoc`
   * `dsn~up-transport-iceoryx2-header-version~1`
+  * `def~up-transport-iceoryx2-receive-envelope~2`
 -/
 
 namespace UPProtocol.Transport.Iceoryx2
@@ -61,8 +62,9 @@ def layout (order : Endian) (bs : Bytes) : Layout :=
   ⟨field order bs 8, field order bs 16, field order bs 24, field order bs 32⟩
 
 /-- Limits belong to the receiver and are independent of the claimed frame size. Neutral
-policies make any enclosing byte-region ceiling and nonzero-metadata requirement explicit
--/
+policies separate the target unsigned address ceiling, the single-object byte-offset ceiling,
+the implementation alignment ceiling, any enclosing byte-region ceiling, and nonzero-metadata
+enforcement (`def~up-transport-iceoryx2-receive-envelope~2`). -/
 structure Limits where
   /-- Maximum metadata length. -/
   metadata : Nat
@@ -70,8 +72,14 @@ structure Limits where
   payload : Nat
   /-- Required route alignment in bytes. -/
   alignment : Nat
-  /-- Largest addressable target size. -/
+  /-- Largest addressable target unsigned size (`2^W - 1` on a `W`-bit target). -/
   addressMax : Nat := 2^64 - 1
+  /-- Maximum single-object byte offset and extent within the byte region
+  (at most `2^(W - 1) - 1` where pointer arithmetic uses signed displacements). -/
+  objectMax : Nat := 2^63 - 1
+  /-- Maximum payload alignment supported by the receiving implementation
+  (at most `2^(W - 1)` on a `W`-bit target). -/
+  alignmentMax : Nat := 2^63
   /-- Native processor order. -/
   order : Endian := .littleEndian
   /-- Optional enclosing byte-region ceiling (`none` allows arbitrarily long aligned gaps). -/
@@ -112,13 +120,19 @@ inductive Failure where
   | mappedAddress
   deriving DecidableEq
 
-/-- Mathematical addition guards target-size, explicit enclosing ceiling, optional nonzero
-metadata policy, and actual extent before any slicing. -/
+/-- Mathematical addition guards target-size, single-object offset/extent, implementation
+alignment, explicit enclosing ceiling, optional nonzero metadata policy, and actual extent
+before any slicing. -/
 def bounded (r : Limits) (base size : Nat) (h : Layout) : Bool :=
   let last := h.offset.toNat + h.payload.toNat
   decide (h.metadata.toNat ≤ r.metadata ∧
     (!r.metadataRequired || 0 < h.metadata.toNat) ∧
     h.payload.toNat ≤ r.payload ∧
+    h.metadata.toNat ≤ r.objectMax ∧
+    h.offset.toNat ≤ r.objectMax ∧
+    h.payload.toNat ≤ r.objectMax ∧
+    last ≤ r.objectMax ∧
+    h.alignment.toNat ≤ r.alignmentMax ∧
     last < 2^64 ∧
     r.enclosingMax.all (size ≤ ·) ∧
     last ≤ r.addressMax ∧
@@ -127,12 +141,18 @@ def bounded (r : Limits) (base size : Nat) (h : Layout) : Bool :=
 
 /-- Checks three through seven, independent of any padding contents. -/
 def checkLayout (r : Limits) (base size : Nat) (h : Layout) : Option Failure :=
+  let m := h.metadata.toNat
+  let o := h.offset.toNat
+  let n := h.payload.toNat
   let a := h.alignment.toNat
-  if [h.metadata,h.offset,h.payload,h.alignment].any (·.toNat > r.addressMax) then some .width
+  if [h.metadata,h.offset,h.payload,h.alignment].any (·.toNat > r.addressMax) ||
+      m > r.objectMax || o > r.objectMax || n > r.objectMax || o + n > r.objectMax ||
+      a > r.alignmentMax then
+    some .width
   else if !alignmentOk a || a < r.alignment then some .alignment
   else if h.offset < h.metadata then some .overlap
   else if !bounded r base size h then some .extent
-  else if base + h.offset.toNat == 0 || (base + h.offset.toNat) % a != 0 then
+  else if base + o == 0 || (base + o) % a != 0 then
     some .mappedAddress
   else none
 

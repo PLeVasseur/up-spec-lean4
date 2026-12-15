@@ -4,14 +4,25 @@ import UPProtocol.Spec.Wires.Rpc
 # Checked native layout and closed wire shapes
 
 ## Main definitions
-setup validates the released layout. assess gates storage, selection, identity and protection.
+setup validates the released layout. `precopy` is the ordered pre-copy native admission on
+acquired control data and metadata (encoding exits, legal access, one admitted-extent
+comparison, then the definite-Value identity rule `valueIdentity`); `postcopy` consumes the
+carried extent, selects the equal-extent (`E = H`) branch from the private header and applies the
+identity rule to that Value only. `preflight` composes both. assess gates storage, selection,
+identity and protection, and records the staged extent so a copy route copies only after
+`precopy` passed.
 
 ## Main theorems
 span_correspondence and selected_value connect meaningful bytes to protected shapes.
+`preflight_header_only_unaligned_admitted` and `preflight_value_unaligned_refused` check the
+header-only versus Value alignment boundary of `req~wire-native-agreement~3`.
 
 ## up-spec References
-* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~2)
+* up-l1/wires/native/layout-and-abi.adoc (req~wire-native-agreement~3)
 * up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-span-exact~1)
+* up-l1/wires/native/in-place-and-bounds.adoc
+  (req~wire-native-copy-route-identity-validation-before-exposure~3)
+* up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc (req~wire-e2e-common-refusal-by-name~1)
 -/
 
 namespace UPProtocol.Wires.Native
@@ -152,7 +163,7 @@ structure Trust where
 inductive Path where
   /-- Shared loan with integrity evidence. -/
   | direct (trust : Trust)
-  /-- Private destination and stable-copy observation. -/
+  /-- Private destination and mechanism safe even with a racing writer. -/
   | copy (destination capacity : Nat) (privateReserved raceFree : Bool)
   deriving DecidableEq, Repr
 
@@ -176,6 +187,9 @@ structure Agreement where
   path : Path
   /-- Optional deployment hash requirement. -/
   requiredHash : Option Nat := none
+  /-- Copy port declaration. A one-way binding states none. A two-way binding supplies
+  the reader and recorded service levels. Direct paths carry their own trust record. -/
+  copyService : Option (Nat × Nat)
   deriving DecidableEq, Repr
 
 /-- Every rejected setup identifies the affected route and type. -/
@@ -184,6 +198,8 @@ inductive SetupCause where
   | layout
   /-- Encoding not available for origin. -/
   | identifier
+  /-- Unsupported wire header family. -/
+  | header
   /-- Possible Value exceeds 8192 bytes. -/
   | extent
   /-- Missing or inconsistent release. -/
@@ -223,14 +239,32 @@ def complete (a : Agreement) (r : Release) (fs : List Leaf) : Bool :=
   decide (r.identity = a.expected ∧ r.encoding = a.encoding ∧ r.profile = "e2e-native-v1") &&
     ordered a.expected.size 0 r.spans && decide (r.spans.flatMap positions = readable fs)
 
+/-- The plain, protected topic and protected method header families. -/
+def supportedHeader (h : Nat) : Bool := decide (h = 0 ∨ h = 32 ∨ h = 48)
+
+/-- A stronger writer can serve a bilateral reader at the recorded service level. -/
+def Trust.eligible (t : Trust) : Bool :=
+  t.writerLevel.any (fun w => decide (t.readerLevel ≤ w)) &&
+    (!t.bilateral || t.readerLevel == t.serviceLevel)
+
+/-- Setup reserves the full Value extent even if a particular reply has no body. -/
+def eligiblePath (a : Agreement) (h : Nat) : Bool :=
+  match a.path with
+  | .direct t => t.eligible
+  | .copy addr cap reserved safe =>
+    reserved && safe && a.copyService.all (fun p => p.1 == p.2) &&
+      decide (addr ≠ 0 ∧ addr % a.expected.alignment = 0 ∧ extent a h ≤ cap)
+
 /-- Zero denotes a plain contract, with no E2E span requirement or 8192 ceiling. -/
 def setup (a : Agreement) (h : Nat) : Option SetupIssue :=
   let bad := fun why => some (SetupIssue.mk a.route a.expected.typeID why)
-  if a.expected ≠ a.built ∨ a.expected.alignment = 0 then bad .layout
+  if !supportedHeader h then bad .header
+  else if a.expected ≠ a.built ∨ a.expected.alignment = 0 then bad .layout
   else if (h = 0 ∧ ¬(0xf000 ≤ a.encoding ∧ a.encoding ≤ 0xfffe ∨ a.encoding = 0)) ∨
       (h ≠ 0 ∧ (¬a.deployment.valid ∨ a.deployment.native ≠ some a.encoding)) then
     bad .identifier
   else if h ≠ 0 ∧ extent a h > 8192 then bad .extent
+  else if !eligiblePath a h then bad .path
   else match flatten [] 0 a.expected.size a.expected.layout with
     | none => bad .layout
     | some fs =>
@@ -249,6 +283,30 @@ structure Writer where
   hash : Option Nat := none
   deriving DecidableEq, Repr
 
+/-- Source of the control and metadata projections of an arrival. A binding that already
+transferred both records privately needs no further reads. For shared records each range is
+relative to the enclosing allocation, independently of payload capacity and writer exclusion. -/
+inductive MetadataSource where
+  /-- Complete records handed over in private storage. -/
+  | owned
+  /-- Complete bounded acquisition into reserved storage through a racing-safe mechanism. -/
+  | acquired (enclosing : Nat) (control metadata : Span)
+      (reserved raceSafe : Bool) (mechanism : reserved && raceSafe = true)
+      (fits : control.offset + control.size ≤ enclosing ∧
+        metadata.offset + metadata.size ≤ enclosing)
+  deriving DecidableEq, Repr
+
+/-- Acquire shared records before projecting a sender, identifier or length. Truncated ranges
+and unsafe mechanisms cannot be used as the source of a frame. -/
+def acquireRecords (enclosing : Nat) (control metadata : Span) (reserved raceSafe : Bool) :
+    Option MetadataSource :=
+  if ok : reserved && raceSafe then
+    if fits : control.offset + control.size ≤ enclosing ∧
+        metadata.offset + metadata.size ≤ enclosing then
+      some (.acquired enclosing control metadata reserved raceSafe ok fits)
+    else none
+  else none
+
 /-- Physical and acquisition evidence before any header or field access. -/
 structure Frame where
   /-- Physical payload and metadata. -/
@@ -263,8 +321,10 @@ structure Frame where
   generation : Nat
   /-- Length of initialized prefix. -/
   initialized : Nat
-  /-- Acquisition excludes racing writes. -/
-  exclusive : Bool := true
+  /-- A direct view requires writer exclusion throughout the lease. -/
+  exclusive : Bool
+  /-- The packet and writer fields are projections of these acquired records. -/
+  records : MetadataSource
   deriving DecidableEq, Repr
 
 /-- An ingress checks replay. A response belongs to one current client tenure. -/
@@ -303,6 +363,34 @@ def select (m : Mode) (a : Agreement) (bs : Bytes) : Option Branch :=
   match m with
   | .reply _ _ => selectResponse e bs
   | _ => if bs.length = e then some .value else none
+
+/-- The admitted outer extent `P`, classified by its single comparison against the admitted
+set, before any payload byte is read. -/
+inductive AdmittedExtent where
+  /-- `P = E` on a topic, request or unprotected route, or on a response route with `E ≠ H`:
+  a definite Value. -/
+  | value
+  /-- `P = H` on a response route with `E ≠ H`: a provisional header-only response. -/
+  | header
+  /-- `P = E = H = 48` on a response route: the (private) header pair decides the branch. -/
+  | tie
+  deriving DecidableEq, Repr
+
+/-- Compare the outer extent `P` once against the admitted set of the route. -/
+def admittedExtent (m : Mode) (a : Agreement) (n : Nat) : Option AdmittedExtent :=
+  let e := extent a (header m)
+  match m with
+  | .reply _ _ =>
+    if n = e then (if e = 48 then some .tie else some .value)
+    else if n = 48 then some .header else none
+  | _ => if n = e then some .value else none
+
+/-- Consume the carried extent classification: only the equal-extent response reads the
+(privately staged) header pair. -/
+def AdmittedExtent.branch : AdmittedExtent → Bytes → Branch
+  | .value, _ => .value
+  | .header, _ => .headerOnly
+  | .tie, bs => if field bs 29 1 = 0 ∧ field bs 30 2 = 0 then .value else .headerOnly
 
 /-- Four value labels include plain native. The other three labels have no view. -/
 inductive Shape where
@@ -351,6 +439,8 @@ inductive Refusal where
   | encoding
   /-- Storage check failed. -/
   | storage
+  /-- Absent payload on an unprotected route: it leaves before any identifier comparison. -/
+  | missingPayload
   /-- Extent outside admitted set. -/
   | length
   /-- Writer check failed. -/
@@ -369,6 +459,18 @@ inductive Refusal where
   | replay (cause : Replay.Cause)
   deriving DecidableEq, Repr
 
+/-- A plain route uses its deployment name and has no protected plan key. -/
+structure WriterDebit where
+  /-- Affected plain native route. -/
+  route : String
+  /-- Transfer of the refused frame. -/
+  owner : Rpc.Owner
+  deriving DecidableEq, Repr
+
+/-- One posted refusal per plain Value, regardless of how many writer checks failed. -/
+def WriterDebit.post (d : WriterDebit) (counts : String → Nat) (route : String) : Nat :=
+  if route = d.route then counts route + 1 else counts route
+
 /-- Successful wire shape or a precise reason, with optional state change and owner transfer. -/
 structure Report where
   /-- Exact failure or verified shape. -/
@@ -377,12 +479,20 @@ structure Report where
   update : Option Replay.Receipt := none
   /-- Exclusive refusal debit and whole-frame return. -/
   charge : Option Rpc.Charge := none
+  /-- Plain writer refusal, mutually exclusive with protected charging. -/
+  plainWriter : Option WriterDebit := none
   /-- Ordered admission gate observations. -/
   gates : List Rpc.Gate := []
   /-- State after a response, including terminal expiry. -/
   client : Option Rpc.Update := none
   /-- Accepted RPC outcome. The native success label alone grants no access. -/
   completion : Option (Rpc.Outcome Shape) := none
+  /-- The original classification and the exact bytes judged. On a copy path these bytes
+  constitute the single private image, including when a later wire check fails. -/
+  admission : Option (AdmittedExtent × Bytes) := none
+
+/-- Carried extent only, for consumers that do not need the image. -/
+def Report.staged (r : Report) : Option AdmittedExtent := r.admission.map Prod.fst
 
 /-- A refusal has no replay update unless it follows an actual attempt. -/
 def reject (why : Refusal) : Report := {outcome := .error why}
@@ -392,24 +502,32 @@ def matchesWriter (a : Agreement) (w : Writer) : Bool :=
   decide (w.identity = a.expected ∧ w.generation = a.peerGeneration) &&
     a.requiredHash.all (fun n => decide (w.hash = some n))
 
-/-- The original or copied storage has a non-null, aligned address, even for a present
-zero-byte value: arithmetic alignment alone cannot exclude address zero (
-`req~wire-native-zero-size-present-payload~1`, `req~binding-lending-empty-frame-non-null~1`). -/
-def storageOK (a : Agreement) (f : Frame) : Bool :=
+/-- Legal outer-extent access to the acquired source: a present payload at a non-null address,
+inside the available and initialized bytes, even for a present zero-byte value (
+`req~wire-native-zero-size-present-payload~1`, `req~binding-lending-empty-frame-non-null~1`).
+It checks no alignment: the outer payload address is checked against `A` on the Value branch
+only, and a copy route checks its own storage (`req~wire-native-agreement~3`). The agreement
+argument is kept for call-site stability. -/
+def storageOK (_a : Agreement) (f : Frame) : Bool :=
   let n := f.packet.bytes.length
-  f.packet.present && f.exclusive &&
-    decide (f.base ≠ 0 ∧ n ≤ f.capacity ∧ n ≤ f.initialized ∧ f.base % a.expected.alignment = 0)
+  f.packet.present && decide (f.base ≠ 0 ∧ n ≤ f.capacity ∧ n ≤ f.initialized)
 
-/-- Direct loans check writer level and bilateral equality. The entire reserved copy area
+/-- Address of the storage judged by the Value branch: the arrival base on a direct route and the
+setup-reserved private destination on a copy route. -/
+def judgedAddress (a : Agreement) (f : Frame) : Nat :=
+  match a.path with
+  | .direct _ => f.base
+  | .copy dest _ _ _ => dest
+
+/-- Direct loans require writer exclusion and eligible trust. The reserved copy area
 must be non-null, aligned, disjoint from the source allocation and large enough for this frame:
 divisibility alone cannot exclude a copy backed at address zero. -/
 def permitted (path : Path) (a : Agreement) (f : Frame) : Bool :=
   match path with
-  | .direct t =>
-    t.writerLevel.any (fun w => t.readerLevel ≤ w &&
-      (!t.bilateral || (w == t.readerLevel && t.readerLevel == t.serviceLevel)))
+  | .direct t => f.exclusive && t.eligible
   | .copy address n reserved stable =>
-    reserved && stable && decide (address ≠ 0 ∧ address ≠ f.base ∧
+    reserved && stable && a.copyService.all (fun p => p.1 == p.2) &&
+      decide (address ≠ 0 ∧ address ≠ f.base ∧
       address % a.expected.alignment = 0 ∧
       f.packet.bytes.length ≤ n ∧ (address + n ≤ f.base ∨ f.base + f.capacity ≤ address))
 
@@ -460,23 +578,85 @@ def verifyReplyWire (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) : Report
       | _ => .advisoryControl
     return {outcome := .ok shape}
 
-private def inspect (m : Mode) (a : Agreement) (f : Frame) : Report := Id.run do
-  if let some issue := setup a (header m) then return reject (.setup issue)
-  let pkt := f.packet
-  if pkt.encoding != a.encoding then return reject .encoding
-  if !storageOK a f || !permitted a.path a f then return reject .storage
-  let some br := select m a pkt.bytes | return reject .length
-  if br = .value then
-    if !f.writer.any (matchesWriter a) then return reject .writer
-    if (f.base + offset a (header m)) % a.expected.alignment != 0 then return reject .storage
-  match m with
-  | .plain => return {outcome := .ok .plainValue}
-  | .ingress t => return ingress t a pkt
-  | .reply c _ => return verifyReplyWire c a pkt
+/-- The identity rule of a Value, decided on acquired metadata alone and never on payload
+bytes: the writer evidence matches the agreed layout, ABI and generation, and the judged storage
+(arrival base on a direct route, reserved destination on a copy route) is outer-`A`-aligned.
+On a definite Value it runs before any post-admission payload copy
+(`req~wire-native-copy-route-identity-validation-before-exposure~3`); a header-only frame never
+runs it (`req~wire-native-agreement~3`). -/
+def valueIdentity (m : Mode) (a : Agreement) (f : Frame) : Except Refusal Unit := do
+  if !f.writer.any (matchesWriter a) then throw .writer
+  if (judgedAddress a f + offset a (header m)) % a.expected.alignment != 0 then throw .storage
 
-/-- Produce exactly the checked native reply shape. Empty Value and header only are distinct. -/
+/-- Ordered pre-copy native admission on acquired control data and metadata. On the
+unprotected route an absent payload leaves before any identifier comparison and a present
+payload is compared once; on a protected route the common protection gate has already compared
+the identifier and its verdict is carried, not repeated. Legal access and ONE admitted-extent
+comparison follow; a definite Value then passes `valueIdentity` before any copy. The carried
+classification is returned. No payload byte is read. -/
+def precopy (m : Mode) (a : Agreement) (f : Frame) : Except Refusal AdmittedExtent := do
+  if let some issue := setup a (header m) then throw (.setup issue)
+  let pkt := f.packet
+  if header m = 0 then
+    if !pkt.present then throw .missingPayload
+    if pkt.encoding != a.encoding then throw .encoding
+  if !storageOK a f || !permitted a.path a f then throw .storage
+  let some x := admittedExtent m a pkt.bytes.length | throw .length
+  if x = .value then valueIdentity m a f
+  return x
+
+/-- Post-copy native admission on the judged (private on a copy route) bytes: the carried
+classification selects the branch, reading the header pair only when `P = E = H`; an
+equal-extent Value then passes `valueIdentity` once. A definite Value is never re-compared. -/
+def postcopy (m : Mode) (a : Agreement) (f : Frame) (x : AdmittedExtent) (image : Bytes) :
+    Except Refusal Branch := do
+  let br := x.branch image
+  if x = .tie ∧ br = .value then valueIdentity m a f
+  return br
+
+/-- Ordered pre-E2E native admission returning the selected branch: `precopy`, then
+`postcopy` on the frame's bytes. Writer agreement and outer `A`-alignment run on the Value
+branch only, so a header-only frame is never refused for its outer address
+(`req~wire-native-agreement~3`). -/
+def preflight (m : Mode) (a : Agreement) (f : Frame) : Except Refusal Branch := do
+  let x ← precopy m a f
+  postcopy m a f x f.packet.bytes
+
+/-- The independent wire stage on admitted bytes. -/
+def wireCheck (m : Mode) (a : Agreement) (pkt : Rpc.Packet) : Report :=
+  match m with
+  | .plain => {outcome := .ok .plainValue}
+  | .ingress t => ingress t a pkt
+  | .reply c _ => verifyReplyWire c a pkt
+
+/-- A protected arrival can only be inspected after the common screen has succeeded.
+Plain admission checks presence and the identifier internally. -/
+abbrev Screened (m : Mode) (a : Agreement) (f : Frame) : Prop :=
+  m = .plain ∨ ∃ p time, Rpc.screen p f.packet.sender time
+    (fun _ => f.packet.present && f.packet.encoding == a.encoding) (fun _ => ()) = .checked ()
+
+/-- Native admission after the common gates: `precopy` on the arrival's metadata, then
+`postcopy` and the wire stage. The staged extent is recorded exactly when `precopy` passed. -/
+def inspectArrival (m : Mode) (a : Agreement) (f : Frame) (_ok : Screened m a f) : Report :=
+  match precopy m a f with
+  | .error why =>
+    match m, why with
+    | .plain, .writer =>
+      {reject why with plainWriter := some ⟨a.route, Rpc.returnOwner .held false⟩}
+    | _, _ => reject why
+  | .ok x =>
+    let image := f.packet.bytes
+    let r := match postcopy m a f x image with
+      | .error why => reject why
+      | .ok _ => wireCheck m a {f.packet with bytes := image}
+    {r with admission := some (x, image)}
+
+/-- Produce exactly the checked native reply shape. Empty Value and header only are distinct.
+The named tuple check runs after setup and before the body is dispatched
+(`req~wire-e2e-common-refusal-by-name~1`). -/
 def emitReply (a : Agreement) (r : Reply) (body : Option Bytes) : Except SendError Bytes := do
   if (setup a 48).isSome then throw .encoding
+  r.checkFields
   let inner ← match body with
     | none => do
       if r.result = 0 then throw .response
@@ -517,6 +697,7 @@ def callCause : Refusal → Rpc.Failure
   | .encoding => .encoding
   | .length => .nativeShape
   | .storage => .storage
+  | .missingPayload => .encoding
   | .writer => .writer
   | .replay why => .replay why
   | .metadata | .tie => .invalidMetadata
@@ -525,15 +706,15 @@ def callCause : Refusal → Rpc.Failure
 call-clock read ends the call but is not a refusal of this frame, so it posts no debit
 -/
 def screened (m : Mode) (a : Agreement) (f : Frame) (p : Plan) (time : Unit → Bool)
-    (late : Refusal := .deadline) : Report :=
+    (late : Unit → Refusal := fun _ => .deadline) : Report :=
   let q := Rpc.screen p f.packet.sender time
     (fun _ => f.packet.present && f.packet.encoding == a.encoding)
-    (fun _ => inspect m a f)
-  let r := match q with
+    (fun _ => ())
+  let r := match h : q with
     | .missing => reject .membership
-    | .expired => reject late
+    | .expired => reject (late ())
     | .unprotected => reject .unprotected
-    | .checked r => r
+    | .checked () => inspectArrival m a f (.inr ⟨p, time, h⟩)
   let charge := match r.outcome with
     | .error why =>
       if (callCause why).chargesFrame then some (Rpc.debit p.key (callCause why)) else none
@@ -548,19 +729,23 @@ def lateRefusal : Rpc.Verdict → Refusal
   | .operationExpired => .operation
 
 /-- One timed, tied transition returns the updated tenure and the verified response label.
-The wall reading, call deadline, response age and operation bound are judged separately
+The wall reading, call deadline, response age and operation bound are judged separately:
 a missed operation bound or an aged response is a frame-only refusal that leaves the
-call pending, while call expiry and a failed clock read end it. -/
+call pending, while call expiry and a failed clock read end it. The time verdict is a delayed
+computation consulted only after membership passes, so a nonmember never evaluates it. -/
 def timedReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none) : Report :=
   match Rpc.correlate c tie with
   | none => {reject .tie with client := some {call := c}}
   | some token =>
-    let v := Rpc.timeVerdict c.deadline ⟨now, created, ttl, operation ()⟩
-    let r := screened (.reply c tie) a f c.plan (fun _ => v == .onTime) (lateRefusal v)
+    let v := fun (_ : Unit) => Rpc.timeVerdict c.deadline ⟨now, created, ttl, operation ()⟩
+    let r := screened (.reply c tie) a f c.plan (fun _ => v () == .onTime)
+      (fun _ => lateRefusal (v ()))
     let decision : Except Rpc.Failure (Rpc.Outcome Shape) := match r.outcome with
       | .error why => .error (callCause why)
-      | .ok shape => .ok (Rpc.outcome f.packet shape none)
+      | .ok shape => match r.admission with
+        | some (_, image) => .ok (Rpc.outcome {f.packet with bytes := image} shape none)
+        | none => .error .storage
     {r with
       client := some (Rpc.step c now (.arrival token decision)),
       completion := decision.toOption}
@@ -574,7 +759,7 @@ def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
 def assess (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
     (operation : Unit → Bool) : Report :=
   match m with
-  | .plain => if operation () then inspect m a f else reject .deadline
+  | .plain => if operation () then inspectArrival .plain a f (.inl rfl) else reject .deadline
   | .ingress t => screened m a f t.plan operation
   | .reply c tie => timedReply c tie a f now operation
 

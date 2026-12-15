@@ -13,12 +13,12 @@ import UPProtocol.Spec.Wires.Profile
 * up-l1/wires/xcdrv2/types-and-encoding-headers.adoc (req~wire-xcdr2-types~1,
   req~wire-xcdr2-non-profile-refused~1, req~wire-xcdr2-encap-id~1,
   req~wire-xcdr2-delimiter-header-lsb-first~1).
-* up-l1/wires/xcdrv2/encoding-body-and-length.adoc (req~wire-xcdr2-alignment~1,
+* up-l1/wires/xcdrv2/encoding-body-and-length.adoc (req~wire-xcdr2-alignment~2,
   req~wire-xcdr2-length~1, req~wire-xcdr2-padding-zero~1).
 * up-l1/wires/xcdrv2/decoding-and-validation.adoc (req~wire-xcdr2-decode-checks-first~1,
   req~wire-xcdr2-decode-boolean-byte~1, req~wire-xcdr2-value-after-checks~1).
 * up-l1/wires/xcdrv2/type-evolution.adoc (req~wire-xcdr2-evolution~1,
-  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~2).
+  req~wire-xcdr2-ambiguous-length-refused~1, req~wire-xcdr2-fewer-fields-defaulted~3).
 * up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc (req~wire-xcdr2-identity~1).
 -/
 

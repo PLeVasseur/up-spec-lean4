@@ -22,8 +22,9 @@ import UPProtocol.Examples.Safety
 /-!
 # Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite
 
-Root umbrella module importing all executable specifications (`UPProtocol.Spec.*`),
-machine-checked theorem suites (`UPProtocol.Thm.*`), and executable scenario walkthroughs
-(`UPProtocol.Examples.*`) for the Eclipse uProtocol specification baseline
-(`tree_oid: 1563402e7290b88b8e19908e86b6adb57441df1e`).
+The two Preludes and the Spec, Thm and Examples umbrellas for each domain bring the entire
+project into scope. `scripts/verify.sh` checks that this import closure covers every source
+module and compares each direct edge with Lean's module headers. The executable model,
+proofs and walkthroughs target the sealed Eclipse uProtocol specification
+(`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 -/

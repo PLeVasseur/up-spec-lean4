@@ -1,13 +1,16 @@
-import UPProtocol.Spec.Prelude
+import UPProtocol.Spec.Wires.Profile
 
 /-!
 # Protected bytes and CRC-64/XZ
 
 ## Main definitions
-`crc`, `sealBlock` and `OctetFault` describe the protected byte sequence and its stored tag.
+`bigEndian`, `number`, `crcBit`, `crcByte`, `crc`, `sealBlock` and `OctetFault` reuse the
+canonical Layer 2 `UPProtocol.Wires` / `UPProtocol.Wires.E2E` big-endian and CRC-64/XZ
+definitions over `UInt8` / `UInt64` views.
 
 ## Main theorems
-See `Thm.Safety.Checksum` for the single-octet substitution proof.
+See `Thm.Safety.Checksum` for the single-octet substitution proof derived from
+`UPProtocol.Thm.Wires.Profile`.
 
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc
@@ -18,25 +21,26 @@ See `Thm.Safety.Checksum` for the single-octet substitution proof.
 
 namespace UPProtocol.Safety
 
-/-- Fixed-width network-order encoding, after width admission. -/
+/-- Fixed-width network-order encoding, delegated to canonical `Wires.writeBE`. -/
 def bigEndian (width value : Nat) : List UInt8 :=
-  (List.range width).reverse.map fun i => UInt8.ofNat (value >>> (8 * i))
+  (Wires.writeBE width value).map UInt8.ofBitVec
 
-/-- Interpret a network-order unsigned field. -/
+/-- Interpret a network-order unsigned field, delegated to canonical `Wires.readBE`. -/
 def number (bytes : List UInt8) : Nat :=
-  bytes.foldl (fun n b => n * 256 + b.toNat) 0
+  Wires.readBE (bytes.map UInt8.toBitVec)
 
-/-- One reflected CRC-64/XZ bit. -/
+/-- One reflected CRC-64/XZ bit, delegated to canonical `Wires.E2E.bitStep`. -/
 def crcBit (r : UInt64) : UInt64 :=
-  if r.toNat % 2 = 1 then (r >>> 1) ^^^ 0xC96C5795D7870F42 else r >>> 1
+  UInt64.ofBitVec (Wires.E2E.bitStep r.toBitVec)
 
-/-- XOR one octet into the low register before eight reflected shifts. -/
+/-- XOR one octet into the low register before eight reflected shifts, delegated to
+canonical `Wires.E2E.feed`. -/
 def crcByte (r : UInt64) (b : UInt8) : UInt64 :=
-  Nat.repeat crcBit 8 (r ^^^ b.toUInt64)
+  UInt64.ofBitVec (Wires.E2E.feed r.toBitVec b.toBitVec)
 
-/-- Apply initialization and final XOR exactly once. -/
+/-- Apply initialization and final XOR exactly once, delegated to canonical `Wires.E2E.crc`. -/
 def crc (bytes : List UInt8) : UInt64 :=
-  bytes.foldl crcByte 0xFFFFFFFFFFFFFFFF ^^^ 0xFFFFFFFFFFFFFFFF
+  UInt64.ofBitVec (Wires.E2E.crc (bytes.map UInt8.toBitVec))
 
 /-- Decoded topic block with the eight stored CRC octets removed from coverage. -/
 structure Block where

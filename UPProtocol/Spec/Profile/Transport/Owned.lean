@@ -1,4 +1,5 @@
 import UPProtocol.Spec.Profile.Transport.Routes
+import UPProtocol.Spec.Profile.Transport.ZeroCopy
 import UPProtocol.Spec.Transport.Owned
 
 /-!
@@ -24,20 +25,27 @@ See `UPProtocol.Thm.Profile.Transport.Owned` for proofs of `init_within_budget`,
 
 * `safety/requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc`
 * `safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc`
-* `safety/requirements/up-rust/up-l1/bindings/lola/capacity-and-overflow.adoc`
+* `safety/requirements/up-rust/up-l1/runtime/transitive-cleanup-and-capacity.adoc`
+  * `req~ssr-release-completion-counted~1`
+  * `req~ssr-release-completion-counted-binding~1`
+* `up-l1/utransport-owned/overview-and-send.adoc`
+  * `req~utransport-owned-prepare-property-failed-precondition~2`
+* `up-l1/utransport-owned/receive-and-teardown.adoc`
+  * `req~utransport-owned-pull-least-recent~1`
 -/
 
 namespace UPProtocol.Profile.Transport.Owned
 
 open UPProtocol.Transport
 open UPProtocol.Transport.Owned
+open UPProtocol.Profile.Transport.Routes
 
 /-- Setup-fixed budgets for an Owned route. Budgets are fixed at setup and
 never overridden per call. -/
 structure OwnedBudget where
-  /-- Maximum concurrent live sender allocations. -/
+  /-- Maximum live sender allocations, zero on receive-only profiles. -/
   senderLimit : Nat
-  /-- Maximum concurrent live receiver + pending + forgotten owners. -/
+  /-- Maximum receiver charges including pending and forgotten, zero on send-only profiles. -/
   receiverLimit : Nat
   /-- Maximum pending return entries. -/
   returnLimit : Nat
@@ -45,7 +53,7 @@ structure OwnedBudget where
   workLimit : Nat
   /-- Whether private sender allocations draw from an arena separate from backing slots. -/
   separateSenderArena : Bool := false
-  /-- Reserved backing bytes for sender allocations when sharing the physical region. -/
+  /-- Reserved backing bytes for sender allocations in either arena. -/
   senderBackingBytes : Nat
   deriving DecidableEq, Repr
 
@@ -59,27 +67,32 @@ inductive BudgetError where
   | receiverBudgetExhausted
   /-- Pending return queue capacity exhausted. -/
   | returnBudgetExhausted
-  /-- Work limit exhausted. -/
-  | workLimitExhausted
   /-- Underlying neutral arena rejected the operation. -/
   | transportError (code : UCode)
   deriving DecidableEq, Repr
 
-/-- Validate that setup budgets are positive, return capacity covers every admitted
-receiver owner (`receiverLimit ≤ returnLimit`), and shared backing fits (
-). -/
-def budgetValid (h : Handle) (b : OwnedBudget) : Bool :=
-  0 < b.senderLimit && 0 < b.receiverLimit && 0 < b.returnLimit && 0 < b.workLimit &&
-    b.receiverLimit ≤ b.returnLimit &&
-    (b.separateSenderArena ||
-      (b.senderLimit * h.route.stride ≤ b.senderBackingBytes &&
-       b.senderBackingBytes ≤ h.capability.backingBytes))
+/-- Reserve each full sender stride, even for absent or short logical values.
+A separate sender arena supplies its own bytes. Shared storage must cover both partitions.
+Even the first full fan-out must have space for every receiver to take its copy. -/
+def backingFits (h : Handle) (b : OwnedBudget) : Bool :=
+  h.route.receivers.length ≤ h.route.slots &&
+    b.senderLimit * h.route.stride ≤ b.senderBackingBytes &&
+    h.route.stride * h.route.slots + (if b.separateSenderArena then 0 else b.senderBackingBytes)
+      ≤ h.capability.backingBytes
+
+/-- Each nonzero budget requires its admitted direction. One-way routes set the unused
+limit to zero. Every admitted owner has room to submit a return. -/
+def budgetValid (h : ProfileHandle) (b : OwnedBudget) : Bool :=
+  h.core.route.storage == .owned &&
+    (decide (0 < b.senderLimit) == h.direction.hasSender) &&
+    (decide (0 < b.receiverLimit) == h.direction.hasReceiver) &&
+    0 < b.workLimit && b.receiverLimit ≤ b.returnLimit && backingFits h.core b
 
 /-- Owned arena paired with setup-fixed budgets and explicit deferred-return and forgotten
 owner sets. -/
 structure BudgetedArena where
   /-- Admitted route handle. -/
-  handle : Handle
+  handle : ProfileHandle
   /-- Fixed budgets established at setup. -/
   budget : OwnedBudget
   /-- Setup evidence for budgets, including `receiverLimit ≤ returnLimit`. -/
@@ -93,6 +106,10 @@ structure BudgetedArena where
   forgottenOwners : List Nat := []
   /-- Completion observations emitted per completed return ID. -/
   completedReturns : List Nat := []
+  /-- Completion identities include the route and the neutral ticket generation. -/
+  observations : List (ZeroCopy.ReleaseObservations (Nat × Ticket)) := []
+  /-- Logical counters are independent of arena reclamation and the history. -/
+  releases : ZeroCopy.ReleaseCounts := {}
 
 /-- Count of currently live sender blocks in the arena. -/
 def liveSenders (s : BudgetedArena) : Nat :=
@@ -106,45 +123,90 @@ def liveReceivers (s : BudgetedArena) : Nat :=
 def chargedReceivers (s : BudgetedArena) : Nat :=
   liveReceivers s + s.pendingReturns.length + s.forgottenOwners.length
 
-/-- Invariant tying all live, pending and forgotten owners to the setup-fixed budgets. -/
-def withinBudget (s : BudgetedArena) : Prop :=
+/-- Physical middleware block identities. One block can serve several pending deliveries. -/
+def middlewareIds (s : BudgetedArena) : List Nat :=
+  (s.arena.live.filter fun e => match e.2 with | .middleware _ => true | _ => false).map Prod.fst
+
+/-- Physical occupancy including deferred returns and forgotten owners. -/
+def transportSlots (s : BudgetedArena) : Nat :=
+  (middlewareIds s).length + chargedReceivers s
+
+/-- Reserve one stride per outstanding delivery. Each pull converts one reservation to
+an owner charge. The final ticket releases the shared middleware block in that step. -/
+def reservedSlots (s : BudgetedArena) : Nat :=
+  s.arena.port.queued.length + chargedReceivers s
+
+/-- Live capacity of the two partitions. The setup proof binds these counts to bytes. -/
+abbrev withinBudget (s : BudgetedArena) : Prop :=
   liveSenders s ≤ s.budget.senderLimit ∧
     chargedReceivers s ≤ s.budget.receiverLimit ∧
-    s.pendingReturns.length ≤ s.budget.returnLimit
+    s.pendingReturns.length ≤ s.budget.returnLimit ∧
+    transportSlots s ≤ s.handle.core.route.slots ∧
+    reservedSlots s ≤ s.handle.core.route.slots ∧ (middlewareIds s).Nodup
 
-/-- Initialize a budgeted arena only after verifying setup budgets against backing. -/
-def initBudgeted (h : Handle) (b : OwnedBudget) : Except BudgetError BudgetedArena :=
+/-- Reserve both partitions before the first transfer. -/
+def initBudgeted (h : ProfileHandle) (b : OwnedBudget) : Except BudgetError BudgetedArena :=
   if ok : budgetValid h b = true then
-    .ok ⟨h, b, ok, {}, [], [], []⟩
+    .ok { handle := h, budget := b, checked := ok }
+  else if !backingFits h.core b then .error (.transportError .failedPrecondition)
   else .error .invalidBudget
 
-/-- Reserve sender budget BEFORE acquiring a private sender allocation. -/
+/-- Check the actual direction and canonical writing wire before reserving a sender. -/
 def allocateBudgeted (s : BudgetedArena) (m : Message) :
     Except BudgetError (Nat × BudgetedArena) :=
-  if liveSenders s ≥ s.budget.senderLimit then .error .senderBudgetExhausted
-  else match Owned.allocate s.handle s.arena m with
+  if !s.handle.direction.hasSender then .error (.transportError .failedPrecondition)
+  else if liveSenders s ≥ s.budget.senderLimit then .error .senderBudgetExhausted
+  else if !s.handle.acceptsSend m then .error (.transportError .invalidArgument)
+  else match Owned.allocate s.handle.core s.arena m with
     | none => .error (.transportError .invalidArgument)
-    | some (id, a') => .ok (id, { s with arena := a' })
+    | some (id, a') =>
+      let next := { s with arena := a' }
+      if withinBudget next then .ok (id, next) else .error .senderBudgetExhausted
 
-/-- Send through the underlying neutral arena, preserving fixed budgets. -/
+/-- Revalidate the live sender at the linearization point. Plan the neutral transition
+purely so capacity failure cannot expose a copy. Keep any committed error state. -/
 def sendBudgeted (s : BudgetedArena) (id : Nat) (ev : Signal) : UCode × BudgetedArena :=
-  let (code, a') := Owned.send s.handle s.arena id ev
-  (code, { s with arena := a' })
+  if !s.handle.direction.hasSender then (.failedPrecondition, s)
+  else if !Owned.routeKnown s.handle.core s.arena then (.notFound, s)
+  else match s.arena.live.lookup id with
+    | some (.sender block) =>
+      if !s.handle.acceptsSend block.message then (.invalidArgument, s)
+      else
+        let result := Owned.send s.handle.core s.arena id ev
+        let next := { s with arena := result.2 }
+        if withinBudget next then (result.1, next) else (.resourceExhausted, s)
+    | _ => (.failedPrecondition, s)
 
-/-- Reserve receiver owner budget BEFORE acquiring a received block. -/
+/-- Resolve storage, route and method before touching the queue. -/
+def receiveStatus (s : BudgetedArena) (push : Bool) : UCode :=
+  if !Owned.routeKnown s.handle.core s.arena then .notFound
+  else if push && s.handle.core.route.delivery == .pull then .failedPrecondition
+  else s.handle.receiveStatus .owned (if push then s.handle.core.route.delivery else .pull)
+
+/-- Exactly one neutral head attempt after the entry checks. The work projection counts
+candidate inspections conservatively, including an empty attempt. -/
+def receiveStep (s : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal) :
+    Nat × Except BudgetError (Option Nat × BudgetedArena) :=
+  let code := receiveStatus s push
+  if code ≠ .ok then (0, .error (.transportError code))
+  else if chargedReceivers s ≥ s.budget.receiverLimit then (0, .error .receiverBudgetExhausted)
+  else (1, match Owned.receive s.handle.core s.arena i push ev with
+    | .error err => .error (.transportError err)
+    | .ok (id, a') =>
+      let next := { s with arena := a' }
+      if withinBudget next then .ok (id, next) else .error .receiverBudgetExhausted)
+
+/-- Reserve credit before acquiring a received block. -/
 def receiveBudgeted (s : BudgetedArena) (i : Nat) (push : Bool) (ev := Signal.normal) :
     Except BudgetError (Option Nat × BudgetedArena) :=
-  if chargedReceivers s ≥ s.budget.receiverLimit then .error .receiverBudgetExhausted
-  else match Owned.receive s.handle s.arena i push ev with
-    | .error code => .error (.transportError code)
-    | .ok (optId, a') => .ok (optId, { s with arena := a' })
+  (receiveStep s i push ev).2
 
 /-- Revoke a live receiver block immediately and queue its deferred return without running
 physical cleanup yet. Because `receiverLimit ≤ returnLimit`,
 every admitted live receiver owner has a reserved return position. -/
 def releaseBudgeted (s : BudgetedArena) (id : Nat) : Except BudgetError BudgetedArena :=
   if s.pendingReturns.length ≥ s.budget.returnLimit then .error .returnBudgetExhausted
-  else match Owned.revoke s.handle s.arena id with
+  else match Owned.revoke s.handle.core s.arena id with
     | none => .error (.transportError .failedPrecondition)
     | some (t, a') =>
       .ok { s with arena := a', pendingReturns := (id, t) :: s.pendingReturns }
@@ -152,25 +214,33 @@ def releaseBudgeted (s : BudgetedArena) (id : Nat) : Except BudgetError Budgeted
 /-- Forget a live receiver owner: removes read access while keeping the owner permanently
 charged against `receiverLimit`. -/
 def forgetOwner (s : BudgetedArena) (id : Nat) : Except BudgetError BudgetedArena :=
-  match s.arena.live.lookup id with
-  | some (.receiver _ _) =>
-    .ok { s with
-      arena := Owned.erase s.arena id
-      forgottenOwners := id :: s.forgottenOwners }
-  | _ => .error (.transportError .failedPrecondition)
+  if s.arena.bound != some s.handle.core.route then .error (.transportError .notFound)
+  else match s.arena.live.lookup id with
+    | some (.receiver _ _) =>
+      .ok { s with
+        arena := Owned.erase s.arena id
+        forgottenOwners := id :: s.forgottenOwners }
+    | _ => .error (.transportError .failedPrecondition)
 
 /-- Complete physical cleanup for one pending deferred return, restoring its receiver credit
 and recording one completion observation. -/
 def completeReturn (s : BudgetedArena) (id : Nat) : Except BudgetError BudgetedArena :=
-  match s.pendingReturns.lookup id with
-  | none => .error (.transportError .notFound)
-  | some t =>
-    match Owned.completeDeferred s.handle s.arena t with
-    | none => .error (.transportError .failedPrecondition)
-    | some a' =>
-      .ok { s with
-        arena := a'
-        pendingReturns := s.pendingReturns.filter (·.1 != id)
-        completedReturns := id :: s.completedReturns }
+  if !(s.pendingReturns.drop s.budget.returnLimit).isEmpty ||
+      !(s.arena.port.pending.drop s.budget.returnLimit).isEmpty || id ≥ s.arena.next then
+    .error (.transportError .failedPrecondition)
+  else match s.pendingReturns.lookup id with
+    | none => .error (.transportError .notFound)
+    | some t =>
+      if t.key.route != s.handle.core.route.number then .error (.transportError .notFound)
+      else match Owned.completeDeferred s.handle.core s.arena t with
+        | none => .error (.transportError .failedPrecondition)
+        | some a' =>
+          let obs := ZeroCopy.observeRelease (id, t) true
+          .ok { s with
+            arena := a'
+            pendingReturns := s.pendingReturns.filter (·.1 != id)
+            completedReturns := id :: s.completedReturns
+            observations := obs :: s.observations
+            releases := s.releases.record obs }
 
 end UPProtocol.Profile.Transport.Owned

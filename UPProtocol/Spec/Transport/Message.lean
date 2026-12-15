@@ -1,23 +1,29 @@
 import UPProtocol.Spec.Prelude
+import UPProtocol.Spec.Basics.UAttributes
 
 /-!
 # Transport messages and validation
 
 ## Main definitions
 
-`Id.valid`, `Uri.render`, `hintUri`, `Message.valid`, `validate`, `providerReply`.
+`Id.valid`, `Uri.render`, `hintUri`, `traceValid`, `decodeRawKindPriority?`,
+`Message.valid`, `validate`, `providerReply`.
 
 ## Main theorems
 
-See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
-`validated_body`, `ttl_tie`, `past_ttl`.
+See `UPProtocol.Thm.Transport.Classic` for proofs of `validated_body`, `ttl_tie`, `past_ttl`,
+`traceValid_eq_basics` and `raw_priority_rejected`.
 
 ## up-spec References
 
 * `basics/uattributes.adoc`
   * `def~umessage-send-validation-set~2`
+  * `dsn~up-attributes-traceparent~3`
+  * `dsn~up-attributes-request-priority~2`
 * `basics/uri.adoc`
   * `dsn~uri-path-mapping~4`
+* `up-l1/utransport.adoc`
+  * `dsn~utransport-send-refusal-order~1`
 -/
 
 namespace UPProtocol.Transport
@@ -150,15 +156,37 @@ def hintUri (bs : Bytes) : Option Uri := do
   let u : Uri := ⟨name, ← parseHex 4 t, ← parseHex 4 i, ← parseHex 2 v, ← parseHex 4 r⟩
   Option.guard Uri.valid u
 
-/-- W3C traceparent base fields, including nonzero trace and parent IDs. -/
+/-- Single-sourced W3C traceparent validation delegating directly to
+`UPProtocol.Basics.traceValueOptional` (`dsn~up-attributes-traceparent~3`, known-prefix
+and visible-ASCII character domain check; empty string denotes absent trace). -/
 def traceValid (s : String) : Bool :=
-  let digits := fun (n : Nat) (x : String) =>
-    x.length == n && x.toList.all (fun c => hexDigit c && !c.isUpper)
-  s.isEmpty || match s.splitOn "-" with
-    | v :: t :: p :: f :: ext =>
-      digits 2 v && v != "ff" && digits 32 t && digits 16 p && digits 2 f &&
-        t.toList.any (· != '0') && p.toList.any (· != '0') && (v != "00" || ext.isEmpty)
-    | _ => false
+  UPProtocol.Basics.traceValueOptional UPProtocol.Basics.knownPrefixPolicy s
+
+/-- Parameterized W3C traceparent validation exposing the explicit future-version extension
+policy from `UPProtocol.Basics.traceValueOptional`. -/
+def traceValidWith (policy : UPProtocol.Basics.TraceExtensionPolicy) (s : String) : Bool :=
+  UPProtocol.Basics.traceValueOptional policy s
+
+/-- Decode a raw signed 32-bit priority at the wire boundary into a typed `UPriority`,
+rejecting any out-of-domain numeric tag (such as `8` or `-1`) before a typed `Message` can
+be constructed (`def~umessage-send-validation-set~2`). -/
+def priorityOfRaw? (n : Int32) : Option UPriority :=
+  if n = 0 then some .unspecified
+  else if n = 1 then some .cs0
+  else if n = 2 then some .cs1
+  else if n = 3 then some .cs2
+  else if n = 4 then some .cs3
+  else if n = 5 then some .cs4
+  else if n = 6 then some .cs5
+  else if n = 7 then some .cs6
+  else none
+
+/-- Raw kind and priority boundary decoder delegating kind decoding to `UPProtocol.Basics.kind?`
+and enforcing the all-type `UPriority` domain (`0..7`) before constructing a typed `Message`. -/
+def decodeRawKindPriority? (rawKind rawPriority : Int32) : Option (UMessageType × UPriority) := do
+  let k ← UPProtocol.Basics.kind? rawKind
+  let p ← priorityOfRaw? rawPriority
+  some (k, p)
 
 /-- Encode a canonical `UCode` (`0..16`) as its signed 32-bit wire status integer. -/
 def statusOfCode (c : UCode) : Int32 := Int32.ofNat c.toNat
@@ -235,6 +263,12 @@ def Message.shape (m : Message) : Bool :=
     m.source.resource > 0 && !topic && reply && noRequest && m.requestId.any Id.valid
   | .unspecified => false
 
+/-- Policy-parameterized single-message validation threading an explicit future-version
+traceparent extension policy (`02:T16`, `dsn~up-attributes-traceparent~3`). -/
+def Message.validWith (policy : UPProtocol.Basics.TraceExtensionPolicy) (m : Message) : Bool :=
+  m.id.valid && m.source.concrete && m.shape && m.trace.all (traceValidWith policy) &&
+    m.ttl.getD 0 < 2^32 && m.permission.getD 0 < 2^32 && m.bodyValid
+
 /-- Closed single-message validation. Provider equality and authorization are separate. -/
 def Message.valid (m : Message) : Bool :=
   m.id.valid && m.source.concrete && m.shape && m.trace.all traceValid &&
@@ -246,6 +280,11 @@ abbrev ValidMessage := { m : Message // m.valid = true }
 /-- No coercion, defaulting or rewriting at the validation boundary. -/
 def validate (m : Message) : Option ValidMessage :=
   if h : m.valid = true then some ⟨m, h⟩ else none
+
+/-- Policy-parameterized validation boundary for deployments pinning a later traceparent version. -/
+def validateWith (policy : UPProtocol.Basics.TraceExtensionPolicy) (m : Message) :
+    Option { x : Message // x.validWith policy = true } :=
+  if h : m.validWith policy = true then some ⟨m, h⟩ else none
 
 /-- Both times use the UUID Unix millisecond clock. Zero is unbounded. -/
 def Message.fresh (m : Message) (now : Nat) : Bool :=

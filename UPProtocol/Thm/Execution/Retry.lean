@@ -8,10 +8,16 @@ import UPProtocol.Spec.Execution.Streamer
 work even when the other route has exhausted its allowance.
 
 ## up-spec References
-* up-l2/dispatchers/README.adoc:70-97,133-216,317-370,386-441
-* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:95-108,271-283,390-448,469-617
-* up-l2/streamer/workers-and-route-gates.adoc:431-455,628
-* up-l2/streamer/egress-metadata-and-invariants.adoc:24-59,139-199,525-550,724-759
+* up-l2/dispatchers/README.adoc:184-217,327-347,471-520
+  (`dsn~dispatcher-queue-unacknowledged~4`, `dsn~dispatcher-retry~4`,
+  `dsn~dispatcher-retention-capacity-bounded~1`,
+  `dsn~dispatcher-rpc-error-response-unsent-accounted~1`)
+* up-l2/streamer/loss-accounting-and-rpc-errors.adoc:77-117,230-271,518-526,710-726
+  (`req~up-streamer-retry-parked-only~1`, `req~up-streamer-dispatch-obligations~2`)
+* up-l2/streamer/workers-and-route-gates.adoc:630-659,704-739
+  (`req~up-streamer-submit-eligibility-sampled~3`, `req~up-streamer-submit-success-forwarded~1`)
+* up-l2/streamer/egress-metadata-and-invariants.adoc:659-724
+  (`req~up-streamer-park-within-budget~1`)
 -/
 
 namespace UPProtocol.Execution.Streamer
@@ -27,8 +33,7 @@ theorem retain_required (r : Route) (c : UCode) (n : Nat)
 theorem retain_iff (r : Route) (c : UCode) (room : Bool) (n : Nat) :
     failed r c room n = .retain ↔
     c ∈ r.transient ∧ room = true ∧ c ∈ r.eligible ∧ 0 < n := by
-  simp [failed, and_assoc]
-  omega
+  cases room <;> simp [failed, and_assoc] <;> grind
 
 /-- Exhaustion and ineligibility both release to send-failure accounting. -/
 theorem retry_stop (r : Route) (c : UCode) (n : Nat) (room : Bool) :
@@ -36,6 +41,58 @@ theorem retry_stop (r : Route) (c : UCode) (n : Nat) (room : Bool) :
     (c ∉ r.eligible → failed r c room n = .refuse (.failed c)) := by
   simp [failed]
   grind
+
+/-- Retention alone ended retry. The underlying failure survives for diagnostics. -/
+theorem retention_only (r : Route) (c : UCode) (n : Nat) (room : Bool) :
+    failed r c room n = .refuse (.retentionFull c) ↔
+      c ∈ r.transient ∧ c ∈ r.eligible ∧ 0 < n ∧ room = false := by
+  cases room <;> simp [failed, and_assoc] <;> grind
+
+/-- Only actual message expiry can yield the deadline code. In particular,
+`UCode.deadlineExceeded` reported by a transport is an operation timeout. -/
+theorem deadline_iff_expired (why : Cause) :
+    code why = .deadlineExceeded ↔ why = .expired := by
+  cases why <;> simp [code]
+  case failed status => cases status <;> decide
+
+/-- On every terminal failed return, the deadline code is equivalent to the actual expiry
+test at disposition, independently of the operation status, gate or retention policy. -/
+theorem failure_deadline_iff (r : Route) (closed : Bool) (t : Ticket) (wall : Option Nat)
+    (status : UCode) (room : Bool) (why : Cause)
+    (stop : postFailure r closed t wall status room = .refuse why) :
+    code why = .deadlineExceeded ↔ expiry t.frame wall = some .expired := by
+  rw [deadline_iff_expired]
+  unfold postFailure failed at stop
+  split at stop <;> simp_all <;> grind
+
+/-- The actual failed return binds every concurrent reason to the same worker loss.
+The journal retains the observations even when another cause determines the RPC code
+(`dsn~dispatcher-selected-cause~2`, `dsn~dispatcher-loss-cause-reported~2`). -/
+theorem failure_reasons_recorded (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (wall : Option Nat) (v : Reverse) (status : UCode) (why : Cause)
+    (pending : s.pending i = some t) (invoked : t.stage = .invoked)
+    (free : s.journal i = none)
+    (stop : postFailure r s.gate.isSome t wall status (hasRoom r s i) = .refuse why) :
+    let u := step r s wall v (.finish i (.failure status))
+    ∃ loss d, u.journal i = some (.discarded loss) ∧ loss.cause = why ∧
+      loss.counted = .worker ∧ loss.failure = some d ∧ d.status = status ∧
+      (d.terminal = true ↔ status ∉ r.transient) ∧
+      (d.ineligible = true ↔ status ∉ r.eligible) ∧
+      (d.boundReached = true ↔ t.fuel = 0) ∧
+      (d.noRoom = true ↔ hasRoom r s i = false) ∧ d.gateClosed = s.gate.isSome := by
+  simp [step, pending, returned, invoked, onFailure, stop, drop, account, free, settle]
+  grind
+
+/-- An existing owner has capacity regardless of other activity. -/
+theorem owner_reparks (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
+    (c : UCode) (v : Reverse) (owner : i ∈ s.owners) (valid : expiry t.frame w = none)
+    (enabled : s.gate = none) (transient : c ∈ r.transient) (eligible : c ∈ r.eligible)
+    (fuel : 0 < t.fuel) :
+    onFailure r s i t w c v = enqueue s i t := by
+  have room : hasRoom r s i = true := by simp [hasRoom, owner]
+  have keep := (retain_iff r c true _).mpr ⟨transient, rfl, eligible, fuel⟩
+  simp only [onFailure, postFailure, valid, enabled, Option.isSome_none, Bool.false_eq_true,
+    ↓reduceIte, keep, park, room]
 
 /-- Each reservation survives arbitrary interleavings on one worker. -/
 theorem containment (r q : Route) (l k : Nat) (xs : List (Bool × Input)) (p : Pool)
@@ -61,35 +118,40 @@ theorem pass_cost (r : Route) (s : State) (i : Nat) (w : Option Nat) (a : Return
 
 /-- A new loss removes the open ticket. -/
 private theorem account_empty (r : Route) (s : State) (i : Nat) (f : Option Frame)
-    (why : Cause) (who : CounterOwner) (v : Reverse) (h : s.journal i = none) :
-    (account r s i f why who v).pending i = none := by
+    (why : Cause) (who : CounterOwner) (v : Reverse) (detail : Option FailureDetail)
+    (h : s.journal i = none) :
+    (account r s i f why who v detail).pending i = none := by
   simp [account, settle, h]
 
 /-- A drop of an unsettled ordinal leaves it with no pending work. -/
 private theorem drop_empty (r : Route) (s : State) (i : Nat) (why : Cause)
-    (v : Reverse) (h : s.journal i = none) : (drop r s i why v).pending i = none := by
+    (v : Reverse) (detail : Option FailureDetail) (h : s.journal i = none) :
+    (drop r s i why v detail).pending i = none := by
   unfold drop
   split
   · assumption
-  · exact account_empty _ _ _ _ _ _ _ h
+  · exact account_empty _ _ _ _ _ _ _ _ h
 
 /-- A service opportunity either finishes or leaves a strictly cheaper retained ticket. -/
 def cheaper (s : State) (i n : Nat) : Prop :=
   s.pending i = none ∨
-    ∃ f k, s.pending i = some ⟨f, k, .parked⟩ ∧ k < n ∧ s.journal i = none
+    ∃ f k c, s.pending i = some ⟨f, k, .parked, c⟩ ∧ k < n ∧ s.journal i = none ∧ 0 < k
 
 /-- A refused ticket satisfies the terminal branch of the decrease measure. -/
 private theorem refused (r : Route) (s : State) (i n : Nat) (why : Cause) (v : Reverse)
-    (free : s.journal i = none) : cheaper (drop r s i why v) i n :=
-  Or.inl (drop_empty r s i why v free)
+    (detail : Option FailureDetail) (free : s.journal i = none) :
+    cheaper (drop r s i why v detail) i n :=
+  Or.inl (drop_empty r s i why v detail free)
 
 /-- Every failed retry ends or retains strictly less fuel. -/
-private theorem failure_cheaper (r : Route) (s : State) (i n : Nat) (f : Frame)
+private theorem failure_cheaper (r : Route) (s : State) (i n : Nat) (f : Frame) (x : Transfer)
     (w : Option Nat) (c : UCode) (free : s.journal i = none) :
-    cheaper (onFailure r s i ⟨f, n - 1, .invoked⟩ w c {}) i n := by
+    cheaper (onFailure r s i ⟨f, n - 1, .invoked, x⟩ w c {}) i n := by
   unfold onFailure
-  cases hp : postFailure r s.gate.isSome ⟨f, n - 1, .invoked⟩ w c (s.parked.length < r.slots) with
-  | refuse why => exact refused _ _ _ _ _ _ free
+  dsimp only
+  cases hp : postFailure r s.gate.isSome ⟨f, n - 1, .invoked, x⟩ w c
+      (hasRoom r s i) with
+  | refuse why => exact refused _ _ _ _ _ _ _ free
   | retain =>
     unfold postFailure at hp
     cases he : expiry f w with
@@ -101,26 +163,25 @@ private theorem failure_cheaper (r : Route) (s : State) (i n : Nat) (f : Frame)
       | false =>
         simp only [hg, Bool.false_eq_true, ↓reduceIte] at hp
         obtain ⟨_, room, _, positive⟩ := (retain_iff ..).mp hp
-        simp only [decide_eq_true_eq] at room
         right
-        refine ⟨f, n - 1, ?_, ?_, ?_⟩
-        · simp [park, room, hold]
+        refine ⟨f, n - 1, x, ?_, ?_, ?_, positive⟩
+        · simp [park, room, enqueue, hold]
         · omega
-        · simp [park, room, hold, free]
+        · simp [park, room, enqueue, hold, free]
 
 /-- A retained ticket advances on the deployed two-action schedule even if the leg fails. -/
-theorem retry_decreases (r : Route) (s : State) (i n : Nat) (f : Frame)
+theorem retry_decreases (r : Route) (s : State) (i n : Nat) (f : Frame) (x : Transfer)
     (w : Option Nat) (a : Return) (free : s.journal i = none)
-    (held : s.pending i = some ⟨f, n, .parked⟩) :
+    (held : s.pending i = some ⟨f, n, .parked, x⟩) :
     cheaper (opportunity r s i w a) i n := by
   simp only [opportunity, step, held, Option.elim, submit]
   cases h : refusal r s.gate.isSome w f with
   | some why =>
-    have removed := drop_empty r s i why {} free
+    have removed := drop_empty r s i why {} none free
     simp [removed, cheaper]
   | none =>
-    let u := hold { s with parked := s.parked.erase i } i ⟨f, n - 1, .invoked⟩
-    have current : u.pending i = some ⟨f, n - 1, .invoked⟩ := by simp [u, hold]
+    let u := invoke r s i ⟨f, n, .parked, x⟩
+    have current : u.pending i = some ⟨f, n - 1, .invoked, x⟩ := by simp [u, invoke, hold]
     have hj : u.journal i = none := free
     change cheaper ((u.pending i).elim u (fun t => returned r u i t w a {})) i n
     rw [current]
@@ -131,9 +192,9 @@ theorem retry_decreases (r : Route) (s : State) (i n : Nat) (f : Frame)
       dsimp only
       split
       · left; simp [settle, hj]
-      · exact refused _ _ _ _ _ _ hj
-    | failure c => exact failure_cheaper _ _ _ _ _ _ _ hj
-    | ackLost => exact failure_cheaper _ _ _ _ _ _ _ hj
+      · exact refused _ _ _ _ _ _ none hj
+    | failure c => exact failure_cheaper _ _ _ _ _ _ _ _ hj
+    | ackLost => exact failure_cheaper _ _ _ _ _ _ _ _ hj
 
 /-- Finished tickets stay absent under any further dedicated retry opportunities. -/
 theorem service_empty (r : Route) (i : Nat) (s : State) (xs : List (Option Nat × Return))
@@ -142,19 +203,35 @@ theorem service_empty (r : Route) (i : Nat) (s : State) (xs : List (Option Nat �
   | nil => rfl
   | cons x xs ih => simpa [service, opportunity, step, done] using ih
 
-/-- Sufficient scheduled opportunities drain a retained ticket without a fairness assumption. -/
-theorem scheduled_drain (r : Route) (i : Nat) (s : State) (xs : List (Option Nat × Return))
-    (free : s.journal i = none) (f : Frame) (n : Nat)
-    (held : s.pending i = some ⟨f, n, .parked⟩) (enough : n < xs.length) :
+/-- On a parked occurrence the fuel itself bounds the remaining start-return pairs.
+A deferred first attempt is included exactly once. -/
+theorem drain_with_fuel (r : Route) (i : Nat) (s : State) (xs : List (Option Nat × Return))
+    (free : s.journal i = none) (f : Frame) (n : Nat) (x : Transfer)
+    (held : s.pending i = some ⟨f, n, .parked, x⟩) (positive : 0 < n) (enough : n ≤ xs.length) :
     (service r i s xs).pending i = none := by
-  induction xs generalizing s n f with
-  | nil => simp at enough
-  | cons x xs ih =>
-    let t := opportunity r s i x.1 x.2
-    change (service r i t xs).pending i = none
-    rcases retry_decreases r s i n f x.1 x.2 free held with done | ⟨g, k, hk, lt, hj⟩
+  induction xs generalizing s n f x with
+  | nil => simp at enough; omega
+  | cons p xs ih =>
+    let u := opportunity r s i p.1 p.2
+    change (service r i u xs).pending i = none
+    rcases retry_decreases r s i n f x p.1 p.2 free held with done | ⟨g, k, c, hk, lt, hj, pos⟩
     · rw [service_empty _ _ _ _ done]
       exact done
-    · exact ih t hj g k hk (by simp at enough; omega)
+    · exact ih u hj g k c hk pos (by simp at enough; omega)
+
+/-- Sufficient scheduled opportunities drain a retained ticket without a fairness assumption. -/
+theorem scheduled_drain (r : Route) (i : Nat) (s : State) (xs : List (Option Nat × Return))
+    (free : s.journal i = none) (f : Frame) (n : Nat) (x : Transfer)
+    (held : s.pending i = some ⟨f, n, .parked, x⟩) (enough : n < xs.length) :
+    (service r i s xs).pending i = none := by
+  induction xs generalizing s n f x with
+  | nil => simp at enough
+  | cons p xs ih =>
+    let t := opportunity r s i p.1 p.2
+    change (service r i t xs).pending i = none
+    rcases retry_decreases r s i n f x p.1 p.2 free held with done | ⟨g, k, c, hk, lt, hj, _⟩
+    · rw [service_empty _ _ _ _ done]
+      exact done
+    · exact ih t hj g k c hk (by simp at enough; omega)
 
 end UPProtocol.Execution.Streamer

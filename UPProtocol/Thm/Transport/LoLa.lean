@@ -9,13 +9,23 @@ import UPProtocol.Spec.Transport.LoLa
 
 ## Main theorems
 
-* `round_trip`, `emitted_parts`, `envelope_round_trip`, `intent_required`.
+* `round_trip`, `emitted_parts`, `envelope_round_trip`, `intent_required`,
+  `bounded_parts_metadata_policy`, `supported_zero_metadata_policy`,
+  `fits_zero_metadata_rejected_when_required`, `fits_empty_source_hint_always_rejected`,
+  `checkEnvelope_zero_metadata_rejected_when_required`,
+  `envelope_round_trip_zero_metadata`,
+  `acquire_empty_metadata_rejected_when_required`,
+  `acquire_empty_metadata_accepted_when_optional`,
+  `encode_zero_metadata_rejected_when_required`, `metadata_policy_agreement_regression`,
+  `acquire_starts_native_unwritten`, `edit_native_written_monotone`,
+  `edit_native_write_once`, `edit_list_native_write_once`.
 
 ## up-spec References
 
 * `up-l1/bindings/lola/profile-and-sample-envelope.adoc`
   * `dsn~up-transport-lola-envelope-layout~1`
 * `up-l1/bindings/lola/routing-hints-and-general-rules.adoc`
+  * `def~up-transport-lola-receive-envelope~1`
   * `dsn~up-transport-lola-hint-use~1`
 -/
 
@@ -51,6 +61,14 @@ theorem bounded_parts (h : Fields) (r : Limits) (base size : Nat)
     h.offset + h.payload ≤ size ∧ base + h.offset + h.payload ≤ r.addressMax := by
   simp only [fits, decide_eq_true_eq] at ok
   omega
+
+/-- Geometry enforces nonzero source hints unconditionally and nonzero metadata exactly when
+`r.metadataRequired = true`. -/
+theorem bounded_parts_metadata_policy (h : Fields) (r : Limits) (base size : Nat)
+    (ok : fits h r base size) :
+    (r.metadataRequired = true → 0 < h.metadata) ∧ 0 < h.sourceHint := by
+  simp only [fits, decide_eq_true_eq] at ok
+  exact ⟨ok.1, ok.2.1⟩
 
 /-- Every complete encoding preserves the exact numeric header, regardless of padding. -/
 theorem emitted_header (p : Parts) (f : Fields) (ok : widths f) :
@@ -123,5 +141,370 @@ theorem envelope_round_trip (p : Parts) (base : Nat) (r : Limits)
   simp only [assembled_extent, Bind.bind, Option.bind, geometry, src, dst, source, sink,
     Bool.true_and, guard, ite_true, pure]
   exact congrArg some (emitted_parts p base r.alignment)
+
+/-- `supported` rejects a zero metadata ceiling when `metadataRequired = true` and permits it
+when `metadataRequired = false` (preserving all route and alignment mapping checks). -/
+theorem supported_zero_metadata_policy (h : Handle) (r : Limits) (base : Nat)
+    (others : List Nat) :
+    supported h { r with metadata := 0 } base others =
+      (!r.metadataRequired &&
+        (h.route.storage == .zeroCopy && r.alignment == h.route.alignment &&
+          r.payload == h.route.maxBytes && setupMaps r base others)) := by
+  cases r.metadataRequired <;>
+    simp [supported, setupMaps]
+
+/-- When `r.metadataRequired = true`, zero metadata length fails `fits`, `inspect`, and
+`checkEnvelope`. -/
+theorem fits_zero_metadata_rejected_when_required (h : Fields) (r : Limits) (base size : Nat)
+    (req : r.metadataRequired = true) (zero : h.metadata = 0) :
+    fits h r base size = false := by
+  simp [fits, req, zero]
+
+/-- An empty source hint always fails `fits`, even when `metadataRequired = false`. -/
+theorem fits_empty_source_hint_always_rejected (h : Fields) (r : Limits) (base size : Nat)
+    (empty : h.sourceHint = 0) :
+    fits h r base size = false := by
+  simp [fits, empty]
+
+private theorem option_failure_eq_none {α : Type} : (failure : Option α) = none := rfl
+private theorem option_pure_eq_some {α : Type} (x : α) : (pure x : Option α) = some x := rfl
+
+/-- When `r.metadataRequired = true`, `checkEnvelope` rejects any assembled zero-metadata
+envelope before hint parsing. -/
+theorem checkEnvelope_zero_metadata_rejected_when_required (p : Parts) (base : Nat) (r : Limits)
+    (req : r.metadataRequired = true) (zero : p.metadata = [])
+    (width : widths (header p base r.alignment)) :
+    checkEnvelope r base (assemble p (header p base r.alignment)) = none := by
+  have hMeta : (header p base r.alignment).metadata = 0 := by simp [header, zero]
+  have hBad : fits (header p base r.alignment) r base
+      ((header p base r.alignment).offset + (header p base r.alignment).payload) = false :=
+    fits_zero_metadata_rejected_when_required _ r base _ req hMeta
+  unfold checkEnvelope inspect
+  rw [emitted_header p (header p base r.alignment) width]
+  simp only [assembled_extent, Bind.bind, Option.bind, hBad, guard, Bool.false_eq_true, ↓reduceIte,
+    option_failure_eq_none, Option.map]
+
+/-- When `r.metadataRequired = false`, a valid aligned zero-metadata envelope round-trips
+through `checkEnvelope` when its hints parse (even when `r.metadata = 0`). -/
+theorem envelope_round_trip_zero_metadata (p : Parts) (base : Nat) (r : Limits)
+    (opt : r.metadataRequired = false) (zero : p.metadata = [])
+    (width : widths (header p base r.alignment))
+    (srcPos : 0 < p.source.length) (payOk : p.payload.length ≤ r.payload)
+    (alignPos : 0 < r.alignment)
+    (addrOk : let f := header p base r.alignment
+              base + (f.offset + f.payload) ≤ r.addressMax)
+    (source : (hintUri p.source).isSome)
+    (sink : p.sink.isEmpty || (hintUri p.sink).isSome) :
+    checkEnvelope r base (assemble p (header p base r.alignment)) = some p := by
+  apply envelope_round_trip p base r width _ source sink
+  dsimp only
+  simp only [fits, header, zero, List.length_nil, opt, decide_eq_true_eq]
+  have hAddr : base + (24 + p.source.length + p.sink.length + 0 +
+      (r.alignment - (base + (24 + p.source.length + p.sink.length + 0)) % r.alignment) %
+        r.alignment + p.payload.length) ≤ r.addressMax := by
+    simpa [header, zero] using addrOk
+  have hAlign : (base + (24 + p.source.length + p.sink.length + 0 +
+      (r.alignment - (base + (24 + p.source.length + p.sink.length + 0)) % r.alignment) %
+        r.alignment)) % r.alignment = 0 := by
+    let start := base + (24 + p.source.length + p.sink.length + 0)
+    have hsum : base + (24 + p.source.length + p.sink.length + 0 +
+        (r.alignment - start % r.alignment) % r.alignment) =
+        start + (r.alignment - start % r.alignment) % r.alignment := by omega
+    rw [hsum]
+    have hmod : start % r.alignment < r.alignment := Nat.mod_lt _ alignPos
+    by_cases hz : start % r.alignment = 0
+    · rw [hz, Nat.sub_zero, Nat.mod_self, Nat.add_zero, hz]
+    · have hlt : r.alignment - start % r.alignment < r.alignment := by omega
+      rw [Nat.mod_eq_of_lt hlt]
+      have hdiv := Nat.div_add_mod start r.alignment
+      have hmul : start + (r.alignment - start % r.alignment) =
+          r.alignment * (start / r.alignment + 1) := by
+        rw [Nat.mul_add, Nat.mul_one]; omega
+      rw [hmul, Nat.mul_mod_right]
+  refine ⟨by simp, srcPos, Nat.zero_le _, payOk, by omega, by omega, hAddr, alignPos, hAlign⟩
+
+/-- `acquire` rejects empty raw metadata when `cfg.limits.metadataRequired = true`. -/
+theorem acquire_empty_metadata_rejected_when_required (cfg : Setup) (m : Message)
+    (request : Option Nat) (req : cfg.limits.metadataRequired = true) :
+    acquire cfg m request [] = none := by
+  simp [acquire, req, guard]
+
+/-- `acquire` accepts empty raw metadata when `cfg.limits.metadataRequired = false`,
+even when `cfg.limits.metadata = 0`, provided request bounds and encoding presence agree. -/
+theorem acquire_empty_metadata_accepted_when_optional (cfg : Setup) (m : Message)
+    (request : Option Nat) (opt : cfg.limits.metadataRequired = false)
+    (bound : request.getD 0 ≤ cfg.handle.route.maxBytes)
+    (enc : request.isSome = m.encoding.isSome) :
+    (acquire cfg m request []).isSome = true := by
+  simp [acquire, opt, bound, enc, guard]
+
+/-- `encode` rejects empty metadata when `cfg.limits.metadataRequired = true`. -/
+theorem encode_zero_metadata_rejected_when_required (cfg : Setup) (a : Acquisition cfg)
+    (req : cfg.limits.metadataRequired = true) (empty : a.metadata = []) :
+    encode a = none := by
+  unfold encode
+  dsimp only
+  have hMeta : (header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
+      cfg.limits.alignment).metadata = 0 := by
+    simp [header, partsOf, empty]
+  have hBad : fits (header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
+      cfg.limits.alignment) cfg.limits cfg.base
+      ((header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
+        cfg.limits.alignment).offset +
+       (header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
+        cfg.limits.alignment).payload) = false :=
+    fits_zero_metadata_rejected_when_required _ _ _ _ req hMeta
+  simp [hBad, guard]
+
+/-- Regression for `CA-04-B02` (`def~up-transport-lola-receive-envelope~1`,
+`dsn~up-transport-lola-envelope-layout~1`): verifies `supported`, `fits`, `acquire`, and
+`checkEnvelope` agree under both `metadataRequired = false` and `metadataRequired = true`,
+while keeping nonempty source hints mandatory in both branches. -/
+theorem metadata_policy_agreement_regression
+    (srcBytes : Bytes) (hSrcLen : srcBytes.length = 16) (hSrcValid : (hintUri srcBytes).isSome) :
+    let src : Uri := ⟨"dev1", 1, 1, 1, 0x9876⟩
+    let rt : Route :=
+      { number := 1, source := src, storage := .zeroCopy, wire := .serialized
+        maxBytes := 8, alignment := 8, fixed := false, slots := 4, depth := 1
+        paths := [⟨.send, [], none⟩] }
+    let cap : Capability :=
+      { storage := .zeroCopy, maxBytes := 8, alignment := 8, slots := 4, depth := 2 }
+    let msg : Message :=
+      { id := ⟨1, 1⟩, kind := .publish, source := src, encoding := some 0
+        payload := some [7] }
+    let optLim : Limits :=
+      { metadata := 0, payload := 8, alignment := 8, metadataRequired := false }
+    let reqLim : Limits :=
+      { metadata := 0, payload := 8, alignment := 8, metadataRequired := true }
+    let reqLimPos : Limits :=
+      { metadata := 4, payload := 8, alignment := 8, metadataRequired := true }
+    let pZero : Parts := { source := srcBytes, sink := [], metadata := [], payload := [7] }
+    let pOne : Parts := { source := srcBytes, sink := [], metadata := [7], payload := [7] }
+    let bsZero := assemble pZero (header pZero 8 8)
+    let bsOne := assemble pOne (header pOne 8 8)
+    match admitRoute rt cap with
+    | none => False
+    | some h =>
+      -- `supported` agrees with `metadataRequired` on zero metadata ceiling (P098)
+      supported h optLim 8 [16] = true ∧
+      supported h reqLim 8 [16] = false ∧
+      supported h reqLimPos 8 [16] = true ∧
+      -- `checkEnvelope` accepts zero metadata when optional, rejects when required (P021/P022)
+      checkEnvelope optLim 8 bsZero = some pZero ∧
+      checkEnvelope reqLimPos 8 bsZero = none ∧
+      checkEnvelope reqLimPos 8 bsOne = some pOne ∧
+      -- Nonempty source hint remains mandatory even when `metadataRequired = false`
+      fits ⟨0, 0, 24, 0, 0⟩ optLim 8 24 = false ∧
+      -- `acquire` agrees with `metadataRequired` on empty vs 1-byte metadata (P097)
+      (match hOpt : supported h optLim 8 [16] with
+       | false => False
+       | true =>
+         let cfgOpt : Setup := ⟨h, optLim, 8, [16], hOpt⟩
+         (acquire cfgOpt msg (some 1) []).isSome = true) ∧
+      (match hReq : supported h reqLimPos 8 [16] with
+       | false => False
+       | true =>
+         let cfgReq : Setup := ⟨h, reqLimPos, 8, [16], hReq⟩
+         acquire cfgReq msg (some 1) [] = none ∧
+         (acquire cfgReq { msg with payload := some [] } (some 0) [1]).isSome = true) := by
+  intro src rt cap msg optLim reqLim reqLimPos pZero pOne bsZero bsOne
+  have hSetup : setup rt cap = none := by decide
+  let h : Handle := ⟨rt, cap, hSetup⟩
+  have hh : admitRoute rt cap = some h := by simp [admitRoute, hSetup, h]
+  rw [hh]
+  have hWZero : widths (header pZero 8 8) = true := by
+    simp [widths, header, pZero, hSrcLen]
+  have hWOne : widths (header pOne 8 8) = true := by
+    simp [widths, header, pOne, hSrcLen]
+  have hEnvOpt : checkEnvelope optLim 8 bsZero = some pZero := by
+    refine envelope_round_trip_zero_metadata pZero 8 optLim rfl rfl hWZero
+      (by simp [pZero, hSrcLen]) (by simp [pZero, optLim]) (by simp [optLim]) ?_ hSrcValid
+      (by simp [pZero])
+    simp [header, pZero, optLim, hSrcLen]
+  have hEnvReqBad : checkEnvelope reqLimPos 8 bsZero = none :=
+    checkEnvelope_zero_metadata_rejected_when_required pZero 8 reqLimPos rfl rfl hWZero
+  have hEnvReqOk : checkEnvelope reqLimPos 8 bsOne = some pOne := by
+    refine envelope_round_trip pOne 8 reqLimPos hWOne ?_ hSrcValid (by simp [pOne])
+    simp [fits, header, pOne, reqLimPos, hSrcLen]
+  have hOptSup : supported h optLim 8 [16] = true := by
+    simp [supported, setupMaps, alignmentOk, h, rt, optLim]
+  have hReqBad : supported h reqLim 8 [16] = false := by
+    simp [supported, setupMaps, alignmentOk, h, rt, reqLim]
+  have hReqSup : supported h reqLimPos 8 [16] = true := by
+    simp [supported, setupMaps, alignmentOk, h, rt, reqLimPos]
+  refine ⟨hOptSup, hReqBad, hReqSup, hEnvOpt, hEnvReqBad, hEnvReqOk, rfl, ?_, ?_⟩
+  · split
+    · rename_i hFalse; rw [hOptSup] at hFalse; cases hFalse
+    · rename_i hTrue
+      exact acquire_empty_metadata_accepted_when_optional ⟨h, optLim, 8, [16], hTrue⟩ msg
+        (some 1) rfl (by simp [h, rt]) rfl
+  · split
+    · rename_i hFalse; rw [hReqSup] at hFalse; cases hFalse
+    · rename_i hTrue
+      refine ⟨acquire_empty_metadata_rejected_when_required ⟨h, reqLimPos, 8, [16], hTrue⟩ msg
+        (some 1) rfl, ?_⟩
+      simp [acquire, guard, h, rt, reqLimPos, msg]
+
+/-- Every fresh LoLa acquisition starts with `slot.nativeWritten = false`. -/
+theorem acquire_starts_native_unwritten (cfg : Setup) (m : Message) (request : Option Nat)
+    (raw : Bytes) (a : Acquisition cfg) (hAcq : acquire cfg m request raw = some a) :
+    a.slot.nativeWritten = false := by
+  unfold acquire at hAcq
+  by_cases h1 : (request.getD 0 ≤ cfg.handle.route.maxBytes &&
+      (request.isSome == m.encoding.isSome)) = true
+  · by_cases h2 : ((!cfg.limits.metadataRequired || !raw.isEmpty) &&
+        raw.length ≤ cfg.limits.metadata) = true
+    · simp [guard, h1, h2] at hAcq
+      cases hAcq
+      rfl
+    · simp only [Bind.bind, Option.bind, guard, h1, h2, ↓reduceIte,
+        option_pure_eq_some, option_failure_eq_none] at hAcq
+      cases hAcq
+  · simp only [Bind.bind, Option.bind, guard, h1, option_failure_eq_none] at hAcq
+    cases hAcq
+
+/-- Once `slot.nativeWritten = true`, no `LoLa.edit` operation can clear it. -/
+theorem edit_native_written_monotone {cfg : Setup} (a a' : Acquisition cfg) (op : ZeroCopy.Edit)
+    (hSet : a.slot.nativeWritten = true) (hEdit : edit a op = some a') :
+    a'.slot.nativeWritten = true := by
+  unfold edit at hEdit
+  cases hs : ZeroCopy.editSlot cfg.handle a.slot op with
+  | none => simp [hs] at hEdit
+  | some w =>
+    simp only [hs, Bind.bind, Option.bind, pure, Option.some.injEq] at hEdit
+    subst hEdit
+    cases op with
+    | length n =>
+      unfold ZeroCopy.editSlot ZeroCopy.record at hs
+      dsimp only at hs
+      by_cases h1 : n.getD 0 > a.slot.extent
+      · simp only [h1, ↓reduceIte, Bind.bind, Option.bind, guard,
+          option_failure_eq_none] at hs
+        cases hs
+      · by_cases h2 : (!a.slot.sample.consumed.isEmpty) = true
+        · simp only [h1, h2, ↓reduceIte, Bind.bind, Option.bind, guard,
+            option_failure_eq_none] at hs
+          cases hs
+        · simp only [h1, h2, Bool.false_eq_true, ↓reduceIte, Bind.bind, Option.bind, guard,
+            option_pure_eq_some] at hs
+          cases hs; exact hSet
+    | shortenTo n =>
+      unfold ZeroCopy.editSlot ZeroCopy.shorten at hs
+      dsimp only at hs
+      by_cases h1 : (cfg.handle.route.fixed || decide (a.slot.extent < n) ||
+          decide (a.slot.length.getD 0 > n) || !a.slot.sample.consumed.isEmpty) = true
+      · simp only [h1, ↓reduceIte] at hs; cases hs
+      · simp only [h1] at hs
+        cases hs; exact hSet
+    | write bs =>
+      unfold ZeroCopy.editSlot at hs
+      by_cases h1 : bs.length ≤ a.slot.extent
+      · by_cases h2 : (!(cfg.handle.route.wire != .serialized) || !a.slot.nativeWritten) = true
+        · simp only [h1, h2, guard, ↓reduceIte, Bind.bind, Option.bind,
+            option_pure_eq_some] at hs
+          split at hs
+          · cases hs
+          · simp only [Option.some.injEq] at hs
+            cases hs
+            simp [hSet]
+        · simp only [h1, h2, guard, ↓reduceIte, Bind.bind, Option.bind,
+            option_pure_eq_some, option_failure_eq_none] at hs
+          cases hs
+      · simp only [h1, guard, ↓reduceIte, Bind.bind, Option.bind,
+          option_failure_eq_none] at hs
+        cases hs
+    | initializeTail =>
+      unfold ZeroCopy.editSlot at hs
+      by_cases h1 : a.slot.sample.consumed.isEmpty = true
+      · simp [h1, guard] at hs
+        cases hs; exact hSet
+      · simp only [h1, guard, Bind.bind, Option.bind, option_failure_eq_none] at hs
+        cases hs
+    | fill indices =>
+      unfold ZeroCopy.editSlot at hs
+      cases hf : a.slot.sample.fill cfg.handle indices with
+      | none => simp [hf] at hs
+      | some s =>
+        simp only [hf, Bind.bind, Option.bind, pure, Option.some.injEq] at hs
+        cases hs; exact hSet
+    | observe path =>
+      unfold ZeroCopy.editSlot at hs
+      cases hc : consume cfg.handle (ZeroCopy.physical a.slot) path with
+      | none => simp [hc] at hs
+      | some s =>
+        simp only [hc, Bind.bind, Option.bind, pure, Option.some.injEq] at hs
+        cases hs; exact hSet
+
+/-- Incoming handoff `CA-04-B09` preservation: on a native route, a successful `LoLa.edit`
+`.write` marks `slot.nativeWritten = true` and rejects any immediate second `.write`. -/
+theorem edit_native_write_once {cfg : Setup} (a a1 : Acquisition cfg) (bs1 bs2 : Bytes)
+    (hNative : cfg.handle.route.wire ≠ .serialized)
+    (hFirst : edit a (.write bs1) = some a1) :
+    a1.slot.nativeWritten = true ∧ edit a1 (.write bs2) = none := by
+  have hNe : (cfg.handle.route.wire != .serialized) = true := bne_iff_ne.mpr hNative
+  have hSet : a1.slot.nativeWritten = true := by
+    unfold edit at hFirst
+    cases hs : ZeroCopy.editSlot cfg.handle a.slot (.write bs1) with
+    | none => simp [hs] at hFirst
+    | some w =>
+      simp only [hs, Bind.bind, Option.bind, pure, Option.some.injEq] at hFirst
+      subst hFirst
+      unfold ZeroCopy.editSlot at hs
+      by_cases h1 : bs1.length ≤ a.slot.extent
+      · by_cases h2 : (!a.slot.nativeWritten) = true
+        · simp only [h1, hNe, h2, guard, Bool.not_true, Bool.false_or, ↓reduceIte,
+            Bind.bind, Option.bind, option_pure_eq_some] at hs
+          split at hs
+          · cases hs
+          · simp only [Option.some.injEq] at hs
+            cases hs
+            simp
+        · simp only [h1, hNe, h2, guard, Bool.not_true, Bool.false_or, ↓reduceIte,
+            Bind.bind, Option.bind, option_pure_eq_some, option_failure_eq_none] at hs
+          cases hs
+      · simp only [h1, guard, ↓reduceIte, Bind.bind, Option.bind,
+          option_failure_eq_none] at hs
+        cases hs
+  refine ⟨hSet, ?_⟩
+  unfold edit ZeroCopy.editSlot
+  by_cases hLen : bs2.length ≤ a1.slot.extent
+  · simp only [hLen, hNe, hSet, guard, Bool.not_true, Bool.false_or, Bool.false_eq_true,
+      ↓reduceIte, Bind.bind, Option.bind, option_pure_eq_some, option_failure_eq_none]
+  · simp only [hLen, guard, ↓reduceIte, Bind.bind, Option.bind, option_failure_eq_none]
+
+/-- Incoming handoff `CA-04-B09` over multi-step edit histories: after one native `.write`
+succeeds on a LoLa acquisition, no sequence of intervening `LoLa.edit` operations can permit
+a second `.write` on the same acquisition. -/
+theorem edit_list_native_write_once {cfg : Setup} (ops : List ZeroCopy.Edit)
+    (a a1 a2 : Acquisition cfg) (bs1 bs2 : Bytes)
+    (hNative : cfg.handle.route.wire ≠ .serialized)
+    (hFirst : edit a (.write bs1) = some a1)
+    (hSteps : ops.foldlM edit a1 = some a2) :
+    edit a2 (.write bs2) = none := by
+  have hSet1 : a1.slot.nativeWritten = true :=
+    (edit_native_write_once a a1 bs1 bs2 hNative hFirst).1
+  have hMono : ∀ (xs : List ZeroCopy.Edit) (x y : Acquisition cfg),
+      x.slot.nativeWritten = true → xs.foldlM edit x = some y → y.slot.nativeWritten = true := by
+    intro xs
+    induction xs with
+    | nil =>
+      intro x y hx hEq
+      simp only [List.foldlM_nil, pure, Option.some.injEq] at hEq
+      subst hEq; exact hx
+    | cons op rest ih =>
+      intro x y hx hEq
+      simp only [List.foldlM_cons, Bind.bind, Option.bind] at hEq
+      cases hStep : edit x op with
+      | none => simp [hStep] at hEq
+      | some mid =>
+        simp only [hStep] at hEq
+        exact ih mid y (edit_native_written_monotone x mid op hx hStep) hEq
+  have hSet2 : a2.slot.nativeWritten = true := hMono ops a1 a2 hSet1 hSteps
+  have hNe : (cfg.handle.route.wire != .serialized) = true := bne_iff_ne.mpr hNative
+  unfold edit ZeroCopy.editSlot
+  by_cases hLen : bs2.length ≤ a2.slot.extent
+  · simp only [hLen, hNe, hSet2, guard, Bool.not_true, Bool.false_or, Bool.false_eq_true,
+      ↓reduceIte, Bind.bind, Option.bind, option_pure_eq_some, option_failure_eq_none]
+  · simp only [hLen, guard, ↓reduceIte, Bind.bind, Option.bind, option_failure_eq_none]
 
 end UPProtocol.Transport.LoLa

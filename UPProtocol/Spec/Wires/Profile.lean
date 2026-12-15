@@ -14,7 +14,9 @@ Use `reserve` and `finish` for senders. `verifySerialized` covers all physical p
 * up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc
   (oft-sid req~wire-e2e-common-profile-v1~1, req~wire-e2e-common-crc-parameters~1,
   req~wire-e2e-common-crc-stored-big-endian~1, req~wire-e2e-common-crc-scope~1,
-  req~wire-e2e-common-serialized-coverage~1, req~wire-e2e-common-corrupt-response-tuples~1).
+  req~wire-e2e-common-serialized-coverage~1, req~wire-e2e-common-corrupt-response-tuples~1,
+  req~wire-e2e-common-no-truncation~1, req~wire-e2e-common-never-truncated~1,
+  req~wire-e2e-common-refusal-by-name~1).
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-length-crc-corrupt~1,
   req~wire-e2e-corrupt-first~1, req~wire-e2e-undeclared-before-mismatch~1).
 -/
@@ -183,6 +185,25 @@ def verifySerialized (k : Kind) (n : Numbers) (f : Bytes) : Option Fault :=
   if integrity k f (f.drop (headerSize k)) true then classifyID n (field f 0 4)
   else some .corrupt
 
+/-- Header field that failed a range or domain check before transmission
+(`req~wire-e2e-common-refusal-by-name~1`). -/
+inductive HeaderField where
+  /-- Server/method Data-ID at offsets `[0, 4)` (`u32`). -/
+  | serverDataID
+  /-- Echoed client Source ID at offsets `[24, 28)` (`u32`). -/
+  | clientSourceID
+  /-- Echoed 48-bit request counter at offsets `[8, 14)`. -/
+  | counter
+  /-- Echoed 80-bit request incarnation at offsets `[14, 24)`. -/
+  | incarnation
+  /-- Response result octet at offset `29` (`0..3`). -/
+  | result
+  /-- Response status field at offsets `[30, 32)` (`0..16`, tuple-constrained). -/
+  | status
+  /-- Response refusal-kind octet at offset `32` (`0` ordinary, `1..7` refusal). -/
+  | refusalKind
+  deriving Repr, DecidableEq
+
 /-- Named failures before and after counter consumption. -/
 inductive SendError where
   /-- Data-ID exceeds u32. -/
@@ -207,6 +228,8 @@ inductive SendError where
   | idle
   /-- Invalid reply fields or shape. -/
   | response
+  /-- Named header field failed its width or tuple domain check before transmission. -/
+  | fieldOutOfRange (field : HeaderField)
   deriving Repr, DecidableEq
 
 /-- One sequence originator. The one-past maximum is exhaustion, never a wire value. -/
@@ -269,12 +292,40 @@ structure Reply where
   refusal : Nat
   deriving DecidableEq, Repr
 
-/-- Checked method prefix through the last reserved byte. -/
+/-- Validate response `(result, status, refusal)` components individually by name before
+encoding, refusing out-of-range or cross-row values without truncation. -/
+def checkResponseFields (result status refusal : Nat) : Except SendError Unit :=
+  match result with
+  | 0 =>
+    if status ≠ 0 then .error (.fieldOutOfRange .status)
+    else if refusal ≠ 0 then .error (.fieldOutOfRange .refusalKind)
+    else .ok ()
+  | 1 =>
+    if !(1 ≤ status ∧ status ≤ 16) then .error (.fieldOutOfRange .status)
+    else if refusal ≠ 0 then .error (.fieldOutOfRange .refusalKind)
+    else .ok ()
+  | 2 | 3 =>
+    if status ≠ 10 then .error (.fieldOutOfRange .status)
+    else if !(1 ≤ refusal ∧ refusal ≤ 7) then .error (.fieldOutOfRange .refusalKind)
+    else .ok ()
+  | _ => .error (.fieldOutOfRange .result)
+
+/-- The shared named validation of one reply's `(result, status, refusal)` tuple
+(`req~wire-e2e-common-refusal-by-name~1`). Every response producer runs it after setup and
+route-kind checks and before dispatching on the body, so an illegal tuple component is refused
+under its own name rather than as a generic body mismatch. -/
+def Reply.checkFields (r : Reply) : Except SendError Unit :=
+  checkResponseFields r.result r.status.toNat r.refusal
+
+/-- Checked method prefix through the last reserved byte. Every out-of-range header field
+or illegal response-tuple component is refused by name without truncation. -/
 def replyHeader (r : Reply) (extent : Nat) : Except SendError Bytes := do
   if extent ≥ 2^32 then throw .extent
-  if r.server ≥ 2^32 ∨ r.client ≥ 2^32 then throw .dataID
-  if r.sent.counter ≥ 2^48 ∨ r.sent.incarnation ≥ 2^80 then throw .response
-  if !responseTuple r.result r.status.toNat r.refusal then throw .response
+  if r.server ≥ 2^32 then throw (.fieldOutOfRange .serverDataID)
+  if r.client ≥ 2^32 then throw (.fieldOutOfRange .clientSourceID)
+  if r.sent.counter ≥ 2^48 then throw (.fieldOutOfRange .counter)
+  if r.sent.incarnation ≥ 2^80 then throw (.fieldOutOfRange .incarnation)
+  r.checkFields
   return writeBE 4 r.server ++ writeBE 4 extent ++ writeBE 6 r.sent.counter ++
     writeBE 10 r.sent.incarnation ++ writeBE 4 r.client ++ [3, .ofNat 8 r.result] ++
     writeBE 2 r.status.toNat ++ [.ofNat 8 r.refusal] ++ List.replicate 7 0

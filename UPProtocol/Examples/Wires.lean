@@ -14,7 +14,7 @@ Proofs live under UPProtocol.Thm.Wires. The checks below exercise concrete outco
 ## up-spec References
 * up-l1/wires/e2e-profile-v1-frame-vectors.json (PC, CS, WV, NV and SB records)
 * up-l1/wires/e2e-profile-v1-data-id-vectors.json (ID and RJ records)
-* up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-profile-v1~1)
+* up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-profile-v1~2)
 -/
 
 namespace UPProtocol.Wires.Examples
@@ -782,10 +782,14 @@ private def registry : Rpc.Deployment :=
   ⟨some 0xf0e2,[(0xf003,countedDesc),(0xf006,repliesDesc),(0xf005,⟨0xf004,3,2,none,none⟩)]⟩
 private def trusted : Path := .direct ⟨some 2,2,true,2⟩
 
+private def withLayout (n align : Nat) (layout : Layout) (spans : List Span) : Agreement :=
+  let ident : Identity := ⟨"Sample",n,align,layout,"le64",true⟩
+  ⟨"route",ident,ident,0xf0e2,some ⟨ident,0xf0e2,spans,"e2e-native-v1"⟩,1,
+    registry,trusted,none,none⟩
+
 private def agreement (n align : Nat) (spans : List Span) : Agreement :=
   let layout := if spans == [⟨0,n⟩] then Layout.scalar .u8 n n else sampleLayout n
-  let ident : Identity := ⟨"Sample",n,align,layout,"le64",true⟩
-  ⟨"route",ident,ident,0xf0e2,some ⟨ident,0xf0e2,spans,"e2e-native-v1"⟩,1,registry,trusted,none⟩
+  withLayout n align layout spans
 
 private def mode : Nat → Mode
   | 1 => .ingress (table id01Key id01Src)
@@ -796,7 +800,7 @@ private def mode : Nat → Mode
 private def frame (k : Nat) (a : Agreement) (status : Nat) (bs : Bytes) : Frame :=
   let src := if k = 3 then id06Src else if k = 2 then id04Src else id01Src
   let pkt : Rpc.Packet := ⟨bs,src,some (Int32.ofNat status),a.encoding,true⟩
-  ⟨pkt,4096,bs.length,some ⟨a.expected,1,none⟩,1,bs.length,true⟩
+  ⟨pkt,4096,bs.length,some ⟨a.expected,1,none⟩,1,bs.length,true, .owned⟩
 
 private def at30 (m : Mode) (a : Agreement) (f : Frame) : Report :=
   assess m a f (some 30) (fun _ => true)
@@ -1228,8 +1232,21 @@ private def nv26 : Bytes :=
 -- SB02
 #guard setup (agreement 8145 1 [⟨0,8145⟩]) 48 ==
   some ⟨"route","Sample",.extent⟩
--- SB03
-#guard setup (agreement 8192 64 [⟨0,1⟩]) 48 ==
+-- SB03 has one readable byte. Check the release independently of the earlier extent gate.
+private def sparse (n : Nat) :=
+  withLayout n 64 (.field "flag" 0 1 1 (.scalar .u8 1 1)) [⟨0,1⟩]
+
+private def sparseCoverage (a : Agreement) : Bool :=
+  match Native.flatten [] 0 a.expected.size a.expected.layout, a.release with
+  | some leaves, some r =>
+    a.expected == a.built && leaves == [⟨["flag"],.u8,⟨0,1⟩⟩] &&
+      r.spans == [⟨0,1⟩] && Native.complete a r leaves
+  | _, _ => false
+
+#guard [8128,8192].all fun n =>
+  (sparse n).expected.size == n && (sparse n).expected.alignment == 64 && sparseCoverage (sparse n)
+#guard extent (sparse 8128) 48 == 8192 && setup (sparse 8128) 48 == none
+#guard extent (sparse 8192) 48 == 8256 && setup (sparse 8192) 48 ==
   some ⟨"route","Sample",.extent⟩
 
 -- NV11 selects header only. NV12 reaches writer validation before tuple rejection.
@@ -1299,13 +1316,23 @@ private def secondLoan (base generation : Nat) :=
 #guard (loan.bind fun (v,_) => (secondLoan 4096 2).bind (readField v · ["time"] 0)).isNone
 private def canBorrow (path : Path) :=
   (borrow (mode 1) {padded with path} sample .idle).loan.isSome
+#guard !canBorrow (.direct ⟨none,2,false,2⟩)
 #guard !canBorrow (.direct ⟨some 1,2,false,1⟩)
+#guard !canBorrow (.direct ⟨some 1,2,true,2⟩)
+#guard canBorrow (.direct ⟨some 3,2,false,1⟩)
 #guard !canBorrow (.direct ⟨some 2,2,true,1⟩)
-#guard !canBorrow (.direct ⟨some 3,2,true,2⟩)
+#guard canBorrow (.direct ⟨some 3,2,true,2⟩)
 #guard !canBorrow (.copy 4096 48 true true) && !canBorrow (.copy 4104 48 true true)
 #guard !canBorrow (.copy 4097 48 true true) && !canBorrow (.copy 8192 48 true false)
 #guard !canBorrow (.copy 8192 48 false true)
 #guard canBorrow (.copy 8192 48 true true)
+private def bilateralCopy (service : Nat) :=
+  {padded with path := .copy 8192 48 true true, copyService := some (2,service)}
+#guard (borrow (mode 1) (bilateralCopy 2) sample .idle).loan.isSome
+#guard setup (bilateralCopy 1) 32 == some ⟨"route","Sample",.path⟩
+#guard (borrow (mode 1) (bilateralCopy 1) sample .idle).loan.isNone
+#guard setup {padded with path := .copy 8192 48 true true} 48 ==
+  some ⟨"route","Sample",.path⟩
 #guard (borrow (mode 1) padded sample (.bounded ⟨30,some 31⟩ none)).loan.isNone
 
 -- The claim and table updates are part of the transaction that granted the view.
@@ -1338,9 +1365,12 @@ private def oneByte := agreement 1 1 [⟨0,1⟩]
 #guard (writeOnce (.granted .owned 3) oneByte 32 [7,0,8]).isNone
 #guard (writeOnce (.granted .owned 33) oneByte 32 (List.replicate 33 0)).bind transmit ==
   some (.sent 1)
-#guard (transmit (.initialized (.forwarding 1 8 true) [7] ⟨[],[],[]⟩)).isNone
-#guard transmit (.initialized .zeroCopy [7] ⟨[],[],[]⟩) == some (.sent 0)
+#guard (transmit (.initialized (.forwarding 1 8 true) [7] ⟨.value,[],[],[]⟩)).isNone
+#guard transmit (.initialized .zeroCopy [7] ⟨.value,[],[],[]⟩) == some (.sent 0)
 #guard (abandon .returned).isNone
+#guard setup oneByte 16 == some ⟨"route","Sample",.header⟩ &&
+  !(prepareRoute oneByte 16 .owned).isOk &&
+  (writeOnce (.granted .owned 17) oneByte 16 (List.replicate 17 0)).isNone
 
 -- The exact common bytes can be emitted on native Value, Failed and Control paths.
 private def response (result : Nat) (status : UCode) (kind : Nat) : Reply :=
@@ -1372,8 +1402,10 @@ namespace SerializedCases
 open Serialized
 private def counted : Format := ⟨.counted,0xf001,1,true,true⟩
 private def raw : Format := ⟨.raw,0xf002,1,false,false⟩
+private def registryPolicy : DeploymentPolicy :=
+  ⟨registry, [(0xf003, 20000), (0xf006, 20000), (0xf005, 56)], []⟩
 private def composition : Composition Bytes :=
-  ⟨bytesContract counted,registry,0xf003,.request,20000,20000,none,none⟩
+  ⟨bytesContractUpTo counted 19948,registry,0xf003,.request,20000,20000,none,none,registryPolicy⟩
 private def replies : Composition Bytes :=
   { composition with
     kind := .response
@@ -1392,7 +1424,6 @@ private def grant : Grant := ⟨6,8,[9,9,9,9,9,9]⟩
   some ⟨[9],some .invalidInput,false⟩
 #guard (read counted 0xf001 (some [1,0,0,0,7]) [9] false) ==
   some ⟨[9],some .allocationFailed,false⟩
-#guard !Serialized.setup {composition with outer := 0xf001}
 #guard Serialized.setup composition
 
 -- Check both a forward and a late delivery with an invalid inner length.
@@ -1508,14 +1539,22 @@ private def newerReader : Endpoint := ⟨extended,[old],16⟩
 #guard signed (k := .i8) ⟨0xff,by simp⟩ == -1
 end XcdrCases
 
--- The second geometry in the profile is the WV25/26 pair.
+-- WV25 and WV26 cover 49 of 128 bytes, excluding the alignment gap and struct padding.
 #guard crc (wv25.take 40 ++ meaningful (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 48 wv25) ==
   0xaa31bec9a2aedfe4
+#guard crc (wv26.take 40 ++ meaningful (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 48 wv26) ==
+  0xaa31bec9a2aedfe4
+#guard [wv25,wv26].all fun bs =>
+  bs.length == 128 && (meaningful (agreement 64 64 [⟨0,1⟩,⟨8,8⟩]) 48 bs).length == 9
 private def nativeResult (f : Frame) := Native.receiveReply client tenure padded f 30
 #guard (nativeResult (frame 3 padded 10 wv08)).completion == some (.advisory 2)
 #guard (nativeResult (frame 3 padded 10 wv07)).completion == some (.finalRejection 1)
 #guard (nativeResult (frame 3 padded 3 wv05)).completion == some (.ordinary .invalidArgument none)
 #guard (nativeResult replyFrame).completion == some (.value .responseValue)
+#guard (let r := Native.timedReply client tenure padded replyFrame none (fun _ => true)
+        r.charge.isNone && r.client.any fun u => !u.call.openCall && u.timeout == some .deadline)
+#guard (Native.receiveReply client tenure padded replyFrame 31).charge ==
+  some (Rpc.debit id06Key .ttl)
 #guard (Native.receiveReply client tenure padded
   {replyFrame with packet := {replyFrame.packet with sender := id07Src}} 31).gates ==
     [.membership]
@@ -1533,6 +1572,7 @@ private def slot : Replay.Slot :=
 #guard Rpc.answer Rpc.undeliverable strict slot ⟨0,8⟩ (.early .identityMismatch) == .silent
 #guard Rpc.answer Rpc.undeliverable (policy .request) slot ⟨0,9⟩ .stale == .control true 1
 #guard Rpc.answer Rpc.undeliverable (policy .request) slot ⟨0,7⟩ .stale == .control false 1
+#guard Rpc.answer (fun _ _ _ _ => true) strict slot ⟨100,8⟩ .duplicate == .control false 2
 #guard (Replay.configure (some 0)).isNone && (Replay.configure (some 256)).isNone
 #guard (Replay.configure (some 255)).isSome
 #guard !Replay.eligible {strict with route := .topic}
@@ -1554,13 +1594,18 @@ private def problem (p : Plan) : Option Issue :=
 
 private def emptyPlan := plan id01Key id07Src
 private def named : Configured := .name "publisher.example"
+-- Empty sender lists still require receiver agreement on an empty-authority fixed sink.
+#guard [id04Key,id02Key].all fun k =>
+  let key := {k with sink := k.sink.map fun s => {s with authority := ""}}
+  (enable ⟨key,[],.unconfigured⟩).isOk &&
+    problem ⟨key,[],named⟩ == some ⟨key,"receiver",none,.authorityMismatch,[]⟩
 #guard (problem emptyPlan).isNone
 #guard problem {emptyPlan with configured := named} ==
-  some ⟨id01Key,"receiver",some id07Src,.authorityMismatch⟩
+  some ⟨id01Key,"receiver",some id07Src,.authorityMismatch,[id07Src]⟩
 #guard problem {emptyPlan with senders := [⟨"peer",id07Src,id01Key,named⟩]} ==
-  some ⟨id01Key,"peer",some id07Src,.authorityMismatch⟩
+  some ⟨id01Key,"peer",some id07Src,.authorityMismatch,[id07Src]⟩
 #guard problem {emptyPlan with senders := [relation "peer" id07Key id07Src]} ==
-  some ⟨id01Key,"peer",some id07Src,.localityConflict⟩
+  some ⟨id01Key,"peer",some id07Src,.localityConflict,[id07Src]⟩
 #guard (problem {emptyPlan with key := {id01Key with locality := .missing}}).bind
   Issue.sender == some id07Src
 #guard (problem {emptyPlan with key := {id01Key with locality := .missing}}).map
@@ -1568,7 +1613,7 @@ private def named : Configured := .name "publisher.example"
 #guard (problem {emptyPlan with key := {id01Key with locality := .named ""}}).map
   Issue.problem == some .invalidLocality
 #guard problem ⟨id23Key,[relation "A" id23Key id23Src,relation "B" id24Key id24Src],
-  .unconfigured⟩ == some ⟨id23Key,"B",some id24Src,.collision⟩
+  .unconfigured⟩ == some ⟨id23Key,"B",some id24Src,.collision,[id24Src]⟩
 -- The four configured/declared pairs, plus malformed configuration and declaration.
 #guard (authorityAgreement .unconfigured .explicitNone).toOption == some true
 #guard (authorityAgreement (.name "local.example") (.named "local.example")).toOption ==
@@ -1616,7 +1661,8 @@ private def restarted :=
 #guard (record {} ⟨4,8⟩).figures.neverArrived.isNone
 #guard (record {} ⟨4,8⟩).figures.join == some ⟨4,8⟩
 #guard restarted.figures.restarts == 1 && restarted.figures.resyncs == 0
-#guard restarted.figures.notDelivered == .exact 0 && restarted.figures.cumulative == .exact 0
+#guard restarted.figures.notDelivered == .exact 0 &&
+  restarted.figures.cumulative.reading == .exact 0
 
 -- A lost sole observation versus a redundant duplicate during contention.
 private def loser (n : Nat) :=
@@ -1629,7 +1675,7 @@ private def loser (n : Nat) :=
 #guard (loser 2).figures.neverArrived == some .unknown
 #guard (loser 2).figures.refused .contended == 1 && (loser 2).state == (loser 1).state
 private def next := [0,1,2].foldl (fun x n => record x ⟨n,10⟩) (loser 2)
-#guard next.figures.neverArrived == some (.exact 0) && next.figures.cumulative == .unknown
+#guard next.figures.neverArrived == some (.exact 0) && next.figures.cumulative.reading == .unknown
 private def evictedRun :=
   [⟨0,8⟩,⟨1,9⟩,⟨3,9⟩,⟨5,9⟩].foldl record {evidence := {budget := 1}}
 #guard evictedRun.figures.neverArrived == some .unknown
@@ -1660,6 +1706,21 @@ private def bFrame := (Native.emitValue padded bSender true (wv03.drop 48)).2.to
 
 -- Isolate echo failures using new headers and valid CRCs on both compositions.
 private def good := response 0 .ok 0
+-- Length has its own refusal. All seven field names are checked before narrowing.
+private def headerError (r : Reply) (n : Nat := 48) : Option SendError :=
+  match replyHeader r n with
+  | .ok _ => none
+  | .error why => some why
+
+#guard (replyHeader good (2^32 - 1)).isOk && headerError good (2^32) == some .extent
+#guard headerError {good with server := 2^32} == some (.fieldOutOfRange .serverDataID)
+#guard headerError {good with client := 2^32} == some (.fieldOutOfRange .clientSourceID)
+#guard headerError {good with sent := ⟨2^48,0⟩} == some (.fieldOutOfRange .counter)
+#guard headerError {good with sent := ⟨0,2^80⟩} == some (.fieldOutOfRange .incarnation)
+#guard headerError {good with result := 4} == some (.fieldOutOfRange .result)
+#guard headerError {good with status := .aborted} == some (.fieldOutOfRange .status)
+#guard headerError {good with refusal := 1} == some (.fieldOutOfRange .refusalKind)
+
 private def address := {good with client := 0}
 private def stale := {good with sent := {sent with incarnation := 0}}
 private def wrong := {good with sent := {sent with counter := 0}}
@@ -1711,10 +1772,11 @@ namespace SerializedCases
 open Serialized
 
 -- A raw, present empty detail is distinct from a header-only answer.
+private def emptyRowsDep : Rpc.Deployment :=
+  ⟨some 0xf0e2,[(0xf006, ⟨0xf002,2,1,some ⟨0xf002,2,1⟩,some ⟨0xf002,2,1⟩⟩)]⟩
 private def emptyRows : Composition Bytes :=
   {replies with inner := bytesContract raw, errorDetail := some raw
-                deployment := ⟨some 0xf0e2,[(0xf006,
-                  ⟨0xf002,2,1,some ⟨0xf002,2,1⟩,some ⟨0xf002,2,1⟩⟩)]⟩}
+                deployment := emptyRowsDep, policy := ⟨emptyRowsDep, [(0xf006, 20000)], []⟩}
 private def emptyResult (r : Reply) :=
   let body := if r.result == 0 then Body.value [] else .detail (some [])
   let bs := (Serialized.emitReply emptyRows r body true).toOption.getD []
@@ -1741,6 +1803,8 @@ private def outcomeOf (r : Reply) := (emptyResult r).result.bind Except.toOption
 #guard (rx {advisory with present := false} 31).charge == some (Rpc.debit id06Key .ttl)
 #guard (rx {advisory with sender := id07Src, present := false} 31).gates == [.membership]
 #guard (rx advisory 31).update.timeout == some .deadline
+#guard (let r := receiveReplyClocked client tenure replies advisory ⟨none,none,none,true⟩ true
+        r.charge.isNone && !r.update.call.openCall && r.update.timeout == some .deadline)
 
 #guard (routes.filter (fun r => r.1 != 3)).all fun (_,key,src) =>
   let d := {composition with kind := Replay.incoming key}
@@ -1761,36 +1825,71 @@ private def asClientB (bs : Bytes) :=
   some (.wire .undeclaredID)
 #guard asClientB (arrival 4 []).payload == some (.wire .identityMismatch)
 
--- Shared agreement, route minima, private identifiers and independent operational limit.
-private def conflict : Rpc.Deployment := ⟨some 0xf003,[(0xf003,countedDesc)]⟩
-#guard !Serialized.setup {composition with deployment := conflict}
-#guard !Serialized.setup
-  {composition with deployment := ⟨none,[(0xf003,countedDesc),(0xf003,countedDesc)]⟩}
--- The identifier is bound to one composition: raw cannot also select 0xf003, and one
--- description cannot be listed under two identifiers.
-#guard Serialized.setup composition
-#guard !Serialized.setup {composition with inner := bytesContract raw}
-#guard !Serialized.setup
-  {composition with deployment := ⟨none,[(0xf003,countedDesc),(0xf006,countedDesc)]⟩}
--- Counted is bounded variable-length with grammar maximum 4 + (2^32 - 1); raw is
--- unbounded; the reservation intersects that bound with the ceiling and route bound.
+/-- Re-register a composition's own `P_max` in its deployment policy (ODD-B-B11 fixture helper). -/
+private def ceil {α : Type} (d : Composition α) (n : Nat) : Composition α :=
+  let ceilings := d.policy.ceilings.map fun p => if p.1 = d.outer then (p.1, n) else p
+  {d with maxExtent := n, policy := {d.policy with ceilings}}
+
+-- Isolate registry faults. The operational policy always describes the tested deployment.
+private def singleton : Rpc.Deployment := ⟨none,[(0xf003,countedDesc)]⟩
+private def conflict : Rpc.Deployment := {singleton with native := some 0xf003}
+private def registered (dep : Rpc.Deployment) : Composition Bytes :=
+  {composition with deployment := dep, policy := ⟨dep,[(0xf003,20000)],[]⟩}
+
+private def setupCause : Except SetupError Unit → Option SetupError
+  | .error why => some why
+  | .ok _ => none
+
+private def registryRefused (dep : Rpc.Deployment) : Bool :=
+  let d := registered dep
+  setupCause (structuralCheck d) == some .deploymentInvalid &&
+    setupCause (setupCheck d) == some .deploymentInvalid
+
+#guard Serialized.setup (registered singleton)
+#guard registryRefused conflict
+-- Starting from two valid bindings, change only the second identifier or description.
+#guard Serialized.setup (registered ⟨none,[(0xf003,countedDesc),(0xf006,repliesDesc)]⟩)
+#guard registryRefused ⟨none,[(0xf003,countedDesc),(0xf003,repliesDesc)]⟩
+#guard registryRefused ⟨none,[(0xf003,countedDesc),(0xf006,countedDesc)]⟩
+#guard registryRefused ⟨none,[(0xf003,countedDesc),(0xf003,countedDesc)]⟩
+#guard setupCause (structuralCheck {composition with outer := 0xf001}) == some .unassignedOuter
+#guard setupCause (setupCheck {composition with inner := bytesContract raw}) ==
+  some .unassignedOuter
+
+-- Hold the native assignment and release fixed. Only the serialized entry collides.
+private def nativeOnly : Agreement :=
+  {padded with
+    encoding := 0xf003
+    deployment := ⟨some 0xf003,[]⟩
+    release := padded.release.map fun r => {r with encoding := 0xf003}}
+#guard Native.setup nativeOnly 48 == none
+#guard Native.setup {nativeOnly with deployment := conflict} 48 ==
+  some ⟨"route","Sample",.identifier⟩
+
+-- A finite counted grammar still overflows the header. The route limits the value size.
 #guard (bytesContract counted).sizeClass == .bounded (4 + (2^32 - 1))
 #guard (bytesContract raw).sizeClass == .unbounded
+#guard composition.declaredMaxLength == some 20000
+#guard setupCause (structuralCheck {composition with inner := bytesContract counted}) ==
+  some .lengthFieldOverflow
 #guard reservation composition == 20000
 #guard reservation {composition with routeBound := 100} == 100
--- Both receive paths check the full extent against the composition ceiling.
-#guard (receiveValue {composition with maxExtent := 52} nonuniform
+-- A minimum-only writer fits exactly 52 bytes. At the cap the bad CRC reaches integrity.
+#guard (receiveValue (ceil {composition with inner := bytesContractUpTo counted 0} 52) nonuniform
   ⟨id04Src,List.replicate 53 0,true,true⟩ 0xf003 true true).receipt.stage == .encoding
-#guard (receiveValue {composition with maxExtent := 52} nonuniform
-  ⟨id04Src,List.replicate 52 0,true,true⟩ 0xf003 true true).receipt.stage != .encoding
-#guard (Native.setup {padded with deployment := conflict, encoding := 0xf003} 48).isSome
-#guard !Serialized.setup {composition with maxExtent := 0}
-#guard !Serialized.setup {composition with maxExtent := 51}
-#guard Serialized.setup {composition with maxExtent := 52}
+#guard (receiveValue (ceil {composition with inner := bytesContractUpTo counted 0} 52) nonuniform
+  ⟨id04Src,List.replicate 52 0,true,true⟩ 0xf003 true true).receipt.stage == .integrity .corrupt
+#guard !Serialized.setup (ceil composition 0)
+#guard !Serialized.setup (ceil {composition with inner := bytesContractUpTo counted 0} 51)
+#guard Serialized.setup (ceil {composition with inner := bytesContractUpTo counted 0} 52)
+#guard (let d := ceil {composition with inner := bytesContractUpTo counted 0} 52
+        let a := arrival 4 [0,0,0,0]
+        a.payload.length == 52 &&
+          (receiveValue d nonuniform a 0xf003 true true).readback.bind Except.toOption == some [])
 #guard !Serialized.setup {composition with routeBound := 51}
-#guard Serialized.setup {emptyRows with kind := .topic, maxExtent := 32}
-#guard !Serialized.setup {emptyRows with kind := .response, maxExtent := 32}
-#guard (sendProtected {composition with maxExtent := 2} sender [] true).1 == sender
+#guard Serialized.setup (ceil {emptyRows with kind := .topic} 32)
+#guard !Serialized.setup (ceil {emptyRows with kind := .response} 32)
+#guard (sendProtected (ceil composition 2) sender [] true).1 == sender
 
 private def sendCause {α : Type} : Except SendError α → Option SendError
   | .error e => some e
@@ -1837,13 +1936,22 @@ private def emptySuccess := (Serialized.emitReply emptyRows good (.value []) tru
 private def headerOnlyRefusals : Composition Bytes :=
   { replies with
     controlDetail := none
-    deployment := ⟨some 0xf0e2,[(0xf006,⟨0xf001,1,1,some ⟨0xf001,1,1⟩,none⟩)]⟩ }
+    deployment := ⟨some 0xf0e2,[(0xf006,⟨0xf001,1,1,some ⟨0xf001,1,1⟩,none⟩)]⟩
+    policy := ⟨⟨some 0xf0e2,[(0xf006,⟨0xf001,1,1,some ⟨0xf001,1,1⟩,none⟩)]⟩,
+      [(0xf006, 20000)], []⟩ }
 #guard (receiveReply client tenure headerOnlyRefusals advisory 29 true).charge ==
   some (Rpc.debit id06Key (.wire .corrupt))
 
 -- Reuse the real XCDR2 endpoint with a declared read and write allocation point.
 private def xc : Composition XCDR2.Value :=
-  ⟨xcdrContract ⟨[],[],8⟩ 0xf004 true true,registry,0xf005,.request,56,56,none,none⟩
+  ⟨xcdrContract ⟨[],[],8⟩ 0xf004 true true,registry,0xf005,.request,56,56,none,none,
+    registryPolicy⟩
+#guard xcdrIdentifierValid registry [] 0xf004 2
+#guard !xcdrIdentifierValid singleton [⟨0xf00a,3,2⟩] 0xf004 2
+#guard xcdrIdentifierValid singleton [⟨0xf00a,3,2⟩,⟨0xf004,3,2⟩] 0xf004 2
+#guard !xcdrIdentifierValid singleton [⟨0xf004,3,2⟩,⟨0xf004,3,3⟩] 0xf004 2
+#guard [0,1,0xe000,0xffff,0x10000].all fun n =>
+  !Rpc.Deployment.valid ⟨none,[(0xf003,{countedDesc with inner := n})]⟩
 private def xsend := sendProtected xc sender [] true
 #guard Serialized.setup xc && !Serialized.setup {xc with maxExtent := 55}
 #guard sendCause (sendProtected xc sender [] false).2 == some .allocationFailed
@@ -1859,19 +1967,30 @@ private def xp : Rpc.Packet :=
 end SerializedCases
 
 section SharedResponseKey
--- Two server types answering method 257 share one response key projection.
+-- Two enabled services at method 257. Vary only the second plan's locality declaration.
 private def serverA : RawSource := ⟨"server.example",13107,3,2,257⟩
 private def serverB : RawSource := ⟨"server.example",13108,3,2,257⟩
 private def planA := plan id06Key serverA
 private def planB := plan id06Key serverB
+private def zoneB := plan {id06Key with locality := .named "zone.example"} serverB
 private def zero : Rpc.Ledger := fun _ _ _ => 0
 private def merged : Rpc.Counters := fun _ _ => 0
+#guard [planA,planB,zoneB].all fun p => (enable p).isOk
 #guard planA != planB && planA.key == planB.key
+#guard planA.key.resource == zoneB.key.resource && planA.key != zoneB.key
 #guard deriveID id06Key serverA != deriveID id06Key serverB
 -- One shared Counters merges both services' refusals into a single total.
 #guard Rpc.post (Rpc.post merged (Rpc.debit planA.key .membership))
   (Rpc.debit planB.key .membership) id06Key .membership == 2
--- Per-route stores keep them apart.
+#guard Rpc.post merged (Rpc.debit planA.key .membership) zoneB.key .membership == 0
+-- Per-plan stores isolate a single post even when the keys agree.
+#guard (let once := Rpc.postTo zero planA (Rpc.debit planA.key .membership)
+        once planA planA.key .membership == 1 && once planB planB.key .membership == 0 &&
+          once zoneB zoneB.key .membership == 0)
+#guard (let corrupt := Rpc.debit planA.key (.wire .corrupt)
+        let stale := Rpc.debit planA.key .stale
+        corrupt.cause != stale.cause &&
+          Rpc.post (Rpc.post merged corrupt) stale planA.key .e2e == 2)
 private def stores := Rpc.postTo (Rpc.postTo zero planA (Rpc.debit planA.key .membership))
   planB (Rpc.debit planB.key .membership)
 #guard stores planA id06Key .membership == 1 && stores planB id06Key .membership == 1
@@ -1880,7 +1999,7 @@ end SharedResponseKey
 
 section NativeWaitFailed
 open UPProtocol.Wires.Native
---  (`req~wire-native-deadline-acceptance-events~3`): 4th committed outcome (`failed`).
+--  (`req~wire-native-deadline-acceptance-events~4`): 4th committed outcome (`failed`).
 #guard advance (.bounded ⟨10, some 7⟩ none) .sendFailure == .failed
 #guard (advance (.bounded ⟨10, some 10⟩ none) .sendFailure).isFailed == true
 #guard advance (.bounded ⟨10, some 11⟩ none) .sendFailure == .expired
@@ -1892,6 +2011,94 @@ open UPProtocol.Wires.Native
 -- Silent peer (no peerLoss, only wakes) stays pending at t = D and expires at t > D.
 #guard advance (.bounded ⟨10, some 10⟩ none) .wake == .pending
 #guard advance (.bounded ⟨10, some 11⟩ none) .wake == .expired
+
+-- Tier-1B regression (`req~wire-native-deadline-acceptance-events~4` &
+-- `req~wire-e2e-native-profile-v1~2`): nested wait expiry maps to enclosing `.failed`, an already
+-- committed enclosing outcome is immutable, and over-aligned zero-size (`N=0, A=64, H=48`)
+-- separates Response Value (`E=64`) from header-only Control (`H=48`). The branch check reuses
+-- the valid in-scope agreement and the WV12 (64-byte Value) and WV14 (48-byte Control) packets,
+-- so the assessor actually selects each response branch rather than only computing sizes.
+private def t1bLiveWait : Wait := .bounded ⟨50, some 10⟩ (some ⟨200, some 100⟩)
+private def t1bZeroAgr : Agreement := agreement 0 64 []
+private def t1bBranch (status : Nat) (bs : Bytes) : Option Shape :=
+  (at30 (mode 3) t1bZeroAgr (frame 3 t1bZeroAgr status bs)).outcome.toOption
+#guard settleNested .pending t1bLiveWait .expired == .failed &&
+  settleNested .cancelled t1bLiveWait .expired == .cancelled
+#guard [Progress.pending, .success].all fun inner =>
+  settleNested .pending (.bounded ⟨10,some 11⟩ none) inner == .expired &&
+  settleNested .pending (.bounded ⟨10,some 10⟩ (some ⟨10,none⟩)) inner == .expired
+#guard header (mode 3) == 48 && offset t1bZeroAgr 48 == 64 && extent t1bZeroAgr 48 == 64
+#guard wv12.length == 64 && t1bBranch 0 wv12 == some .responseValue
+#guard wv14.length == 48 && t1bBranch 10 wv14 == some .finalControl
+#guard ((writeOnce (.granted .owned 64) t1bZeroAgr 48 wv14).bind transmit) == some (.sent 1)
+#guard ((writeOnce (.granted .owned 64) t1bZeroAgr 48 wv12).bind transmit) == some (.sent 1)
+
+-- All three bodyless rows use only H, even if a Value also occupies exactly H.
+#guard [t1bZeroAgr,zeroAgr].all fun a =>
+  [response 1 .invalidArgument 0, response 2 .aborted 1, response 3 .aborted 2].all fun r =>
+    (Native.emitReply a r none).toOption.any fun bs =>
+      bs.length == 48 && writeBranch 48 bs == .headerOnly &&
+        ((writeOnce (.granted .owned (extent a 48)) a 48 bs).bind transmit) == some (.sent 1)
+#guard (writeOnce (.granted .owned 48) t1bZeroAgr 48 wv14).isNone
+
+-- Tier-1B regression (W05), re-based on PRECHECK B08 / ODD-B-B08: the copy acquisition makes its
+-- single private image from the admitted source, and a later mutation of the shared source
+-- changes nothing read through the retained lease; no caller can substitute bytes.
+private def t1bLay : Layout := .field "v" 0 2 2 (.scalar .u16 1 2)
+private def t1bId : Identity := ⟨"U16", 2, 2, t1bLay, "le64", true⟩
+private def t1bCopyAgr : Agreement :=
+  ⟨"r", t1bId, t1bId, 0xf0e2, none, 1, ⟨some 0xf0e2, []⟩, .copy 1024 64 true true, none, none⟩
+private def t1bCopySrc : Frame :=
+  ⟨⟨[7, 0], id01Src, none, 0xf0e2, true⟩, 64, 64, some ⟨t1bId, 1, none⟩, 1, 2, true, .owned⟩
+private def t1bCopyMut : Frame :=
+  { t1bCopySrc with packet := { t1bCopySrc.packet with bytes := [99, 99] } }
+private def t1bAcq := borrow .plain t1bCopyAgr t1bCopySrc .idle
+#guard (let r := borrow .plain t1bCopyAgr {t1bCopySrc with writer := none} .idle
+        r.loan.isNone && r.image.isNone && r.copies.isEmpty && r.report.charge.isNone &&
+          r.report.plainWriter.any fun d => d.route == "r" && d.post (fun _ => 6) "r" == 7)
+#guard (let bad := {t1bId with layout := .empty, abi := "be64"}
+        let f := {t1bCopySrc with writer := some ⟨bad,1,none⟩}
+        let r := borrow .plain t1bCopyAgr f .idle
+        r.copies.isEmpty && r.loan.isNone && r.report.charge.isNone &&
+          r.report.plainWriter.any fun d => d.post (fun _ => 0) "r" == 1)
+#guard [false,true].all fun present =>
+  let f := {t1bCopySrc with packet := {t1bCopySrc.packet with present, encoding := 0}}
+  let r := borrow .plain t1bCopyAgr f .idle
+  r.image.isNone && r.copies.isEmpty && r.loan.isNone && r.report.plainWriter.isNone &&
+    reason .plain t1bCopyAgr f == some (if present then .encoding else .missingPayload)
+#guard (acquireRecords 31 ⟨0,8⟩ ⟨8,24⟩ true true).isNone
+#guard (acquireRecords 32 ⟨0,8⟩ ⟨8,24⟩ true true).any fun records =>
+  let f := {t1bCopySrc with exclusive := false, records}
+  (borrow .plain t1bCopyAgr f .idle).copies == [2]
+#guard (t1bAcq.loan.bind fun (v, l) => readField v l ["v"] 0) == some ⟨.u16, 7⟩ &&
+  ((borrow .plain t1bCopyAgr t1bCopyMut .idle).loan.bind fun (vMut, _) =>
+    t1bAcq.loan.bind fun (_, l) => readField vMut l ["v"] 0) == some ⟨.u16, 7⟩ &&
+  t1bAcq.copies == [2]
+-- A short (1-byte) source for the 2-byte identity cannot gain a loan, and makes no copy.
+private def t1bCopyShort : Frame :=
+  { t1bCopySrc with packet := { t1bCopySrc.packet with bytes := [7] }, initialized := 1 }
+#guard (borrow .plain t1bCopyAgr t1bCopyShort .idle).loan.isNone &&
+  (borrow .plain t1bCopyAgr t1bCopyShort .idle).copies.isEmpty
+
+-- Tier-1B regression (W08): serialized reply checks membership before evaluating the time
+-- verdict; an undeclared sender stops at `[.membership]` even when the wall clock read fails.
+private def t1bRespKey : RouteKey := ⟨.response, 257, none, .named "srv.example"⟩
+private def t1bPlan : Plan :=
+  ⟨t1bRespKey, [⟨"srv", ⟨"", 13107, 3, 2, 257⟩, t1bRespKey, .name "srv.example"⟩],
+    .name "srv.example"⟩
+private def t1bClient : Rpc.Client :=
+  { tenure := ⟨257, 1, 0⟩, plan := t1bPlan, clientID := 1, sent := ⟨0, 1⟩, deadline := 20 }
+private def t1bRawFmt : Serialized.Format := ⟨.raw, 0xf002, 1, false, false⟩
+private def t1bDep : Rpc.Deployment := ⟨none, [(0xf010, ⟨0xf002, 2, 1, none, none⟩)]⟩
+private def t1bComp : Serialized.Composition Bytes :=
+  { inner := Serialized.bytesContract t1bRawFmt, deployment := t1bDep, outer := 0xf010,
+    kind := .response, maxExtent := 100, routeBound := 100,
+    policy := ⟨t1bDep, [(0xf010, 100)], []⟩ }
+private def t1bNonMemberPkt : Rpc.Packet := ⟨[], ⟨"", 9999, 1, 1, 257⟩, none, 0xf010, true⟩
+private def t1bNoClkResp := Serialized.receiveReplyClocked t1bClient ⟨257, 1, 0⟩ t1bComp
+  t1bNonMemberPkt ⟨none, none, none, false⟩ true
+#guard t1bNoClkResp.gates == [.membership] &&
+  match t1bNoClkResp.result with | some (.error .membership) => true | _ => false
 end NativeWaitFailed
 
 end UPProtocol.Wires.Examples

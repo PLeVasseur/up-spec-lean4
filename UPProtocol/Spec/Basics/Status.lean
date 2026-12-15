@@ -12,7 +12,7 @@ import UPProtocol.Spec.Prelude
 ## up-spec References
 basics/upriority.adoc, `def~upriority-classes~1`, `dsn~upriority-default-class~1`,
 basics/uattributes.adoc, `dsn~up-attributes-request-priority~2`,
-up-core-api/uprotocol/v1/uattributes.proto:112–128 and ucode.proto:23–25.
+up-core-api/uprotocol/v1/uattributes.proto:109–130 and ucode.proto:23–25.
 -/
 
 namespace UPProtocol.Basics

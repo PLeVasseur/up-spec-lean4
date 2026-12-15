@@ -1,23 +1,29 @@
 import UPProtocol.Spec.Basics.Status
+import UPProtocol.Spec.Basics.Permits
 
 /-!
 # Placement, sealing and outstanding backing
 
 ## Main definitions
 `step` orders events for one memory. `report` separates linked storage and retained bytes.
+`OriginPolicy` enforces static-only vs heap-backed origin rules (`req~sdk-memory-minimal-origin~1`,
+`req~sdk-memory-heap-origin~1`). `coversLoad` binds physical placed resources to `Load`.
 
 ## Main theorems
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
 From `Memory.initial`: `initial_reachable_separate` and `initial_budget`.
 
 ## up-spec References
-basics/resources/startup-memory.adoc:105–211,294–307,479–492,559–582,
-`req~sdk-memory-within-region~1`, `req~sdk-memory-region-resident~1`,
-basics/resources/startup-sealing.adoc:95–98,689–769,
+basics/resources/startup-memory.adoc:88–100,174–196,335–350,400–403,
+`req~sdk-memory-static~2`, `req~sdk-memory-minimal-origin~1`,
+`req~sdk-memory-within-region~1`, `req~sdk-memory-region-checked~1`,
+`req~sdk-memory-region-resident~1`, `req~sdk-memory-heap-origin~1`,
+basics/resources/startup-sealing.adoc:95–98,282,577–590,689–769,
 `req~sdk-memory-sealing-found-refused~1`, `req~sdk-memory-sealing-unlinked-retained~1`,
 `req~sdk-memory-sealing-fixed-figures-reported~1`,
-basics/resources/startup-capacities.adoc:416–546,702–716,
-`req~sdk-memory-placement-within-computation~1`, `req~sdk-memory-figures-unestablished~1`.
+basics/resources/startup-capacities.adoc:291–304,553–555,589–605,678–680,
+`req~sdk-memory-placement-within-computation~1`, `def~sdk-memory-capacity-sufficiency~1`,
+`req~sdk-memory-computed-storage-from-load~2`, `req~sdk-memory-figures-unestablished~1`.
 -/
 
 namespace UPProtocol.Basics.Startup
@@ -38,6 +44,50 @@ structure Intake where
   resident : Bool
   deriving DecidableEq
 
+/-- Origin of a startup backing region (`req~sdk-memory-minimal-origin~1`,
+`req~sdk-memory-heap-origin~1`). -/
+inductive Origin where
+  /-- Static or caller-provided non-heap memory (permitted in all startup configurations). -/
+  | staticNonHeap
+  /-- Language Library's optional heap memory source over the platform allocator. -/
+  | heapSource (id : Nat)
+  /-- Configuration-declared allocation provider. -/
+  | declaredProvider (id : Nat)
+  /-- Heap-origin memory presented without an authorized source or declared provider. -/
+  | undeclaredHeap
+  deriving DecidableEq
+
+/-- Startup configuration policy governing permitted backing origins
+(`req~sdk-memory-minimal-origin~1`, `req~sdk-memory-heap-origin~1`). -/
+structure OriginPolicy where
+  /-- True for static-only startup; false for heap-backed startup. -/
+  staticOnly : Bool := true
+  /-- Permitted optional heap memory source IDs when not static-only. -/
+  heapSources : List Nat := []
+  /-- Permitted configuration-declared provider IDs when not static-only. -/
+  declaredProviders : List Nat := []
+  deriving DecidableEq
+
+/-- Enforce `req~sdk-memory-minimal-origin~1` and `req~sdk-memory-heap-origin~1`. -/
+def OriginPolicy.permits (pol : OriginPolicy) : Origin → Bool
+  | .staticNonHeap => true
+  | .heapSource id => !pol.staticOnly && pol.heapSources.contains id
+  | .declaredProvider id => !pol.staticOnly && pol.declaredProviders.contains id
+  | .undeclaredHeap => false
+
+/-- Declared startup backing source or provider and its stated contract policies
+(`req~sdk-heap-startup-report-sources~1`, `req~sdk-heap-startup-report-provider-policy~1`). -/
+structure BackingSource where
+  /-- Source or provider identifier matching `Request.provider`. -/
+  id : Nat
+  /-- Origin classification under `OriginPolicy`. -/
+  origin : Origin
+  /-- Declared acquisition/exhaustion policy including unexcluded contract outcomes. -/
+  acquisition : Heap.Policy
+  /-- Declared failure-disposition policy including cleanup dependencies. -/
+  disposition : Heap.Policy
+  deriving DecidableEq
+
 /-- Half-open physical address interval, with an initial bookkeeping reservation. -/
 structure Region where
   /-- Stable physical region identifier. -/
@@ -50,6 +100,32 @@ structure Region where
   overhead : Nat := 0
   /-- Reviewed contract and observed grant metadata (RG1 and RG2). -/
   grant : Intake
+  /-- Physical backing origin (`req~sdk-memory-minimal-origin~1`,
+  `req~sdk-memory-heap-origin~1`). -/
+  origin : Origin := .staticNonHeap
+  deriving DecidableEq
+
+/-- Resource class of a placed startup object (`req~sdk-memory-static~2`,
+`def~sdk-memory-capacity-sufficiency~1`). -/
+inductive ResourceKind where
+  /-- General or untagged placement. -/
+  | other
+  /-- Queued frame slot (256 B, 16 B aligned in the worked layout). -/
+  | queuedFrame
+  /-- Retained held-frame slot (256 B, 16 B aligned in the worked layout). -/
+  | retainedFrame
+  /-- Call-table entry (48 B, 16 B aligned). -/
+  | callEntry
+  /-- Peer-table entry (32 B, 16 B aligned). -/
+  | peerEntry
+  /-- Async registration entry (64 B, 16 B aligned). -/
+  | registrationEntry
+  /-- Deferred-release backlog entry (32 B, 16 B aligned). -/
+  | releaseEntry
+  /-- Deferred-destruction backlog storage (16 B aligned). -/
+  | destructionBacklog
+  /-- Fixed route/table header (72 B, 16 B aligned in the worked layout). -/
+  | tableHeader
   deriving DecidableEq
 
 /-- One object in one chosen region. The placement ID is also the object ID. -/
@@ -64,9 +140,11 @@ structure Object where
   size : Nat
   /-- Required alignment in bytes. -/
   align : Nat
+  /-- Placed resource category for capacity-sufficiency verification. -/
+  kind : ResourceKind := .other
   deriving DecidableEq
 
-/-- Fixed layout from startup-capacities.adoc:538–546. Counts denote simultaneous maxima. -/
+/-- Fixed layout from startup-capacities.adoc:589–605. Counts denote simultaneous maxima. -/
 structure Load where
   /-- Disjoint queued frames. -/
   queued : Nat
@@ -82,6 +160,21 @@ structure Load where
   releases : Nat
   /-- Pending destructions priced by the deployment in bytes, including padding. -/
   destructionBytes : Nat
+  deriving DecidableEq
+
+/-- Zero load (identity for joint-demand aggregation). -/
+def Load.zero : Load := ⟨0, 0, 0, 0, 0, 0, 0⟩
+
+/-- Simultaneous joint demand of two loads sharing one startup memory: per-resource peak counts
+sum across overlapping lifetimes (`def~sdk-memory-capacity-sufficiency~1`), while `placedBudget`
+applies the shared 72-byte route/table header once and aligns the combined total. -/
+def Load.add (a b : Load) : Load :=
+  ⟨a.queued + b.queued, a.retained + b.retained, a.calls + b.calls, a.peers + b.peers,
+   a.registrations + b.registrations, a.releases + b.releases,
+   a.destructionBytes + b.destructionBytes⟩
+
+/-- Aggregate simultaneous demand across a list of loads sharing one startup memory. -/
+def Load.sum (ls : List Load) : Load := ls.foldl Load.add Load.zero
 
 /-- Offline budget in bytes reserved in placed regions for this 16-byte-aligned layout. -/
 def placedBudget (load : Load) : Nat :=
@@ -139,6 +232,57 @@ def linkable (f : Figures) (r : Region) : Bool :=
   f.regions.all fun t => r.id != t.id &&
     (r.base + r.size ≤ t.base || t.base + t.size ≤ r.base)
 
+/-- Check that every linked region is admitted and pairwise non-overlapping with distinct IDs. -/
+def regionsValid : List Region → Bool
+  | [] => true
+  | r :: rs =>
+    decide (admitted r) &&
+    rs.all (fun t => r.id != t.id &&
+      (r.base + r.size ≤ t.base || t.base + t.size ≤ r.base)) &&
+    regionsValid rs
+
+/-- Check that all placed objects are pairwise disjoint with distinct identities. -/
+def pairwiseSeparate : List Object → Bool
+  | [] => true
+  | o :: os => os.all (fun p => decide (separate o p)) && pairwiseSeparate os
+
+/-- Physical backing well-formedness: admitted disjoint regions, every placed object fits a region,
+all objects are pairwise separate, and reserved bytes stay within the computed ceiling. -/
+def wellBacked (f : Figures) : Bool :=
+  regionsValid f.regions &&
+  f.objects.all (fun o => f.regions.any fun r => decide (fits o r)) &&
+  pairwiseSeparate f.objects &&
+  decide (reservedBytes f ≤ f.budget)
+
+/-- Count placed objects of resource kind `k` meeting minimum size and alignment. -/
+def countKind (f : Figures) (k : ResourceKind) (minSize minAlign : Nat) : Nat :=
+  (f.objects.filter fun o =>
+    o.kind == k &&
+      decide (minSize ≤ o.size ∧ minAlign ≤ o.align ∧ o.start % minAlign = 0)).length
+
+/-- Total placed bytes of resource kind `k` meeting minimum alignment. -/
+def bytesKind (f : Figures) (k : ResourceKind) (minAlign : Nat) : Nat :=
+  ((f.objects.filter fun o =>
+    o.kind == k && decide (minAlign ≤ o.align ∧ o.start % minAlign = 0)).map (·.size)).sum
+
+/-- Physical layout check on the supplied figures. Runtime entry uses `sufficient` to restrict
+the minima to usable placements while still charging abandoned reservations. The figures cover
+every per-resource minimum of `load`,
+while `placedBudget load ≤ f.budget` and `reservedBytes f ≤ f.budget` hold independently
+(`req~sdk-memory-static~2`, `def~sdk-memory-capacity-sufficiency~1`,
+`req~sdk-memory-placement-within-computation~1`). -/
+def coversLoad (f : Figures) (load : Load) : Bool :=
+  wellBacked f &&
+  decide (placedBudget load ≤ f.budget) &&
+  decide (load.queued ≤ countKind f .queuedFrame 256 16) &&
+  decide (load.retained ≤ countKind f .retainedFrame 256 16) &&
+  decide (load.calls ≤ countKind f .callEntry 48 16) &&
+  decide (load.peers ≤ countKind f .peerEntry 32 16) &&
+  decide (load.registrations ≤ countKind f .registrationEntry 64 16) &&
+  decide (load.releases ≤ countKind f .releaseEntry 32 16) &&
+  decide (load.destructionBytes ≤ bytesKind f .destructionBacklog 16) &&
+  decide (72 ≤ bytesKind f .tableHeader 16)
+
 /-- Example deployment calculation, in bytes, independent of physical placement. -/
 def demand (fixed slots frameBytes backlog decodedBytes : Nat) : Nat :=
   fixed + slots * frameBytes + backlog * decodedBytes
@@ -185,17 +329,53 @@ inductive Arrival where
   | region (r : Region)
   deriving DecidableEq
 
-/-- Placement and provider identities are fixed at admission. -/
+/-- Placement, provider identity, origin and contract are fixed at admission. -/
 structure Request where
   /-- Owning placement. -/
   owner : Nat
-  /-- Named provider. -/
+  /-- Named provider or source. -/
   provider : Nat
   /-- At most one arrival. -/
   arrival : Arrival := .outstanding
+  /-- Permitted origin under which intake admitted this request. -/
+  origin : Origin := .staticNonHeap
+  /-- Stated contract of the admitted source or provider. -/
+  contract : Option BackingSource := none
   deriving DecidableEq
 
-/-- A single startup memory with separate tracking for pending and handled request IDs. -/
+/-- Recorded outcome of one handled startup backing request. -/
+inductive HandleOutcome where
+  /-- Region was linked into startup memory. -/
+  | linked (regionId : Nat)
+  /-- Region was retained unlinked (sealing, abort, origin mismatch or failed link check). -/
+  | retained (regionId : Nat)
+  /-- Provider explicitly refused the request. -/
+  | refused (cause : RefusalCode)
+  /-- Request was aborted before an arrival completed. -/
+  | aborted
+  deriving DecidableEq
+
+/-- Preserved provenance of one handled startup backing request, surviving handling in `recorded`
+(`req~sdk-memory-minimal-origin~1`, `req~sdk-memory-heap-origin~1`,
+`req~sdk-heap-startup-report-sources~1`, `req~sdk-heap-startup-report-provider-policy~1`). -/
+structure HandledRecord where
+  /-- Non-reusable request identifier. -/
+  requestId : Nat
+  /-- Owning placement identifier. -/
+  owner : Nat
+  /-- Originating source or provider identifier. -/
+  provider : Nat
+  /-- Backing origin under which intake admitted the request. -/
+  origin : Origin
+  /-- Declared contract policy of the source or provider. -/
+  contract : Option BackingSource
+  /-- Full grant including intake metadata when a region arrived. -/
+  grant : Option Region
+  /-- Recorded handling outcome. -/
+  outcome : HandleOutcome
+  deriving DecidableEq
+
+/-- A single startup memory with origin policy, declared sources, and preserved intake history. -/
 structure Memory where
   /-- Current sealing boundary. -/
   phase : Phase := .openMemory
@@ -211,15 +391,22 @@ structure Memory where
   handled : List Nat := []
   /-- Physically retained backing with its originating request. -/
   retained : List (Nat × Region) := []
+  /-- Configuration policy governing permitted backing origins (fail-closed static-only default). -/
+  originPolicy : OriginPolicy := {}
+  /-- Configured backing sources/providers and their contracts. -/
+  sources : List BackingSource := []
+  /-- Preserved provenance of every handled backing request. -/
+  history : List HandledRecord := []
 
 /-- Update a single placement, leaving every other observation and reservation intact. -/
 def mark (s : Memory) (p : Nat) (status : Stage) : Memory :=
   { s with stage := fun id => if id = p then some status else s.stage id }
 
-/-- Observable startup memory excludes only per-call control histories. -/
+/-- Observable startup memory excludes only per-call control histories; request provenance survives
+handling in `history`. -/
 def recorded (s : Memory) : Phase × Figures × List (Nat × Request) × List Nat ×
-    List (Nat × Region) :=
-  (s.phase, s.linked, s.pending, s.handled, s.retained)
+    List (Nat × Region) × List HandledRecord :=
+  (s.phase, s.linked, s.pending, s.handled, s.retained, s.history)
 
 /-- An ordered begin after start, or any begin after completion, changes nothing. -/
 def beginPlacement (s : Memory) (p : Nat) (unordered : Bool := false) : Memory × Stage :=
@@ -227,11 +414,30 @@ def beginPlacement (s : Memory) (p : Nat) (unordered : Bool := false) : Memory �
   else if (s.stage p).isSome then (s, .noSpace)
   else (mark s p .active, .active)
 
-/-- Provider requests are admitted only before sealing begins. -/
+/-- A heap origin names the actual source. A non-heap supplier has no embedded heap key. -/
+def Origin.matchesKey (id : Nat) : Origin → Bool
+  | .heapSource key | .declaredProvider key => key == id
+  | .staticNonHeap => true
+  | .undeclaredHeap => false
+
+/-- A request selects exactly one configured contract and its authorized origin. -/
+def Memory.selects (m : Memory) (id : Nat) (orig : Origin) (src : BackingSource) : Bool :=
+  m.originPolicy.permits orig && orig.matchesKey id && src.id == id && src.origin == orig &&
+    (m.sources.filter (·.id == id)) == [src]
+
+/-- Provider requests are admitted only before sealing begins and only for configured sources
+whose backing origin is permitted by `s.originPolicy` (`req~sdk-memory-minimal-origin~1`,
+`req~sdk-memory-heap-origin~1`). -/
 def admitRequest (s : Memory) (p id source : Nat) : Memory :=
   if s.phase = .openMemory ∧ s.stage p = some .active ∧
       s.pending.lookup id = none ∧ id ∉ s.handled then
-    { mark s p (.waiting id) with pending := (id, ⟨p, source, .outstanding⟩) :: s.pending }
+    match s.sources.find? (fun src => src.id == source) with
+    | some src =>
+      if s.selects source src.origin src then
+        { mark s p (.waiting id) with
+          pending := (id, ⟨p, source, .outstanding, src.origin, some src⟩) :: s.pending }
+      else s
+    | none => s
   else s
 
 /-- Make an irreversible decision for a normally returning active placement. -/
@@ -242,31 +448,47 @@ def decidePlacement (s : Memory) (o : Object) : Memory :=
     | none => mark s o.id .noSpace
     | some f => { mark s o.id .reserved with linked := f }
 
-/-- A returned result remains pending until handling completes. -/
+/-- A returned result remains pending until handling completes, preserving intake provenance. -/
 def arrive (s : Memory) (id source : Nat) (a : Arrival) : Memory :=
   match s.pending.lookup id with
-  | some ⟨p, provider, .outstanding⟩ =>
+  | some ⟨p, provider, .outstanding, orig, contract⟩ =>
     if provider = source ∧ a ≠ .outstanding then
-      { s with pending := (id, ⟨p, provider, a⟩) :: s.pending.filter (·.1 != id) }
+      { s with
+        pending := (id, ⟨p, provider, a, orig, contract⟩) :: s.pending.filter (·.1 != id) }
     else s
   | _ => s
 
-/-- Remove this request once, independently of every other callback. -/
-def retire (s : Memory) (id : Nat) : Memory :=
-  { s with pending := s.pending.filter (·.1 != id), handled := id :: s.handled }
+/-- Remove this request once and preserve its provenance record, apart from other callbacks. -/
+def retire (s : Memory) (id : Nat) (rec : HandledRecord) : Memory :=
+  { s with
+    pending := s.pending.filter (·.1 != id),
+    handled := id :: s.handled,
+    history := rec :: s.history }
 
-/-- Keep unlinked bytes apart from all placed objects, even on abnormal termination. -/
+/-- Keep unlinked bytes apart from all placed objects and enforce origin matching, preserving
+provider identity, origin, contract, grant metadata and outcome in `history`. -/
 def resolve (s : Memory) (id : Nat) (q : Request) (abort : Bool) : Memory :=
-  let done := retire s id
   let refused := if abort then Stage.abnormal else .unlinked
   match q.arrival with
-  | .outstanding => if abort then mark done q.owner .abnormal else s
-  | .refusal c => mark done q.owner (if abort then .abnormal else .denied c.val)
+  | .outstanding =>
+    if abort then
+      let entry : HandledRecord := ⟨id, q.owner, q.provider, q.origin, q.contract, none, .aborted⟩
+      mark (retire s id entry) q.owner .abnormal
+    else s
+  | .refusal c =>
+    let entry : HandledRecord := ⟨id, q.owner, q.provider, q.origin, q.contract, none, .refused c⟩
+    mark (retire s id entry) q.owner (if abort then .abnormal else .denied c.val)
   | .region r =>
-    if s.phase = .frozen ∨ abort ∨ ¬linkable s.linked r then
-      { mark done q.owner refused with retained := (id, r) :: s.retained }
+    if s.phase = .frozen ∨ abort ∨
+        !q.contract.any (s.selects q.provider r.origin) ∨
+        r.origin ≠ q.origin ∨ ¬linkable s.linked r then
+      let entry : HandledRecord :=
+        ⟨id, q.owner, q.provider, q.origin, q.contract, some r, .retained r.id⟩
+      { mark (retire s id entry) q.owner refused with retained := (id, r) :: s.retained }
     else
-      { mark done q.owner .active with
+      let entry : HandledRecord :=
+        ⟨id, q.owner, q.provider, q.origin, q.contract, some r, .linked r.id⟩
+      { mark (retire s id entry) q.owner .active with
         linked := { s.linked with regions := r :: s.linked.regions } }
 
 /-- A handler must own the pending placement and cannot replay an old request. -/
@@ -343,6 +565,24 @@ def run (s : Memory) : List Event → Memory × List (Option Stage)
 def reachable (s : Memory) (p : Nat) : Bool :=
   decide (s.stage p = some .ready) && s.linked.objects.any (·.id == p)
 
+/-- Only ready placements and reservations still able to initialize count toward minima.
+Abandoned storage stays in the original figures for disjointness and the upper bound. -/
+def usable (m : Memory) : Figures :=
+  { m.linked with
+    objects := m.linked.objects.filter fun o =>
+      m.stage o.id == some .ready || m.stage o.id == some .reserved }
+
+/-- Check every reservation for physical integrity, but only usable capacity for demand. -/
+def sufficient (m : Memory) (l : Load) : Bool :=
+  wellBacked m.linked && coversLoad (usable m) l
+
+/-- Heap backing, including prelinked storage, needs an exact linked grant. Static caller
+regions are checked by the same physical intake checks in `wellBacked`. -/
+def grantBacked (m : Memory) (r : Region) : Bool :=
+  m.originPolicy.permits r.origin && (r.origin == .staticNonHeap || m.history.any fun rec =>
+    rec.outcome == .linked r.id && rec.grant == some r && rec.origin == r.origin &&
+      rec.contract.any (m.selects rec.provider r.origin))
+
 /-- A simultaneous report with a configured cap. Exactness and finality are independent. -/
 structure Report where
   /-- An open snapshot or fixed figures. A report observing a cut awaits completion. -/
@@ -357,9 +597,11 @@ structure Report where
   final : Bool
   deriving DecidableEq
 
-/-- Well-formed initial memory: open, empty, and with the computed deployment
-ceiling for this layout rather than a caller-chosen budget. Stages and requests start empty. -/
-def Memory.initial (load : Load) : Memory := { linked := { budget := placedBudget load } }
+/-- Well-formed initial memory: open, empty, and with the computed deployment ceiling for this
+layout rather than a caller-chosen budget. Origin policy defaults fail-closed to static-only. -/
+def Memory.initial (load : Load) (originPolicy : OriginPolicy := {})
+    (sources : List BackingSource := []) : Memory :=
+  { linked := { budget := placedBudget load }, originPolicy, sources }
 
 /-- Count only retained backing and publish the finality signal on each report. -/
 def report (s : Memory) (cap : Nat) : Report :=

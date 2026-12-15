@@ -13,7 +13,9 @@ Use `reserve` and `finish` for senders. `verifySerialized` covers all physical p
 * up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc
   (oft-sid req~wire-e2e-common-profile-v1~1, req~wire-e2e-common-crc-parameters~1,
   req~wire-e2e-common-crc-stored-big-endian~1, req~wire-e2e-common-crc-scope~1,
-  req~wire-e2e-common-serialized-coverage~1, req~wire-e2e-common-corrupt-response-tuples~1).
+  req~wire-e2e-common-serialized-coverage~1, req~wire-e2e-common-corrupt-response-tuples~1,
+  req~wire-e2e-common-no-truncation~1, req~wire-e2e-common-never-truncated~1,
+  req~wire-e2e-common-refusal-by-name~1).
 * up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-length-crc-corrupt~1,
   req~wire-e2e-corrupt-first~1, req~wire-e2e-undeclared-before-mismatch~1).
 -/
@@ -23,6 +25,10 @@ namespace UPProtocol.Wires
 /-- The width parameter determines the byte count even for zero. -/
 @[simp] theorem length_write_le (w n : Nat) : (writeLE w n).length = w := by
   induction w generalizing n <;> simp_all [writeLE]
+
+/-- The width parameter determines the big-endian byte count even for zero. -/
+@[simp] theorem length_write_be (w n : Nat) : (writeBE w n).length = w := by
+  simp [writeBE]
 
 /-- Every in-range unsigned word survives a little-endian round trip. -/
 theorem read_write_le (w n : Nat) (fits : n < 256 ^ w) : readLE (writeLE w n) = n := by
@@ -190,6 +196,146 @@ theorem reservation_exact (s t : Sender) (h : reserve s = .ok t) :
   rw [ite_eq_left (by simp; omega)]
   refine ⟨_,rfl,?_,rfl⟩
   simp [BitVec.toNat_ofNat,Nat.mod_eq_of_lt width]
+
+/-- Field-level response validation accepts exactly the legal response tuple rows. -/
+theorem check_response_fields_iff (result status refusal : Nat) :
+    (checkResponseFields result status refusal).isOk = true ↔
+      responseTuple result status refusal = true := by
+  match result with
+  | 0 =>
+    simp only [checkResponseFields, responseTuple]
+    by_cases hs : status = 0 <;> by_cases hr : refusal = 0 <;>
+      simp [hs, hr, Except.isOk, Except.toBool]
+  | 1 =>
+    simp only [checkResponseFields, responseTuple]
+    by_cases hs : 1 ≤ status ∧ status ≤ 16 <;> by_cases hr : refusal = 0 <;>
+      simp [hs, hr, Except.isOk, Except.toBool]
+  | 2 | 3 =>
+    simp only [checkResponseFields, responseTuple]
+    by_cases hs : status = 10 <;> by_cases hr : 1 ≤ refusal ∧ refusal ≤ 7 <;>
+      simp [hs, hr, Except.isOk, Except.toBool]
+  | _ + 4 =>
+    simp [checkResponseFields, responseTuple, Except.isOk, Except.toBool]
+
+/-- An oversized server Data-ID is refused by its own field name before transmission. -/
+theorem reply_header_refuses_server_id (r : Reply) (extent : Nat)
+    (hext : extent < 2^32) (hbad : r.server ≥ 2^32) :
+    replyHeader r extent = .error (.fieldOutOfRange .serverDataID) := by
+  have h1 : ¬ extent ≥ 2^32 := Nat.not_le.mpr hext
+  simp [replyHeader, h1, hbad, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind]
+
+/-- An oversized echoed client Source ID is refused by its own field name, distinct from server. -/
+theorem reply_header_refuses_client_id (r : Reply) (extent : Nat)
+    (hext : extent < 2^32) (hsrv : r.server < 2^32) (hbad : r.client ≥ 2^32) :
+    replyHeader r extent = .error (.fieldOutOfRange .clientSourceID) := by
+  have h1 : ¬ extent ≥ 2^32 := Nat.not_le.mpr hext
+  have h2 : ¬ r.server ≥ 2^32 := Nat.not_le.mpr hsrv
+  simp [replyHeader, h1, h2, hbad, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind]
+
+/-- An oversized echoed 48-bit counter is refused by its own field name. -/
+theorem reply_header_refuses_counter (r : Reply) (extent : Nat)
+    (hext : extent < 2^32) (hsrv : r.server < 2^32) (hcli : r.client < 2^32)
+    (hbad : r.sent.counter ≥ 2^48) :
+    replyHeader r extent = .error (.fieldOutOfRange .counter) := by
+  have h1 : ¬ extent ≥ 2^32 := Nat.not_le.mpr hext
+  have h2 : ¬ r.server ≥ 2^32 := Nat.not_le.mpr hsrv
+  have h3 : ¬ r.client ≥ 2^32 := Nat.not_le.mpr hcli
+  simp [replyHeader, h1, h2, h3, hbad, throw, throwThe, MonadExceptOf.throw, Bind.bind,
+    Except.bind]
+
+/-- An oversized echoed 80-bit incarnation is refused by its own field name. -/
+theorem reply_header_refuses_incarnation (r : Reply) (extent : Nat)
+    (hext : extent < 2^32) (hsrv : r.server < 2^32) (hcli : r.client < 2^32)
+    (hcnt : r.sent.counter < 2^48) (hbad : r.sent.incarnation ≥ 2^80) :
+    replyHeader r extent = .error (.fieldOutOfRange .incarnation) := by
+  have h1 : ¬ extent ≥ 2^32 := Nat.not_le.mpr hext
+  have h2 : ¬ r.server ≥ 2^32 := Nat.not_le.mpr hsrv
+  have h3 : ¬ r.client ≥ 2^32 := Nat.not_le.mpr hcli
+  have h4 : ¬ r.sent.counter ≥ 2^48 := Nat.not_le.mpr hcnt
+  simp [replyHeader, h1, h2, h3, h4, hbad, throw, throwThe, MonadExceptOf.throw, Bind.bind,
+    Except.bind]
+
+/-- An out-of-range result code (> 3, including 256) is refused by its own field name. -/
+theorem reply_header_refuses_result (r : Reply) (extent : Nat)
+    (hext : extent < 2^32) (hsrv : r.server < 2^32) (hcli : r.client < 2^32)
+    (hcnt : r.sent.counter < 2^48) (hinc : r.sent.incarnation < 2^80) (hbad : r.result ≥ 4) :
+    replyHeader r extent = .error (.fieldOutOfRange .result) := by
+  have h1 : ¬ extent ≥ 2^32 := Nat.not_le.mpr hext
+  have h2 : ¬ r.server ≥ 2^32 := Nat.not_le.mpr hsrv
+  have h3 : ¬ r.client ≥ 2^32 := Nat.not_le.mpr hcli
+  have h4 : ¬ r.sent.counter ≥ 2^48 := Nat.not_le.mpr hcnt
+  have h5 : ¬ r.sent.incarnation ≥ 2^80 := Nat.not_le.mpr hinc
+  obtain ⟨k, hk⟩ := Nat.exists_eq_add_of_le hbad
+  have hres : checkResponseFields r.result r.status.toNat r.refusal =
+      .error (.fieldOutOfRange .result) := by
+    rw [hk, Nat.add_comm]
+    rfl
+  simp [replyHeader, Reply.checkFields, h1, h2, h3, h4, h5, hres, Bind.bind, Except.bind]
+
+/-- `req~wire-e2e-common-refusal-by-name~1`: the shared producer-side tuple check names an
+out-of-range result (`> 3`) as `.result`, independently of any body. Both response producers run
+it before body dispatch. -/
+theorem reply_check_fields_result (r : Reply) (hbad : r.result ≥ 4) :
+    r.checkFields = .error (.fieldOutOfRange .result) := by
+  obtain ⟨k, hk⟩ := Nat.exists_eq_add_of_le hbad
+  unfold Reply.checkFields
+  rw [hk, Nat.add_comm]
+  rfl
+
+/-- A checked method prefix always occupies exactly 40 bytes, so with the 8-byte CRC a reply
+frame is `48` bytes plus its body. -/
+theorem reply_header_length (r : Reply) (e : Nat) (front : Bytes)
+    (h : replyHeader r e = .ok front) : front.length = 40 := by
+  unfold replyHeader at h
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  repeat' split at h
+  all_goals try simp at h
+  all_goals (subst h; simp)
+
+/-- An out-of-range ordinary status (0, 17, or high-bit-set `0x8001`) is refused as `.status`. -/
+theorem check_response_fields_refuses_status (status refusal : Nat)
+    (hbad : ¬ (1 ≤ status ∧ status ≤ 16)) :
+    checkResponseFields 1 status refusal = .error (.fieldOutOfRange .status) := by
+  simp [checkResponseFields, hbad]
+
+/-- An out-of-range refusal kind (`0` or `≥ 8`) on a wire refusal row is refused as
+`.refusalKind`. -/
+theorem check_response_fields_refuses_kind (result refusal : Nat)
+    (hrow : result = 2 ∨ result = 3) (hbad : ¬ (1 ≤ refusal ∧ refusal ≤ 7)) :
+    checkResponseFields result 10 refusal = .error (.fieldOutOfRange .refusalKind) := by
+  rcases hrow with rfl | rfl <;> simp [checkResponseFields, hbad]
+
+-- Boundary tests for every header echo and response component
+-- (`req~wire-e2e-common-refusal-by-name~1`).
+private def sendErrOf {α : Type} : Except SendError α → Option SendError
+  | .error e => some e
+  | .ok _ => none
+private def maxReply : Reply :=
+  ⟨2^32 - 1, 2^32 - 1, ⟨2^48 - 1, 2^80 - 1⟩, 0, .ok, 0⟩
+#guard (replyHeader maxReply (2^32 - 1)).isOk
+#guard sendErrOf (replyHeader maxReply (2^32)) == some .extent
+#guard sendErrOf (replyHeader { maxReply with server := 2^32 } 48) ==
+  some (.fieldOutOfRange .serverDataID)
+#guard sendErrOf (replyHeader { maxReply with client := 2^32 } 48) ==
+  some (.fieldOutOfRange .clientSourceID)
+#guard sendErrOf (replyHeader { maxReply with sent := ⟨2^48, 0⟩ } 48) ==
+  some (.fieldOutOfRange .counter)
+#guard sendErrOf (replyHeader { maxReply with sent := ⟨0, 2^80⟩ } 48) ==
+  some (.fieldOutOfRange .incarnation)
+#guard sendErrOf (replyHeader { maxReply with result := 256 } 48) ==
+  some (.fieldOutOfRange .result)
+#guard sendErrOf (replyHeader { maxReply with result := 1, status := .ok, refusal := 0 } 48) ==
+  some (.fieldOutOfRange .status)
+#guard sendErrOf (replyHeader { maxReply with result := 2, status := .aborted, refusal := 0 } 48) ==
+  some (.fieldOutOfRange .refusalKind)
+#guard sendErrOf (replyHeader { maxReply with result := 3, status := .aborted, refusal := 8 } 48) ==
+  some (.fieldOutOfRange .refusalKind)
+#guard (replyHeader { maxReply with result := 1, status := .unauthenticated, refusal := 0 } 48).isOk
+#guard (replyHeader { maxReply with result := 3, status := .aborted, refusal := 7 } 48).isOk
+#guard sendErrOf (checkResponseFields 1 17 0) == some (.fieldOutOfRange .status)
+#guard sendErrOf (checkResponseFields 1 0x8001 0) == some (.fieldOutOfRange .status)
+#guard sendErrOf (checkResponseFields 2 10 0) == some (.fieldOutOfRange .refusalKind)
+#guard sendErrOf (checkResponseFields 3 10 8) == some (.fieldOutOfRange .refusalKind)
 
 end E2E
 end UPProtocol.Wires

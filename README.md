@@ -1,67 +1,85 @@
-# Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite (`v0.5.0`)
+# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.6.0`)
 
-Machine-checked, human-readable Lean 4 (`v4.36.0`) formal specification, invariant proofs,
-specification counterexamples, and executable `#guard` walkthroughs for
-the Eclipse uProtocol specification (`up-spec`, sealed tree
-`tree_oid: 1563402e7290b88b8e19908e86b6adb57441df1e`; every cited SID and `path:line` citation
-resolves identically in that tree).
+This project models Eclipse uProtocol in Lean 4.36.0. The [root module](UPProtocol.lean)
+imports the executable definitions, proofs, counterexamples and walkthroughs for the sealed
+Stage 5 `up-spec` snapshot (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 
-## Architecture (Following `cedar-spec`, `Mathlib4`, `LNSym`, and `Veil`)
+## Reading the model
 
-The codebase strictly separates executable semantics from proof tactics and tutorials:
+- [Spec](UPProtocol/Spec/) defines computable data types, validators and transitions.
+  There are no standalone proofs, tutorial commands or `noncomputable` declarations in Spec.
+  Ten `by` terms discharge evidence obligations in seven definitions. The
+  [source checker](scripts/check_layering.py) binds each site to a unique qualified definition
+  and the relevant field or subterm. The verifier follows the expected success branches
+  in Lean's parsed syntax and elaborated definitions. It checks each returned constructor,
+  evidence field and proof goal. Changes to these paths require review of the allowance.
+- [Thm](UPProtocol/Thm/) proves invariants and refusal precedence and pairs counterexamples
+  with the assumptions needed for conditional guarantees.
+- [Examples](UPProtocol/Examples/) exercises successful and rejected operations using
+  executable `#guard` checks and proofs.
 
-- **`UPProtocol/Spec/`** — Pure, computable (`0` `noncomputable`), tactic-free protocol
-  data types, state machines, validators, and transition functions readable directly by
-  Rust and safety engineers.
-- **`UPProtocol/Thm/`** — Machine-checked safety/liveness invariants, boundary lemmas,
-  refusal-precedence theorems, and explicit counterexample + conditional-guarantee pairs.
-- **`UPProtocol/Examples/`** — Executable `#guard` / `by decide` walkthrough traces
-  exercising both happy-path deliveries and negative/fault/edge rejections.
-- **`docs/`** — Engineering guides linking directly to `Spec/`, `Thm/`, `Examples/`, and
-  exact `up-spec` `.adoc` / `oft-sid` citations with explicit proof-scope boundaries:
-  - [01 — Basics](docs/01-basics.md) (`UUri`, `UUID`, `UAttributes`, `Startup`, `Permits`, `HeapClasses`, `OwnershipAndResources`)
-  - [02 — Transport](docs/02-transport.md) (`PayloadPaths`, `Owned`, `ZeroCopy`, `SomeIp`, `LoLa`, `Iceoryx2`, `Bindings`)
-  - [03 — Wires](docs/03-wires.md) (`E2EProfile`, `ReplayWindow`, `NativeWire`, `SerializedAndXCDR2`)
-  - [04 — Execution](docs/04-execution.md) (`RpcExecution`, `Streamer`, `USubscription`, `UDiscoveryAndUTwin`)
-  - [05 — Safety & Composition](docs/05-safety.md) (`StrictMode`, `AssumptionsOfUse`, `PendingCleanup`, `ProtectedTopic`, `EndToEndFFI`)
+The engineering guides connect the model to source clauses and explain the scope of each proof.
 
-## Compiler Strictness & Verification
+1. [Basics](docs/01-basics.md) follows a message from addressing to storage release.
+2. [Transport](docs/02-transport.md) covers delivery, ownership, LoLa and iceoryx2.
+3. [Wires](docs/03-wires.md) follows a frame through protection, decoding and delivery.
+4. [Execution](docs/04-execution.md) covers RPC, streaming, subscriptions, discovery and uTwin.
+5. [Safety and composition](docs/05-safety.md) follows a protected Publish route from setup
+   through replay checks, timing and cleanup.
 
-`lakefile.toml` enforces:
-- `autoImplicit = false`
-- `relaxedAutoImplicit = false`
-- `linter.unusedVariables = true`
-- `linter.missingDocs = true`
+## Verification
 
-Run the full zero-warning build, independent `leanchecker` kernel replay, and kernel-level
-`Lean.collectAxioms` check locally:
+For the full check, point `UP_SPEC_TREE` at an unpacked copy of the sealed snapshot and run
+the [verifier](scripts/verify.sh) from the project root.
 
 ```bash
-./scripts/verify.sh
+UP_SPEC_TREE=/path/to/sealed/up-spec ./scripts/verify.sh
 ```
 
-CI runs `./scripts/verify.sh`, requiring **0 errors, 0 warnings, full fresh kernel replay
-(`lake env leanchecker --fresh UPProtocol`), 0 forbidden metaprogramming or soundness-bypass tokens
-(`sorry`, `admit`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `csimp`, `opaque`,
-`partial`, `axiom`, `skipKernelTC`, `addDecl`, `addAndCompile`, `modifyEnv`, `maxHeartbeats`),
-0 `noncomputable` in `Spec/`, max line length <= 100, and 0 disallowed axioms**. The axiom audit
-first checks that the imported `UPProtocol.*` modules exactly match the source files. It then
-covers every declaration defined in those modules, of every kind, and reports a count for each
-kind. Only the standard Lean 4 axioms `[propext, Classical.choice, Quot.sound]` are allowed, and
-the project declares no axioms or opaques of its own.
+The verifier recomputes the snapshot's Git tree OID. It checks the exact spelling and revision
+of each `oft-sid` citation in the Lean sources, this README and the Markdown guides against the
+complete quoted declarations in the snapshot. The citation and safety provenance checks
+resolve emphasis across paragraph lines and keep code spans literal. Reviewers must still
+check that a cited path and line range support the claim.
 
-## Verified `v0.5.0` build
+The unpinned CI command, `./scripts/verify.sh`, reports `SID_CHECK=SKIPPED` without
+`UP_SPEC_TREE`. Documentary pins are checked in either mode. The checker compares standalone
+40-digit hexadecimal OIDs case-insensitively. A label for a historical reference or an external
+commit applies only to the immediately following OID.
 
-`./scripts/verify.sh` on this release targets `up-spec` tree
-`1563402e7290b88b8e19908e86b6adb57441df1e` and checks 150 modules (`MODULE_COVERAGE_IMPORTED=150`)
-with independent `leanchecker --fresh` kernel replay, 31,001 kernel declarations (including 1,532
-source theorems and 12,186 total theorem constants including compiler-generated lemmas, 15,939
-definitions, 618 inductives, 1,640 constructors, and 618 recursors), 0 opaque or axiom
-declarations, 0 disallowed axioms, 0 import or citation violations, and 0 lines over 100 columns.
+[Lake](lakefile.toml) disables `autoImplicit` and `relaxedAutoImplicit` and enables
+`linter.unusedVariables` and `linter.missingDocs`. The verifier rejects warnings and errors.
+It checks Lean lines against a 100-column limit and scans for forbidden constructs, including
+`sorry`, `admit`, `native_decide`, custom axioms, opaque declarations and kernel-check overrides.
+The shared lexer treats comments as whitespace and shields literal text and quoted identifiers.
+It keeps interpolated expressions visible across whitespace and nested comments.
 
-## Scope & Honest Limitations
+The source checker parses split and comment-separated imports, checks the layer and role
+dependency graph and rejects late imports. Direct external imports may use `Std` or its
+submodules anywhere. Only the [Safety example](UPProtocol/Examples/Safety.lean) may also import
+`Lean` itself. The verifier compares the project and external edges with Lean's module headers,
+excluding implicit `Init`, and checks that the root reaches every source module.
 
-This repository provides a machine-checked formal model and executable oracle for protocol
-semantics and safety-contract logic. It does **not** certify any Rust/C++ runtime
-implementation, compiler/ABI layout, hardware fault model, or cryptographic primitive
-(SHA-256 is modeled cleanly at the Language Library boundary).
+After `lake build UPProtocol`, `lake env leanchecker --fresh UPProtocol` replays the entire import
+closure in a fresh kernel environment. The `Lean.collectAxioms` audit covers every declaration
+defined in the project modules. Its only permitted dependencies on axioms are `propext`,
+`Classical.choice` and `Quot.sound`.
+
+## Verified v0.6.0 counts
+
+| Pinned check | Result |
+| --- | --- |
+| Source and elaborated graph | 150 modules, 397 project edges, acyclic, exact parity |
+| Source | 3,432 theorems and 4,208 `#guard` commands, excluding `#guard_msgs` |
+| Snapshot | 9,878 distinct SIDs, 3,590 citations, 0 stale, 0 missing |
+| Kernel declarations | 48,099 total, including compiler-generated declarations |
+| Theorem constants and definitions | 19,978 theorems and 24,262 definitions |
+| Other kernel declarations | 836 inductives, 2,187 constructors and 836 recursors |
+| Trust audit | 0 project axioms, 0 opaque declarations, 0 disallowed dependencies |
+
+## Scope
+
+The model and proofs cover protocol semantics and safety contracts under their stated
+assumptions. They do not certify an SDK, a runtime, compiler or ABI layout, a hardware fault
+model or a cryptographic primitive. The [wire identity model](UPProtocol/Spec/Wires/Identity.lean)
+computes SHA-256 over bounded tuples without establishing its cryptographic security.

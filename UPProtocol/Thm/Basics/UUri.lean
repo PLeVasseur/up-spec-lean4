@@ -11,10 +11,13 @@ import UPProtocol.Thm.Basics.Hex
 `parse_canonical`, `normalized` and `concrete_exact` connect the representations.
 
 ## up-spec References
-basics/uri.adoc:86–123,189–214,267–284,394–528,693–757, `dsn~uri-path-mapping~4`,
-`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`, `req~uri-entity-type-id-registry-assignment~1`.
-basics/name_number_registry.adoc:42–57, basics/namespace.adoc:47,
-basics/versioning.adoc:34–40,85–91, up-core-api/uprotocol/uoptions.proto:55–64,90–92,222–224.
+basics/uri.adoc:429–431,614–622,711–715,995–1040, `dsn~uri-path-mapping~4`,
+`dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`,
+`req~uri-entity-type-id-registry-assignment~1`.
+basics/name_number_registry.adoc:42–75, basics/namespace.adoc:64–66,
+`dsn~namespace-name-hierarchical~1`, basics/versioning.adoc:49–66,182–200,
+`dsn~versioning-major-incompatible~2`, `dsn~versioning-successor-identity~1`,
+up-core-api/uprotocol/uoptions.proto:55–63,104–110,240–245.
 -/
 
 namespace UPProtocol.Basics
@@ -191,6 +194,35 @@ theorem successor_identity (v : Nat) (h : releasedMajor v) :
       simp [releasedMajor, version?]
       omega
     · simp at hn
+
+/-- `dsn~versioning-major-incompatible~2` and `dsn~versioning-successor-identity~1`: on the same
+service artifact line, a backwards-incompatible change to a released major strictly increments the
+major within `2..= 254` (never producing wildcard `255` and never wrapping back to `1`), and moves
+to a distinct successor identity starting at major `1` exactly at `254` (`0xFE`). -/
+theorem breaking_incompatible_v2 (v : Nat) (h : releasedMajor v) :
+    breakingSuccessor v ≠ .bump 255 ∧
+    breakingSuccessor v ≠ .bump 1 ∧
+    (v < 254 → breakingSuccessor v = .bump (v + 1) ∧ releasedMajor (v + 1) ∧
+      (version? (v + 1)).isSome) ∧
+    (v = 254 → breakingSuccessor v = .newIdentity) := by
+  simp only [releasedMajor, decide_eq_true_eq] at h
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold breakingSuccessor; split <;> simp <;> omega
+  · unfold breakingSuccessor; split <;> simp <;> omega
+  · intro hlt
+    simp [breakingSuccessor, hlt, releasedMajor, version?]
+    omega
+  · intro heq
+    subst heq
+    simp [breakingSuccessor]
+
+-- Concrete Stage 5 checks for `dsn~versioning-major-incompatible~2`
+-- (basics/versioning.adoc:54–66,202–210).
+#guard breakingSuccessor 1 = .bump 2
+#guard breakingSuccessor 253 = .bump 254
+#guard breakingSuccessor 254 = .newIdentity
+#guard !releasedMajor 0 && releasedMajor 1 && releasedMajor 254 && !releasedMajor 255
+#guard (version? 254).isSome && (version? 255).isNone
 
 /-- A version below the sentinel round-trips into a non-wildcard field. -/
 theorem version_available (n : Nat) (h : n < 255) :

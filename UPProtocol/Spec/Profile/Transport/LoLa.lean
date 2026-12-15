@@ -1,4 +1,6 @@
 import UPProtocol.Spec.Profile.Transport.Metadata
+import UPProtocol.Spec.Profile.Transport.Routes
+import UPProtocol.Spec.Profile.Transport.ZeroCopy
 import UPProtocol.Spec.Transport.LoLa
 
 /-!
@@ -37,6 +39,7 @@ namespace UPProtocol.Profile.Transport.LoLa
 open UPProtocol.Transport
 open UPProtocol.Transport.LoLa
 open UPProtocol.Profile.Transport.Metadata
+open UPProtocol.Profile.Transport.Routes
 
 /-- Profile selection for LoLa setup. The Rust safety profile requires fixed-size slots. -/
 inductive ProfileKind where
@@ -57,38 +60,40 @@ structure LoLaBudget where
   returnLimit : Nat
   deriving DecidableEq, Repr
 
-/-- Check profile sizing, positive setup budgets, and return capacity covering every
-admitted owner (`ownerLimit ≤ returnLimit`) so no admitted owner can lack a return slot
--/
-def profileSupported (h : Handle) (r : Limits) (base : Nat) (others : List Nat)
-    (p : ProfileKind) (b : LoLaBudget) : Bool :=
-  LoLa.supported h r base others && (p != .rust || h.route.fixed) &&
-    0 < b.ownerLimit && 0 < b.workLimit && 0 < b.returnLimit &&
-    b.ownerLimit ≤ b.returnLimit
+/-- Run admission once. Only receiver profiles with mandatory metadata can construct
+a setup. The selected delivery method is checked separately at each call boundary. -/
+abbrev profileSupported (h : ProfileHandle) (r : Limits) (base : Nat) (others : List Nat)
+    (p : ProfileKind) (b : LoLaBudget) : Prop :=
+  LoLa.supported h.core r base others = true ∧ h.direction.hasReceiver = true ∧
+    r.metadataRequired = true ∧ (p = .rust → h.core.route.fixed = true) ∧
+    0 < b.ownerLimit ∧ 0 < b.workLimit ∧ b.ownerLimit ≤ b.returnLimit
 
-/-- Prepared profile LoLa setup tying the neutral setup to its fixed budgets (
-). -/
+/-- Prepared receiver with a single route, mapping and evidence for all budgets. -/
 structure ProfileSetup where
-  /-- Underlying neutral LoLa setup. -/
-  core : LoLa.Setup
+  /-- Normalized receiver profile. -/
+  handle : ProfileHandle
+  /-- Physical envelope limits. -/
+  limits : Limits
+  /-- Local mapping. -/
+  base : Nat
+  /-- Other mappings. -/
+  others : List Nat
   /-- Selected profile. -/
   profile : ProfileKind
-  /-- Fixed owner, work and return budgets established at setup. -/
+  /-- Setup-fixed credits. -/
   budget : LoLaBudget
-  /-- Profile setup evidence, including `ownerLimit ≤ returnLimit`. -/
-  profileChecked : (profile != .rust || core.handle.route.fixed) &&
-    0 < budget.ownerLimit && 0 < budget.workLimit && 0 < budget.returnLimit &&
-    budget.ownerLimit ≤ budget.returnLimit
+  /-- The neutral setup and the additional profile obligations. -/
+  profileChecked : profileSupported handle limits base others profile budget
 
-/-- Construct the fixed Rust profile setup only from supported settings and budgets. -/
-def rustSetup (h : Handle) (r : Limits) (base : Nat) (others : List Nat)
+/-- The neutral mapping is a projection, so its handle cannot drift from the profile. -/
+def ProfileSetup.core (cfg : ProfileSetup) : LoLa.Setup :=
+  ⟨cfg.handle.core, cfg.limits, cfg.base, cfg.others, cfg.profileChecked.1⟩
+
+/-- Set up the fixed-slot profile only with a checked receiver. -/
+def rustSetup (h : ProfileHandle) (r : Limits) (base : Nat) (others : List Nat)
     (b : LoLaBudget) : Option ProfileSetup :=
-  if ok : LoLa.supported h r base others = true then
-    if pok : (ProfileKind.rust != .rust || h.route.fixed) &&
-        0 < b.ownerLimit && 0 < b.workLimit && 0 < b.returnLimit &&
-        b.ownerLimit ≤ b.returnLimit then
-      some ⟨⟨h, r, base, others, ok⟩, .rust, b, pok⟩
-    else none
+  if ok : profileSupported h r base others .rust b then
+    some ⟨h, r, base, others, .rust, b, ok⟩
   else none
 
 /-- Physical and retained losses are binding counts. Metadata failures are element counts. -/
@@ -120,8 +125,12 @@ structure CompletionRecord where
   route : Nat
   deriving DecidableEq, Repr
 
-/-- Whole-sample custody, charged pending/forgotten returns, and completion log (
-). -/
+/-- Both observers identify the same route and monotone acquisition generation. -/
+def CompletionRecord.observations (e : CompletionRecord) :
+    ZeroCopy.ReleaseObservations CompletionRecord :=
+  ZeroCopy.observeRelease e true
+
+/-- Whole-sample custody including pending, retained, held and forgotten charges. -/
 structure Receiver (cfg : ProfileSetup) where
   /-- Complete samples waiting for acquisition. -/
   queue : List Bytes
@@ -137,7 +146,9 @@ structure Receiver (cfg : ProfileSetup) where
   counts : List (Nat × Cause) := []
   /-- Exactly-once completion observations keyed by acquisition ID. -/
   completions : List CompletionRecord := []
-  /-- Next acquisition identity. -/
+  /-- Both counters change at actual completion only. -/
+  releases : ZeroCopy.ReleaseCounts := {}
+  /-- Next acquisition generation. Identities never wrap or repeat. -/
   next : Nat := 0
   deriving DecidableEq
 
@@ -170,17 +181,21 @@ def forget {cfg : ProfileSetup} (s : Receiver cfg) (id : Nat) : Option (Receiver
     held := s.held.filter (·.1 != id)
     forgotten := (id, bs) :: s.forgotten }
 
-/-- Complete physical return once and emit an identifiable `CompletionRecord`. -/
+/-- Search only setup-bounded pending work. A future generation cannot complete and
+a consumed generation is absent on replay. History is output only. -/
 def complete {cfg : ProfileSetup} (s : Receiver cfg) (id : Nat) : Option (Receiver cfg) := do
+  guard ((s.pending.drop cfg.budget.returnLimit).isEmpty && id < s.next)
   guard ((s.pending.lookup id).isSome)
-  guard (!s.completions.any (·.acquisitionId == id))
   let ev : CompletionRecord := ⟨id, cfg.core.handle.route.number⟩
   return { s with
     pending := s.pending.filter (·.1 != id)
-    completions := ev :: s.completions }
+    completions := ev :: s.completions
+    releases := s.releases.record ev.observations }
 
 /-- Disjoint pull outcomes, including exhaustion of work and owner capacity. -/
 inductive Result where
+  /-- Entry failed without inspecting, charging or refusing a sample. -/
+  | denied (code : UCode)
   /-- No queued sample. -/
   | empty
   /-- Invocation exhausted its setup work units. -/
@@ -191,11 +206,13 @@ inductive Result where
   | frame (id : Nat) (value : Message)
   deriving DecidableEq
 
-/-- Internal bounded loop driven exclusively by `cfg.budget`. -/
+/-- Each invocation carries proof of method selection and of the remaining allowance.
+Every recursive edge spends exactly one unit, even for retained or refused samples. -/
 def pullLoop (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
-    (noCurrentMatch : Bool) (s : Receiver cfg) : Nat → Result × Receiver cfg
-  | 0 => (.workLimit, s)
-  | n + 1 =>
+    (noCurrentMatch : Bool) (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok)
+    (s : Receiver cfg) : (fuel : Nat) → fuel ≤ cfg.budget.workLimit → Result × Receiver cfg
+  | 0, _ => (.workLimit, s)
+  | n + 1, bound =>
     match s.queue with
     | [] => (.empty, s)
     | bs :: tail =>
@@ -211,32 +228,40 @@ def pullLoop (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
           return some (← deliver cfg parse bs f)
         match verdict with
         | .ok (some m) => (.frame s.next m, { a with held := (s.next, bs) :: s.held })
-        | .ok none => pullLoop cfg parse noCurrentMatch keep n
+        | .ok none => pullLoop cfg parse noCurrentMatch allowed keep n (Nat.le_of_succ_le bound)
         | .error c =>
           let b : Receiver cfg :=
             { a with
               pending := (s.next, bs) :: s.pending
               counts := (cfg.core.handle.route.number, c) :: s.counts }
-          pullLoop cfg parse noCurrentMatch b n
+          pullLoop cfg parse noCurrentMatch allowed b n (Nat.le_of_succ_le bound)
 
 /-- Pull using the setup-fixed owner and work budgets. Callers cannot override
 owner or work limits per call. -/
 def pull (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
     (noCurrentMatch : Bool) (s : Receiver cfg) : Result × Receiver cfg :=
-  pullLoop cfg parse noCurrentMatch s cfg.budget.workLimit
+  if ok : cfg.handle.receiveStatus .zeroCopy .pull = .ok then
+    pullLoop cfg parse noCurrentMatch ok s cfg.budget.workLimit (Nat.le_refl _)
+  else (.denied (cfg.handle.receiveStatus .zeroCopy .pull), s)
 
-/-- Recheck a retained sample for a later receive, keeping its original charge. -/
+/-- Revisit the original sample first. A refusal keeps its charge pending and spends
+exactly one inspection, then the same decoder continues with the residual allowance. -/
 def revisit (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
-    (s : Receiver cfg) (id : Nat) : Option (Result × Receiver cfg) := do
-  let (route, bs) ← s.retained.lookup id
-  guard (route == cfg.core.handle.route.number)
-  let f ← inspect cfg.core.limits cfg.core.base bs
-  let a : Receiver cfg := { s with retained := s.retained.filter (·.1 != id) }
-  match deliver cfg parse bs f with
-  | .ok m => return (.frame id m, { a with held := (id, bs) :: a.held })
-  | .error why =>
-    return (.empty, { a with
-      pending := (id, bs) :: a.pending
-      counts := (route, why) :: a.counts })
+    (s : Receiver cfg) (id : Nat) : Option (Result × Receiver cfg) :=
+  if ok : cfg.handle.receiveStatus .zeroCopy .pull = .ok then do
+    let (route, bs) ← s.retained.lookup id
+    guard (route == cfg.core.handle.route.number)
+    let a : Receiver cfg := { s with retained := s.retained.filter (·.1 != id) }
+    let verdict := match inspect cfg.core.limits cfg.core.base bs with
+      | none => Except.error Cause.envelope
+      | some f => deliver cfg parse bs f
+    match verdict with
+    | .ok m => return (.frame id m, { a with held := (id, bs) :: a.held })
+    | .error why =>
+      let pending := { a with
+        pending := (id, bs) :: a.pending
+        counts := (route, why) :: a.counts }
+      return pullLoop cfg parse false ok pending (cfg.budget.workLimit - 1) (Nat.sub_le _ _)
+  else some (.denied (cfg.handle.receiveStatus .zeroCopy .pull), s)
 
 end UPProtocol.Profile.Transport.LoLa

@@ -10,8 +10,9 @@ import UPProtocol.Spec.Basics.Hex
 `text_round_trip`, `valid_pack`, `fresh` and `history_unique` bound the claims.
 
 ## up-spec References
-basics/uuid.adoc:26–28,112–136, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
-basics/uattributes.adoc:232–273, `dsn~up-attributes-id~3`, `dsn~up-attributes-ttl-timeout~3`.
+basics/uuid.adoc:29–31,163–165, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
+basics/uattributes.adoc:302–307,342–350, `dsn~up-attributes-id~3`,
+`dsn~up-attributes-ttl-timeout~3`.
 -/
 
 namespace UPProtocol.Basics
@@ -95,7 +96,7 @@ def next? (previous : V7) (now : Fin (2^48)) (entropy : Fin (2^62)) : Option V7 
 end V7
 
 /-- One issuer's preserved, newest-first history. `dsn~up-attributes-id~3`
-(basics/uattributes.adoc:284–289) scopes freshness to each issuer's own messages across restarts,
+(basics/uattributes.adoc:302–307) scopes freshness to each issuer's own messages across restarts,
 with no cross-issuer ledger: this log is the preserved state that lets an issuer resume without
 replaying generator state. A successful commit is atomic. -/
 abbrev History := List V7

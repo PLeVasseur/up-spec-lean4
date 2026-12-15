@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.UAttributes
 `run_safe`, `lease_protects`, `release_revokes`, `other_slot` and `owned_failure`.
 
 ## up-spec References
-basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~3`,
+basics/ownership.adoc:166–195, `req~sdk-owned-frame-held-not-reused~3`,
 `req~sdk-owned-frame-held-not-ended~3`, up-l1/bindings/zerocopy.adoc,
-up-l1/utransport-zerocopy/overview-slots-and-send.adoc:815–826,
+up-l1/utransport-zerocopy/overview-slots-and-send.adoc:1018–1043,
 `req~utransport-zerocopy-send-failure-slot-back~2`,
+`req~utransport-zerocopy-send-failure-no-early-regrant~1`,
 up-l1/utransport-owned/overview-and-send.adoc, `req~utransport-owned-send-no-access-after~1`.
 -/
 
@@ -95,7 +96,7 @@ structure Slot where
 queued frames, live leases and pending physical returns
 (`req~utransport-zerocopy-send-failure-slot-back~2`,
 `req~utransport-zerocopy-send-failure-no-early-regrant~1`,
-up-l1/utransport-zerocopy/overview-slots-and-send.adoc:865–878). -/
+up-l1/utransport-zerocopy/overview-slots-and-send.adoc:1018–1043). -/
 def reusable (s : Slot) : Bool :=
   decide (s.phase = .idle ∧ s.queued = 0 ∧ s.live = [] ∧ s.pending = [])
 
@@ -121,8 +122,12 @@ inductive Event where
   | finish (generation : Nat) (code : UCode)
   /-- Consume one queued reference and deliver a new read-only lease. -/
   | deliver (receiver : Nat)
-  /-- Drop one queued reference without delivery. -/
+  /-- Drop one queued reference synchronously without delivery or residual return debt. -/
   | discard
+  /-- Cancel or evict one queued reference whose physical return completes asynchronously,
+  exchanging the queued hold for a unique pending return without delivering a lease
+  (`req~utransport-zerocopy-send-failure-no-early-regrant~1`). -/
+  | evict
   /-- End receiver access immediately, optionally deferring physical return. -/
   | release (caller : Nat) (token : Token) (defer : Bool)
   /-- Complete a previously deferred physical return. -/
@@ -135,6 +140,10 @@ inductive Event where
 /-- The token issued on the next delivery. -/
 def ticket (k : Key) (s : Slot) (receiver : Nat) : Token :=
   ⟨k, s.generation, s.next, receiver⟩
+
+/-- The unique pending-return token issued on the next asynchronous queue eviction. -/
+def evictionToken (k : Key) (s : Slot) : Token :=
+  ⟨k, s.generation, s.next, 0⟩
 
 /-- Check sender identity and tenure together. -/
 def writer (s : Slot) (a g : Nat) : Bool := decide (s.phase = .writing a ∧ g = s.generation)
@@ -163,6 +172,12 @@ def apply? (k : Key) (s : Slot) : Event → Option Slot
     else none
   | .discard =>
     if 0 < s.queued then some { s with queued := s.queued - 1 } else none
+  | .evict =>
+    if 0 < s.queued then
+      some { s with
+        queued := s.queued - 1, next := s.next + 1,
+        pending := evictionToken k s :: s.pending }
+    else none
   | .release a t defer =>
     if t.key = k ∧ a = t.receiver ∧ t ∈ s.live then
       some { s with

@@ -63,8 +63,12 @@ structure Access where
   serviceWriters : List Nat
   deriving DecidableEq
 
+/-- The deployment, never the process classification, sets the transport integrity level
+(`req~ssr-integrity-declared-qm-default~1`). -/
+def transportLevel (declared : Option Level) : Level := declared.getD .qm
+
 /-- All routes inherit the transport level, with QM as the default. -/
-def reader (a : Access) : Level := a.level.getD .qm
+def reader (a : Access) : Level := transportLevel a.level
 
 /-- A lower or unknown writer requires protected acquisition. Serialized data is copied. -/
 def access (a : Access) (sender : Nat) : Bool :=

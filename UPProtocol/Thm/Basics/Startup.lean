@@ -11,13 +11,16 @@ import UPProtocol.Spec.Basics.Startup
 From `Memory.initial`: `initial_reachable_separate` and `initial_budget`.
 
 ## up-spec References
-basics/resources/startup-memory.adoc:105–211,294–307,479–492,559–582,
-`req~sdk-memory-within-region~1`, `req~sdk-memory-region-resident~1`,
-basics/resources/startup-sealing.adoc:95–98,689–769,
+basics/resources/startup-memory.adoc:88–100,174–196,335–350,400–403,
+`req~sdk-memory-static~2`, `req~sdk-memory-minimal-origin~1`,
+`req~sdk-memory-within-region~1`, `req~sdk-memory-region-checked~1`,
+`req~sdk-memory-region-resident~1`, `req~sdk-memory-heap-origin~1`,
+basics/resources/startup-sealing.adoc:95–98,282,577–590,689–769,
 `req~sdk-memory-sealing-found-refused~1`, `req~sdk-memory-sealing-unlinked-retained~1`,
 `req~sdk-memory-sealing-fixed-figures-reported~1`,
-basics/resources/startup-capacities.adoc:416–546,702–716,
-`req~sdk-memory-placement-within-computation~1`, `req~sdk-memory-figures-unestablished~1`.
+basics/resources/startup-capacities.adoc:291–304,553–555,589–605,678–680,
+`req~sdk-memory-placement-within-computation~1`, `def~sdk-memory-capacity-sufficiency~1`,
+`req~sdk-memory-computed-storage-from-load~2`, `req~sdk-memory-figures-unestablished~1`.
 -/
 
 namespace UPProtocol.Basics.Startup
@@ -49,17 +52,21 @@ theorem handled_once (s : Memory) (i : Nat) (abort : Bool) (h : i ∈ s.handled)
   split <;> simp [h]
 
 /-- A second return for the same unresolved request cannot overwrite its first region. -/
-theorem no_replay (s : Memory) (i p provider src : Nat) (r : Region) (a : Arrival)
-    (h : s.pending.lookup i = some ⟨p, provider, .region r⟩) :
+theorem no_replay (s : Memory) (i p provider src : Nat) (r : Region) (orig : Origin)
+    (contract : Option BackingSource) (a : Arrival)
+    (h : s.pending.lookup i = some ⟨p, provider, .region r, orig, contract⟩) :
     arrive s i src a = s := by simp [arrive, h]
 
-/-- Handling an unlinked result after completion retains bytes and names the refused placement. -/
-theorem late_retained (s : Memory) (i p provider : Nat) (r : Region)
-    (fin : s.phase = .frozen) (arrival : s.pending.lookup i = some ⟨p, provider, .region r⟩)
+/-- Handling an unlinked result after completion retains bytes, names the refused placement, and
+preserves the originating provider, origin, contract and grant metadata in `history`. -/
+theorem late_retained (s : Memory) (i p provider : Nat) (r : Region) (orig : Origin)
+    (contract : Option BackingSource) (fin : s.phase = .frozen)
+    (arrival : s.pending.lookup i = some ⟨p, provider, .region r, orig, contract⟩)
     (live : i ∉ s.handled) (owner : s.stage p = some (.waiting i)) :
     let t := handle s i false
     t.stage p = some .unlinked ∧ t.linked = s.linked ∧
-    t.retained = (i, r) :: s.retained ∧ i ∈ t.handled := by
+    t.retained = (i, r) :: s.retained ∧ i ∈ t.handled ∧
+    ⟨i, p, provider, orig, contract, some r, .retained r.id⟩ ∈ t.history := by
   simp [handle, arrival, live, owner, resolve, fin, mark, retire]
 
 /-- A saturated reading, even at exact equality, certifies only a lower bound. -/
@@ -351,9 +358,12 @@ theorem disjoint_step (s : Memory) (e : Event) (h : Disjoint s.linked) :
     all_goals repeat' first | exact h | split
 
 /-- The checked initializer satisfies backing, separation and the computed ceiling. -/
-theorem initial_well_formed (load : Load) :
-    Backed (Memory.initial load).linked ∧ Disjoint (Memory.initial load).linked ∧
-      reservedBytes (Memory.initial load).linked ≤ (Memory.initial load).linked.budget := by
+theorem initial_well_formed (load : Load)
+    (pol : OriginPolicy) (sources : List BackingSource) :
+    Backed (Memory.initial load pol sources).linked ∧
+      Disjoint (Memory.initial load pol sources).linked ∧
+      reservedBytes (Memory.initial load pol sources).linked ≤
+        (Memory.initial load pol sources).linked.budget := by
   refine ⟨fun _ mem => by simp [Memory.initial] at mem, by simp [Disjoint, Memory.initial], ?_⟩
   simp [reservedBytes, Memory.initial]
 
@@ -367,13 +377,14 @@ theorem disjoint_trace (s : Memory) (es : List Event) (h : Disjoint s.linked) :
 
 /-- From the well-formed initializer, two distinct reachable objects occupy
 separate extents with distinct identities, whatever the interleaving. -/
-theorem initial_reachable_separate (load : Load) (es : List Event) (p q : Nat) (ne : p ≠ q)
-    (hp : reachable (run (Memory.initial load) es).1 p)
-    (hq : reachable (run (Memory.initial load) es).1 q) :
-    ∃ o ∈ (run (Memory.initial load) es).1.linked.objects,
-      ∃ o' ∈ (run (Memory.initial load) es).1.linked.objects,
+theorem initial_reachable_separate (load : Load)
+    (pol : OriginPolicy) (sources : List BackingSource) (es : List Event) (p q : Nat) (ne : p ≠ q)
+    (hp : reachable (run (Memory.initial load pol sources) es).1 p)
+    (hq : reachable (run (Memory.initial load pol sources) es).1 q) :
+    ∃ o ∈ (run (Memory.initial load pol sources) es).1.linked.objects,
+      ∃ o' ∈ (run (Memory.initial load pol sources) es).1.linked.objects,
         o.id = p ∧ o'.id = q ∧ separate o o' := by
-  have dis := disjoint_trace _ es (initial_well_formed load).2.1
+  have dis := disjoint_trace _ es (initial_well_formed load pol sources).2.1
   simp [reachable] at hp hq
   obtain ⟨o, mo, io⟩ := hp.2
   obtain ⟨o', mo', io'⟩ := hq.2
@@ -385,16 +396,269 @@ theorem initial_reachable_separate (load : Load) (es : List Event) (p q : Nat) (
 
 /-- Along every trace from the initializer, reserved bytes stay within the computed
 deployment budget `placedBudget load`, never a caller-chosen ceiling. -/
-theorem initial_budget (load : Load) (es : List Event) :
-    reservedBytes (run (Memory.initial load) es).1.linked ≤ placedBudget load := by
-  have h := budget_trace (Memory.initial load) es (initial_well_formed load).2.2
+theorem initial_budget (load : Load)
+    (pol : OriginPolicy) (sources : List BackingSource) (es : List Event) :
+    reservedBytes (run (Memory.initial load pol sources) es).1.linked ≤ placedBudget load := by
+  have h := budget_trace (Memory.initial load pol sources) es
+    (initial_well_formed load pol sources).2.2
   simpa [Memory.initial] using h.2
 
 /-- Every reachable object from the initializer fits an admitted region. -/
-theorem initial_reachable_intake (load : Load) (es : List Event) (p : Nat)
-    (ready : reachable (run (Memory.initial load) es).1 p) :
-    ∃ o ∈ (run (Memory.initial load) es).1.linked.objects, o.id = p ∧
-      ∃ r ∈ (run (Memory.initial load) es).1.linked.regions, admitted r ∧ fits o r :=
-  reachable_intake _ es p (initial_well_formed load).1 ready
+theorem initial_reachable_intake (load : Load)
+    (pol : OriginPolicy) (sources : List BackingSource) (es : List Event) (p : Nat)
+    (ready : reachable (run (Memory.initial load pol sources) es).1 p) :
+    ∃ o ∈ (run (Memory.initial load pol sources) es).1.linked.objects, o.id = p ∧
+      ∃ r ∈ (run (Memory.initial load pol sources) es).1.linked.regions, admitted r ∧ fits o r :=
+  reachable_intake _ es p (initial_well_formed load pol sources).1 ready
+
+/-- `Load.add` is commutative, so simultaneous joint demand does not depend on setup order. -/
+theorem load_add_comm (a b : Load) : Load.add a b = Load.add b a := by
+  cases a; cases b
+  simp [Load.add, Nat.add_comm]
+
+/-- `Load.add` is associative. -/
+theorem load_add_assoc (a b c : Load) : Load.add (Load.add a b) c = Load.add a (Load.add b c) := by
+  cases a; cases b; cases c
+  simp [Load.add, Nat.add_assoc]
+
+/-- `Load.zero` is a left identity for `Load.add`. -/
+theorem load_zero_add (a : Load) : Load.add Load.zero a = a := by
+  cases a; simp [Load.zero, Load.add]
+
+/-- Folding `Load.add` shifts an initial accumulator to the outside. -/
+private theorem foldl_load_add (acc : Load) (ls : List Load) :
+    ls.foldl Load.add acc = Load.add acc (Load.sum ls) := by
+  induction ls generalizing acc with
+  | nil =>
+    cases acc
+    simp [Load.sum, Load.zero, Load.add]
+  | cons x xs ih =>
+    simp only [Load.sum, List.foldl_cons] at *
+    rw [ih (Load.add acc x), ih (Load.add Load.zero x), load_zero_add, load_add_assoc]
+
+/-- Simultaneous joint demand is invariant under any permutation of setups sharing a memory
+(`CA-02-B01`). -/
+theorem load_sum_perm {xs ys : List Load} (h : xs.Perm ys) : Load.sum xs = Load.sum ys := by
+  induction h with
+  | nil => rfl
+  | cons x _ ih =>
+    simp only [Load.sum, List.foldl_cons, load_zero_add]
+    rw [foldl_load_add, foldl_load_add, ih]
+  | swap x y zs =>
+    simp only [Load.sum, List.foldl_cons, load_zero_add]
+    rw [foldl_load_add, foldl_load_add, load_add_comm y x]
+  | trans _ _ ih₁ ih₂ => exact ih₁.trans ih₂
+
+/-- Empty storage (such as `Memory.initial load`) never satisfies `coversLoad`, regardless of its
+computed budget (`CA-02-B02`, `req~sdk-memory-static~2`). -/
+theorem empty_not_coversLoad (budget : Nat) (load : Load) :
+    coversLoad { budget, regions := [], objects := [] } load = false := by
+  simp [coversLoad, bytesKind]
+
+/-- `Memory.initial` is empty and therefore never passes `coversLoad` on its own (`CA-02-B02`). -/
+theorem initial_not_coversLoad (load : Load) :
+    coversLoad (Memory.initial load).linked load = false :=
+  empty_not_coversLoad (placedBudget load) load
+
+/-- Static-only startup rejects every heap-origin source, declared provider, and undeclared heap
+(`CA-02-B06`, `req~sdk-memory-minimal-origin~1`). -/
+theorem static_only_rejects_heap (pol : OriginPolicy) (h : pol.staticOnly = true) (id : Nat) :
+    pol.permits .staticNonHeap = true ∧
+    pol.permits (.heapSource id) = false ∧
+    pol.permits (.declaredProvider id) = false ∧
+    pol.permits .undeclaredHeap = false := by
+  simp [OriginPolicy.permits, h]
+
+/-- Heap-backed startup admits only static/caller non-heap memory, configured heap sources, and
+configuration-declared providers; undeclared heap suppliers are always refused (`CA-02-B06`,
+`req~sdk-memory-heap-origin~1`). -/
+theorem heap_origin_policy_exact (pol : OriginPolicy) (id : Nat) :
+    pol.permits .undeclaredHeap = false ∧
+    (pol.permits (.declaredProvider id) = true ↔
+      pol.staticOnly = false ∧ id ∈ pol.declaredProviders) ∧
+    (pol.permits (.heapSource id) = true ↔
+      pol.staticOnly = false ∧ id ∈ pol.heapSources) := by
+  simp [OriginPolicy.permits]
+
+/-- Unconfigured or forbidden-origin sources are refused at `admitRequest` without modifying state
+(`CA-02-B06`). -/
+theorem unpermitted_source_refused (s : Memory) (p id source : Nat)
+    (h : ∀ src ∈ s.sources, src.id = source → s.originPolicy.permits src.origin = false) :
+    admitRequest s p id source = s := by
+  unfold admitRequest
+  split
+  · cases hf : s.sources.find? (fun src => src.id == source) with
+    | none => rfl
+    | some src =>
+      have hm := List.mem_of_find?_eq_some hf
+      have hid : src.id = source := by simpa using List.find?_some hf
+      simp [Memory.selects, h src hm hid]
+  · rfl
+
+/-- The same initialization event works before or after sealing, including on an already
+ready placement. An interrupted reservation cannot satisfy the filter. -/
+theorem usable_completion (m : Memory) (o : Object) (h : o ∈ (usable m).objects) :
+    reachable (advance m (.initialize o.id)) o.id := by
+  obtain ⟨mem, stage⟩ := List.mem_filter.mp h
+  have present : m.linked.objects.any (·.id == o.id) :=
+    List.any_eq_true.mpr ⟨o, mem, by simp⟩
+  simp at stage
+  rcases stage with h | h <;> simp [reachable, advance, step, outcome, h, mark, present]
+
+/-- Starting and completing the seal before initialization preserves the completion path. -/
+theorem usable_after_cut (m : Memory) (o : Object) (h : o ∈ (usable m).objects) :
+    reachable (advance (advance (advance m .startSeal) .complete) (.initialize o.id)) o.id := by
+  apply usable_completion
+  cases phase : m.phase <;> simpa [advance, step, phase, usable] using h
+
+/-- Request admission fixes the selected contract, key and origin in the pending entry. -/
+theorem admitted_request (m : Memory) (p id key : Nat) (ok : admitRequest m p id key ≠ m) :
+    ∃ src, m.selects key src.origin src ∧
+      (admitRequest m p id key).pending.lookup id =
+        some ⟨p, key, .outstanding, src.origin, some src⟩ := by
+  unfold admitRequest at ok ⊢
+  split at ok
+  · rename_i eligible
+    split at ok
+    · split at ok
+      · rename_i src _ selected
+        exact ⟨src, selected, by simp [eligible, selected]⟩
+      · contradiction
+    · contradiction
+  · contradiction
+
+/-- A selected contract cannot be attributed to another source or a disallowed origin. -/
+theorem selected_identity (m : Memory) (id : Nat) (orig : Origin) (src : BackingSource)
+    (h : m.selects id orig src) :
+    src.id = id ∧ src.origin = orig ∧ orig.matchesKey id ∧ m.originPolicy.permits orig ∧
+      m.sources.filter (·.id == id) = [src] := by
+  simp [Memory.selects] at h
+  exact ⟨h.1.1.2, h.1.2, h.1.1.1.2, h.1.1.1.1, h.2⟩
+
+/-- A non-static linked grant must match the exact handled region, not just its identifier. -/
+theorem heap_grant_witness (m : Memory) (r : Region) (heap : r.origin ≠ .staticNonHeap)
+    (h : grantBacked m r) :
+    ∃ rec ∈ m.history, rec.outcome = .linked r.id ∧ rec.grant = some r ∧
+      rec.origin = r.origin ∧
+        ∃ src, rec.contract = some src ∧ m.selects rec.provider r.origin src := by
+    simp [grantBacked, heap, List.any_eq_true, and_assoc] at h
+    obtain ⟨rec, mem, outcome, grant, orig, src⟩ := h.2
+    refine ⟨rec, mem, outcome, grant, orig, ?_⟩
+    cases hk : rec.contract with
+    | none => simp [hk] at src
+    | some x => exact ⟨x, rfl, by simpa [hk] using src⟩
+
+/-- Helper placing `count` consecutive aligned disjoint objects of resource kind `k`. -/
+def placeSeries (regionId startId offset size align count : Nat) (k : ResourceKind) :
+    List Object × Nat × Nat :=
+  let objs := (List.range count).map fun i =>
+    ⟨startId + i, regionId, offset + i * size, size, align, k⟩
+  (objs, startId + count, offset + count * size)
+
+/-- Construct genuinely backed, 16-byte-aligned disjoint physical `Figures` covering `load` inside
+one admitted region of size `placedBudget load + extraBudget` (when `base` is positive and
+16-byte aligned and `load.destructionBytes` is 16-byte aligned). -/
+def backedFigures (load : Load) (base : Nat := 4096) (extraBudget : Nat := 0)
+    (origin : Origin := .staticNonHeap) : Figures :=
+  let regId := 1
+  let (qObjs, id1, off1) := placeSeries regId 1 base 256 16 load.queued .queuedFrame
+  let (rObjs, id2, off2) := placeSeries regId id1 off1 256 16 load.retained .retainedFrame
+  let (aObjs, id3, off3) := placeSeries regId id2 off2 64 16 load.registrations .registrationEntry
+  let (cObjs, id4, off4) := placeSeries regId id3 off3 48 16 load.calls .callEntry
+  let (pObjs, id5, off5) := placeSeries regId id4 off4 32 16 load.peers .peerEntry
+  let (dObjs, id6, off6) := placeSeries regId id5 off5 32 16 load.releases .releaseEntry
+  let (destObjs, id7, off7) :=
+    if 0 < load.destructionBytes then
+      let alignedDest := ((load.destructionBytes + 15) / 16) * 16
+      ([⟨id6, regId, off6, load.destructionBytes, 16, .destructionBacklog⟩],
+        id6 + 1, off6 + alignedDest)
+    else ([], id6, off6)
+  let hdrObj : Object := ⟨id7, regId, off7, 72, 16, .tableHeader⟩
+  let endOff := off7 + 72
+  let minSize := max (placedBudget load + extraBudget) (((endOff - base + 15) / 16) * 16)
+  let reg : Region :=
+    ⟨regId, base, minSize, 0, ⟨minSize, minSize, 16, true, false, true⟩, origin⟩
+  { budget := placedBudget load + extraBudget
+    regions := [reg]
+    objects := qObjs ++ rObjs ++ aObjs ++ cObjs ++ pObjs ++ dObjs ++ destObjs ++ [hdrObj] }
+
+/-- A prelinked test layout whose actual objects have completed initialization. -/
+def backedMemory (l : Load) : Memory :=
+  let f := backedFigures l
+  { linked := f, stage := fun id =>
+      if f.objects.any (·.id == id) then some .ready else none }
+
+section OriginRegressions
+
+private def calmEnd : Heap.Ending := ⟨some false, some false⟩
+private def calmPol : Heap.Policy :=
+  ⟨some .resourceExhausted, some false, some false, .immediate, .immediate, .immediate,
+    calmEnd, calmEnd, calmEnd, some [1]⟩
+private def regIntake : Intake := ⟨32, 4096, 16, true, false, true⟩
+private def src998 : BackingSource := ⟨998, .declaredProvider 998, calmPol, calmPol⟩
+private def src999 : BackingSource := ⟨999, .declaredProvider 999, calmPol, calmPol⟩
+private def heapPol : OriginPolicy :=
+  { staticOnly := false, heapSources := [], declaredProviders := [998, 999] }
+private def regFrom (orig : Origin) : Region := ⟨1, 4096, 2048, 0, regIntake, orig⟩
+
+-- CA-02-B06: two traces requesting identical backing from providers 998 and 999 retain distinct
+-- provenance in `recorded`; static-only rejects both; undeclared provider 777 is refused; a
+-- returned region claiming an undeclared heap origin is never linked.
+#guard
+  let m998 := (run (Memory.initial ⟨4, 0, 0, 0, 0, 0, 0⟩ heapPol [src998, src999])
+    [.beginOp 1, .request 1 10 998, .returned 10 998 (.region (regFrom (.declaredProvider 998))),
+     .finish 10 false]).1
+  let m999 := (run (Memory.initial ⟨4, 0, 0, 0, 0, 0, 0⟩ heapPol [src998, src999])
+    [.beginOp 1, .request 1 10 999, .returned 10 999 (.region (regFrom (.declaredProvider 999))),
+     .finish 10 false]).1
+  let mStatic := (run (Memory.initial ⟨4, 0, 0, 0, 0, 0, 0⟩ { staticOnly := true } [src998])
+    [.beginOp 1, .request 1 10 998]).1
+  let mUndecl := (run (Memory.initial ⟨4, 0, 0, 0, 0, 0, 0⟩ heapPol [src998])
+    [.beginOp 1, .request 1 10 777]).1
+  let mSpoof := (run (Memory.initial ⟨4, 0, 0, 0, 0, 0, 0⟩ heapPol [src998])
+    [.beginOp 1, .request 1 10 998, .returned 10 998 (.region (regFrom .undeclaredHeap)),
+     .finish 10 false]).1
+  recorded m998 != recorded m999 &&
+    m998.history == [⟨10, 1, 998, .declaredProvider 998, some src998,
+      some (regFrom (.declaredProvider 998)), .linked 1⟩] &&
+    m999.history == [⟨10, 1, 999, .declaredProvider 999, some src999,
+      some (regFrom (.declaredProvider 999)), .linked 1⟩] &&
+    mStatic.pending.isEmpty && mUndecl.pending.isEmpty &&
+    mSpoof.linked.regions.isEmpty && mSpoof.stage 1 == some .unlinked
+
+private def demandOne : Load := { Load.zero with queued := 1 }
+private def setupTrace : List Event :=
+  [.beginOp 1, .request 1 10 998, .returned 10 998 (.region (regFrom (.declaredProvider 998))),
+   .finish 10 false, .place ⟨1, 1, 4096, 256, 16, .queuedFrame⟩, .initialize 1,
+   .beginOp 2, .place ⟨2, 1, 4352, 72, 16, .tableHeader⟩, .startSeal, .complete, .initialize 2]
+
+/-- A configured initializer attains both reachability premises with a nonzero charge. -/
+theorem configured_reachable :
+    let m := (run (Memory.initial demandOne heapPol [src998]) setupTrace).1
+    reachable m 1 ∧ reachable m 2 ∧ reservedBytes m.linked = 328 ∧ sufficient m demandOne := by
+  decide
+
+/-- Instantiate all three initializer theorems with two reachable placements after sealing. -/
+theorem configured_intake_and_separation :
+    let m := (run (Memory.initial demandOne heapPol [src998]) setupTrace).1
+    (∃ o ∈ m.linked.objects, ∃ p ∈ m.linked.objects, o.id = 1 ∧ p.id = 2 ∧ separate o p) ∧
+    (∃ o ∈ m.linked.objects, o.id = 1 ∧ ∃ r ∈ m.linked.regions, admitted r ∧ fits o r) ∧
+    0 < reservedBytes m.linked ∧ reservedBytes m.linked ≤ placedBudget demandOne := by
+  have h := configured_reachable
+  exact ⟨initial_reachable_separate _ _ _ _ 1 2 (by decide) h.1 h.2.1,
+    initial_reachable_intake _ _ _ _ 1 h.1, by rw [h.2.2.1]; decide,
+    initial_budget demandOne heapPol [src998] setupTrace⟩
+
+#guard let m := (run (Memory.initial demandOne) setupTrace).1
+       !reachable m 1 && !reachable m 2 && reservedBytes m.linked == 0
+
+-- A forbidden alias or ambiguous key cannot even create a pending intake.
+#guard let start := fun sources => (run (Memory.initial demandOne heapPol sources)
+         [.beginOp 1, .request 1 10 999]).1
+       (start [{src998 with id := 999}]).pending.isEmpty &&
+         (start [src999, {src999 with acquisition :=
+           {calmPol with exhaustion := none}}]).pending.isEmpty
+
+end OriginRegressions
 
 end UPProtocol.Basics.Startup

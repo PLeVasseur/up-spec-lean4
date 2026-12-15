@@ -4,15 +4,37 @@ import UPProtocol.Spec.Wires.Native
 # Lease-limited interpretation, transmission and deadlines
 
 ## Main definitions
-readField checks live generation and field identity. advance judges acceptance events.
+`readField` checks live generation, backing layout identity, and field identity without comparing
+padding bytes. `advance` and `settleNested` judge acceptance events and distinct nested waits.
+`borrow` threads response age inputs (`created`, `ttl`) into reply assessment and judges the
+arrival frame itself. A direct view reads the arrival. On a copy route the screened transaction
+supplies one image to verification, the lease and its `CopyWitness`. The witness binds the image
+to the original source, generation, encoding and admitted extent.
+`forwardingOK`, `prepareRoute`, `ProducerWitness`, `PreparedTxStep`, and `PreparedTxReachable`
+bind transmit slots to setup-checked prepared routes and producer witnesses.
 
 ## Main theorems
-released_unreadable and exact_tie cover release and clock boundaries.
+`released_unreadable`, `exact_tie`, `aged_reply_no_view_call_pending`,
+`read_field_padding_invariant`, `rejected_setup_no_write`, and
+`prepared_reachable_sent_from_producer` cover release, clock boundaries, response age,
+padding independence, and route-prepared transmission.
 
 ## up-spec References
-* up-l1/wires/native/frame-return-and-examples.adoc (req~wire-native-view-lifetime~2)
+* up-l1/wires/native/frame-return-and-examples.adoc
+  (req~wire-native-view-lifetime~2, req~wire-native-extent-initialized~1)
 * up-l1/wires/native/bounded-execution-and-deadlines.adoc
-  (req~wire-native-deadline-acceptance-events~3)
+  (req~wire-native-deadline-acceptance-events~4, req~wire-native-rpc-ttl-wall-clock~2)
+* up-l1/wires/native/payload-types.adoc
+  (req~wire-native-padding-meaningless~1, req~wire-native-padding-view-independent~1,
+  req~wire-native-padding-comparison-independent~1,
+  req~wire-native-padding-equality-independent~1)
+* up-l1/wires/native/layout-and-abi.adoc
+  (req~wire-native-prepare-agreed-only~1, req~wire-native-prepare-agreed-layout-identity~1,
+  req~wire-native-checks-own~1, req~wire-native-agreement-fixed~1)
+* up-l1/wires/native/in-place-and-bounds.adoc
+  (req~wire-native-copy-route-identity-validation-before-exposure~3,
+  req~wire-native-carrier-crossing-alignment-preserved~1)
+* up-l1/wires/native/frame-return-and-examples.adoc (req~wire-native-receive-view~1)
 -/
 
 namespace UPProtocol.Wires.Native
@@ -63,9 +85,9 @@ inductive Signal where
   | shutdown
   deriving DecidableEq, Repr
 
-/-- Terminal results and nonterminal observations for one wait. fixes four committed
+/-- Terminal results and nonterminal observations for one wait. Fixes four committed
 outcomes: `success`, `failed` (terminal send failure or `reportedLoss` peer failure), `cancelled`,
-and `expired` (`req~wire-native-deadline-acceptance-events~3`). -/
+and `expired` (`req~wire-native-deadline-acceptance-events~4`). -/
 inductive Progress where
   /-- Continue waiting. -/
   | pending
@@ -82,7 +104,7 @@ inductive Progress where
   deriving DecidableEq, Repr
 
 /-- Both terminal send failure and peer failure commit the `failed` outcome class
-(`req~wire-native-deadline-acceptance-events~3`). -/
+(`req~wire-native-deadline-acceptance-events~4`). -/
 def Progress.isFailed : Progress → Bool
   | .failed | .reportedLoss => true
   | _ => false
@@ -95,7 +117,7 @@ def Wait.live : Wait → Bool
 /-- One serialized event judged against a still-pending operation. Acceptance, terminal send/peer
 failure, or cancellation/shutdown commits only while pending and timely (`t ≤ D`); an operation
 still pending at `t > D`, or whose deadline clock read failed, commits `expired` whatever the
-event (`req~wire-native-deadline-acceptance-events~3`). An observation at
+event (`req~wire-native-deadline-acceptance-events~4`). An observation at
 `t = D` with no terminating event commits nothing. -/
 def advance (w : Wait) (s : Signal) : Progress :=
   if !w.live then .expired
@@ -110,6 +132,22 @@ def advance (w : Wait) (s : Signal) : Progress :=
 event, cancellation included, changes it. -/
 def settle (p : Progress) (w : Wait) (s : Signal) : Progress :=
   if p = .pending then advance w s else p
+
+/-- Propagate the outcome of a distinct nested capacity/overflow wait (with its own monotonic
+deadline and commitment point) into an enclosing operation
+(`req~wire-native-deadline-acceptance-events~4`):
+* If the enclosing operation already committed, the nested wait cannot alter or reopen it.
+* If the nested wait is pending or succeeded (capacity granted), the enclosing operation checks
+  its own bounds on wake and remains pending only while live.
+* If the nested wait ended in `expired`, `failed`, or `reportedLoss`, the enclosing operation
+  receives a `sendFailure` judged against `enclosingWait`.
+* If the nested wait ended in `cancelled`, the enclosing operation receives `cancel` judged
+  against `enclosingWait`. -/
+def settleNested (enclosing : Progress) (enclosingWait : Wait) (nested : Progress) : Progress :=
+  match nested with
+  | .pending | .success => settle enclosing enclosingWait .wake
+  | .expired | .failed | .reportedLoss => settle enclosing enclosingWait .sendFailure
+  | .cancelled => settle enclosing enclosingWait .cancel
 
 /-- The owner cell is keyed by the source allocation, generation and reserved destination.
 The address space here is one shared address space. -/
@@ -128,7 +166,8 @@ def key (f : Frame) (path : Path) : Key :=
     | .direct _ => f.base
     | .copy dest _ _ _ => dest⟩
 
-/-- Current state of one keyed owner. Thread the returned cell through subsequent operations. -/
+/-- Current state of one keyed owner bound to its validated backing layout and route header size.
+Thread the returned cell through subsequent operations. -/
 structure Lease where
   private mk ::
   /-- Storage identity and generation. -/
@@ -139,6 +178,10 @@ structure Lease where
   bytes : Bytes
   /-- Live, transferred or returned. -/
   owner : Rpc.Owner
+  /-- Validated backing layout and ABI bound to this live generation. -/
+  layout : Identity
+  /-- Fixed wire header size of the validated route that issued this live generation. -/
+  headerLen : Nat
   deriving DecidableEq, Repr
 
 /-- An idle wait has no wall reading. For a reply ignore the supplied wall limit,
@@ -154,44 +197,112 @@ def eventOK (m : Mode) (w : Wait) : Bool :=
   | .reply _ _, _ => false
   | _, _ => decide (advance w .accepted = .success)
 
-/-- Only the actual timed transaction can certify this value and owner. -/
+/-- Ordered native processing threading optional response creation timestamp and matched
+request TTL into reply arrivals (`req~wire-native-rpc-ttl-wall-clock~2`,
+`req~wire-native-deadline-acceptance-events~4`). When `created = none` and `ttl = none`,
+this agrees with `assess`. -/
+def assessWithAge (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
+    (operation : Unit → Bool) (created ttl : Option Nat := none) : Report :=
+  match m with
+  | .reply c tie => timedReply c tie a f now operation created ttl
+  | m => assess m a f now operation
+
+/-- Only the actual timed transaction (including applicable response-age inputs) can certify
+this value and owner. -/
 structure View (m : Mode) (a : Agreement) (f : Frame) where
   /-- Observed acceptance event. -/
   wait : Wait
+  /-- Validated response creation time (message ID timestamp), when checked on a reply. -/
+  created : Option Nat := none
+  /-- Matched request TTL for response-age validation, when checked on a reply. -/
+  ttl : Option Nat := none
   /-- Verified shape. -/
   shape : Shape
   /-- Result of the timed transaction, including the table or call update. -/
   report : Report
   /-- Same transaction as the one granting this view. -/
-  issued : assess m a f (wallReading wait) (fun _ => eventOK m wait) = report
+  issued : assessWithAge m a f (wallReading wait) (fun _ => eventOK m wait) created ttl = report
   /-- Wire acceptance. -/
   checked : report.outcome = .ok shape
   /-- No field reads on control or failed responses. -/
   value : shape.value = true
-  /-- Access is through the path selected by the agreement. -/
-  allowed : permitted a.path a f = true
 
-/-- Return the transaction even on failure. Only a Value gets a live lease. -/
+/-- The image of a copy route is indexed by the actual arrival and the original screened
+transaction. Its bytes and extent are the ones recorded at admission, even on a later refusal.
+The report alone cannot authorize a caller-supplied substitution. -/
+structure CopyWitness (m : Mode) (a : Agreement) (f : Frame) where
+  private mk ::
+  /-- The classification carried across the private pass. -/
+  extent : AdmittedExtent
+  /-- Private image consumed by the selector and the wire. -/
+  image : Bytes
+  /-- Admission includes presence and encoding on both protected and plain routes. -/
+  issued : ∃ now op created ttl,
+    (assessWithAge m a f now op created ttl).admission = some (extent, image)
+  /-- Setup-reserved private destination. -/
+  destination : Nat
+  /-- Reserved capacity of the destination. -/
+  capacity : Nat
+  /-- The agreement fixes a copy route to that destination. -/
+  route : ∃ priv raceFree, a.path = .copy destination capacity priv raceFree
+
+/-- Extract the original image from a screened transaction, without another source read,
+identifier comparison or pre-copy admission. -/
+def acquirePrivate (m : Mode) (a : Agreement) (f : Frame) (r : Report)
+    {now created ttl : Option Nat} {op : Unit → Bool}
+    (issued : assessWithAge m a f now op created ttl = r) :
+    Option (CopyWitness m a f) :=
+  match hp : a.path, hx : r.admission with
+  | .copy dest cap priv safe, some (x, image) =>
+    some ⟨x, image, ⟨now, op, created, ttl, (congrArg Report.admission issued).trans hx⟩,
+      dest, cap, ⟨priv, safe, hp⟩⟩
+  | _, _ => none
+
+/-- Return the transaction even on failure. Only a Value gets a live lease. The view is indexed
+by the judged arrival frame itself. `staging` logs private header reads that select the
+equal-extent (`E = H`) branch, kept apart from `copies`, the post-admission payload copy
+passes; both are empty on a direct route and on every pre-copy refusal. -/
 structure Acquisition (m : Mode) (a : Agreement) (f : Frame) where
   /-- Updated call or table and any charge. -/
   report : Report
   /-- Optional view with its initial live owner. -/
   loan : Option (View m a f × Lease)
+  /-- The copy-route witness, when the arrival passed every gate and the pre-copy admission. -/
+  image : Option (CopyWitness m a f) := none
+  /-- Private header staging reads (bytes per read) on the equal-extent response branch. -/
+  staging : List Nat := []
+  /-- Post-admission payload copy passes (bytes per pass). -/
+  copies : List Nat := []
 
-/-- Issue the view from exactly one call to the timed receiver, with no per-frame path choice. -/
-def borrow (m : Mode) (a : Agreement) (f : Frame) (w : Wait) : Acquisition m a f :=
-  let r := assess m a f (wallReading w) (fun _ => eventOK m w)
-  let loan := match h : r.outcome with
-    | .error _ => none
-    | .ok shape =>
-      if ok : shape.value = true ∧ permitted a.path a f = true then
-        let bytes := match a.path with
-          | .direct _ => f.packet.bytes
-          | .copy _ _ _ _ => f.packet.bytes.map id
-        some (View.mk w shape r rfl h ok.1 ok.2,
-          Lease.mk (key f a.path) a.path bytes .held)
+/-- Split the single private pass of a staged copy-route arrival: an equal-extent response
+stages only its private header (it carries no Value payload beyond `H`), every other admitted
+extent is one post-admission copy of the admitted bytes. -/
+def copyTrace {m : Mode} {a : Agreement} {f : Frame} (r : Report)
+    (img : Option (CopyWitness m a f)) : List Nat × List Nat :=
+  match r.staged, img with
+  | some .tie, some w => ([w.image.length], [])
+  | some _, some w => ([], [w.image.length])
+  | _, _ => ([], [])
+
+/-- Issue the view from exactly one call to the timed receiver on the arrival frame, with no
+per-frame path choice, threading optional response creation time (`created`) and matched
+request TTL (`ttl`) so an aged reply receives no loan while leaving the call pending. A direct
+lease reads the arrival; a copy lease reads only the witness image, made only when the report
+shows the arrival passed every common gate and the pre-copy admission. -/
+def borrow (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat := none) : Acquisition m a f :=
+  let r := assessWithAge m a f (wallReading w) (fun _ => eventOK m w) created ttl
+  let img := acquirePrivate m a f r (now := wallReading w) (op := fun _ => eventOK m w)
+    (created := created) (ttl := ttl) rfl
+  let loan := match h : r.outcome, r.admission with
+    | .ok shape, some (_, bytes) =>
+      if ok : shape.value = true then
+        some (View.mk w created ttl shape r rfl h ok,
+          Lease.mk (key f a.path) a.path bytes .held a.expected (header m))
       else none
-  ⟨r,loan⟩
+    | _, _ => none
+  { report := r, loan, image := img, staging := (copyTrace r img).1,
+    copies := (copyTrace r img).2 }
 
 variable {m : Mode} {a : Agreement} {f : Frame}
 
@@ -207,11 +318,27 @@ structure Word where
   bits : Nat
   deriving DecidableEq, Repr
 
-/-- Read one element by complete path. No lookup exists for padding or a released generation. -/
+/-- Two frame byte images agree on every readable field span of `a`'s layout at
+`offset a (header m)`, regardless of internal, external, or alignment-gap padding bytes
+(`req~wire-native-padding-meaningless~1`, `req~wire-native-padding-equality-independent~1`). -/
+def SameFields (m : Mode) (a : Agreement) (bs₁ bs₂ : Bytes) : Prop :=
+  bs₁.length = bs₂.length ∧
+  ∀ fields leaf,
+    flatten [] 0 a.expected.size a.expected.layout = some fields →
+    leaf ∈ fields →
+    let pos := offset a (header m) + leaf.range.offset
+    (bs₁.drop pos).take leaf.range.size = (bs₂.drop pos).take leaf.range.size
+
+/-- Read one element by complete path. No lookup exists for padding or a released generation.
+Identity is checked by live lease ownership, storage key (`base`, `generation`, `backing`),
+acquisition path, and validated layout/header identity—never by comparing raw or padding bytes
+(`req~wire-native-padding-meaningless~1`, `req~wire-native-padding-view-independent~1`,
+`req~wire-native-padding-comparison-independent~1`,
+`req~wire-native-padding-equality-independent~1`). -/
 def readField (_v : View m a f) (l : Lease) (name : List String) (i : Nat) :
     Option Word := do
   guard (l.owner = .held ∧ l.identity = key f a.path ∧ l.path = a.path ∧
-    l.bytes = f.packet.bytes)
+    l.layout = a.expected ∧ l.headerLen = header m)
   let fields ← flatten [] 0 a.expected.size a.expected.layout
   let leaf ← fields.find? (fun x => decide (x.path = name))
   let n := width leaf.kind
@@ -233,6 +360,8 @@ inductive Transport where
 
 /-- Disjoint attribution of every byte of one native frame write. -/
 structure Partition where
+  /-- Selected branch, retained even when the two possible extents coincide. -/
+  branch : Branch
   /-- Header (wire) byte positions. -/
   wire : List Nat
   /-- Readable field byte positions of the agreed layout. -/
@@ -243,7 +372,7 @@ structure Partition where
 
 /-- Explicit storage phases. No pending or terminal phase contains a writable slot. -/
 inductive Tx where
-  /-- Writable uninitialized slot. -/
+  /-- Writable uninitialized slot with maximum capacity E. -/
   | granted (path : Transport) (size : Nat)
   /-- Complete write ready for transfer, with the observed layout write partition. -/
   | initialized (path : Transport) (bytes : Bytes) (layout : Partition)
@@ -255,25 +384,54 @@ inductive Tx where
   | pending
   deriving DecidableEq, Repr
 
-/-- The layout-determined write partition of an `extent a h` frame: the header span `[0,h)`,
-the readable field bytes of the agreed layout placed at the value offset, and every other byte
-as padding. The three sets must be disjoint and cover the frame exactly; no caller chooses the
-attribution. -/
-def layoutPartition (a : Agreement) (h : Nat) : Option Partition := do
-  let fs ← flatten [] 0 a.expected.size a.expected.layout
-  let n := extent a h
-  let wire := List.range h
-  let fields := (readable fs).map (offset a h + ·)
-  let padding := (List.range n).filter fun i => !(wire.contains i || fields.contains i)
-  guard ((wire ++ fields ++ padding).mergeSort = List.range n)
-  return ⟨wire, fields, padding⟩
+/-- A non-Value response uses H even if the Value would have the very same length. Only
+response rows can select this branch. Origin and plain writes always initialize a Value. -/
+def writeBranch (h : Nat) (bs : Bytes) : Branch :=
+  if h = 48 ∧ field bs 28 1 = 3 ∧ field bs 29 1 ≠ 0 then .headerOnly else .value
 
-/-- One in-place write of a granted `extent a h` slot initializes exactly the layout partition,
-which the initialized state retains as its write witness. -/
+/-- The size initialized and handed off in a grant of capacity E. -/
+def writeExtent (a : Agreement) (h : Nat) : Branch → Nat
+  | .value => extent a h
+  | .headerOnly => h
+
+/-- The exact layout partition of a Value, or the header alone for a bodyless RPC reply. -/
+def layoutPartition (a : Agreement) (h : Nat) (br : Branch := .value) : Option Partition :=
+  match br with
+  | .headerOnly =>
+    if h = 48 then some ⟨.headerOnly, List.range h, [], []⟩ else none
+  | .value => do
+    let fs ← flatten [] 0 a.expected.size a.expected.layout
+    let n := extent a h
+    let wire := List.range h
+    let fields := (readable fs).map (offset a h + ·)
+    let padding := (List.range n).filter fun i => !(wire.contains i || fields.contains i)
+    guard ((wire ++ fields ++ padding).mergeSort = List.range n)
+    return ⟨.value, wire, fields, padding⟩
+
+/-- Forwarding eligibility of a transmit path under an agreement and route header length.
+Forwarding needs a positive transport alignment, a race-free transfer and an address divisible
+by the transport alignment; on a protected route (`h ≠ 0`) the landing address must also be
+divisible by the agreed native alignment `A`
+(`req~wire-native-carrier-crossing-alignment-preserved~1`). Other transports are unaffected. -/
+def forwardingOK (a : Agreement) (h : Nat) : Transport → Bool
+  | .forwarding addr align raceFree =>
+    raceFree && decide (align > 0 ∧ addr % align = 0) &&
+      (h == 0 || decide (addr % a.expected.alignment = 0))
+  | _ => true
+
+/-- One in-place write of a granted `extent a h` slot requires a valid setup (`setup a h = none`)
+and an eligible forwarding path (`forwardingOK`), and initializes exactly the selected extent.
+The initialized state retains its write partition (`req~wire-native-prepare-agreed-only~1`,
+`req~wire-native-prepare-agreed-layout-identity~1`, `req~wire-native-checks-own~1`,
+`req~wire-native-extent-initialized~1`). -/
 def writeOnce (tx : Tx) (a : Agreement) (h : Nat) (bs : Bytes) : Option Tx := do
   let .granted path n := tx | none
-  let part ← layoutPartition a h
-  guard (bs.length = n ∧ n = extent a h)
+  guard (setup a h = none)
+  guard (forwardingOK a h path = true)
+  let br := writeBranch h bs
+  let part ← layoutPartition a h br
+  guard (n = extent a h ∧ bs.length = writeExtent a h br ∧ bs.length ≤ n)
+  guard (br = .headerOnly → methodOK .response bs = true ∧ field bs 4 4 = 48)
   return .initialized path bs part
 
 /-- Consume only initialized storage. Forwarding goes directly to aligned egress. -/
@@ -301,8 +459,7 @@ def installLease (store : LeaseStore) (l : Lease) : LeaseStore :=
   | none => fun k => if k = l.identity then some l else store k
   | some _ => store
 
-/-- Release a lease in the store by key; any subsequent lookup sees the released owner
--/
+/-- Release a lease in the store by key; any subsequent lookup sees the released owner. -/
 def releaseInStore (store : LeaseStore) (k : Key) (immediate : Bool) : LeaseStore :=
   fun q => if q = k then (store q).map (release · immediate) else store q
 
@@ -313,11 +470,23 @@ def readInStore (store : LeaseStore) (v : View m a f) (k : Key) (name : List Str
   let l ← store k
   readField v l name i
 
-/-- Single-use transmit transitions starting from a granted slot. -/
+/-- A well-formed binding of a key `k` in `store` to frame `f` under `(m, a)`: any installed
+lease at `k` carries the validated layout/header identity and agrees on all readable field
+bytes of `f` (up to padding). -/
+def StoreBound (m : Mode) (a : Agreement) (store : LeaseStore) (f : Frame) (k : Key) : Prop :=
+  ∀ l, store k = some l →
+    l.identity = key f a.path ∧ l.path = a.path ∧
+    l.layout = a.expected ∧ l.headerLen = header m ∧
+    SameFields m a l.bytes f.packet.bytes
+
+/-- Single-use initialized-storage bookkeeping transitions starting from a granted slot.
+Every initialization requires a setup-checked agreement (`setup a h = none`). For the full
+integrated route-prepared lifecycle with producer provenance, see `PreparedTxStep` and
+`PreparedTxReachable`. -/
 inductive TxStep : Tx → Tx → Prop where
   /-- Grant a fresh uninitialized slot from pending. -/
   | grant (path : Transport) (n : Nat) : TxStep .pending (.granted path n)
-  /-- Complete in-place initialization of exactly the layout partition. -/
+  /-- Complete in-place initialization of exactly the layout partition for a valid setup. -/
   | init {tx tx' : Tx} {a : Agreement} {h : Nat} {bs : Bytes}
       (ok : writeOnce tx a h bs = some tx') : TxStep tx tx'
   /-- Consume initialized storage for transmission. -/
@@ -325,11 +494,88 @@ inductive TxStep : Tx → Tx → Prop where
   /-- Abandon a granted or initialized slot. -/
   | cancel {tx tx' : Tx} (ok : abandon tx = some tx') : TxStep tx tx'
 
-/-- Reachable transmit states from `.pending` via `TxStep`. -/
+/-- Reachable initialized-storage transmit states from `.pending` via `TxStep`. -/
 inductive TxReachable : Tx → Prop where
   /-- Initial pending state. -/
   | start : TxReachable .pending
   /-- One single-use step from a reachable state. -/
   | step {a b : Tx} : TxReachable a → TxStep a b → TxReachable b
+
+/-- A prepared native transmit route fixing the route's agreement, header length, and
+transport path at setup (`req~wire-native-prepare-agreed-only~1`,
+`req~wire-native-prepare-agreed-layout-identity~1`, `req~wire-native-checks-own~1`,
+`req~wire-native-agreement-fixed~1`). Can only exist when `setup` and `layoutPartition` pass. -/
+structure PreparedRoute where
+  /-- Fixed native agreement for this route. -/
+  agreement : Agreement
+  /-- Fixed wire header size (`0` plain, `32` topic/notification, `48` RPC). -/
+  headerLen : Nat
+  /-- Fixed transmit transport path. -/
+  transport : Transport
+  /-- Setup validation witness (`setup agreement headerLen = none`). -/
+  setupOK : setup agreement headerLen = none
+  /-- Layout-determined Value partition fixed by the agreement. -/
+  partition : Partition
+  /-- Partition validation witness. -/
+  partOK : layoutPartition agreement headerLen = some partition
+  /-- Forwarding eligibility witness, including agreed `A`-alignment on a protected route. -/
+  forwardOK : forwardingOK agreement headerLen transport = true
+
+/-- Prepare a native transmit route at setup; refuses any agreement failing `setup`, whose
+layout partition is ill-formed, or whose forwarding path is ineligible (`.path`). -/
+def prepareRoute (a : Agreement) (h : Nat) (transport : Transport) :
+    Except SetupIssue PreparedRoute :=
+  match hSetup : setup a h with
+  | some issue => .error issue
+  | none =>
+    match hPart : layoutPartition a h with
+    | none => .error ⟨a.route, a.expected.typeID, .layout⟩
+    | some part =>
+      if hFwd : forwardingOK a h transport = true then
+        .ok ⟨a, h, transport, hSetup, part, hPart, hFwd⟩
+      else .error ⟨a.route, a.expected.typeID, .path⟩
+
+/-- Wire-level provenance witness certifying how frame bytes `bs` were produced for a prepared
+route `pr`. -/
+inductive ProducerWitness (pr : PreparedRoute) : Bytes → Branch → Prop where
+  /-- Plain unprotected native value write of exact agreed size. -/
+  | plain (bs : Bytes) (hPlain : pr.headerLen = 0)
+      (hLen : bs.length = pr.agreement.expected.size) :
+      ProducerWitness pr bs .value
+  /-- Protected origin frame emitted by `emitValue`. -/
+  | origin (s : Sender) (rpc : Bool) (body bs : Bytes)
+      (hHeader : pr.headerLen = if rpc then 48 else 32)
+      (hEmit : (emitValue pr.agreement s rpc body).2 = .ok bs) :
+      ProducerWitness pr bs .value
+  /-- A checked response. Only an absent body can witness the header-only branch. -/
+  | reply (r : Reply) (body : Option Bytes) (bs : Bytes)
+      (hHeader : pr.headerLen = 48)
+      (hEmit : emitReply pr.agreement r body = .ok bs) :
+      ProducerWitness pr bs (if body.isSome then .value else .headerOnly)
+
+/-- Integrated single-use transmit transitions indexed by a setup-prepared route `pr`:
+grants are fixed to `pr.transport` and `extent pr.agreement pr.headerLen`, and every
+initialization carries a producer witness for the selected branch and bytes. -/
+inductive PreparedTxStep (pr : PreparedRoute) : Tx → Tx → Prop where
+  /-- Grant a fresh uninitialized slot sized and transported per the prepared route. -/
+  | grant : PreparedTxStep pr .pending
+      (.granted pr.transport (extent pr.agreement pr.headerLen))
+  /-- Initialize exactly the branch produced for this route. The bytes carry the actual P. -/
+  | init {tx tx' : Tx} {bs : Bytes}
+      (witness : ProducerWitness pr bs (writeBranch pr.headerLen bs))
+      (ok : writeOnce tx pr.agreement pr.headerLen bs = some tx') :
+      PreparedTxStep pr tx tx'
+  /-- Consume initialized storage for transmission. -/
+  | send {tx tx' : Tx} (ok : transmit tx = some tx') : PreparedTxStep pr tx tx'
+  /-- Abandon a granted or initialized slot. -/
+  | cancel {tx tx' : Tx} (ok : abandon tx = some tx') : PreparedTxStep pr tx tx'
+
+/-- Reachable integrated transmit states for a prepared route `pr`. -/
+inductive PreparedTxReachable (pr : PreparedRoute) : Tx → Prop where
+  /-- Initial pending state. -/
+  | start : PreparedTxReachable pr .pending
+  /-- One prepared-route single-use step. -/
+  | step {a b : Tx} :
+      PreparedTxReachable pr a → PreparedTxStep pr a b → PreparedTxReachable pr b
 
 end UPProtocol.Wires.Native

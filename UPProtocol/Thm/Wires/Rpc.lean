@@ -14,6 +14,16 @@ single-use frame accounting.
 ## up-spec References
 * up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc
   (req~wire-e2e-data-id-undeclared-source-response-membership-after-tenure-tie~1)
+* up-l1/wires/xcdrv2/identity-versioning-and-examples.adoc
+  (req~wire-xcdr2-identifier-not-other-format~2): `deployment_private_exclusive`,
+  `deployment_private_version_unique`
+* up-l1/wires/native/bounded-execution-and-deadlines.adoc
+  (req~wire-native-deadline-acceptance-events~4, req~wire-native-clock-failure-fail-closed~1)
+* up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc
+  (req~wire-e2e-refusal-without-proof-advisory~1): `answer_final_undeliverable`,
+  `final_excludes_delivery_of`, `final_never_delivered_of`
+* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-refusal-named~1):
+  `e2e_causes_share_total`
 -/
 
 namespace UPProtocol.Wires.Rpc
@@ -46,10 +56,35 @@ theorem return_credit (k : RouteKey) :
     returnOwner .deferred true = .returned ∧
     returnOwner .returned false = .returned := by exact ⟨rfl,rfl,rfl⟩
 
+/-- Return completes once: a deferred owner stays deferred (no repeated handoff) until an
+immediate completion returns it, and every later completion leaves it returned. -/
+theorem return_owner_once (later : Bool) :
+    returnOwner .deferred false = .deferred ∧
+    returnOwner (returnOwner .deferred true) later = .returned ∧
+    (∀ o b, returnOwner o b = .returned → ∀ c, returnOwner (returnOwner o b) c = .returned) := by
+  refine ⟨rfl, by cases later <;> rfl, fun o b h c => ?_⟩
+  rw [h]
+  cases c <;> rfl
+
 /-- A failed raw membership check excludes even the time gate, for arbitrary continuations. -/
 theorem stops_at_membership {α : Type} (p : Plan) (s : RawSource) (t id : Unit → Bool)
     (k : Unit → α) (h : member p s = false) :
     (screen p s t id k).trace = [.membership] := by simp [screen,h,Screen.trace]
+
+/-- Two exact E2E refusal names stay distinct on the charge while sharing one `e2e` route total:
+posting both adds two to that total and leaves the membership bin unchanged. -/
+theorem e2e_causes_share_total (k : RouteKey) (counts : Counters)
+    (small : counts k .e2e + 2 < 2^32 - 1) :
+    (debit k (.wire .corrupt)).cause ≠ (debit k .wrongCall).cause ∧
+    (debit k (.wire .corrupt)).counter = .e2e ∧ (debit k .wrongCall).counter = .e2e ∧
+    post (post counts (debit k (.wire .corrupt))) (debit k .wrongCall) k .e2e =
+      counts k .e2e + 2 ∧
+    post (post counts (debit k (.wire .corrupt))) (debit k .wrongCall) k .membership =
+      counts k .membership := by
+  have fits : counts k .e2e + 1 ≤ 4294967295 := by omega
+  refine ⟨by simp [debit], rfl, rfl, ?_, by simp [post, debit, counterFor]⟩
+  simp [post, debit, counterFor, returnOwner, sat]
+  rw [Nat.min_eq_left fits, Nat.min_eq_left (by omega)]
 
 /-- A debit changes the designated route total by one up to saturation, and no other. -/
 theorem one_route (k q : RouteKey) (why : Failure) (counts : Counters) (bin : Counter) :
@@ -131,26 +166,47 @@ def DeliveryRange (p : Policy) (x : Slot) (r : Reference) (d : Stamp) : Prop :=
     StrictPast r x.retiredHigh d ∨ r.incarnation ≤ d.incarnation
   else x.first = some d.incarnation ∨ p.limit.value ≤ d.counter
 
-/-- A final answer excludes the tag from both prior and future delivery ranges. -/
-theorem final_excludes_delivery (p : Policy) (x : Slot) (r : Reference) (s : Stamp)
-    (why : Cause) (k : Nat) (ref : reference x.state = some r)
-    (ok : ReferenceOK p r) (final : answer undeliverable p x s why = .control true k) :
+/-- The classifier guards every rule: a final answer under any supplied rule carries the shared
+non-delivery proof (`req~wire-e2e-refusal-without-proof-advisory~1`). -/
+theorem answer_final_undeliverable (rule : FinalityRule) (p : Policy) (x : Slot) (s : Stamp)
+    (why : Cause) (k : Nat) (final : answer rule p x s why = .control true k) :
+    undeliverable p x s why = true := by
+  unfold answer at final
+  split at final
+  · contradiction
+  split at final
+  · contradiction
+  · contradiction
+  · have h := (Answer.control.inj final).1
+    simp only [Bool.and_eq_true] at h
+    exact h.2
+
+/-- Undeliverability excludes the tag from both prior and future delivery ranges. -/
+theorem undeliverable_excludes (p : Policy) (x : Slot) (r : Reference) (s : Stamp)
+    (why : Cause) (ref : reference x.state = some r)
+    (ok : ReferenceOK p r) (flag : undeliverable p x s why = true) :
     ¬DeliveryRange p x r s := by
   have valid := ok.retired
   have newest := ok.strict
-  have flag : undeliverable p x s why = true := by
-    unfold answer at final
-    split at final
-    · contradiction
-    split at final
-    · contradiction
-    · contradiction
-    · exact (Answer.control.inj final).1
   unfold DeliveryRange StrictPast
   cases why <;> simp [undeliverable, ref] at flag
   all_goals
     simp only [Option.any_eq_true_iff_get, Option.all_eq_true_iff_get] at flag
     grind
+
+/-- A final answer under any finality rule excludes the tag from both delivery ranges. -/
+theorem final_excludes_delivery_of (rule : FinalityRule) (p : Policy) (x : Slot)
+    (r : Reference) (s : Stamp) (why : Cause) (k : Nat) (ref : reference x.state = some r)
+    (ok : ReferenceOK p r) (final : answer rule p x s why = .control true k) :
+    ¬DeliveryRange p x r s :=
+  undeliverable_excludes p x r s why ref ok (answer_final_undeliverable rule p x s why k final)
+
+/-- A final answer excludes the tag from both prior and future delivery ranges. -/
+theorem final_excludes_delivery (p : Policy) (x : Slot) (r : Reference) (s : Stamp)
+    (why : Cause) (k : Nat) (ref : reference x.state = some r)
+    (ok : ReferenceOK p r) (final : answer undeliverable p x s why = .control true k) :
+    ¬DeliveryRange p x r s :=
+  final_excludes_delivery_of undeliverable p x r s why k ref ok final
 
 /-- Forget mask details while preserving the bounds relevant to final answers. -/
 def InEpoch (r : Reference) (s : Stamp) : Prop :=
@@ -340,20 +396,30 @@ theorem range_covers (p : Policy) (x y : Slot) (r t : Reference) (d : Stamp)
     unfold InEpoch at tag
     grind
 
+/-- Under any finality rule, no tag delivered in an earlier or later reachable epoch can receive
+a final answer. The premise `order` connects both epochs by a chain of proved commit steps. -/
+theorem final_never_delivered_of (rule : FinalityRule) (p : Policy) (x y : Slot)
+    (r t : Reference) (s : Stamp) (why : Cause) (k : Nat) (ref : reference x.state = some r)
+    (ok : ReferenceOK p r) (final : answer rule p x s why = .control true k)
+    (joined : Joined p y t) (order : Chain p y t x r ∨ Chain p x r y t) : ¬ InEpoch t s := by
+  have flag := answer_final_undeliverable rule p x s why k final
+  have mode : p.increasing = true → p.strict = true := by
+    intro inc
+    cases why <;> simp [undeliverable,ref,inc] at flag
+    all_goals grind
+  exact fun tag => undeliverable_excludes p x r s why ref ok flag
+    (range_covers p x y r t s mode joined tag order)
+
 /-- No tag delivered in an earlier or later reachable epoch can receive a final answer. -/
 theorem final_never_delivered (p : Policy) (x y : Slot) (r t : Reference) (s : Stamp)
     (why : Cause) (k : Nat) (ref : reference x.state = some r)
     (ok : ReferenceOK p r) (final : answer undeliverable p x s why = .control true k)
-    (joined : Joined p y t) (order : Chain p y t x r ∨ Chain p x r y t) : ¬ InEpoch t s := by
-  have mode : p.increasing = true → p.strict = true := by
-    intro inc
-    cases why <;> simp [answer,refusalKind] at final <;> simp [undeliverable,ref,inc] at final
-    all_goals grind
-  exact fun tag => final_excludes_delivery p x r s why k ref ok final
-    (range_covers p x y r t s mode joined tag order)
+    (joined : Joined p y t) (order : Chain p y t x r ∨ Chain p x r y t) : ¬ InEpoch t s :=
+  final_never_delivered_of undeliverable p x y r t s why k ref ok final joined order
 
-/-- Posting for one receiving route leaves every other route's store unchanged, even
-when both routes share the same key projection and resource number. -/
+/-- Posting for one receiving route leaves every other route's store unchanged, even when both
+plans share one key projection. A response key omits service identity, so two services share it
+only when method and every remaining key field, locality included, agree. -/
 theorem post_to_isolated (l : Ledger) (p q : Plan) (d : Charge) (other : q ≠ p) :
     postTo l p d q = l q := by
   unfold postTo
@@ -370,8 +436,9 @@ theorem post_to_foreign (l : Ledger) (p : Plan) (d : Charge) (foreign : d.route 
     postTo l p d = l := by
   simp [postTo, foreign]
 
-/-- The shared key projection alone merges two plans: posting both debits into one
-`Counters` adds them into the same bin. -/
+/-- Under the premise `p.key = q.key` (same kind, method, sink and locality), posting both
+plans' debits into one key-indexed `Counters` merges them into the same bin. Keys that differ in
+any field, locality included, never merge; the plan-indexed `Ledger` isolates even equal keys. -/
 theorem shared_key_merges (counts : Counters) (p q : Plan) (same : p.key = q.key)
     (small : counts p.key .membership + 2 < 2^32 - 1) :
     post (post counts (debit p.key .membership)) (debit q.key .membership) p.key .membership =
@@ -409,12 +476,12 @@ theorem frame_only_pending {α : Type} (c : Client) (now : Option Nat) (token : 
     u.call.openCall = c.openCall ∧ u.call.claimed = false ∧ u.timeout = none := by
   cases why <;> simp_all [step, refuse, claimed, Failure.endsCall]
 
-/-- A failed wall-clock read ends the call as expired, but it is charged under its
-own name, never as an ordinary call-deadline expiry. -/
+/-- A failed wall-clock read ends the call as expired. It is call expiry with no frame debit
+(`chargesFrame` is `false`), whereas the call-deadline refusal `ttl` is charged to the frame. -/
 theorem clock_failure_ends {α : Type} (c : Client) (now : Option Nat) (token : Claim c) :
     (step (α := α) c now (.arrival token (.error .clockFailure))).call.openCall = false ∧
-      counterFor .clockFailure ≠ counterFor .ttl := by
-  simp [step, counterFor]
+      Failure.chargesFrame .clockFailure = false ∧ Failure.chargesFrame .ttl = true := by
+  simp [step, Failure.chargesFrame]
 
 /-- Acceptance is judged at the completion instant: a successful decision closes the
 call only at `t ≤ D`; at `t > D` the call expires instead. -/
@@ -473,5 +540,153 @@ theorem unrecognized_status_refused (call : Call) (bs : Bytes)
     checkEcho call bs = some .outerStatus := by
   have differ : (field bs 30 2 : Int) ≠ call.commstatus := by omega
   simp [checkEcho, id, inc, ctr, differ]
+
+/-- A failed wall-clock read (`now = none`) on a pending unclaimed call expires it
+(`req~wire-native-deadline-acceptance-events~4`, `req~wire-native-clock-failure-fail-closed~1`). -/
+theorem timer_clock_failure_expires (c : Client) (live : c.openCall = true)
+    (free : c.claimed = false) :
+    let u := step (α := Unit) c none .timer
+    u.call.openCall = false ∧ u.timeout = some (timeoutName c) := by
+  simp [step, live, free]
+
+/-- Once a call has committed (`openCall = false`), no subsequent timer delivery or failed
+clock read changes the committed state or emits a duplicate timeout
+(`req~wire-native-deadline-acceptance-events~4`). -/
+theorem closed_committed_immutable (c : Client) (now : Option Nat) (closed : c.openCall = false) :
+    step (α := Unit) c now .timer = {call := c} := by
+  simp [step, closed]
+
+/-- The common gates hand a frame to its check exactly when membership, time and protection
+all passed, and then return that check's own result. -/
+theorem screen_eq_checked {α : Type} (plan : Plan) (sender : RawSource)
+    (timed protectedID : Unit → Bool) (check : Unit → α) (r : α) :
+    screen plan sender timed protectedID check = .checked r ↔
+      member plan sender = true ∧ timed () = true ∧ protectedID () = true ∧ r = check () := by
+  unfold screen
+  cases member plan sender <;> cases timed () <;> cases protectedID () <;> simp [eq_comm]
+
+/-! ## Shared private-grammar exclusivity of the deployment registry -/
+
+/-- A valid deployment registry is privately consistent: the exclusivity check is part of the
+one shared validity predicate consulted by both the native and the serialized setup. -/
+theorem deployment_valid_consistent (d : Deployment) (ok : d.valid = true) :
+    privateGrammarsConsistent d = true := by
+  simp only [Deployment.valid, Bool.and_eq_true] at ok
+  exact ok.2
+
+/-- `req~wire-xcdr2-identifier-not-other-format~2`, `req~wire-serialized-identifier-originatable~1`:
+in a valid deployment every inner, error or control grammar identifier is an originatable
+private-use value and equals neither the native identifier nor any outer serialized identifier. -/
+theorem deployment_private_exclusive (d : Deployment) (ok : d.valid = true) (g : Grammar)
+    (hg : g ∈ deploymentGrammars d) :
+    idClass g.encoding = .privateUse ∧
+      d.native ≠ some g.encoding ∧ g.encoding ∉ d.serialized.map (·.1) := by
+  have hcons := deployment_valid_consistent d ok
+  unfold privateGrammarsConsistent at hcons
+  have h := List.all_eq_true.mp hcons g (by simpa using hg)
+  simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq, beq_iff_eq] at h
+  exact ⟨h.1.1.1, h.1.1.2, h.1.2⟩
+
+/-- A conflicting private version cannot be assigned: in a valid deployment two grammars with one
+identifier have the same grammar identity and version. -/
+theorem deployment_private_version_unique (d : Deployment) (ok : d.valid = true)
+    (g₁ g₂ : Grammar) (h₁ : g₁ ∈ deploymentGrammars d) (h₂ : g₂ ∈ deploymentGrammars d)
+    (same : g₁.encoding = g₂.encoding) :
+    g₁.grammar = g₂.grammar ∧ g₁.version = g₂.version := by
+  have hcons := deployment_valid_consistent d ok
+  unfold privateGrammarsConsistent at hcons
+  have h := List.all_eq_true.mp hcons g₁ (by simpa using h₁)
+  simp only [Bool.and_eq_true] at h
+  have h' := List.all_eq_true.mp h.2 g₂ (by simpa using h₂)
+  simp only [decide_eq_true_eq] at h'
+  have := h' same.symm
+  exact ⟨this.1.symm, this.2.symm⟩
+
+-- CA-09:B12 / P38: inner and detail identifiers must be originatable private-use values.
+-- Contract-defined `0`, registry `0x1234`, reserved `0xE001` and `0xFFFF`, and `65536` are refused.
+#guard idClass 0 == .contract && idClass 0x1234 == .registry && idClass 0xe001 == .reserved &&
+  idClass 0xffff == .reserved && idClass 0xf001 == .privateUse && idClass 65536 == .outOfRange
+#guard [0, 0x1234, 0xe001, 0xffff, 65536].all fun i =>
+  !(Deployment.valid ⟨none, [(0xf006, ⟨i, 3, 2, none, none⟩)]⟩) &&
+  !(Deployment.valid ⟨none, [(0xf006, ⟨0xf001, 3, 2, some ⟨i, 2, 1⟩, none⟩)]⟩) &&
+  !(Deployment.valid ⟨none, [(0xf006, ⟨0xf001, 3, 2, none, some ⟨i, 2, 1⟩⟩)]⟩)
+#guard Deployment.valid ⟨none, [(0xf006, ⟨0xf001, 3, 2, some ⟨0xf002, 2, 1⟩, none⟩)]⟩
+
+-- ODD-B-B10 / P12: native `0xF0E2` reused as the XCDR2 inner identifier under outer `0xF006`
+-- fails the shared registry check; a consistent unrelated registry passes it.
+private def p12Registry : Deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf0e2, 3, 2, none, none⟩)]⟩
+private def unrelatedRegistry : Deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf001, 3, 2, none, none⟩)]⟩
+#guard !p12Registry.valid
+#guard unrelatedRegistry.valid
+-- An error or control detail grammar reusing the native identifier is refused as well.
+#guard !(Deployment.valid ⟨some 0xf0e2,
+  [(0xf006, ⟨0xf001, 3, 2, some ⟨0xf0e2, 2, 1⟩, none⟩)]⟩)
+#guard !(Deployment.valid ⟨some 0xf0e2,
+  [(0xf006, ⟨0xf001, 3, 2, none, some ⟨0xf0e2, 2, 1⟩⟩)]⟩)
+-- Two versions of one private identifier cannot both be assigned.
+#guard !(Deployment.valid ⟨none,
+  [(0xf006, ⟨0xf001, 3, 2, none, none⟩), (0xf007, ⟨0xf001, 3, 1, none, none⟩)]⟩)
+
+/-! ## Executable verification checks (`req~wire-native-deadline-acceptance-events~4`) -/
+
+private def sampleRpcKey : RouteKey := ⟨.response, 1, none, .explicitNone⟩
+private def sampleRpcPlan : Plan := ⟨sampleRpcKey, [], .unconfigured⟩
+private def sampleClient : Client :=
+  { tenure := ⟨1, 7, 0⟩, plan := sampleRpcPlan, clientID := 1, sent := ⟨0, 1⟩, deadline := 20 }
+
+-- Idle observation at exact deadline `t = 20` commits nothing; first decision strictly after
+-- `D` (`t = 21`) or a failed clock read (`none`) commits expiry.
+#guard (step (α := Unit) sampleClient (some 20) .timer).call.openCall == true
+#guard (step (α := Unit) sampleClient (some 20) .timer).timeout == none
+#guard (step (α := Unit) sampleClient (some 21) .timer).call.openCall == false
+#guard (step (α := Unit) sampleClient (some 21) .timer).timeout == some .deadline
+#guard (step (α := Unit) sampleClient none .timer).call.openCall == false
+#guard (step (α := Unit) sampleClient none .timer).timeout == some .deadline
+
+-- Once committed, later timer deliveries and failed clock reads leave the outcome unchanged.
+#guard (step (α := Unit) {sampleClient with openCall := false} (some 25) .timer).timeout == none
+#guard (step (α := Unit) {sampleClient with openCall := false} none .timer).timeout == none
+
+/-! ## Finality controls (`req~wire-e2e-refusal-without-proof-advisory~1`, CA-09:B01 / P07) -/
+
+private def b01Policy : Policy := ⟨.request, false, false, ⟨2, by decide, by decide⟩⟩
+private def b01Stamp : Stamp := ⟨1, 1⟩
+private def b01Slot : Slot := account {} b01Stamp (dispatch b01Policy .init b01Stamp)
+private def alwaysFinal : FinalityRule := fun _ _ _ _ => true
+-- The first dispatch delivers `(1,1)`; the repeat is a duplicate of a delivered tag.
+#guard eligible b01Policy
+#guard (dispatch b01Policy .init b01Stamp).refusal == none
+#guard (dispatch b01Policy b01Slot.state b01Stamp).refusal == some .duplicate
+#guard !undeliverable b01Policy b01Slot b01Stamp .duplicate
+#guard answer advisoryOnly b01Policy b01Slot b01Stamp .duplicate == .control false 2
+#guard answer undeliverable b01Policy b01Slot b01Stamp .duplicate == .control false 2
+-- An unconstrained constant-true rule cannot make the delivered duplicate final.
+#guard answer alwaysFinal b01Policy b01Slot b01Stamp .duplicate == .control false 2
+#guard (toReply 1 2 b01Stamp (answer alwaysFinal b01Policy b01Slot b01Stamp .duplicate)).map
+  Reply.result == some 3
+
+/-! ## Exact cause versus shared counter (`req~wire-e2e-refusal-named~1`, CA-09:B15 / P48) -/
+
+#guard (debit sampleRpcKey (.wire .corrupt)).cause != (debit sampleRpcKey .wrongCall).cause
+#guard post (post (fun _ _ => 0) (debit sampleRpcKey (.wire .corrupt))) (debit sampleRpcKey
+  .wrongCall) sampleRpcKey .e2e == 2
+#guard post (post (fun _ _ => 0) (debit sampleRpcKey (.wire .corrupt))) (debit sampleRpcKey
+  .wrongCall) sampleRpcKey .membership == 0
+
+/-! ## Response key locality (CA-09:B13): equal method, different locality, separate totals -/
+
+private def otherLocalityKey : RouteKey := ⟨.response, 1, none, .named "zone.example"⟩
+#guard sampleRpcKey != otherLocalityKey
+#guard post (fun _ _ => 0) (debit sampleRpcKey .membership) otherLocalityKey .membership == 0
+
+/-! ## Explicit age evidence (CA-07:B14 prerequisite) -/
+
+-- Wall 99 with `D = 100`: removing the creation time or the matched TTL removes the evidence.
+#guard Clocks.ageDecided ⟨some 99, some 90, some 20, true⟩
+#guard !Clocks.ageDecided ⟨some 99, none, some 20, true⟩
+#guard !Clocks.ageDecided ⟨some 99, some 90, none, true⟩
+#guard Clocks.ageDecided ⟨some 99, none, some 0, true⟩
+#guard timeVerdict 100 ⟨some 99, none, some 20, true⟩ == .onTime
+#guard timeVerdict 100 ⟨some 101, some 90, some 20, true⟩ == .callExpired
 
 end UPProtocol.Wires.Rpc

@@ -57,4 +57,8 @@ theorem slot_service (g : Graph) (slots i : Nat) (o : Owner) (h : coversSlots g 
   have one := List.all_eq_true.mp all o (by cases o <;> simp)
   simpa [List.any_eq_true] using one
 
+/-- Setup policy and memory access use the same QM default and transport declaration. -/
+theorem reader_level (a : Access) :
+    reader a = transportLevel a.level ∧ transportLevel none = .qm := ⟨rfl, rfl⟩
+
 end UPProtocol.Safety

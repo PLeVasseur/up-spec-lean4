@@ -6,13 +6,15 @@ import UPProtocol.Spec.Transport.Delivery
 ## Main definitions
 
 `Arena`, `allocate`, `send`, `receive`, `replacePayload`, `release`, `releaseSender`,
-`typedSend`, `readHeld`.
+`typedSend`, `readHeld`, `pullScan`, `pullFirstAdmitted`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
 `copy_events`, `consume_once`, `mutation_isolated`, `release_final`, `sender_release_final`,
-`borrowed_stable`, `typed_route_first`, `typed_codec_status`.
+`borrowed_stable`, `typed_route_first`, `typed_codec_status`, `pull_admitted_delivered`,
+`pull_skips_rejected_delivers_first_admitted`, `pullFirstAdmitted_never_exhausted`,
+`pull_early_stop_reports_code`.
 
 ## up-spec References
 
@@ -23,7 +25,7 @@ See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
   * `req~utransport-owned-receive-one-copy~1`
   * `req~utransport-owned-pull-least-recent~1`
 * `up-l1/utransport-owned/wire-formats-and-library-duties.adoc`
-  * `req~sdk-owned-frame-pull-admitted-frame-delivered~1`
+  * `req~sdk-owned-frame-pull-admitted-frame-delivered~2`
 -/
 
 namespace UPProtocol.Transport.Owned
@@ -108,10 +110,15 @@ def send (h : Handle) (a : Arena) (id : Nat) (event : Signal) : UCode × Arena :
           (result.code, collect { after with port := result.port })
     | _ => (.failedPrecondition,a)
 
+/-- Whether handle `h` matches this Owned arena's storage and bound route (ignoring closed
+state so teardown still checks the callback barrier on a closed route). -/
+def routeMatches (h : Handle) (a : Arena) : Bool :=
+  h.route.storage == .owned && a.bound.all (· == h.route)
+
 /-- An arrived copy receives an independently allocated handle, even on a push. -/
 def receive (h : Handle) (a : Arena) (i : Nat) (push : Bool) (event := Signal.normal) :
     Except UCode (Option Nat × Arena) := do
-  if !a.bound.all (· == h.route) then throw .notFound
+  if !routeMatches h a then throw .notFound
   let (t,p) ← takeNext h a.port i push event
   let some ticket := t | return (none,a)
   let src := ticket.key.index
@@ -161,27 +168,36 @@ def release (h : Handle) (a : Arena) (id : Nat) : Option Arena := do
   let done ← cleanup pending t
   return { erase a id with port := done }
 
-/-- Nonblocking FIFO pull scan ( `req~sdk-owned-frame-pull-admitted-frame-delivered~1`):
-dequeues queued frames in FIFO order, releasing each frame rejected by Library receive checks
-(`accepts`) once without delivering it, and ends the attempt with the first admitted frame as its
-frame outcome (`some id`), never returning empty while an admitted frame is queued. -/
-def pullFirstAdmitted (h : Handle) (a : Arena) (i : Nat) (accepts : Message → Bool)
-    (event := Signal.normal) (fuel : Nat := a.port.queued.length + 1) :
-    Except UCode (Option Nat × Arena) :=
-  match fuel with
-  | 0 => .ok (none, a)
-  | n + 1 => do
-    let (res, a1) ← receive h a i false event
-    match res with
-    | none => return (none, a1)
-    | some id =>
+/-- Fuel-explicit FIFO pull scan (`req~sdk-owned-frame-pull-admitted-frame-delivered~2`,
+`req~sdk-owned-frame-pull-rejected-outcome~2`): dequeues queued frames in FIFO order, releasing
+each frame rejected by Library receive checks (`accepts`) once without delivering it, and ends
+the attempt with the first admitted frame (`some id`). Returns the successor arena alongside
+every outcome, including `UCode.ResourceExhausted` on early stop and propagated binding errors
+after prior rejections, so released rejected tickets stay gone and the remaining FIFO suffix is
+preserved for subsequent attempts. -/
+def pullScan (h : Handle) (a : Arena) (i : Nat) (accepts : Message → Bool)
+    (event : Signal) : Nat → Except UCode (Option Nat) × Arena
+  | 0 => (.error .resourceExhausted, a)
+  | n + 1 =>
+    match receive h a i false event with
+    | .error e => (.error e, a)
+    | .ok (none, a1) => (.ok none, a1)
+    | .ok (some id, a1) =>
       match read a1 id with
       | some m =>
-        if accepts m then return (some id, a1)
+        if accepts m then (.ok (some id), a1)
         else
           let a2 := (release h a1 id).getD a1
-          pullFirstAdmitted h a2 i accepts event n
-      | none => return (none, a1)
+          pullScan h a2 i accepts event n
+      | none => (.error .dataLoss, a1)
+
+/-- Nonblocking FIFO pull attempt (`req~sdk-owned-frame-pull-admitted-frame-delivered~2`): the
+public, total entry point. The examination budget is fixed internally at one more than the
+number of queued frames, which `pullFirstAdmitted_never_exhausted` proves sufficient, so the
+attempt never stops early and never returns empty while an admitted frame is queued. -/
+def pullFirstAdmitted (h : Handle) (a : Arena) (i : Nat) (accepts : Message → Bool)
+    (event := Signal.normal) : Except UCode (Option Nat) × Arena :=
+  pullScan h a i accepts event (a.port.queued.length + 1)
 
 /-- Route-checked sender release: abandon a live, unsent or refused sender block.
 It is single use, copies nothing and never touches another index or the route port. -/
@@ -190,45 +206,67 @@ def releaseSender (h : Handle) (a : Arena) (id : Nat) : Option Arena := do
   guard (a.bound == some h.route)
   return erase a id
 
-/-- Callback completion ends borrowed storage only. -/
+/-- Callback completion ends borrowed storage only, preserving any unrelated pending returns.
+When no callback is running, this transition is inert. -/
 def returned (h : Handle) (a : Arena) : Arena :=
   if a.bound != some h.route then a else
-  let p := finishCall h a.port
-  let keep := fun (entry : Nat × Block) => match entry.2 with
-    | .receiver _ t => p.held.contains t
-    | _ => true
-  { a with live := a.live.filter keep, port := { p with pending := [] } }
+  match a.port.running with
+  | none => a
+  | some c =>
+    let p := finishCall h a.port
+    let p' := if h.route.delivery == .borrowed then (cleanup p c.ticket).getD p else p
+    let keep := fun (entry : Nat × Block) => match entry.2 with
+      | .receiver _ t => p'.held.contains t
+      | _ => true
+    { a with live := a.live.filter keep, port := p' }
 
-/-- Route controls cancel undelivered copies without taking back a held frame. -/
+/-- Route controls cancel undelivered copies without taking back a held frame. Foreign or
+non-Owned handles fail with `NotFound` for sink operations and are a safe no-op (`Ok`) for
+`close`, while a matching closed route still checks the outside callback barrier. -/
 def manage (h : Handle) (a : Arena) (cmd : Control)
     (caller : Option Callback := none) : Option UCode × Arena :=
-  if !a.bound.all (· == h.route) then (some .notFound,a) else
+  if !routeMatches h a then (some (unknown .library true cmd), a) else
   let (code,p) := control h a.port .library cmd caller
   if code == some .ok then (code, collect { a with port := p, bound := some h.route })
   else (code,a)
 
 /-- Ownership and route identity are checked before sizing or any codec call. -/
 def routeKnown (h : Handle) (a : Arena) : Bool :=
-  !a.port.closed && h.route.storage == .owned && a.bound.all (· == h.route)
+  !a.port.closed && routeMatches h a
 
-/-- Encode to the new private block. A codec refusal leaves no live allocation and reports its
-typed reason. A missing route is reported before size or codec. -/
+/-- Outcome of `typedSend`: status code, post-operation arena, and the caller's retained sender
+block identity whenever `send` was entered and ended with an error
+(`req~sdk-handoff-send-failure-frame-kept~1`, `req~sdk-handoff-send-failure-frame-unchanged~1`). -/
+structure TypedSendResult where
+  /-- Operation status code. -/
+  code : UCode
+  /-- Post-operation arena (unchanged on pre-send failure; post-send arena once `send` runs). -/
+  arena : Arena
+  /-- Original sender block ID retained for retry or `releaseSender` on send error; `none` on
+  success or pre-send failure. -/
+  retained : Option Nat := none
+  deriving DecidableEq
+
+/-- Encode to a new private block and submit it. A pre-send refusal leaves no live allocation
+and reports its typed reason. Once `send` is entered, success consumes the sender block, while
+any send error preserves the post-send arena and returns the original sender ID unchanged for
+retry or `releaseSender`. -/
 def typedSend (h : Handle) (a : Arena) (attrs : Message) (size : Nat)
-    (codec : Encoder) (event : Signal) : UCode × Arena :=
-  if !routeKnown h a then (.notFound,a)
-  else if size > h.route.maxBytes then (.outOfRange,a)
+    (codec : Encoder) (event : Signal) : TypedSendResult :=
+  if !routeKnown h a then ⟨.notFound, a, none⟩
+  else if size > h.route.maxBytes then ⟨.outOfRange, a, none⟩
   else
     match codec size with
-    | .error f => (f.status,a)
+    | .error f => ⟨f.status, a, none⟩
     | .ok bs =>
       let block := do
         guard (bs.length == size)
         allocate h a { attrs with encoding := some h.route.encoding, payload := some bs }
       match block with
-      | none => (.invalidArgument,a)
-      | some (id,b) =>
-        let (code,c) := send h b id event
-        (code,erase c id)
+      | none => ⟨.invalidArgument, a, none⟩
+      | some (id, b) =>
+        let (code, c) := send h b id event
+        if code = .ok then ⟨code, c, none⟩ else ⟨code, c, some id⟩
 
 /-- Sender consumption histories retain failed attempts and permit retries after exposure. -/
 def attempts (h : Handle) (id : Nat) (a : Arena) : List Signal → List UCode

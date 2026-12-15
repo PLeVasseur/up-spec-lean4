@@ -10,19 +10,34 @@ import UPProtocol.Spec.Transport.Classic
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
-`table_round_trip`, `generated_echo`, `error_zero_refused`.
+`table_round_trip`, `generated_echo`, `error_zero_refused`, `commstatus_defaults`,
+`commstatus_defaults_all`.
 
 ## up-spec References
 
 * `up-l1/bindings/someip/stock-profile-and-identifiers.adoc`
   * `dsn~up-transport-someip-identifiers~1`
+  * `dsn~up-transport-someip-id-table-duplicate-refusal-named~1`
+  * `dsn~up-transport-someip-id-table-method-range-refusal-named~1`
+* `up-l1/bindings/someip/uuids.adoc`
+  * `dsn~up-transport-someip-request-correlation~1`
+  * `dsn~up-transport-someip-association-without-affinity-refusal-named~1`
+  * `dsn~up-transport-someip-association-connectionless-refusal-named~1`
+* `up-l1/bindings/someip/service-translation-send.adoc`
+  * `req~up-transport-someip-route-unrestricted-refusal-named~1`
+  * `req~up-transport-someip-route-overpromise-refusal-named~1`
 * `up-l1/bindings/someip/message-type-and-status.adoc`
-  * `dsn~up-transport-someip-commstatus-mapping~2`
+  * `dsn~up-transport-someip-commstatus-mapping~3`
 * `up-l1/bindings/someip/inbound-admission.adoc`
   * `dsn~up-transport-someip-inbound-admission-stop-first~1`
+  * `dsn~up-transport-someip-in1-short-length-ignored~2`
+  * `dsn~up-transport-someip-in1-incomplete-withheld~2`
+  * `dsn~up-transport-someip-in1-uncompletable-discarded~2`
   * `dsn~up-transport-someip-control-units~1`
   * `dsn~up-transport-someip-sd-path-check-order~1`
 * `up-l3/usubscription/v4/someip-sd.adoc`
+  * `dsn~up-transport-someip-sub-selector-policy~3`
+  * `dsn~up-transport-someip-sub-selector-correlation~2`
 -/
 
 namespace UPProtocol.Transport.SomeIp
@@ -71,14 +86,20 @@ structure Table where
 def Table.rows (t : Table) : List (Nat × Nat) :=
   t.exceptions ++ t.direct.eraseDups.map (fun x => (x,x))
 
-/-- Identify both colliding entries, or the sole invalid row with its field. -/
-def conflict (f : Field) : List (Nat × Nat) → Option ((Nat × Nat) × Option (Nat × Nat))
-  | [] => none
+/-- One invalid row (no partner) or two rows with a common source or image. -/
+abbrev TableFault := (Nat × Nat) × Option (Nat × Nat)
+
+/-- Visit each pair once. A range fault never hides a collision involving the same row. -/
+def tableFaults (f : Field) : List (Nat × Nat) → List TableFault
+  | [] => []
   | x :: xs =>
-    if !sourceDomain f x.1 || !wireDomain f x.2 then some (x,none)
-    else match xs.find? (fun y => x.1 == y.1 || x.2 == y.2) with
-      | some y => some (x,some y)
-      | none => conflict f xs
+    let invalid := if sourceDomain f x.1 && wireDomain f x.2 then [] else [(x,none)]
+    let partners := xs.filter fun y => x.1 == y.1 || x.2 == y.2
+    invalid ++ partners.map (fun y => (x,some y)) ++ tableFaults f xs
+
+/-- Lookup only needs the first fault. Setup reports all witnesses for the table. -/
+def conflict (f : Field) (rows : List (Nat × Nat)) : Option TableFault :=
+  (tableFaults f rows).head?
 
 /-- Public forward and inverse lookup use the same checked finite graph. -/
 def translate (t : Table) (inverse : Bool) (x : Nat) : Option Nat := do
@@ -144,14 +165,18 @@ structure Contract where
   tables : List Table := []
   /-- Network-wide client agreement. -/
   clients : List Client := []
-  /-- Permitted event destinations. -/
+  /-- Permitted Notification event destinations. -/
   recipients : List Uri := []
+  /-- Authority-to-subscriber-endpoint mapping for Publish events with an optional sink. -/
+  publishEndpoints : List (String × List Endpoint) := []
   /-- Event notifies a field. -/
   fieldNotifier : Bool := false
   /-- Deployment supports per-message subset selection. -/
   subsetSending : Bool := false
   /-- Require active Session IDs for events. -/
   eventSessions : Bool := false
+  /-- Stream domain assigned by the deployment. Equal keys share a cursor, including for TP. -/
+  eventDomain : Nat := 0
   /-- Request or event body contract. -/
   input : Slot := {}
   /-- Successful response body contract. -/
@@ -164,8 +189,11 @@ structure Contract where
   priorityOverride : Option UPriority := none
   /-- Optional declared expiry code. -/
   expiry : Option UInt8 := none
-  /-- Interface-specific or stronger E_NOT_OK statuses. -/
+  /-- Inbound interface-specific (`0x20..0x3F`) or stronger `E_NOT_OK` (`0x01`) status mappings. -/
   codes : List (UInt8 × UCode) := []
+  /-- Designated outbound interface-specific (`0x20..0x3F`) return code per non-`Ok` `UCode`
+  (`dsn~up-transport-someip-commstatus-mapping~3`). -/
+  outboundCodes : List (UCode × UInt8) := []
   /-- Permit legacy E_NOT_READY. -/
   legacyReady : Bool := false
   /-- Allow loss of token and permission level. -/
@@ -189,6 +217,12 @@ def Contract.priority (c : Contract) : UPriority :=
 /-- An express affinity agreement itself selects association. TCP alone never does. -/
 def Contract.reuse (c : Contract) : Boundary :=
   if c.affinity then .association else c.boundary
+
+/-- Subscriber endpoints mapped by the contract for a Publish sink's authority (non-empty). -/
+def Contract.selectedEndpoints (c : Contract) (authority : String) : Option (List Endpoint) :=
+  match c.publishEndpoints.lookup authority with
+  | some eps => if eps.isEmpty then none else some eps
+  | none => none
 
 /-- Direct use inventory for the one deployed address plus declared sibling uses. -/
 def deployed (c : Contract) (t : Table) : Table :=
@@ -233,10 +267,36 @@ def image (c : Contract) : Option Image := do
   let resource ← mapped c field u.resource
   return ⟨UInt16.ofNat service,UInt16.ofNat inst,UInt8.ofNat major,UInt16.ofNat resource⟩
 
-/-- Typed setup diagnostics preserve the offending table, address or agreement entries. -/
+/-- Stable identity of a forwarding leg onto a fixed service method or event. -/
+structure RouteId where
+  /-- Fixed service address. -/
+  scope : Uri
+  /-- Deployment identifier unique within that address. -/
+  leg : Nat
+  deriving DecidableEq
+
+/-- The method and all affected wire scopes, before any connection is opened. -/
+structure AssociationScope where
+  /-- Deployed method identity. -/
+  address : Uri
+  /-- Server endpoint shared by these scopes. -/
+  server : Endpoint
+  /-- Every Client ID bound to this contract. -/
+  clients : List UInt16
+  deriving DecidableEq
+
+/-- Obtain the diagnostic directly from the contract being checked. -/
+def Contract.associationScope (c : Contract) : AssociationScope :=
+  ⟨c.address,c.server,c.clients.map Client.id⟩
+
+/-- Typed setup diagnostics preserve the offending rows, route, scope or client entries. -/
 inductive SetupError where
-  /-- Invalid mapping table. -/
-  | table (t : Table)
+  /-- Invalid row or collision in the combined direct and exceptional graph. -/
+  | table (field : Field) (row : Nat × Nat) (other : Option (Nat × Nat))
+  /-- Multiple witnesses in traversal order, including overlapping faults. -/
+  | tableFaults (field : Field) (faults : List TableFault)
+  /-- Two declarations for a single identifier field. -/
+  | duplicateField (field : Field)
   /-- Conflicting network client entries. -/
   | collision (first second : Client)
   /-- Malformed client address. -/
@@ -248,9 +308,9 @@ inductive SetupError where
   /-- Scope with no usable delivery method. -/
   | delivery (scope : Uri)
   /-- Answer affinity missing. -/
-  | affinity
+  | affinity (scope : AssociationScope)
   /-- The selected stack is connectionless. -/
-  | connectionless
+  | connectionless (scope : AssociationScope)
   /-- Slot or request settings invalid for the named scope. -/
   | slot (scope : Uri)
   /-- Status agreement invalid for the named scope. -/
@@ -259,13 +319,34 @@ inductive SetupError where
   | boundaryConflict (scope : Uri)
   /-- The scope is absent from the declared forwarding route inventory. -/
   | route (scope : Uri)
-  /-- A slot encoding outside the declared admitted encoding set. -/
-  | encoding (scope : Uri) (value : Nat)
+  /-- A duplicate forwarding leg or one targeting the wrong service. -/
+  | invalidRoute (route : RouteId)
+  /-- A slot encoding outside the separate deployment allowlist. -/
+  | slotEncoding (scope : Uri) (value : Nat)
+  /-- A forwarding leg names an encoding absent from the fixed service. -/
+  | encoding (route : RouteId) (value : Nat)
   /-- Unrestricted opaque forwarding promise. -/
-  | opaque
+  | opaque (route : RouteId)
   /-- Unachievable end-to-end preservation. -/
-  | promise
+  | promise (route : RouteId)
   deriving DecidableEq
+
+/-- Preserve the exact witness produced by the table check, including implicit direct uses. -/
+def tableError : List Table → Option SetupError
+  | [] => none
+  | t :: ts =>
+    match tableFaults t.field t.rows with
+    | [] =>
+      if ts.any (·.field == t.field) then some (.duplicateField t.field)
+      else tableError ts
+    | [(x,y)] => some (.table t.field x y)
+    | faults => some (.tableFaults t.field faults)
+
+/-- Standalone contract checks use leg zero. Deployment checks each declared leg by name. -/
+def promiseError (id : RouteId) (opaqueForward endToEnd : Bool) : Option SetupError :=
+  if opaqueForward then some (.opaque id)
+  else if endToEnd then some (.promise id)
+  else none
 
 /-- A network-wide check rejects duplicate IDs even across endpoints. -/
 def clientError : List Client → Option SetupError
@@ -279,10 +360,7 @@ def clientError : List Client → Option SetupError
 /-- Check the declared profile at setup, before any invocation-level OutOfRange. -/
 def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
     Option SetupError :=
-  let tables := c.tables.map (deployed c)
-  let broken := tables.find? fun t =>
-    (conflict t.field t.rows).isSome || (tables.filter (·.field == t.field)).length > 1
-  if let some t := broken then some (.table t)
+  if let some e := tableError (c.tables.map (deployed c)) then some e
   else if let some e := clientError c.clients then some e
   else if (image c).isNone || ![.request,.publish,.notification].contains c.kind then
     some (.address c.address)
@@ -290,11 +368,12 @@ def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
       (!c.subsetSending && c.recipients.length > 1) ||
       (c.fieldNotifier && (c.subsetSending || c.recipients.length != 1)) ||
       !c.recipients.all (fun u => u.concrete && u.resource == 0)) then some (.address c.address)
+  else if !decide (c.publishEndpoints.map Prod.fst).Nodup then some (.address c.address)
   else if c.kind == .request && c.reuse == .missing then some (.boundary c.address)
   else if c.affinity && !(c.boundary == .missing || c.boundary == .association) then
     some (.boundaryConflict c.address)
-  else if c.reuse == .association && !c.affinity then some .affinity
-  else if c.reuse == .association && !c.connections then some .connectionless
+  else if c.reuse == .association && !c.affinity then some (.affinity c.associationScope)
+  else if c.reuse == .association && !c.connections then some (.connectionless c.associationScope)
   else if c.priority == .unspecified then some (.slot c.address)
   else if c.ttl ≥ 2^32 || (c.kind == .request && (c.ttl == 0 || !c.priority.isRpcEligible)) ||
       (c.input :: c.success :: c.failure.toList).any (fun s => s.encoding.getD 0 > 65535) ||
@@ -302,10 +381,10 @@ def checkContract (c : Contract) (opaqueForward := false) (endToEnd := false) :
   else if c.expiry.any (fun x => x != 1 && (x < 32 || x ≥ 64)) ||
       c.codes.any (fun (k,v) =>
       v == .ok || !(k == 1 || (32 ≤ k && k < 64))) ||
-      !decide (c.codes.map Prod.fst).Nodup then some (.status c.address)
-  else if opaqueForward then some .opaque
-  else if endToEnd then some .promise
-  else none
+      !decide (c.codes.map Prod.fst).Nodup ||
+      c.outboundCodes.any (fun (v,k) => v == .ok || !(32 ≤ k && k < 64)) ||
+      !decide (c.outboundCodes.map Prod.fst).Nodup then some (.status c.address)
+  else promiseError ⟨c.address,0⟩ opaqueForward endToEnd
 
 /-- Header plus payload, in host-order mathematical fields. -/
 structure Wire where
@@ -353,16 +432,22 @@ def parse (bs : Bytes) : Option Wire := do
 def generated (w : Wire) (code : UInt8) : Wire :=
   { w with length := 8, protocol := 1, kind := 0x80, code, body := [] }
 
-/-- Outbound defaults plus explicit interface codes. -/
+/-- Outbound status rule (`dsn~up-transport-someip-commstatus-mapping~3`): `Ok` always emits
+`0x00`; every other canonical `UCode` uses its designated outbound interface-specific code
+(`0x20..0x3F`) if declared in `outboundCodes` and in range, else the legacy `E_NOT_READY` pairing
+for `Unavailable`, else the default return code. Inbound-only aliases in `codes` are never
+picked. -/
 def encodeCode (c : Contract) (status : UCode) : UInt8 :=
-  let custom := c.codes.find? (fun (k,v) => k ≥ 32 && v == status)
-  if let some row := custom then row.1
-  else match status with
+  let dflt := match status with
     | .ok => 0
     | .notFound => 2
     | .dataLoss => 9
     | .unavailable => if c.legacyReady then 4 else 1
     | _ => 1
+  if status = .ok then 0
+  else match c.outboundCodes.lookup status with
+    | some code => if 32 ≤ code && code < 64 then code else dflt
+    | none => dflt
 
 /-- Unassigned and reserved values remain admissible and carry a separate diagnostic. -/
 def unlisted (x : UInt8) : Bool := (11 ≤ x && x < 32) || x ≥ 64
@@ -377,7 +462,7 @@ def decodeCode (c : Contract) : UInt8 → UCode
   | 6 => .deadlineExceeded
   | 7 | 8 => .failedPrecondition
   | 9 => .dataLoss
-  | n => (c.codes.lookup n).getD .unknown
+  | n => if n == 1 || (32 ≤ n && n < 64) then (c.codes.lookup n).getD .unknown else .unknown
 
 /-- A nonzero RESPONSE discards its body. ERROR may carry a modelled empty failure. -/
 def answerSlot (c : Contract) (w : Wire) : Option (Option Nat × Option Bytes) := do
@@ -455,32 +540,73 @@ inductive Stage where
   | dispatch (message : Wire)
   deriving DecidableEq
 
+/-- Concrete SD target including the actual peer observed by the stack. -/
+structure SdTarget where
+  /-- Source endpoint from SD transport metadata. -/
+  peer : Endpoint
+  /-- Serialized ServiceID. -/
+  service : UInt16
+  /-- Concrete InstanceID. -/
+  instanceId : UInt16
+  /-- Concrete Major Version. -/
+  major : UInt8
+  /-- EventGroupID, distinct from the application EventID. -/
+  groupId : UInt16
+  deriving DecidableEq
+
+/-- The example selector policy uses an echoed four-bit Counter on the full target. -/
+structure SdKey where
+  /-- Peer and all four entry fields. -/
+  target : SdTarget
+  /-- Echoed discriminator, kept distinct for the duplicate-delivery window. -/
+  counter : Fin 16
+  deriving DecidableEq
+
+/-- Per-entry observations from an admitted SD unit. No request identity comes from the wire. -/
+inductive SdObservation where
+  /-- SubscribeEventGroupAck. -/
+  | ack (key : SdKey)
+  /-- SubscribeEventGroupNack. -/
+  | nack (key : SdKey)
+  /-- Other admitted entry. -/
+  | other
+  deriving DecidableEq
+
 /-- Stack observations for one SD candidate, with the stock body checks behind the header. -/
 structure SdStack where
   /-- Validate the stock SD header for a parsed unit. -/
   header : Wire → Bool
-  /-- Length, arrays and all entries must pass the stock checks before reporting a NACK. -/
-  body : Wire → Option Bool
+  /-- Validate length, arrays and all entries before exposing any observations, in wire order. -/
+  body : Wire → Option (List SdObservation)
 
-/-- Only a complete candidate with an accepted header reaches the stack's SD body checks. -/
-def sdResult (stack : SdStack) (bs : Bytes) : Option Bool := do
+/-- Only a parsed candidate with an accepted header reaches the stack's SD body checks. -/
+def sdResult (stack : SdStack) (bs : Bytes) : Option (List SdObservation) := do
   guard (bs.take 4 == [255,255,129,0])
   let w ← parse bs
   guard (stack.header w)
   stack.body w
 
-/-- IN1–4, including control demultiplexing before application dispatch. -/
+/-- Extract the declared SOME/IP Length field once the 8-byte header prefix is available. -/
+def declaredLength? (bs : Bytes) : Option Nat :=
+  if 8 ≤ bs.length then some (number bs 4 4) else none
+
+/-- IN1–4, including control demultiplexing before application dispatch. Once the 8-byte header
+prefix holding Length is present, a Length below 8 is discarded immediately before withholding
+(`dsn~up-transport-someip-in1-short-length-ignored~2`), and an overlong unit whose length exceeds
+its declared frame size is discarded even when `more = true`. -/
 def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
     (reassembly := Reassembly.pending) : Stage :=
   let short := if more then Stage.withheld else Stage.discarded
-  if bs.take 4 == [255,255,129,0] then .control else
-  match parse bs with
+  if bs.take 4 == [255,255,129,0] then .control
+  else if (declaredLength? bs).any (· < 8) then .discarded
+  else match parse bs with
   | none => short
   | some w =>
     let joint := fun (x : Wire) => if x.kind == 1 then Stage.noReturn else .dispatch x
     if cookie ctx w then .control
     else if w.length < 8 then .discarded
-    else if w.length.toNat + 8 != bs.length then short
+    else if bs.length < w.length.toNat + 8 then short
+    else if bs.length > w.length.toNat + 8 then .discarded
     else if w.protocol != 1 then .badProtocol
     else if [0,1,2,128,129].contains w.kind then joint w
     else if ![32,33,34,160,161].contains w.kind then .unknownType
@@ -491,23 +617,47 @@ def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
       | .assembled body =>
         joint { w with kind := w.kind - 32, body, length := UInt32.ofNat (8 + body.length) }
 
-/-- Late SD Ack stop decision (`up-l3/usubscription/v4/someip-sd.adoc`): a late Ack
-tagged with an expired attempt discriminator is attributed to its originating request alone;
-whether `StopSubscribeEventGroup` (`TTL = 0`) is emitted depends solely on whether another
-currently subscribed request still uses the target (`0` stops if shared, `1` stop if unshared). -/
-structure SdLateAckOutcome where
-  /-- Originating request identity to which the late Ack is attributed. -/
-  attributedRequest : Nat
-  /-- Number of `StopSubscribeEventGroup` (`TTL = 0`) entries emitted (`0` or `1`). -/
-  stopsEmitted : Nat
-  deriving DecidableEq, Repr
+/-- Local attempt record retained through the deployment's duplicate-delivery window. -/
+structure SdAttempt where
+  /-- Originating selector request. -/
+  requestId : Nat
+  /-- Local identity of this particular attempt. -/
+  attemptId : Nat
+  /-- Target and assigned discriminator. -/
+  key : SdKey
+  /-- The request timed out or was answered unsubscribed before this Ack. -/
+  expired : Bool
+  deriving DecidableEq
 
-/-- Compute attribution and stop emission for a late SD Ack on target `(inst, major)` tagged with
-originating request `originReq`, given active subscribed `(requestId, inst, major)` tuples. -/
-def sdLateAckDecision (originReq inst major : Nat)
-    (activeSubscribed : List (Nat × Nat × Nat)) : SdLateAckOutcome :=
-  let sharedByOther := activeSubscribed.any fun (req, i, m) =>
-    req != originReq && i == inst && m == major
-  ⟨originReq, if sharedByOther then 0 else 1⟩
+/-- State supplied by deployments choosing the example C1/C2 policy. The history includes
+pending, expired and resolved attempts. Active users come from completed subscriptions only. -/
+structure SdSelector where
+  /-- All attempts whose results could still arrive, including potential duplicates. -/
+  attempts : List SdAttempt
+  /-- Current subscribed requests and the concrete targets they still use. -/
+  active : List (Nat × SdTarget)
+  deriving DecidableEq
+
+/-- A result must select exactly one attempt, even across live and expired requests. -/
+def sdAttribute (key : SdKey) (policy : SdSelector) : Option SdAttempt :=
+  match policy.attempts.filter (·.key == key) with
+  | [a] => some a
+  | _ => none
+
+/-- A late Ack action names the unique request, attempt and complete stop destination. -/
+structure SdLateAckOutcome where
+  /-- Originating attempt, including its request and target. -/
+  origin : SdAttempt
+  /-- Number of StopSubscribeEventGroup entries with TTL zero. -/
+  stopsEmitted : Nat
+  deriving DecidableEq
+
+/-- Runs C1/C2 only. A uniquely attributed late Ack stops its target unless another
+subscribed request uses that exact target. Other selector policies may decide differently. -/
+def sdLateAckDecision (key : SdKey) (policy : SdSelector) : Option SdLateAckOutcome := do
+  let a ← sdAttribute key policy
+  guard a.expired
+  let shared := policy.active.any fun u => u.1 != a.requestId && u.2 == key.target
+  return ⟨a, if shared then 0 else 1⟩
 
 end UPProtocol.Transport.SomeIp

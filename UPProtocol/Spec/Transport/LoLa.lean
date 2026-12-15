@@ -19,6 +19,7 @@ See `UPProtocol.Thm.Transport.LoLa` for proofs of the following results.
 * `up-l1/bindings/lola/profile-and-sample-envelope.adoc`
   * `dsn~up-transport-lola-envelope-layout~1`
 * `up-l1/bindings/lola/routing-hints-and-general-rules.adoc`
+  * `def~up-transport-lola-receive-envelope~1`
   * `dsn~up-transport-lola-hint-use~1`
 -/
 
@@ -65,7 +66,8 @@ def decode : List UInt8 → Option Fields
       readHalf i j + 65536 * readHalf k l, readHalf m n, readHalf p q⟩
   | _ => none
 
-/-- Binding-owned numerical limits, including the target's maximum address. -/
+/-- Binding-owned numerical limits, including the target's maximum address and whether the
+receiving contract requires nonzero metadata (`def~up-transport-lola-receive-envelope~1`). -/
 structure Limits where
   /-- Maximum metadata bytes. -/
   metadata : Nat
@@ -75,6 +77,8 @@ structure Limits where
   alignment : Nat
   /-- Target address ceiling. -/
   addressMax : Nat := 2^64 - 1
+  /-- Whether nonzero metadata (`metadata_length > 0`) is required by the receiving policy. -/
+  metadataRequired : Bool := true
   deriving DecidableEq
 
 /-- All configured mappings must have one congruent payload offset. -/
@@ -83,8 +87,9 @@ def setupMaps (r : Limits) (base : Nat) (receivers : List Nat) : Bool :=
 
 /-- No length or pointer from the header becomes a bound until checked against real storage. -/
 def fits (h : Fields) (r : Limits) (base size : Nat) : Bool :=
-  decide (0 < h.metadata ∧ 0 < h.sourceHint ∧ h.metadata ≤ r.metadata ∧
-    h.payload ≤ r.payload ∧ 24 + h.sourceHint + h.sinkHint + h.metadata ≤ h.offset ∧
+  decide ((r.metadataRequired = true → 0 < h.metadata) ∧ 0 < h.sourceHint ∧
+    h.metadata ≤ r.metadata ∧ h.payload ≤ r.payload ∧
+    24 + h.sourceHint + h.sinkHint + h.metadata ≤ h.offset ∧
     h.offset + h.payload ≤ size ∧ base + size ≤ r.addressMax ∧
     r.alignment > 0 ∧ (base + h.offset) % r.alignment = 0)
 
@@ -142,7 +147,8 @@ def assemble (p : Parts) (h : Fields) : Bytes :=
 /-- Match the route limits and establish one offset across all address mappings. -/
 def supported (h : Handle) (r : Limits) (base : Nat) (others : List Nat) : Bool :=
   h.route.storage == .zeroCopy && r.alignment == h.route.alignment &&
-    r.payload == h.route.maxBytes && r.metadata > 0 && setupMaps r base others
+    r.payload == h.route.maxBytes && (!r.metadataRequired || r.metadata > 0) &&
+    setupMaps r base others
 
 /-- A prepared neutral mapping accompanies every acquisition. -/
 structure Setup where
@@ -172,7 +178,7 @@ def acquire (cfg : Setup) (m : Message) (request : Option Nat) (raw : Bytes) :
     Option (Acquisition cfg) := do
   let extent := cfg.handle.route.maxBytes
   guard (request.getD 0 ≤ extent && request.isSome == m.encoding.isSome)
-  guard (!raw.isEmpty && raw.length ≤ cfg.limits.metadata)
+  guard ((!cfg.limits.metadataRequired || !raw.isEmpty) && raw.length ≤ cfg.limits.metadata)
   let sample : Sample := { message := { m with payload := none }, owned := some extent }
   return ⟨request,raw,{ requested := request.getD 0, extent, sample }⟩
 

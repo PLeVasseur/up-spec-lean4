@@ -13,12 +13,13 @@ import UPProtocol.Spec.Safety.Watchdog
 # Safety overlay — executable definitions
 
 ## Main definitions
-The package, policy, monitor, protected topic and deferred return composition.
+`prepare` and `enterGroup` check setup and group storage. `installChecked` validates a
+protected Publish receiver. `step` processes queue transfers, pull reports, takes and cleanup.
 
 ## Main theorems
 See `UPProtocol.Thm.Safety.EndToEndFFI` for `freedom_from_interference`.
 
 ## up-spec References
 * safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~2`
+  `req~ssr-element-configurations~3`
 -/

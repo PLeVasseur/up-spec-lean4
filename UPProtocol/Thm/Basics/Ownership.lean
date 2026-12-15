@@ -10,10 +10,11 @@ import UPProtocol.Spec.Basics.Ownership
 `run_safe`, `lease_protects`, `release_revokes`, `other_slot` and `owned_failure`.
 
 ## up-spec References
-basics/ownership.adoc:90–147, `req~sdk-owned-frame-held-not-reused~3`,
+basics/ownership.adoc:166–195, `req~sdk-owned-frame-held-not-reused~3`,
 `req~sdk-owned-frame-held-not-ended~3`, up-l1/bindings/zerocopy.adoc,
-up-l1/utransport-zerocopy/overview-slots-and-send.adoc:815–826,
+up-l1/utransport-zerocopy/overview-slots-and-send.adoc:1018–1043,
 `req~utransport-zerocopy-send-failure-slot-back~2`,
+`req~utransport-zerocopy-send-failure-no-early-regrant~1`,
 up-l1/utransport-owned/overview-and-send.adoc, `req~utransport-owned-send-no-access-after~1`.
 -/
 
@@ -50,7 +51,7 @@ theorem step_safe (k : Key) (s s' : Slot) (e : Event) (inv : safe k s)
   cases e <;> simp [apply?, reusable, writer] at h
   all_goals
     obtain ⟨cond, rfl⟩ := h
-    simp [safe, ticket]
+    simp [safe, ticket, evictionToken]
     grind
 
 /-- Execution from an empty slot preserves all four invariants for every successful prefix. -/
@@ -165,6 +166,93 @@ theorem queued_after_failure :
     (run key {} visible).any (fun s => s.live.isEmpty && s.pending.isEmpty && !reusable s) ∧
     (run key {} (visible ++ [.deliver 9])).any
       (fun s => decide (read? s 9 ⟨key, 1, 0, 9⟩ = some msg)) ∧
+    (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
+
+/-- Pending returns preserve key/generation provenance, strict serial ordering, uniqueness and
+serial disjointness from live receiver leases across deferred releases and queue evictions. -/
+def pendingSafe (k : Key) (s : Slot) : Prop :=
+  (∀ t ∈ s.pending, t.key = k ∧ t.generation = s.generation ∧ t.serial < s.next) ∧
+  (∀ t ∈ s.pending, ∀ u ∈ s.pending, t.serial = u.serial → t = u) ∧
+  (∀ t ∈ s.pending, ∀ u ∈ s.live, t.serial ≠ u.serial)
+
+/-- Every accepted event preserves pending-return provenance, uniqueness and lease disjointness. -/
+theorem pending_step_safe (k : Key) (s s' : Slot) (e : Event) (inv : safe k s)
+    (pinv : pendingSafe k s) (h : apply? k s e = some s') : pendingSafe k s' := by
+  obtain ⟨wr, live, _, luniq⟩ := inv
+  obtain ⟨pprov, puniq, pdisj⟩ := pinv
+  cases e <;> simp [apply?, reusable, writer] at h
+  all_goals
+    obtain ⟨cond, rfl⟩ := h
+    simp [pendingSafe, ticket, evictionToken]
+    grind
+
+/-- Any successful trace from an empty slot preserves pending-return provenance and uniqueness. -/
+theorem pending_run_safe (k : Key) (events : List Event) (s' : Slot)
+    (h : run k {} events = some s') : pendingSafe k s' := by
+  suffices ∀ s, safe k s → pendingSafe k s → run k s events = some s' → pendingSafe k s' by
+    exact this {} (by simp [safe]) (by simp [pendingSafe]) h
+  clear h
+  induction events with
+  | nil => intro s _ pinv hs; cases hs; exact pinv
+  | cons e es ih =>
+    intro s inv pinv hs
+    change (apply? k s e).bind (fun next => run k next es) = some s' at hs
+    obtain ⟨next, ok, rest⟩ := Option.bind_eq_some_iff.mp hs
+    exact ih next (step_safe k s next e inv ok) (pending_step_safe k s next e inv pinv ok) rest
+
+/-- Asynchronous queue eviction transfers one queued hold into a unique pending physical return
+without creating any live lease, blocking early regrant until completion
+(`req~utransport-zerocopy-send-failure-no-early-regrant~1`). -/
+theorem evict_transfers_once (k : Key) (s : Slot) (inv : safe k s) (pinv : pendingSafe k s)
+    (hq : 0 < s.queued) :
+    let tok := evictionToken k s
+    ∃ s', apply? k s .evict = some s' ∧
+      s'.queued = s.queued - 1 ∧ s'.live = s.live ∧ s'.pending = tok :: s.pending ∧
+      s'.next = s.next + 1 ∧ tok ∉ s.pending ∧ (∀ a, read? s' a tok = none) ∧
+      (∀ a, apply? k s' (.grant a) = none) := by
+  have hnotp : evictionToken k s ∉ s.pending := by
+    intro hm
+    have := (pinv.1 _ hm).2.2
+    simp [evictionToken] at this
+  have hnotl : evictionToken k s ∉ s.live := by
+    intro hm
+    have := (inv.2.1 _ hm).2.2
+    simp [evictionToken] at this
+  refine ⟨{ s with
+      queued := s.queued - 1, next := s.next + 1, pending := evictionToken k s :: s.pending },
+    by simp [apply?, hq], rfl, rfl, rfl, rfl, hnotp, ?_, ?_⟩
+  · intro a
+    simp [read?, hnotl]
+  · intro a
+    simp [apply?, reusable]
+
+/-- After an idle single-queued failure, asynchronous eviction blocks regrant until the matching
+completion arrives, after which regrant succeeds
+(`req~utransport-zerocopy-send-failure-slot-back~2`,
+`req~utransport-zerocopy-send-failure-no-early-regrant~1`). -/
+theorem evict_complete_unblocks (k : Key) (s : Slot) (a : Nat)
+    (idle : s.phase = .idle) (hq : s.queued = 1) (hl : s.live = []) (hp : s.pending = []) :
+    let tok := evictionToken k s
+    run k s [.evict, .grant a] = none ∧
+    (run k s [.evict, .complete tok, .grant a]).isSome := by
+  simp [run, List.foldlM_cons, apply?, reusable, evictionToken, idle, hq, hl, hp]
+
+/-- CA-02-B11 regression: after send failure with one queued frame and no lease, asynchronous
+`.evict` transfers the queued hold to a unique pending return without any fictitious delivery,
+rejects early `.grant`, and enables `.grant` once `.complete` finishes; synchronous `.discard`
+still enables `.grant` immediately. -/
+theorem evict_after_failure_regression :
+    let key : Key := ⟨1, 2⟩
+    let msg : UMessage := ⟨some {
+      kind := .publish, id := some ⟨28672, 2^63⟩,
+      source := some ⟨"", 1, 1, 1, 32768⟩, encoding := some 0 }, some [42]⟩
+    let visible := [Event.grant 2, .write 2 1 msg, .expose 2 1 1, .finish 1 .unavailable]
+    let tok : Token := ⟨key, 1, 0, 0⟩
+    (run key {} (visible ++ [.evict])).any
+      (fun s => s.queued == 0 && s.live.isEmpty && s.pending == [tok] &&
+        !reusable s && (read? s 0 tok).isNone) ∧
+    (run key {} (visible ++ [.evict, .grant 5])).isNone ∧
+    (run key {} (visible ++ [.evict, .complete tok, .grant 5])).isSome ∧
     (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
 
 end UPProtocol.Basics.Ownership

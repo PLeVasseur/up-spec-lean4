@@ -10,29 +10,59 @@ import UPProtocol.Spec.Transport.SomeIp
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
-`live_keys_unique`, `strict_candidate`, `retry_claims`, `cycle_counterexample`.
+`live_keys_unique`, `strict_candidate`, `retry_claims`, `cycle_counterexample`,
+`restart_loses_open_entries`, `restart_fences_associations`, `assign_full_refused`,
+`refused_transfer_not_release`, `prepare_row1_first`, `commstatus_defaults`,
+`commstatus_defaults_all`.
 
 ## up-spec References
 
 * `up-l1/bindings/someip/uuids.adoc`
   * `dsn~up-transport-someip-boundary-missing-refused~1`
-  * `dsn~up-transport-someip-restart-open-entries-lost~2`
+  * `dsn~up-transport-someip-restart-open-entries-lost~3`
   * `dsn~up-transport-someip-restart-bound-d-released-at-restart~2`
   * `dsn~up-transport-someip-restart-bound-d-key-exclusion~2`
+  * `dsn~up-transport-someip-restart-bound-d-resume-coverage~2`
+  * `dsn~up-transport-someip-restart-exclusion~1`
   * `dsn~up-transport-someip-exclusion-after-release~2`
   * `dsn~up-transport-someip-session-candidate-order~1`
+  * `dsn~up-transport-someip-candidate-settlement~2`
+  * `dsn~up-transport-someip-candidate-no-second-request~1`
+  * `dsn~up-transport-someip-candidate-late-outcome-use~1`
+  * `dsn~up-transport-someip-candidate-late-outcome-settles~1`
+  * `dsn~up-transport-someip-candidate-next-follows~1`
+  * `dsn~up-transport-someip-restart-next-candidate-surviving~1`
   * `dsn~up-transport-someip-live-uniqueness~1`
   * `dsn~up-transport-someip-restart-cycle-reset~1`
+* `up-l1/bindings/someip/service-translation-send.adoc`
+  * `req~up-transport-someip-route-declarations-complete~1`
+  * `req~up-transport-someip-route-unadmitted-encoding-refused~1`
+  * `req~up-transport-someip-route-unadmitted-encoding-refusal-named~1`
 * `up-l1/bindings/someip/service-translation-delivery.adoc`
   * `req~up-transport-someip-rpc-scope-delivery-required~1`
   * `req~up-transport-someip-rpc-scope-delivery-refusal-named~1`
 * `up-l1/bindings/someip/entry-lifecycle-rules.adoc`
-  * `dsn~up-transport-someip-entry-lifecycles~2`
+  * `dsn~up-transport-someip-entry-lifecycles~3`
+  * `dsn~up-transport-someip-entry-preparation-private~1`
+  * `dsn~up-transport-someip-prepared-record-not-matchable~1`
+  * `dsn~up-transport-someip-prepared-record-no-deadline~1`
+  * `dsn~up-transport-someip-entry-active-at-handover~1`
+  * `dsn~up-transport-someip-late-handover-expires-at-once~1`
+  * `dsn~up-transport-someip-pre-exposure-refusal-no-entry~1`
+  * `dsn~up-transport-someip-prepared-drop-no-release~1`
+  * `dsn~up-transport-someip-prepared-drop-no-exclusion~1`
 * `up-l1/bindings/someip/forward-entry-lifecycle.adoc`
+  * `dsn~up-transport-someip-fw2-entry-open~1`
+  * `dsn~up-transport-someip-fw4-entry-open~1`
   * `dsn~up-transport-someip-fw4-caller-retry-permitted~1`
+  * `dsn~up-transport-someip-connection-loss-policy~1`
+  * `dsn~up-transport-someip-reconnection-claim-permitted~1`
 * `up-l1/bindings/someip/reverse-entry-lifecycle.adoc`
   * `dsn~up-transport-someip-rv8-entry-reopened~1`
-  * `dsn~up-transport-someip-connection-loss-policy~1`
+* `up-l1/bindings/someip/caller-results-and-notifications.adoc`
+  * `dsn~up-transport-someip-results~4`
+* `up-l1/bindings/someip/message-type-and-status.adoc`
+  * `dsn~up-transport-someip-commstatus-mapping~3`
 -/
 
 namespace UPProtocol.Transport.SomeIp
@@ -214,12 +244,12 @@ structure Cache where
   journal : Journal := []
   /-- Last used session by scope. -/
   cursor : List (Scope × UInt16) := []
-  /-- Most recent release time per key. -/
-  releases : List (Key × Nat) := []
+  /-- Actual releases with their own boundary, even if a later contract changes policy. -/
+  releases : List (Key × Nat × Boundary) := []
   /-- Deployment-wide holds or exclusions. -/
   wider : List Key := []
-  /-- Restart quarantine, inclusive. -/
-  blockedUntil : Option Nat := none
+  /-- Inclusive restart deadlines for affected scopes. Every outstanding hold applies. -/
+  quarantine : List (Scope × Nat) := []
   /-- Ended associations. -/
   lost : List Nat := []
   /-- Live-association registry, kept independently of request success: every
@@ -238,8 +268,18 @@ structure Cache where
   outcomes : List (Nat × Transfer) := []
   /-- One-shot FW11 response offers. -/
   timeouts : List Message := []
-  /-- Last active event session. -/
-  eventSession : UInt16 := 0
+  /-- Scheduled next FW8 re-offer timestamps (Unix ms) for retained forward answers,
+  indexed by tenure (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). -/
+  reoffers : List (Nat × Nat) := []
+  /-- Last active logical event session per configured stream domain, separate from RPC. -/
+  eventCursors : List (Nat × UInt16) := []
+  deriving DecidableEq
+
+/-- Documented FW8 re-offer schedule: a positive retry interval governing when a claimed forward
+answer is re-offered until FW7/FW9/FW10 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). -/
+structure OfferSchedule where
+  /-- Milliseconds between consecutive FW8 re-offer attempts (normalized to at least `1`). -/
+  interval : Nat := 10
   deriving DecidableEq
 
 /-- Acceptance chooses exactly one mechanism, including in dual-mode deployments. -/
@@ -262,6 +302,14 @@ structure Service where
   mechanism : Mechanism
   /-- Local pull or callback capacity. -/
   bound : Nat
+  /-- Fixed positive FW8 re-offer interval for retained forward answers. -/
+  offerSchedule : OfferSchedule := {}
+  /-- Optional selection of the example C1/C2 policy with its current target-use records. -/
+  selector : Option SdSelector := none
+  /-- Uniquely attributed selector results, newest first. The flag distinguishes Ack from Nack. -/
+  sdApplied : List (SdAttempt × Bool) := []
+  /-- Late Ack decisions for the selected policy, newest first. -/
+  lateAcks : List SdLateAckOutcome := []
   deriving DecidableEq
 
 /-- Check the selected acceptance mechanism against the actual advertised scope. -/
@@ -274,28 +322,51 @@ def setupError (c : Contract) (s : Service) : Option SetupError :=
       | .leg _ => cfg.push || cfg.pull
     if usable then none else some (.delivery c.address)
 
-/-- Deployment declarations carried into setup: explicit promises, the forwarding
-route inventory and the admitted encoding set. No field has a default. -/
-structure Declared where
-  /-- Unrestricted opaque forwarding is promised. -/
+/-- Each declared forwarding leg carries its own promises and finite encoding set. -/
+structure ForwardRoute where
+  /-- Address and deployment leg identifier. -/
+  id : RouteId
+  /-- Payload encodings left unrestricted. -/
   opaqueForward : Bool
-  /-- End-to-end preservation is promised. -/
+  /-- Promises to preserve an attribute lost in this direction. -/
   endToEnd : Bool
-  /-- Declared forwarding routes, by scope. -/
-  routes : List Uri
-  /-- Admitted payload encodings. -/
+  /-- Encoding identifiers named by this leg. -/
   encodings : List Nat
   deriving DecidableEq
 
-/-- Every fixed encoding declared by a slot of the contract. -/
-def slotEncodings (c : Contract) : List Nat :=
-  (c.input :: c.success :: c.failure.toList).filterMap (·.encoding)
+/-- Complete forwarding inventory onto one fixed contract and separate deployment allowlist. -/
+structure Declared where
+  /-- Every leg must target the deployed address and pass individually. -/
+  routes : List ForwardRoute
+  /-- Deployment allowlist covering all service slots. -/
+  encodings : List Nat
+  deriving DecidableEq
 
-/-- Check the contract with the declared promises, route evidence and encoding set. -/
+/-- Fixed encodings in the actual slots. Events have no response or modelled failure slot. -/
+def slotEncodings (c : Contract) : List Nat :=
+  let replies := if c.kind == .request then c.success :: c.failure.toList else []
+  (c.input :: replies).filterMap (·.encoding)
+
+/-- One route can restrict the service image further but cannot enlarge it. -/
+def routeError (c : Contract) (r : ForwardRoute) : Option SetupError :=
+  if r.id.scope != c.address then some (.invalidRoute r.id)
+  else (promiseError r.id r.opaqueForward r.endToEnd).orElse fun _ =>
+    (r.encodings.find? fun n => !(slotEncodings c).contains n).map (.encoding r.id)
+
+/-- Visit every leg, including later legs on the same method. Refuse duplicate names. -/
+def routesError (c : Contract) : List ForwardRoute → Option SetupError
+  | [] => none
+  | r :: rs =>
+    (routeError c r).orElse fun _ =>
+      if rs.any (·.id == r.id) then some (.invalidRoute r.id)
+      else routesError c rs
+
+/-- Validate the contract and nonempty inventory before the independent slot allowlist. -/
 def declarationError (c : Contract) (d : Declared) : Option SetupError :=
-  (checkContract c d.opaqueForward d.endToEnd).orElse fun _ =>
-    if !d.routes.contains c.address then some (.route c.address)
-    else ((slotEncodings c).find? (fun n => !d.encodings.contains n)).map (.encoding c.address)
+  (checkContract c).orElse fun _ =>
+    if d.routes.isEmpty then some (.route c.address)
+    else (routesError c d.routes).orElse fun _ =>
+      ((slotEncodings c).find? fun n => !d.encodings.contains n).map (.slotEncoding c.address)
 
 /-- Bind the exact service to the checked deployment before any request is assigned. -/
 structure Deployment where
@@ -343,13 +414,24 @@ def store (s : Cache) (e : Entry) : Cache :=
 /-- A withdrawal is distinct from a release and starts no exclusion. -/
 def withdraw (s : Cache) (k : Key) : Cache := { s with journal := (k,none) :: s.journal }
 
-/-- Only an existing tenure can release capacity or start exclusion. -/
+/-- Schedule or advance the next FW8 re-offer timestamp for tenure `tenure`. -/
+def scheduleReoffer (s : Cache) (tenure nextAt : Nat) : Cache :=
+  { s with reoffers := (tenure, nextAt) :: s.reoffers.filter (·.1 != tenure) }
+
+/-- Clear any scheduled FW8 re-offer timestamp for tenure `tenure`. -/
+def clearReoffer (s : Cache) (tenure : Nat) : Cache :=
+  { s with reoffers := s.reoffers.filter (·.1 != tenure) }
+
+/-- Only an existing tenure can release capacity or start exclusion; any scheduled FW8 re-offer
+for that tenure is cleared on release. -/
 def release (s : Cache) (tenure now : Nat) : Cache :=
   match byTenure s tenure with
-  | none => s
+  | none => clearReoffer s tenure
   | some e =>
     let k := e.draft.key
-    { withdraw s k with releases := (k,now) :: s.releases }
+    { withdraw s k with
+      releases := (k,now,e.draft.contract.reuse) :: s.releases
+      reoffers := s.reoffers.filter (·.1 != tenure) }
 
 /-- Session zero is skipped at initialization and wrap. -/
 def successor (n : UInt16) : UInt16 := if n == 65535 then 1 else n + 1
@@ -364,20 +446,29 @@ def excluded (boundary : Boundary) (now released : Nat) : Bool :=
   | .missing | .association => true
   | .bound delay => now ≤ released + delay
 
-/-- Row-6 holds and exclusions: deployment-wide holds, live/prepared entries, restart
-quarantine, and active reuse exclusions. Assignment-only serialization is tracked
-separately so it cannot mask row 7 `Unavailable`. -/
-def row6Blocked (c : Contract) (s : Cache) (k : Key) (now : Nat) : Bool :=
-  s.wider.contains k || (find s k).isSome || s.pending.any (·.key == k) ||
-    s.blockedUntil.any (now ≤ ·) || (s.releases.lookup k).any (excluded c.reuse now)
+/-- Restart quarantine applies to every candidate in a damaged forward scope. -/
+def quarantined (s : Cache) (k : Key) (now : Nat) : Bool :=
+  match k with
+  | .outgoing sc _ => s.quarantine.any fun q => q.1 == sc && now ≤ q.2
+  | .incoming _ => false
+
+/-- Row 6 uses the original release policy even if the caller supplies a different one.
+Private reservations consume capacity but hold no live key before activation. -/
+def row6Blocked (_c : Contract) (s : Cache) (k : Key) (now : Nat) : Bool :=
+  s.wider.contains k || (find s k).isSome || quarantined s k now ||
+    s.releases.any fun (key,t,b) => key == k && excluded b now t
 
 /-- Candidate still assigned to an unsettled transfer (session rule 6). -/
 def assignedUnsettled (s : Cache) (k : Key) : Bool :=
   s.assignments.any (·.key == k)
 
+/-- Private preparation and unsettled assignment both serialize reuse, after peer checks. -/
+def reserved (s : Cache) (k : Key) : Bool :=
+  assignedUnsettled s k || s.pending.any (·.key == k)
+
 /-- Live, prepared, unsettled and deployment-wide holds all prevent assignment. -/
 def blocked (c : Contract) (s : Cache) (k : Key) (now : Nat) : Bool :=
-  row6Blocked c s k now || assignedUnsettled s k
+  row6Blocked c s k now || reserved s k
 
 /-- The stock translator's row 2 uses an authenticated allowlist when available. -/
 structure Runtime where
@@ -389,8 +480,8 @@ structure Runtime where
   authorities : Option (List String) := none
   /-- Required peer is available. -/
   offered : Bool := true
-  /-- Client connections or associations known closed, disconnected or unreachable before a
-  transfer. Only this state establishes an RpcResponse peer's absence
+  /-- Known closed client associations. A stored remote endpoint known unreachable also
+  establishes absence, including on connected traffic. Delayed knowledge alone does not
   (`dsn~up-transport-someip-result-row7-unavailable~3`). -/
   closedClients : List Nat := []
   deriving DecidableEq
@@ -413,7 +504,7 @@ def assign (c : Contract) (s : Cache) (r : Runtime) (m : Message)
   if full s || row6Blocked c s k r.now then throw .resourceExhausted
   if !r.offered || (c.reuse == .association && sc.connection.isNone) ||
       r.ctx.association.any s.lost.contains then throw .unavailable
-  if assignedUnsettled s k then throw .resourceExhausted
+  if reserved s k then throw .resourceExhausted
   let w : Wire := { service := ids.service, resource := ids.resource, major := ids.major
                     kind := 0, client := client.id, session, body := m.bytes
                     length := UInt32.ofNat (8 + m.bytes.length) }
@@ -502,12 +593,24 @@ def settleCursor (s : Cache) (n : Nat) (result : Transfer) : Cache :=
       if result == .refused then a else { a with cursor := (sc,k) :: a.cursor }
     | _ => a
 
+/-- Drop a refused private transfer without activating it or touching the live journal.
+An incoming refusal still counts the failed delivery. -/
+def dropPrivate (s : Cache) (n : Nat) : Cache :=
+  match s.pending.find? (·.tenure == n) with
+  | none => s
+  | some d =>
+    let a := { s with pending := s.pending.erase d }
+    match d.key with
+    | .outgoing .. => a
+    | .incoming _ => count a .requestNotDelivered
+
 /-- A synchronous or reentrant outcome settles the correct tenure in either direction. A late
 accepted settlement may expire immediately. The generated RV10 offer then has its own,
 separately supplied outcome `generated`, never assumed accepted. -/
 def settle (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
     UCode × Cache :=
-  let a := settleCursor (activate s n) n result
+  let prepared := if result == .refused then dropPrivate s n else activate s n
+  let a := settleCursor prepared n result
   let next := match byTenure a n with
     | some e => match e.phase with
       | .transferring _ =>
@@ -528,23 +631,33 @@ def connect (s : Cache) (connection : Nat) : Cache :=
 /-- A surviving association cannot be reused after a loss of state. -/
 def lose (s : Cache) (connection : Nat) : Cache := { s with lost := connection :: s.lost }
 
-/-- Restart loses entries, fences old outcomes, and never shortens bound-D protection. Every
-registered pre-restart association is fenced, whether or not any request on it succeeded, so a
-refused attempt or an idle connection cannot be reused after the loss of state. -/
-def restart (c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cache :=
-  let scopes := s.assignments.map Draft.key ++ (live s.journal).map Prod.fst ++
+/-- Only lost live entries, including claims, leave a gap in bound-D coverage. A private
+preparation has never held the key. A prior release keeps its actual timestamp. -/
+def lostBounds (s : Cache) (now : Nat) : List (Scope × Nat) :=
+  (live s.journal).map (·.2.draft) |>.filterMap fun d =>
+    match d.key, d.contract.reuse with
+    | .outgoing sc _, .bound delay => some (sc,now + delay)
+    | _, _ => none
+
+/-- Restart loses live entries and ends old associations. Only continuing forward assignments
+can still settle. A draft still private retains its slot and activation data. An assignment
+whose draft has already activated carries no authority to restore a lost or released entry. -/
+def restart (_c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cache :=
+  let keys := (s.pending ++ s.assignments).map Draft.key ++ (live s.journal).map Prod.fst ++
     s.releases.map Prod.fst ++ s.cursor.map (fun x => Key.outgoing x.1 x.2)
-  let closed := scopes.filterMap fun k => match k with
+  let closed := keys.filterMap fun k => match k with
     | .outgoing sc _ => sc.connection
     | _ => none
-  let quarantine := match c.reuse with
-    | .bound d => some (now + d)
-    | _ => none
-  { s with cursor := if keepSequence then s.cursor else []
-           journal := [], assignments := [], pending := [], blockedUntil := quarantine
+  let assignments := s.assignments.filter (·.contract.reuse != .association)
+  let cursor := s.cursor.filter fun (sc,_) =>
+    sc.connection.isNone && (keepSequence || assignedUnsettled s (.outgoing sc (candidate s sc)))
+  { s with cursor, assignments
+           pending := s.pending.filter assignments.contains
+           journal := [], reoffers := []
+           quarantine := lostBounds s now ++ s.quarantine
            lost := closed ++ s.associations ++ s.lost }
 
-/--  keeps the original inclusive deadline across loss of a TCP connection. -/
+/-- `eligibleAt` keeps the original inclusive deadline across loss of a TCP connection. -/
 def eligibleAt (now deadline : Nat) : Bool := now ≤ deadline
 
 /-- Parse and claim a complete answer against its activated scoped key. Matchability and
@@ -557,9 +670,9 @@ def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire) : Cache :=
   | some e =>
     let q := e.draft.request
     let original := e.draft.wire
-    let reconnect := e.draft.connection.any s.lost.contains
-    if !matchable e r.now || r.ctx.association.any s.lost.contains ||
-        (reconnect && (r.ctx.association.isNone || !eligibleAt r.now e.deadline)) then
+    let ended := e.draft.contract.reuse == .association &&
+      e.draft.connection.any s.lost.contains
+    if !matchable e r.now || ended then
       count s .unmatched
     else if e.draft.contract != c || w.service != original.service ||
         w.resource != original.resource || w.major != original.major then

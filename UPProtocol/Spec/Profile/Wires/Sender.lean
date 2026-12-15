@@ -1,3 +1,5 @@
+import UPProtocol.Spec.Profile.Wires.Native
+import UPProtocol.Spec.Profile.Wires.Serialized
 import UPProtocol.Spec.Wires.Identity
 import UPProtocol.Spec.Wires.Native
 import UPProtocol.Spec.Wires.Profile
@@ -6,19 +8,20 @@ import UPProtocol.Spec.Wires.Serialized
 /-!
 # Profile role-bound E2E sender construction
 
-Owns, and: sender construction indexed by a coherent
-originating role. Construction checks the declared locality, the sending route key (kind,
+Sender construction is indexed by a coherent originating role.
+Construction checks the declared locality, the sending route key (kind,
 resource range and applicable fixed sink) and the kind-specific sending-tuple coherence by name
 before deriving the expected Data-ID, so the permissive receive-side derivation domain never
 admits an incoherent sender. Response roles construct no sequence sender (servers echo the
-request); they get a separate echo responder. Unavailable initialization readings are named
+request). A reply uses a checked request to the same canonical service and method.
+A wire refusal can require a specific reply row. Unavailable initialization readings are named
 failures. Every emission derives its header family from the role.
 
 ## Main definitions
 
 `SendingRole`, `SenderSetupError`, `coherent`, `BoundSender`, `openBoundSender`,
 `sendSerializedBound`, `emitNativeBound`, `BoundResponder`, `openBoundResponder`,
-`replySerializedBound`, `replyNativeBound`.
+`RequestInput`, `checkRequest`, `RequestTag`, `replySerializedBound`, `replyNativeBound`.
 
 ## Main theorems
 
@@ -29,6 +32,14 @@ See `UPProtocol.Thm.Profile.Wires.Sender`.
 * `safety/requirements/up-rust/up-l1/wires/e2e/expected-data-id-and-setup.adoc`
 * `safety/requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc`
   * `req~ssr-e2e-counter-per-encode~1`
+* `safety/requirements/up-rust/up-l1/wires/e2e/data-id-derivation.adoc`
+  * `req~ssr-e2e-data-id-one-function~1`
+* `safety/requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc`
+  * `req~ssr-e2e-response-server-id~1`, `req~ssr-e2e-response-source-id-echoed~1`
+  * `req~ssr-e2e-response-counter-echoed~1`, `req~ssr-e2e-response-incarnation-echoed~1`
+* `safety/requirements/up-rust/up-l2/api/rpc-server-refusals-and-sets.adoc`
+  * `req~ssr-peer-rpc-answer-tagged~1`, `req~ssr-peer-rpc-pre-e2e-not-answered~1`
+  * `req~ssr-peer-rpc-undeclared-data-id-answered~1`
 * `up-l1/wires/e2e-profile-v1/data-id-derivation.adoc`
 * `up-l1/wires/e2e-profile-v1/sender-membership.adoc`
 * `up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc`
@@ -48,11 +59,12 @@ structure SendingRole where
   /-- Uncompleted sender address. -/
   sender : RawSource
   /-- Independently configured authority at this sender. -/
-  configured : Locality
+  configured : Configured
   deriving DecidableEq, Repr
 
-/-- Named construction failures for a role-bound sender. Every refusal names the role, the
-route and the cause, so two different routes never produce the same failure. -/
+/-- Named construction failures for a role-bound sender. Locality, route, role and reading
+failures carry role and route. ID mismatches carry role and both IDs. Width failures
+carry only the underlying sending error. -/
 inductive SenderSetupError where
   /-- Locality, route key, sending-tuple coherence or derivation domain refused, by cause. -/
   | invalidRole (role : String) (route : RouteKey) (cause : Problem)
@@ -107,17 +119,19 @@ def checkRole (role : SendingRole) : Except SenderSetupError Unit :=
   if role.key.locality = .missing then bad .missingLocality
   else match context role.key.locality with
     | none => bad .invalidLocality
-    | some loc =>
+    | some _ =>
       if !validRouteKey role.key then bad .invalidTuple
       else if !coherent role.key role.sender then bad .incoherentResource
-      else if required role.key role.sender && context role.configured != some loc then
-        .error (.authorityMismatch role.role role.key)
+      else if required role.key role.sender then
+        match authorityAgreement role.configured role.key.locality with
+        | .error why => bad why
+        | .ok false => .error (.authorityMismatch role.role role.key)
+        | .ok true => .ok ()
       else .ok ()
 
 /-- Construct a role-bound sender. Checks locality, route key and tuple coherence by name,
 refuses a response role, derives the role's Data-ID, compares any `suppliedID` (naming the
-mismatch), and samples start and entropy, refusing an unavailable reading by name (
-). -/
+mismatch), and samples start and entropy, naming unavailable readings. -/
 def openBoundSender (role : SendingRole) (suppliedID : Option Nat) (start entropy : Option Nat) :
     Except SenderSetupError BoundSender :=
   match checkRole role with
@@ -160,7 +174,7 @@ def sendSerializedBound {α : Type} (d : Serialized.Composition α) (bs : BoundS
     else (bs, .error .dataID)
 
 /-- Reserve and emit a protected native frame using a role-bound sender. The request flag is
-derived from the role, never supplied ; the ID binding is preserved. -/
+derived from the role. The ID binding is preserved. -/
 def emitNativeBound (a : Native.Agreement) (bs : BoundSender) (body : Bytes) :
     BoundSender × Except SendError Bytes :=
   match reserve bs.sender with
@@ -203,14 +217,118 @@ def openBoundResponder (role : SendingRole) (suppliedID : Option Nat) :
         else .error (.widthError .dataID)
     else .error (.invalidRole role.role role.key .routeMismatch)
 
-/-- Emit a serialized reply whose server field is the responder's derived ID. -/
-def replySerializedBound {α : Type} (d : Serialized.Composition α) (r : BoundResponder)
-    (reply : Reply) (input : Serialized.Body α) (available : Bool) : Except SendError Bytes :=
-  Serialized.emitReply d {reply with server := r.derivedID} input available
+/-- Only the result, status and refusal-kind octet are selectable. -/
+structure ReplyRow where
+  /-- Method result. -/
+  result : Nat
+  /-- Protected status. -/
+  status : UCode
+  /-- Control refusal kind or zero. -/
+  refusal : Nat
 
-/-- Emit a native reply whose server field is the responder's derived ID. -/
-def replyNativeBound (a : Native.Agreement) (r : BoundResponder) (reply : Reply)
-    (body : Option Bytes) : Except SendError Bytes :=
-  Native.emitReply a {reply with server := r.derivedID} body
+/-- The request's fixed sink expressed as a response source. Compare canonical bytes
+before hashing, including authority completion, entity, instance, version and method. -/
+def invokedService (k : RouteKey) : Option Bytes :=
+  k.sink.bind fun dest => tuple ⟨.response, k.resource, none, k.locality⟩ dest
+
+/-- A responder may answer only requests to its own canonical method endpoint. -/
+def corresponding (r : BoundResponder) (k : RouteKey) : Bool :=
+  k.kind == .request && k.resource == r.role.key.resource &&
+    (invokedService k).any fun bs => decide (tuple r.role.key r.role.sender = some bs)
+
+/-- A complete ingress observation. The table is supplied separately as checked setup.
+Native admission includes the actual operation verdict and copy observation. -/
+inductive RequestInput where
+  /-- Serialized request with its physical encoding, presence and decoder availability. -/
+  | serialized {α : Type} (d : Serialized.Composition α) (a : Replay.Arrival)
+      (outer : Nat) (present available : Bool)
+  /-- Native request including the binding's acquisition and writer evidence. -/
+  | native (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
+      (operation : Unit → Bool) (copy : Native.CopyObservation)
+
+private def invalidRow : ReplyRow := ⟨1, .invalidArgument, 0⟩
+
+/-- The wire's refusal fixes the reply row using the slot state before this judgment. -/
+private def refusedTag (t : Replay.Table) (bs : Bytes) (why : Replay.Cause) :
+    Option (Bytes × Option ReplyRow) :=
+  let id := field bs 0 4
+  match Rpc.profileAnswer (t.policy id) (t.cells id) (stamp bs) why with
+  | .silent => none
+  | .invalidArgument => some (bs, some invalidRow)
+  | .control final kind => some (bs, some ⟨if final then 2 else 3, .aborted, kind⟩)
+
+/-- Select only answerable wire outcomes. A copy route takes the tag from its private
+image. Corruption, identity mismatch and all failures before wire entry give no tag. -/
+def screenRequest (t : Rpc.RustTable) : RequestInput → Option (Bytes × Option ReplyRow)
+  | .serialized d a outer present available =>
+    let del := Serialized.receiveValueBounded d t a outer present available
+    match del.receipt.stage with
+    | .committed j =>
+      match j.refusal with
+      | some why => refusedTag t.table a.payload why
+      | none => match del.readback with
+        | some (.ok _) => some (a.payload, none)
+        | some (.error _) => some (a.payload, some invalidRow)
+        | none => none
+    | .contended => refusedTag t.table a.payload .contended
+    | .integrity .undeclaredID => some (a.payload, some invalidRow)
+    | _ => none
+  | .native ctx a f op copy => do
+    let tr := Native.transition ctx (.ingress t) a f none op none none copy
+    guard (tr.report.probes.wireInvocations = 1)
+    let bs ← match a.path with
+      | .direct _ => some f.packet.bytes
+      | .copy .. => tr.image.map (·.image)
+    match tr.report.outcome with
+    | .ok .requestValue => some (bs, none)
+    | .error (.wire .undeclaredID) => some (bs, some invalidRow)
+    | .error (.replay why) => refusedTag t.table bs why
+    | _ => none
+
+/-- Evidence indexes the whole screened observation, including its service and checked plan.
+Even two observations with identical payload octets can have different admission results. -/
+def CheckedRequest (r : BoundResponder) (t : Rpc.RustTable) (input : RequestInput)
+    (bs : Bytes) (required : Option ReplyRow) : Prop :=
+  corresponding r t.table.plan.key = true ∧ screenRequest t input = some (bs, required)
+
+/-- The wire tag for one exact request and responder, including any mandatory refusal row. -/
+structure RequestTag (r : BoundResponder) where
+  /-- Setup-checked table before processing the request. -/
+  table : Rpc.RustTable
+  /-- Screened request, including its outer metadata. -/
+  input : RequestInput
+  /-- The bytes judged by the wire. -/
+  val : Bytes
+  /-- Refusals prescribe the response independently of application input. -/
+  required : Option ReplyRow
+  /-- Endpoint and admission evidence for these bytes. -/
+  checked : CheckedRequest r table input val required
+
+/-- Obtain a tag only from a matching route and an answerable screened request. -/
+def checkRequest (r : BoundResponder) (t : Rpc.RustTable) (input : RequestInput) :
+    Option (RequestTag r) :=
+  if route : corresponding r t.table.plan.key then
+    match h : screenRequest t input with
+    | some (bs, row) => some ⟨t, input, bs, row, route, h⟩
+    | none => none
+  else none
+
+/-- Bind server ID, request data ID and both full-width stamp components before encoding.
+A mandatory refusal row overrides the caller's row, so a value body then fails encoding. -/
+def boundReply (r : BoundResponder) (tag : RequestTag r) (row : ReplyRow) : Reply :=
+  let selected := tag.required.getD row
+  ⟨r.derivedID, field tag.val 0 4, stamp tag.val,
+    selected.result, selected.status, selected.refusal⟩
+
+/-- Emit a serialized reply using the corresponding request. -/
+def replySerializedBound {α : Type} (d : Serialized.Composition α) (r : BoundResponder)
+    (tag : RequestTag r) (row : ReplyRow) (input : Serialized.Body α)
+    (available : Bool) : Except SendError Bytes :=
+  Serialized.emitReply d (boundReply r tag row) input available
+
+/-- Emit a native reply using the corresponding request. A header-only row takes no body. -/
+def replyNativeBound (a : Native.Agreement) (r : BoundResponder) (tag : RequestTag r)
+    (row : ReplyRow) (body : Option Bytes) : Except SendError Bytes :=
+  Native.emitReply a (boundReply r tag row) body
 
 end UPProtocol.Profile.Wires.Sender

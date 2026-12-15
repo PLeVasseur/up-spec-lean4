@@ -5,15 +5,39 @@ import UPProtocol.Thm.Wires.Native
 # Lease-limited interpretation, transmission and deadlines
 
 ## Main definitions
-readField checks live generation and field identity. advance judges acceptance events.
+`readField` checks live generation, layout identity, and field identity without comparing padding
+bytes. `advance` and `settleNested` judge acceptance events and distinct nested waits.
 
 ## Main theorems
-released_unreadable and exact_tie cover release and clock boundaries.
+`no_copy_on_precheck_failure`, `direct_read_from_arrival`, `copy_origin_bound` and
+`retained_read_source_independent` bind every view to the judged arrival and every private image
+to its admitted source; `reachable_forwarding_aligned` lands protected forwarding at `A`.
+`released_unreadable`, `exact_tie`, `nested_wait_enclosing_immutable`,
+`aged_reply_no_view_call_pending`, `read_field_padding_invariant`,
+`read_in_store_padding_invariant`, `rejected_setup_no_write`, `rejected_setup_no_prepare`,
+and `prepared_reachable_sent_from_producer` cover release, clock boundaries, nested waits,
+response age, padding independence, and route-prepared transmission.
 
 ## up-spec References
+* up-l1/wires/e2e-profile-v1/native-profile-v1.adoc
+  (req~wire-e2e-native-profile-v1~2, req~sdk-native-protected-maximum~1)
+* up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc (req~wire-e2e-common-profile-v1~1)
+* up-l1/wires/native/frame-return-and-examples.adoc
+  (req~wire-native-frame-returned-at-most-once~1)
 * up-l1/wires/native/frame-return-and-examples.adoc (req~wire-native-view-lifetime~2)
 * up-l1/wires/native/bounded-execution-and-deadlines.adoc
-  (req~wire-native-deadline-acceptance-events~3)
+  (req~wire-native-deadline-acceptance-events~4, req~wire-native-rpc-ttl-wall-clock~2)
+* up-l1/wires/native/payload-types.adoc
+  (req~wire-native-padding-meaningless~1, req~wire-native-padding-view-independent~1,
+  req~wire-native-padding-comparison-independent~1,
+  req~wire-native-padding-equality-independent~1)
+* up-l1/wires/native/layout-and-abi.adoc
+  (req~wire-native-prepare-agreed-only~1, req~wire-native-prepare-agreed-layout-identity~1,
+  req~wire-native-checks-own~1, req~wire-native-agreement-fixed~1)
+* up-l1/wires/native/in-place-and-bounds.adoc
+  (req~wire-native-copy-route-identity-validation-before-exposure~3,
+  req~wire-native-carrier-crossing-alignment-preserved~1)
+* up-l1/wires/native/frame-return-and-examples.adoc (req~wire-native-receive-view~1)
 -/
 
 namespace UPProtocol.Wires.Native
@@ -68,19 +92,19 @@ theorem settle_preserves (p : Progress) (w : Wait) (s : Signal) (done : p ≠ .p
     settle p w s = p := by
   simp [settle, done]
 
-/--  (`req~wire-native-deadline-acceptance-events~3`): a terminal send failure while
+/-- (`req~wire-native-deadline-acceptance-events~4`): a terminal send failure while
 still pending and timely (`t ≤ D`, equality included) commits `failed`. -/
 theorem send_failure_timely (a t : Nat) (ok : t ≤ a) :
     advance (.bounded ⟨a, some t⟩ none) .sendFailure = .failed ∧
     (advance (.bounded ⟨a, some t⟩ none) .sendFailure).isFailed = true := by
   simp [advance, Wait.live, timely, isWithinDeadline, ok, Progress.isFailed]
 
-/-- a terminal send failure observed strictly after the deadline expires instead. -/
+/-- A terminal send failure observed strictly after the deadline expires instead. -/
 theorem late_send_failure_expires (a b : Nat) (ttl : Option (Bound .wall)) (late : a < b) :
     advance (.bounded ⟨a, some b⟩ ttl) .sendFailure = .expired := by
   simp [advance, Wait.live, timely, isWithinDeadline, Nat.not_le.mpr late]
 
-/--  (`req~wire-native-deadline-acceptance-events~3`): awaited peer loss while pending
+/-- (`req~wire-native-deadline-acceptance-events~4`): awaited peer loss while pending
 and timely (`t ≤ D`) commits `reportedLoss` (in the `failed` outcome class) immediately, rather
 than waiting for expiry at `D`. -/
 theorem peer_loss_timely (a t : Nat) (ok : t ≤ a) :
@@ -88,26 +112,187 @@ theorem peer_loss_timely (a t : Nat) (ok : t ≤ a) :
     (advance (.bounded ⟨a, some t⟩ none) .peerLoss).isFailed = true := by
   simp [advance, Wait.live, timely, isWithinDeadline, ok, Progress.isFailed]
 
-/-- peer loss observed strictly after `D` or on a failed clock read expires. -/
+/-- Peer loss observed strictly after `D` or on a failed clock read expires. -/
 theorem late_peer_loss_expires (a b : Nat) (ttl : Option (Bound .wall)) (late : a < b) :
     advance (.bounded ⟨a, some b⟩ ttl) .peerLoss = .expired ∧
     advance (.bounded ⟨a, none⟩ ttl) .peerLoss = .expired := by
   simp [advance, Wait.live, timely, isWithinDeadline, Nat.not_le.mpr late]
 
-/-- once committed as `failed` or `reportedLoss`, no later acceptance, cancellation,
+/-- Once committed as `failed` or `reportedLoss`, no later acceptance, cancellation,
 or timer event changes the committed failure outcome. -/
 theorem failed_outcome_immutable (w : Wait) (s : Signal) :
     settle .failed w s = .failed ∧ settle .reportedLoss w s = .reportedLoss := by
   simp [settle]
 
+/-- (`req~wire-native-deadline-acceptance-events~4`): if the enclosing operation has already
+committed (`enclosing ≠ .pending`), no outcome of a distinct nested capacity/overflow wait
+reopens or alters it. -/
+theorem nested_wait_enclosing_immutable (enclosing : Progress) (w : Wait) (nested : Progress)
+    (done : enclosing ≠ .pending) :
+    settleNested enclosing w nested = enclosing := by
+  cases nested <;> simp [settleNested, settle, done]
+
+/-- (`req~wire-native-deadline-acceptance-events~4`): when a nested capacity/overflow wait
+expires (or fails) while the enclosing operation is still pending and timely, the enclosing
+operation commits `failed` (as its send failure), not expiry. -/
+theorem nested_expiry_becomes_enclosing_send_failure (w : Wait) (live : w.live = true) :
+    settleNested .pending w .expired = .failed ∧
+    (settleNested .pending w .expired).isFailed = true := by
+  simp [settleNested, settle, advance, live, Progress.isFailed]
+
+/-- (`req~wire-native-deadline-acceptance-events~4`): if the enclosing wait is already past
+its own deadline when a nested wait ends in expiry, the enclosing operation commits `expired`. -/
+theorem nested_expiry_after_enclosing_deadline_expires (w : Wait) (dead : w.live = false) :
+    settleNested .pending w .expired = .expired := by
+  simp [settleNested, settle, advance, dead]
+
+/-- (`req~wire-native-deadline-acceptance-events~4`): when a nested capacity/overflow wait
+ends in `cancelled` while the enclosing operation is pending and timely, the enclosing
+operation commits `cancelled`. -/
+theorem nested_cancel_becomes_enclosing_cancel (w : Wait) (live : w.live = true) :
+    settleNested .pending w .cancelled = .cancelled := by
+  simp [settleNested, settle, advance, live]
+
+/-- (`req~wire-native-deadline-acceptance-events~4`): a nested capacity grant alone leaves
+the live enclosing operation pending for its own acceptance event. -/
+theorem nested_grant_keeps_enclosing_pending (w : Wait) (live : w.live = true) :
+    settleNested .pending w .success = .pending := by
+  simp [settleNested, settle, advance, live]
+
+/-- A late observation or failed required clock expires a pending outer operation on
+every nested outcome, including a grant or continued waiting. -/
+theorem nested_dead_expires (w : Wait) (dead : w.live = false) (inner : Progress) :
+    settleNested .pending w inner = .expired := by
+  cases inner <;> simp [settleNested, settle, advance, dead]
+
+/-- Both deadline domains fail closed independently of the nested result. -/
+theorem nested_clock_expiry (d t wall : Nat) (late : d < t) (inner : Progress) :
+    settleNested .pending (.bounded ⟨d,some t⟩ none) inner = .expired ∧
+    settleNested .pending (.bounded ⟨d,none⟩ none) inner = .expired ∧
+    settleNested .pending (.bounded ⟨d,some d⟩ (some ⟨wall,none⟩)) inner = .expired := by
+  refine ⟨nested_dead_expires _ ?_ _, nested_dead_expires _ ?_ _, nested_dead_expires _ ?_ _⟩
+  all_goals simp [Wait.live, timely, isWithinDeadline, Nat.not_le.mpr late]
+
 variable {m : Mode} {a : Agreement} {f : Frame}
 
-/-- Direct views require both sufficient writer integrity and bilateral level equality. -/
+/-- A staged report binds the extent to exactly the bytes used by the wire. -/
+theorem inspect_admission (m : Mode) (a : Agreement) (f : Frame) (gate : Screened m a f) :
+    (inspectArrival m a f gate).admission =
+      (precopy m a f).toOption.map (fun x => (x, f.packet.bytes)) := by
+  unfold inspectArrival
+  cases precopy m a f with
+  | error why => cases m <;> cases why <;> rfl
+  | ok => rfl
+
+/-- The staged extent is recorded exactly when pre-copy admission passed. -/
+theorem inspect_staged (m : Mode) (a : Agreement) (f : Frame) (gate : Screened m a f) :
+    (inspectArrival m a f gate).staged = (precopy m a f).toOption := by
+  simp only [Report.staged, inspect_admission]
+  cases precopy m a f <;> rfl
+
+/-- A protected image requires the identifier verdict of the original common screen. -/
+theorem screened_image (m : Mode) (a : Agreement) (f : Frame) (p : Plan)
+    (time : Unit → Bool) (late : Unit → Refusal) (x : AdmittedExtent) (bs : Bytes)
+    (ok : (screened m a f p time late).admission = some (x, bs)) :
+    precopy m a f = .ok x ∧ bs = f.packet.bytes ∧
+      f.packet.present = true ∧ f.packet.encoding = a.encoding := by
+  unfold screened at ok
+  dsimp only at ok
+  split at ok <;> try contradiction
+  rename_i checked
+  obtain ⟨_, _, id, _⟩ := (Rpc.screen_eq_checked ..).mp checked
+  simp only [inspect_admission] at ok
+  cases h : precopy m a f <;> simp_all [Except.toOption]
+
+/-- Even with a missing writer and a simultaneous identifier match, a header-only response
+cannot post a writer debit. This includes selector ties on a zero-size route. -/
+theorem screened_header_no_writer (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (time : Unit → Bool) (late : Unit → Refusal) (x : AdmittedExtent)
+    (br : x.branch f.packet.bytes = .headerOnly)
+    (ok : (screened (.reply c t) a f c.plan time late).staged = some x) :
+    let r := screened (.reply c t) a f c.plan time late
+    r.charge ≠ some (Rpc.debit c.plan.key .writer) ∧ r.plainWriter = none := by
+  have wire : (verifyReplyWire c a f.packet).outcome ≠ .error .writer ∧
+      (verifyReplyWire c a f.packet).plainWriter = none := by
+    unfold verifyReplyWire
+    simp only [Id.run, pure, reject]
+    repeat' split
+    all_goals simp
+  obtain ⟨⟨y,bs⟩, e, rfl⟩ := Option.map_eq_some_iff.mp ok
+  have pre := (screened_image _ _ _ _ _ _ _ _ e).1
+  have post : postcopy (.reply c t) a f y f.packet.bytes = .ok .headerOnly := by
+    simp [postcopy,br]
+    rfl
+  unfold screened at e ⊢
+  dsimp only at e ⊢
+  split at e <;> try contradiction
+  simp only [inspectArrival, pre, post, wireCheck]
+  cases hf : (verifyReplyWire c a f.packet).outcome with
+  | error why =>
+    have bad : why ≠ .writer := fun he => wire.1 (he ▸ hf)
+    cases why <;> simp_all [callCause, Rpc.Failure.chargesFrame, Rpc.debit]
+  | ok => simp [wire.2]
+
+/-- Admission of any timed arrival implies the same pre-copy result, acquired bytes and
+encoding. A failed reply correlation or clock cannot issue such evidence. -/
+theorem assess_image (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
+    (op : Unit → Bool) (created ttl : Option Nat) (x : AdmittedExtent) (bs : Bytes)
+    (ok : (assessWithAge m a f now op created ttl).admission = some (x, bs)) :
+    precopy m a f = .ok x ∧ bs = f.packet.bytes ∧
+      f.packet.present = true ∧ f.packet.encoding = a.encoding := by
+  cases m with
+  | plain =>
+    simp only [assessWithAge, assess] at ok
+    split at ok
+    · rw [inspect_admission] at ok
+      cases h : precopy .plain a f with
+      | error => simp [h, Except.toOption] at ok
+      | ok y =>
+        simp [h, Except.toOption] at ok
+        exact ⟨congrArg Except.ok ok.1, ok.2.symm, plain_precopy_encoding a f y h⟩
+    · contradiction
+  | ingress t => exact screened_image _ _ _ t.plan op (fun _ => .deadline) _ _ ok
+  | reply c tie =>
+    simp only [assessWithAge, timedReply] at ok
+    split at ok
+    · contradiction
+    · dsimp only at ok
+      exact screened_image _ _ _ _ _ _ _ _ ok
+
+/-- A staged report carries exactly the original successful classification. -/
+theorem assess_staged (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
+    (op : Unit → Bool) (created ttl : Option Nat) (x : AdmittedExtent)
+    (h : (assessWithAge m a f now op created ttl).staged = some x) :
+    precopy m a f = .ok x := by
+  obtain ⟨⟨y,bs⟩, e, rfl⟩ := Option.map_eq_some_iff.mp h
+  exact (assess_image m a f now op created ttl y bs e).1
+
+/-- A pre-copy refusal yields a refused report. -/
+theorem assess_precopy_error (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
+    (op : Unit → Bool) (created ttl : Option Nat) (why : Refusal)
+    (fail : precopy m a f = .error why) :
+    (assessWithAge m a f now op created ttl).outcome.toOption = none := by
+  cases m <;> simp only [assessWithAge, assess, timedReply, screened] <;>
+    (repeat' split) <;>
+    simp_all [reject, inspectArrival, Except.toOption]
+  cases why <;> rfl
+
+/-- The original transaction establishes access. Issuing a view need not run it again. -/
+theorem View.allowed (v : View m a f) : permitted a.path a f = true := by
+  cases h : precopy m a f with
+  | ok x => exact (precopy_ok_access _ _ _ x h).2
+  | error why =>
+    have e := assess_precopy_error m a f (wallReading v.wait) (fun _ => eventOK m v.wait)
+      v.created v.ttl why h
+    rw [v.issued, v.checked] at e
+    contradiction
+
+/-- Direct views require both sufficient writer integrity and bilateral reader/service equality. -/
 theorem direct_trust (t : Trust) (v : View m a f) (path : a.path = .direct t) :
     (∃ w, t.writerLevel = some w ∧ t.readerLevel ≤ w) ∧
     (t.bilateral = true → t.readerLevel = t.serviceLevel) := by
   have ok := v.allowed
-  simp [permitted,path] at ok
+  simp [permitted,path, Trust.eligible] at ok
   cases h : t.writerLevel <;> simp [h] at ok <;> grind
 
 /-- A private destination cannot overlap any byte of the admitted source allocation. -/
@@ -117,7 +302,7 @@ theorem private_disjoint (v : View m a f) (d n : Nat) (priv b : Bool)
     d ≠ f.base ∧ (d + n ≤ f.base ∨ f.base + f.capacity ≤ d) := by
   have ok := v.allowed
   simp [path,permitted] at ok
-  exact ⟨ok.1.1,ok.1.2,ok.2.2.1,ok.2.2.2.2.2⟩
+  exact ⟨ok.1.1.1,ok.1.1.2,ok.2.2.1,ok.2.2.2.2.2⟩
 
 /-- A copy view is never backed by the null address. -/
 theorem private_non_null (v : View m a f) (d n : Nat) (priv b : Bool)
@@ -126,29 +311,305 @@ theorem private_non_null (v : View m a f) (d n : Nat) (priv b : Bool)
   simp [path,permitted] at ok
   exact ok.2.1
 
-/-- A caller-supplied later limit cannot make a late native reply readable. -/
-theorem late_no_view (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
-    (w : Wait) (n : Nat) (observed : wallReading w = some n) (late : c.deadline < n) :
-    (borrow (.reply c t) a f w).loan = none := by
-  have h := late_no_result c t a f n (fun _ => eventOK (.reply c t) w) late
-  unfold borrow
-  rw [← observed] at h
-  dsimp only [assess]
+/-- Every image includes the actual identifier and presence verdict, even on a tie. -/
+theorem CopyWitness.encoding (cw : CopyWitness m a f) :
+    f.packet.present = true ∧ f.packet.encoding = a.encoding := by
+  obtain ⟨_, _, _, _, h⟩ := cw.issued
+  exact (assess_image _ _ _ _ _ _ _ _ _ h).2.2
+
+/-- A copy witness never substitutes an image for the judged arrival. -/
+theorem CopyWitness.origin (cw : CopyWitness m a f) : cw.image = f.packet.bytes := by
+  obtain ⟨_, _, _, _, h⟩ := cw.issued
+  exact (assess_image _ _ _ _ _ _ _ _ _ h).2.1
+
+/-- Every image inherits the pre-copy verdict for its own generation. -/
+theorem CopyWitness.admitted (cw : CopyWitness m a f) : precopy m a f = .ok cw.extent := by
+  obtain ⟨_, _, _, _, h⟩ := cw.issued
+  exact (assess_image _ _ _ _ _ _ _ _ _ h).1
+
+/-- Neither a missing identifier nor a mismatched one permits a private witness. -/
+theorem acquire_private_no_encoding
+    (bad : f.packet.present = false ∨ f.packet.encoding ≠ a.encoding)
+    (r : Report) {now created ttl : Option Nat} {op : Unit → Bool}
+    (issued : assessWithAge m a f now op created ttl = r) :
+    acquirePrivate m a f r issued = none := by
+  cases acquirePrivate m a f r issued with
+  | none => rfl
+  | some cw => have valid := cw.encoding; grind
+
+/-- No private image exists after a pre-copy refusal. -/
+theorem acquire_private_none_of_error (m : Mode) (a : Agreement) (f : Frame) (why : Refusal)
+    (fail : precopy m a f = .error why) (r : Report) {now created ttl : Option Nat}
+    {op : Unit → Bool} (issued : assessWithAge m a f now op created ttl = r) :
+    acquirePrivate m a f r issued = none := by
+  cases acquirePrivate m a f r issued with
+  | none => rfl
+  | some cw => have ok := cw.admitted; rw [fail] at ok; contradiction
+
+/-- A direct route never has a private image. -/
+theorem acquire_private_direct (m : Mode) (a : Agreement) (f : Frame) (t : Trust)
+    (path : a.path = .direct t) (r : Report) {now created ttl : Option Nat}
+    {op : Unit → Bool} (issued : assessWithAge m a f now op created ttl = r) :
+    acquirePrivate m a f r issued = none := by
+  cases acquirePrivate m a f r issued with
+  | none => rfl
+  | some cw => obtain ⟨_, _, e⟩ := cw.route; rw [path] at e; contradiction
+
+/-- The private witness is taken directly from this report, including any staged header. -/
+theorem acquire_private_admission (r : Report) {now created ttl : Option Nat}
+    {op : Unit → Bool} (issued : assessWithAge m a f now op created ttl = r)
+    (cw : CopyWitness m a f) (h : acquirePrivate m a f r issued = some cw) :
+    r.admission = some (cw.extent, cw.image) := by
+  unfold acquirePrivate at h
+  split at h
+  · cases h; assumption
+  · contradiction
+
+/-- Without an image there is neither staging nor copying. -/
+theorem copy_trace_none (r : Report) :
+    copyTrace (m := m) (a := a) (f := f) r none = ([], []) := by
+  unfold copyTrace
+  split <;> simp_all
+
+/-- `no_copy_on_precheck_failure` (PRECHECK B07/B08, ODD-B-B08): when the neutral pre-copy
+admission refuses the arrival (bad generation-bound storage, short or over-long extent, missing
+or wrong writer of a definite Value, misaligned judged storage), no private image is made, no
+header is staged, no payload is copied and no view is issued. -/
+theorem no_copy_on_precheck_failure (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat) (why : Refusal) (fail : precopy m a f = .error why) :
+    let acq := borrow m a f w created ttl
+    acq.image = none ∧ acq.staging = [] ∧ acq.copies = [] ∧ acq.loan = none := by
+  have hi : (borrow m a f w created ttl).image = none := by
+    simp [borrow, acquire_private_none_of_error m a f why fail]
+  have hErr := assess_precopy_error m a f (wallReading w) (fun _ => eventOK m w) created ttl
+    why fail
+  refine ⟨hi, ?_, ?_, ?_⟩
+  · simp [borrow, acquire_private_none_of_error m a f why fail, copy_trace_none]
+  · simp [borrow, acquire_private_none_of_error m a f why fail, copy_trace_none]
+  · simp only [borrow]
+    split
+    · rename_i _ _ _ accepted _
+      rw [accepted] at hErr
+      contradiction
+    · rfl
+
+/-- `direct_read_from_arrival` (PRECHECK B08): on a direct route a lease holds exactly the
+arrival's bytes under the arrival's storage key, with no image, staging or copy, so every
+field read through it comes from the arrival frame (`req~wire-native-receive-view~1`). -/
+theorem direct_read_from_arrival (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat) (t : Trust) (path : a.path = .direct t) (v : View m a f)
+    (l : Lease) (hl : (borrow m a f w created ttl).loan = some (v, l)) :
+    l.bytes = f.packet.bytes ∧ l.identity = key f a.path ∧
+      (borrow m a f w created ttl).image = none ∧ (borrow m a f w created ttl).copies = [] := by
+  refine ⟨?_, ?_, by simp [borrow, acquire_private_direct m a f t path],
+    by simp [borrow, acquire_private_direct m a f t path, copy_trace_none]⟩
+  all_goals
+    simp only [borrow] at hl
+    split at hl
+    · rename_i shape x bs _ admitted
+      have bound := (assess_image m a f _ _ _ _ x bs admitted).2.1
+      split at hl
+      · cases hl; first | exact bound | rfl
+      · contradiction
+    · contradiction
+
+/-- `copy_origin_bound` (PRECHECK B07/B08, ODD-B-B08): a copy-route image exists only after the
+pre-copy admission passed on the original storage; it is exactly the source's admitted extent,
+bounded by the reserved capacity; it is the single private pass (header staging on an
+equal-extent response, otherwise one payload copy); and any lease reads only that image. -/
+theorem copy_origin_bound (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat) (cw : CopyWitness m a f)
+    (h : (borrow m a f w created ttl).image = some cw) :
+    cw.image = f.packet.bytes ∧ precopy m a f = .ok cw.extent ∧
+      f.packet.bytes.length ≤ cw.capacity ∧
+      (borrow m a f w created ttl).staging ++ (borrow m a f w created ttl).copies =
+        [f.packet.bytes.length] ∧
+      ∀ v l, (borrow m a f w created ttl).loan = some (v, l) → l.bytes = cw.image := by
+  obtain ⟨priv, rf, hpath⟩ := cw.route
+  have hperm := precopy_ok_access m a f cw.extent cw.admitted
+  have hcap : f.packet.bytes.length ≤ cw.capacity := by
+    have hp := hperm.2
+    simp only [hpath, permitted, Bool.and_eq_true, decide_eq_true_eq] at hp
+    exact hp.2.2.2.2.1
+  simp only [borrow] at h
+  have adm := acquire_private_admission _ _ cw h
+  refine ⟨cw.origin, cw.admitted, hcap, ?_, ?_⟩
+  · simp only [borrow, h, copyTrace, Report.staged, adm]
+    cases cw.extent <;> simp [cw.origin]
+  · intro v l hl
+    simp only [borrow, adm] at hl
+    split at hl
+    · rename_i eq
+      cases eq
+      split at hl
+      · cases hl; rfl
+      · contradiction
+    · contradiction
+
+/-- A retained lease keeps the image it was issued with: a later mutation of the shared source
+(any frame with the same allocation and generation) changes no field read through it. -/
+theorem retained_read_source_independent {f f' : Frame} (v : View m a f) (v' : View m a f')
+    (l : Lease) (same : key f a.path = key f' a.path) (name : List String) (i : Nat) :
+    readField v l name i = readField v' l name i := by
+  unfold readField
+  rw [same]
+
+/-- `assessWithAge` agrees with `assess` whenever no response-age inputs are supplied. -/
+theorem assess_with_age_default (m : Mode) (a : Agreement) (f : Frame) (now : Option Nat)
+    (op : Unit → Bool) :
+    assessWithAge m a f now op none none = assess m a f now op := by
+  cases m <;> rfl
+
+/-- A late reply never yields an accepted shape, regardless of response-age inputs. -/
+theorem late_no_result_with_age (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Nat) (op : Unit → Bool) (created ttl : Option Nat) (late : c.deadline < now) :
+    (timedReply c t a f (some now) op created ttl).outcome.toOption = none := by
+  unfold timedReply
   split
   · rfl
-  · rename_i _ accepted
-    rw [accepted] at h
+  have v : Rpc.timeVerdict c.deadline ⟨some now, created, ttl, op ()⟩ = .callExpired := by
+    simp [Rpc.timeVerdict, isWithinDeadline, Nat.not_le.mpr late]
+  cases h : member c.plan f.packet.sender <;>
+    simp [screened_missing, screened_expired, v, h, reject, Except.toOption]
+
+/-- `borrow` always reports the exact `assessWithAge` result on the arrival `f`. -/
+theorem borrow_report (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat) :
+    (borrow m a f w created ttl).report =
+      assessWithAge m a f (wallReading w) (fun _ => eventOK m w) created ttl := rfl
+
+/-- Whenever `assessWithAge` does not yield `.ok`, `borrow` issues no loan. -/
+theorem borrow_loan_none_of_error (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat)
+    (hErr : (assessWithAge m a f (wallReading w)
+      (fun _ => eventOK m w) created ttl).outcome.toOption = none) :
+    (borrow m a f w created ttl).loan = none := by
+  simp only [borrow]
+  split
+  · rename_i _ _ _ accepted _
+    rw [accepted] at hErr
     contradiction
+  · rfl
+
+/-- A single debit selects precisely the named plain route, with no protected debit. -/
+theorem plain_writer_debit (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
+    (timelyOp : op () = true) (fail : precopy .plain a f = .error .writer) :
+    assess .plain a f now op =
+      {reject .writer with plainWriter := some ⟨a.route, .deferred⟩} := by
+  simp [assess, timelyOp, inspectArrival, fail, Rpc.returnOwner]
+
+/-- Writer metadata may be absent or fail any combination of identity, ABI and generation.
+The assessment and the borrow carry the same single increment and grant no loan or image. -/
+theorem borrow_writer_debit_once (a : Agreement) (f : Frame) (w : Wait)
+    (created ttl : Option Nat) (counts : String → Nat)
+    (live : eventOK .plain w = true) (valid : setup a 0 = none)
+    (id : f.packet.present = true ∧ f.packet.encoding = a.encoding)
+    (store : storageOK a f = true) (access : permitted a.path a f = true)
+    (len : f.packet.bytes.length = extent a 0) (bad : f.writer.any (matchesWriter a) = false) :
+    let r := borrow .plain a f w created ttl
+    r.report.outcome = .error .writer ∧ r.report.charge = none ∧ r.image = none ∧
+    r.copies = [] ∧ r.loan = none ∧
+    ∃ d, r.report.plainWriter = some d ∧ d.owner = .deferred ∧
+      d.post counts a.route = counts a.route + 1 ∧
+      ∀ other, other ≠ a.route → d.post counts other = counts other := by
+  have fail := precopy_value_writer_refused .plain a f valid (fun _ => id) store access
+    (by simp [admittedExtent, header, len]) bad
+  have refused := no_copy_on_precheck_failure .plain a f w created ttl _ fail
+  have rep : (borrow .plain a f w created ttl).report =
+      {reject .writer with plainWriter := some ⟨a.route, .deferred⟩} :=
+    plain_writer_debit a f (wallReading w) (fun _ => eventOK .plain w) live fail
+  refine ⟨?_, ?_, refused.1, refused.2.2.1, refused.2.2.2, ⟨a.route, .deferred⟩, ?_,
+    rfl, ?_, ?_⟩
+  all_goals simp [rep, reject, WriterDebit.post]
+
+/-- A caller-supplied later limit cannot make a late native reply readable. -/
+theorem late_no_view (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (w : Wait) (n : Nat) (observed : wallReading w = some n) (late : c.deadline < n)
+    (created ttl : Option Nat := none) :
+    (borrow (.reply c t) a f w created ttl).loan = none := by
+  apply borrow_loan_none_of_error
+  have h := late_no_result_with_age c t a f n (fun _ => eventOK (.reply c t) w) created ttl late
+  simpa [assessWithAge, observed] using h
+
+/-- (`LRC-58` / `03:W10`): when a correlated native reply from a declared member is observed
+within the call deadline (`n ≤ c.deadline`) but is older than its matched positive TTL
+(`t0 + d < n`), `borrow` issues no loan, reports `.error .responseAge`, and keeps the call
+pending with its claim released. -/
+theorem aged_reply_no_view_call_pending (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (w : Wait) (n t0 d : Nat) (token : Rpc.Claim c)
+    (hCorr : Rpc.correlate c t = some token)
+    (hMem : member c.plan f.packet.sender = true)
+    (hWall : wallReading w = some n)
+    (hWithin : n ≤ c.deadline)
+    (hPos : 0 < d)
+    (hAged : t0 + d < n) :
+    let acq := borrow (.reply c t) a f w (some t0) (some d)
+    acq.loan = none ∧
+    acq.report.outcome = .error .responseAge ∧
+    acq.report.client = some {call := Rpc.refuse token .responseAge} ∧
+    acq.report.client.map (·.call.openCall) = some true := by
+  have hVerdict : Rpc.timeVerdict c.deadline
+      ⟨some n, some t0, some d, eventOK (.reply c t) w⟩ = .responseAged := by
+    simp [Rpc.timeVerdict, isWithinDeadline, hWithin, hPos, hAged]
+  have hRep : assessWithAge (.reply c t) a f (wallReading w)
+      (fun _ => eventOK (.reply c t) w) (some t0) (some d) =
+      { (reject .responseAge) with
+        gates := [.membership, .time],
+        charge := some (Rpc.debit c.plan.key .responseAge),
+        client := some {call := Rpc.refuse token .responseAge},
+        completion := none } := by
+    simp [assessWithAge, hWall, timedReply, hCorr, hVerdict, screened_expired,
+      hMem, reject, lateRefusal, callCause, Rpc.Failure.chargesFrame,
+      Rpc.step, Rpc.refuse, Rpc.claimed, token.pending, Except.toOption]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · apply borrow_loan_none_of_error
+    simp [hRep, reject, Except.toOption]
+  · rw [borrow_report, hRep]; rfl
+  · rw [borrow_report, hRep]
+  · rw [borrow_report, hRep]
+    simp [Rpc.refuse, Rpc.claimed, token.pending]
+
+/-- (`LRC-58` / `03:W10`): an aged reply never produces a readable loan, whether or not
+correlation or membership succeeded. -/
+theorem aged_reply_no_view (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (w : Wait) (n t0 d : Nat)
+    (hWall : wallReading w = some n)
+    (hWithin : n ≤ c.deadline)
+    (hPos : 0 < d)
+    (hAged : t0 + d < n) :
+    (borrow (.reply c t) a f w (some t0) (some d)).loan = none := by
+  apply borrow_loan_none_of_error
+  dsimp only [assessWithAge]
+  rw [hWall]
+  unfold timedReply
+  cases hCorr : Rpc.correlate c t with
+  | none => simp [reject, Except.toOption]
+  | some token =>
+    have hVerdict : Rpc.timeVerdict c.deadline
+        ⟨some n, some t0, some d, eventOK (.reply c t) w⟩ = .responseAged := by
+      simp [Rpc.timeVerdict, isWithinDeadline, hWithin, hPos, hAged]
+    cases hMem : member c.plan f.packet.sender <;>
+      simp [hVerdict, screened_missing, screened_expired, hMem, reject, Except.toOption]
 
 /-- No successful read can outlive release, even during deferred cleanup. -/
 theorem released_unreadable (v : View m a f) (l : Lease) (now : Bool)
     (name : List String) (i : Nat) : readField v (release l now) name i = none := by
   cases h : l.owner <;> cases now <;> simp [readField,release,Rpc.returnOwner,h,guard] <;> rfl
 
-/-- Every live lease returns once and a second release changes nothing. -/
+/-- After immediate return of a live lease, further releases change nothing. -/
 theorem return_once (l : Lease) (live : l.owner = .held) (again : Bool) :
     (release l true).owner = .returned ∧ release (release l true) again = release l true := by
   simp [release,Rpc.returnOwner,live]
+
+/-- Deferred release immediately revokes reads. Completion returns the frame once, and
+neither another deferral nor another completion can transfer it again. -/
+theorem deferred_return_once (v : View m a f) (l : Lease) (live : l.owner = .held)
+    (name : List String) (i : Nat) (again : Bool) :
+    let d := release l false
+    d.owner = .deferred ∧ readField v d name i = none ∧ release d false = d ∧
+    (release d true).owner = .returned ∧ release (release d true) again = release d true := by
+  refine ⟨?_, released_unreadable v l false name i, ?_, ?_, ?_⟩
+  all_goals simp [release, live, Rpc.returnOwner]
 
 /-- A successful layout partition is the header span, the agreed layout's readable
 field bytes at the value offset, and padding; together they cover the frame exactly. -/
@@ -180,25 +641,98 @@ theorem layout_partition_disjoint (a : Agreement) (h : Nat) (part : Partition)
   rw [cover] at perm
   exact perm.nodup_iff.mp List.nodup_range
 
-/-- Only a write of exactly the layout partition of an `extent a h` grant produces
-sendable storage, and the initialized state retains that partition. -/
-theorem write_complete (tx out : Tx) (a : Agreement) (h : Nat) (bs : Bytes)
-    (ok : writeOnce tx a h bs = some out) :
-    ∃ path part, out = .initialized path bs part ∧ layoutPartition a h = some part ∧
-      bs.length = extent a h := by
+/-- Layout attribution is disjoint and covers exactly the selected extent. A header-only
+write has neither fields nor padding, including when H and E are equal. -/
+theorem partition_coverage (a : Agreement) (h : Nat) (br : Branch) (part : Partition)
+    (ok : layoutPartition a h br = some part) :
+    part.branch = br ∧ part.wire = List.range h ∧
+    (part.wire ++ part.fields ++ part.padding).Nodup ∧
+    (part.wire ++ part.fields ++ part.padding).mergeSort = List.range (writeExtent a h br) ∧
+    (br = .headerOnly → h = 48 ∧ part.fields = [] ∧ part.padding = []) := by
+  cases br with
+  | headerOnly =>
+    simp [layoutPartition] at ok
+    obtain ⟨rfl, rfl⟩ := ok
+    refine ⟨rfl, rfl, by simp [List.nodup_range], ?_, by simp⟩
+    simp only [List.append_nil, writeExtent]
+    exact List.mergeSort_of_pairwise (by simpa using (List.pairwise_le_range (n := 48)))
+  | value =>
+    have spec := layout_partition_spec a h part ok
+    refine ⟨?_, spec.1, layout_partition_disjoint a h part ok, spec.2.2, by simp⟩
+    simp only [layoutPartition, bind, Option.bind_eq_some_iff, Option.pure_def] at ok
+    obtain ⟨_, _, _, _, eq⟩ := ok
+    cases eq
+    rfl
+
+/-- A grant reserves E. Only the selected extent is initialized and passed to the binding. -/
+theorem write_once_eq_some (tx out : Tx) (a : Agreement) (h : Nat) (bs : Bytes) :
+    writeOnce tx a h bs = some out ↔
+      ∃ path part, tx = .granted path (extent a h) ∧ setup a h = none ∧
+        forwardingOK a h path = true ∧ layoutPartition a h (writeBranch h bs) = some part ∧
+        bs.length = writeExtent a h (writeBranch h bs) ∧ bs.length ≤ extent a h ∧
+        (writeBranch h bs = .headerOnly → methodOK .response bs = true ∧ field bs 4 4 = 48) ∧
+        out = .initialized path bs part := by
   cases tx with
   | granted path n =>
-    unfold writeOnce at ok
-    cases hp : layoutPartition a h with
-    | none => simp [hp] at ok
-    | some part =>
-      simp only [hp, Option.bind_eq_bind, Option.bind_some, guard] at ok
-      split at ok
-      · rename_i size
-        simp only [Option.pure_def, Option.bind_some, Option.some.injEq] at ok
-        exact ⟨path, part, ok.symm, rfl, size.1.trans size.2⟩
-      · simp [failure] at ok
-  | _ => simp [writeOnce] at ok
+    constructor
+    · intro ok
+      simp only [writeOnce, bind, Option.bind_eq_some_iff, guard, pure, failure] at ok
+      obtain ⟨_, hs, _, hf, part, hp, _, hz, _, row, result⟩ := ok
+      split at hs <;> try contradiction
+      split at hf <;> try contradiction
+      split at hz <;> try contradiction
+      split at row <;> try contradiction
+      cases result
+      exact ⟨path, part, by grind⟩
+    · rintro ⟨p, part, eq, hs, hf, hp, len, le, row, rfl⟩
+      cases eq
+      simp [writeOnce, guard, hs, hf, hp, len, len ▸ le]
+      rw [ite_eq_left row]
+      rfl
+  | _ => simp [writeOnce]
+
+/-- Sendable storage retains the correct branch and partitions precisely the written bytes. -/
+theorem write_complete (tx out : Tx) (a : Agreement) (h : Nat) (bs : Bytes)
+    (ok : writeOnce tx a h bs = some out) :
+    ∃ path part, out = .initialized path bs part ∧ setup a h = none ∧
+      layoutPartition a h (writeBranch h bs) = some part ∧
+      bs.length = writeExtent a h (writeBranch h bs) ∧ bs.length ≤ extent a h := by
+  obtain ⟨path, part, _, hs, _, hp, hl, le, _, ho⟩ := (write_once_eq_some tx out a h bs).mp ok
+  exact ⟨path, part, ho, hs, hp, hl, le⟩
+
+/-- ODD-B-B09: the raw write path enforces forwarding eligibility, including the agreed
+`A`-alignment of a protected forwarding landing address. -/
+theorem write_forwarding_refused (a : Agreement) (h : Nat) (path : Transport) (n : Nat)
+    (bs : Bytes) (bad : forwardingOK a h path = false) :
+    writeOnce (.granted path n) a h bs = none := by
+  cases hw : writeOnce (.granted path n) a h bs with
+  | none => rfl
+  | some out =>
+    obtain ⟨_, _, ht, _, hf, _⟩ := (write_once_eq_some _ out a h bs).mp hw
+    cases ht
+    simp_all
+
+/-- (`LRC-61` / `03:W13`): an agreement that fails `setup` can never initialize a grant. -/
+theorem rejected_setup_no_write (tx : Tx) (a : Agreement) (h : Nat) (bs : Bytes)
+    (issue : SetupIssue) (hBad : setup a h = some issue) :
+    writeOnce tx a h bs = none := by
+  cases tx <;> simp [writeOnce, hBad, guard, failure]
+
+/-- (`LRC-61` / `03:W13`): an agreement that fails `setup` is rejected by `prepareRoute`. -/
+theorem rejected_setup_no_prepare (a : Agreement) (h : Nat) (transport : Transport)
+    (issue : SetupIssue) (hBad : setup a h = some issue) :
+    prepareRoute a h transport = .error issue := by
+  unfold prepareRoute
+  split <;> simp_all
+
+/-- (`LRC-61` / `03:W13`): no `PreparedRoute` can exist for an agreement that fails `setup`. -/
+theorem rejected_setup_no_prepared_route (a : Agreement) (h : Nat) (issue : SetupIssue)
+    (hBad : setup a h = some issue) :
+    ¬ ∃ pr : PreparedRoute, pr.agreement = a ∧ pr.headerLen = h := by
+  rintro ⟨pr, hA, hH⟩
+  have hOk := pr.setupOK
+  rw [hA, hH, hBad] at hOk
+  cases hOk
 
 /-- Sending consumes the writable token, limiting each transfer to one copy at most. -/
 theorem send_consumes (tx next : Tx) (ok : transmit tx = some next) :
@@ -211,10 +745,12 @@ theorem send_consumes (tx next : Tx) (ok : transmit tx = some next) :
     subst next
     simp [transmit,abandon]
 
-/-- A returned typed word uses exactly the selected leaf and the current live generation. -/
+/-- A returned typed word uses exactly the selected leaf, the current live generation, and
+the validated backing layout/header identity (without comparing padding bytes). -/
 theorem field_interpretation (v : View m a f) (l : Lease) (name : List String) (i : Nat)
     (out : Word) (ok : readField v l name i = some out) :
-    l.owner = .held ∧ l.identity = key f a.path ∧
+    l.owner = .held ∧ l.identity = key f a.path ∧ l.layout = a.expected ∧
+    l.headerLen = header m ∧
     ∃ fields leaf, flatten [] 0 a.expected.size a.expected.layout = some fields ∧
       leaf ∈ fields ∧ leaf.path = name ∧ out.kind = leaf.kind ∧
       (i+1) * width leaf.kind ≤ leaf.range.size ∧
@@ -231,11 +767,101 @@ theorem field_interpretation (v : View m a f) (l : Lease) (name : List String) (
     · split at room
       · cases result
         have matchPath := List.find?_some found
-        exact ⟨checks.1,checks.2.1,fields,leaf,fs,List.mem_of_find?_eq_some found,
-          of_decide_eq_true matchPath,rfl,‹_›,‹_›,rfl⟩
+        exact ⟨checks.1,checks.2.1,checks.2.2.2.1,checks.2.2.2.2,fields,leaf,fs,
+          List.mem_of_find?_eq_some found,of_decide_eq_true matchPath,rfl,‹_›,‹_›,rfl⟩
       · contradiction
     · contradiction
   · contradiction
+
+private theorem subslice_eq_of_slice_eq {α : Type} {xs ys : List α} {p s k n : Nat}
+    (hSlice : (xs.drop p).take s = (ys.drop p).take s) (hBound : k + n ≤ s) :
+    (xs.drop (p + k)).take n = (ys.drop (p + k)).take n := by
+  have h1 : (((xs.drop p).take s).drop k).take n = (((ys.drop p).take s).drop k).take n :=
+    congrArg (fun l => (l.drop k).take n) hSlice
+  rw [List.drop_take, List.drop_drop, List.take_take, Nat.min_eq_left (by omega)] at h1
+  rw [List.drop_take, List.drop_drop, List.take_take, Nat.min_eq_left (by omega)] at h1
+  exact h1
+
+/-- (`LRC-60` / `03:W12`): `readField` is observationally invariant under padding-only
+differences (`req~wire-native-padding-meaningless~1`,
+`req~wire-native-padding-view-independent~1`,
+`req~wire-native-padding-comparison-independent~1`,
+`req~wire-native-padding-equality-independent~1`). -/
+theorem read_field_padding_invariant {f₁ f₂ : Frame}
+    (v₁ : View m a f₁) (v₂ : View m a f₂) (l₁ l₂ : Lease)
+    (name : List String) (i : Nat)
+    (hKey : key f₁ a.path = key f₂ a.path)
+    (hOwner : l₁.owner = l₂.owner)
+    (hId : l₁.identity = l₂.identity)
+    (hPath : l₁.path = l₂.path)
+    (hLayout : l₁.layout = l₂.layout)
+    (hHdr : l₁.headerLen = l₂.headerLen)
+    (hFields : SameFields m a l₁.bytes l₂.bytes) :
+    readField v₁ l₁ name i = readField v₂ l₂ name i := by
+  unfold readField
+  rw [hKey, hOwner, hId, hPath, hLayout, hHdr]
+  by_cases hLive : l₂.owner = .held ∧ l₂.identity = key f₂ a.path ∧ l₂.path = a.path ∧
+      l₂.layout = a.expected ∧ l₂.headerLen = header m
+  · simp only [Bind.bind, guard, hLive, pure]
+    cases hFlat : flatten [] 0 a.expected.size a.expected.layout with
+    | none => simp
+    | some fields =>
+      simp only [Option.bind_some]
+      cases hFind : fields.find? (fun x => decide (x.path = name)) with
+      | none => simp
+      | some leaf =>
+        simp only [Option.bind_some]
+        by_cases hIn : (i + 1) * width leaf.kind ≤ leaf.range.size
+        · simp only [hIn, ↓reduceIte, Option.bind_some, hFields.1]
+          by_cases hRoom :
+              offset a (header m) + leaf.range.offset + i * width leaf.kind + width leaf.kind ≤
+                l₂.bytes.length
+          · simp only [hRoom, ↓reduceIte, Option.bind_some]
+            have hMem := List.mem_of_find?_eq_some hFind
+            have hSpan := hFields.2 fields leaf hFlat hMem
+            have hSub := subslice_eq_of_slice_eq (k := i * width leaf.kind)
+              (n := width leaf.kind) hSpan (by rw [Nat.add_mul, Nat.one_mul] at hIn; exact hIn)
+            rw [hSub]
+          · simp [hRoom, failure]
+        · simp [hIn, failure]
+  · simp [hLive, guard, failure]
+
+/-- (`LRC-60` / `03:W12`): `readInStore` is observationally invariant under padding-only
+differences across well-formed `(View, LeaseStore)` pairs. -/
+theorem read_in_store_padding_invariant {f₁ f₂ : Frame}
+    (store₁ store₂ : LeaseStore) (v₁ : View m a f₁) (v₂ : View m a f₂) (k : Key)
+    (name : List String) (i : Nat)
+    (hKey : key f₁ a.path = key f₂ a.path)
+    (hBound₁ : StoreBound m a store₁ f₁ k)
+    (hBound₂ : StoreBound m a store₂ f₂ k)
+    (hSameFrame : SameFields m a f₁.packet.bytes f₂.packet.bytes)
+    (hOwner : (store₁ k).map Lease.owner = (store₂ k).map Lease.owner) :
+    readInStore store₁ v₁ k name i = readInStore store₂ v₂ k name i := by
+  unfold readInStore
+  cases hs₁ : store₁ k with
+  | none =>
+    cases hs₂ : store₂ k with
+    | none => rfl
+    | some _ => simp [hs₁, hs₂] at hOwner
+  | some l₁ =>
+    cases hs₂ : store₂ k with
+    | none => simp [hs₁, hs₂] at hOwner
+    | some l₂ =>
+      simp only [hs₁, hs₂, Option.map_some, Option.some.injEq] at hOwner
+      obtain ⟨hId₁, hPath₁, hLay₁, hHdr₁, hF₁⟩ := hBound₁ l₁ hs₁
+      obtain ⟨hId₂, hPath₂, hLay₂, hHdr₂, hF₂⟩ := hBound₂ l₂ hs₂
+      have hSameLease : SameFields m a l₁.bytes l₂.bytes := by
+        refine ⟨hF₁.1.trans (hSameFrame.1.trans hF₂.1.symm), ?_⟩
+        intro fields leaf hFlat hMem
+        exact (hF₁.2 fields leaf hFlat hMem).trans
+          ((hSameFrame.2 fields leaf hFlat hMem).trans (hF₂.2 fields leaf hFlat hMem).symm)
+      simp only [Option.bind_eq_bind, Option.bind_some]
+      exact read_field_padding_invariant v₁ v₂ l₁ l₂ name i hKey hOwner
+        (hId₁.trans (hKey.trans hId₂.symm))
+        (hPath₁.trans hPath₂.symm)
+        (hLay₁.trans hLay₂.symm)
+        (hHdr₁.trans hHdr₂.symm)
+        hSameLease
 
 /-- Neither matching bytes nor generation authorize a second allocation. -/
 theorem different_owner (v : View m a f) (l : Lease) (name : List String) (i : Nat)
@@ -259,24 +885,22 @@ theorem store_release_revokes_read (store : LeaseStore) (v : View m a f) (k : Ke
     simp only [ite_true, Option.map_some, Bind.bind, Option.bind]
     exact released_unreadable v l immediate name i
 
-/-- In any reachable transmit history, `.initialized` arises only from a
-write of an `extent a h` grant whose retained partition is the layout partition: the header
-span, the agreed layout's field bytes and padding, disjoint and covering every byte. -/
+/-- Every reachable initialization covers exactly the written bytes in an E-sized grant. -/
 theorem reachable_initialized_from_write (p : Transport) (bs : Bytes) (part : Partition)
     (hr : TxReachable (.initialized p bs part)) :
-    ∃ a h, layoutPartition a h = some part ∧ bs.length = extent a h ∧
-      part.wire = List.range h ∧
+    ∃ a h, setup a h = none ∧ layoutPartition a h (writeBranch h bs) = some part ∧
+      part.branch = writeBranch h bs ∧ bs.length = writeExtent a h part.branch ∧
+      bs.length ≤ extent a h ∧ part.wire = List.range h ∧
       (part.wire ++ part.fields ++ part.padding).Nodup ∧
       (part.wire ++ part.fields ++ part.padding).mergeSort = List.range bs.length := by
   cases hr with
   | @step tx0 _ _ hstep =>
     cases hstep with
     | @init _ _ a h _ ok =>
-      obtain ⟨_, part', hout, hp, size⟩ := write_complete _ _ a h _ ok
+      obtain ⟨_, _, hout, hSetup, hp, size, le⟩ := write_complete _ _ a h _ ok
       cases hout
-      have spec := layout_partition_spec a h part hp
-      exact ⟨a, h, hp, size, spec.1, layout_partition_disjoint a h part hp,
-        by rw [size]; exact spec.2.2⟩
+      obtain ⟨br, wire, disjoint, cover, _⟩ := partition_coverage a h _ part hp
+      exact ⟨a, h, hSetup, hp, br, by rw [br, size], le, wire, disjoint, size.symm ▸ cover⟩
     | send ok =>
       have ⟨⟨_, _, hEq⟩, _⟩ := send_consumes _ _ ok
       cases hEq
@@ -297,6 +921,284 @@ theorem sent_after_initialized (tx : Tx) (k : Nat) (st : TxStep tx (.sent k)) :
     | _ => simp [transmit] at ok
   | cancel ok =>
     cases tx <;> simp [abandon] at ok
+
+/-- (`LRC-61` / `03:W13`): every `PreparedTxReachable` state is also `TxReachable`. -/
+theorem prepared_tx_reachable_implies_tx_reachable (pr : PreparedRoute) (tx : Tx)
+    (hr : PreparedTxReachable pr tx) : TxReachable tx := by
+  induction hr with
+  | start => exact .start
+  | step _ st ih =>
+    cases st with
+    | grant => exact .step ih (.grant pr.transport (extent pr.agreement pr.headerLen))
+    | init _ ok => exact .step ih (.init ok)
+    | send ok => exact .step ih (.send ok)
+    | cancel ok => exact .step ih (.cancel ok)
+
+/-- (`LRC-61` / `03:W13`): in any prepared-route transmit history, `.granted` carries the
+route's fixed transport and `extent pr.agreement pr.headerLen`. -/
+theorem prepared_reachable_granted_fixed (pr : PreparedRoute) (p : Transport) (n : Nat)
+    (hr : PreparedTxReachable pr (.granted p n)) :
+    p = pr.transport ∧ n = extent pr.agreement pr.headerLen := by
+  cases hr with
+  | step _ st =>
+    cases st with
+    | grant => exact ⟨rfl, rfl⟩
+    | init _ ok =>
+      obtain ⟨_, _, hout, _⟩ := write_complete _ _ _ _ _ ok
+      cases hout
+    | send ok =>
+      have ⟨⟨_, _, hEq⟩, _⟩ := send_consumes _ _ ok
+      cases hEq
+    | cancel ok =>
+      cases ‹Tx› <;> simp [abandon] at ok
+
+/-- Prepared writes carry the matching producer row, maximum bound and exact partition. -/
+theorem prepared_reachable_initialized_provenance (pr : PreparedRoute) (p : Transport)
+    (bs : Bytes) (part : Partition)
+    (hr : PreparedTxReachable pr (.initialized p bs part)) :
+    p = pr.transport ∧ part.branch = writeBranch pr.headerLen bs ∧
+    setup pr.agreement pr.headerLen = none ∧
+    bs.length = writeExtent pr.agreement pr.headerLen part.branch ∧
+    bs.length ≤ extent pr.agreement pr.headerLen ∧ ProducerWitness pr bs part.branch ∧
+    (part.branch = .value → part = pr.partition) ∧
+    (part.branch = .headerOnly → part = ⟨.headerOnly, List.range 48, [], []⟩) := by
+  cases hr with
+  | @step tx0 _ hPrev st =>
+    cases st with
+    | @init _ _ bs' witness ok =>
+      obtain ⟨p', part', ht, hs, _, hp, len, le, _, ho⟩ := (write_once_eq_some ..).mp ok
+      cases ho
+      rw [ht] at hPrev
+      have fixed := (prepared_reachable_granted_fixed _ _ _ hPrev).1
+      have br := (partition_coverage _ _ _ _ hp).1
+      refine ⟨fixed, br, hs, by rw [br]; exact len, le, br.symm ▸ witness, ?_, ?_⟩
+      · intro value
+        rw [← br, value] at hp
+        exact Option.some.inj (hp.symm.trans pr.partOK)
+      · intro hdr
+        rw [← br, hdr] at hp
+        simp [layoutPartition] at hp
+        rw [← hp.2, hp.1]
+    | send ok =>
+      have ⟨⟨_, _, hEq⟩, _⟩ := send_consumes _ _ ok
+      cases hEq
+    | cancel ok =>
+      cases ‹Tx› <;> simp [abandon] at ok
+
+/-- (`LRC-61` / `03:W13`): every sent state in a prepared-route transmit history consumes at
+most one copy from a setup-validated route and a producer-witnessed payload of exact extent. -/
+theorem prepared_reachable_sent_from_producer (pr : PreparedRoute) (k : Nat)
+    (hr : PreparedTxReachable pr (.sent k)) :
+    k ≤ 1 ∧ setup pr.agreement pr.headerLen = none ∧
+    ∃ bs br, ProducerWitness pr bs br ∧ br = writeBranch pr.headerLen bs ∧
+      bs.length = writeExtent pr.agreement pr.headerLen br ∧
+      bs.length ≤ extent pr.agreement pr.headerLen := by
+  cases hr with
+  | @step tx0 _ hPrev st =>
+    cases st with
+    | init _ ok =>
+      obtain ⟨_, _, hout, _⟩ := write_complete _ _ _ _ _ ok
+      cases hout
+    | send ok =>
+      cases tx0 with
+      | initialized p bs part =>
+        have hCopies : k ≤ 1 := by
+          obtain ⟨⟨n, hLe, hEq⟩, _⟩ := send_consumes _ _ ok
+          cases hEq; exact hLe
+        obtain ⟨_, br, hSetup, hLen, le, hWit, _⟩ :=
+          prepared_reachable_initialized_provenance pr p bs part hPrev
+        exact ⟨hCopies, hSetup, bs, _, hWit, br, hLen, le⟩
+      | _ => simp [transmit] at ok
+    | cancel ok =>
+      cases ‹Tx› <;> simp [abandon] at ok
+
+private theorem checked_header_branch (r : Reply) (front tail : Bytes)
+    (ok : replyHeader r 48 = .ok front) (ne : r.result ≠ 0) :
+    writeBranch 48 (front ++ tail) = .headerOnly ∧
+    methodOK .response (front ++ tail) = true ∧ field (front ++ tail) 4 4 = 48 := by
+  unfold replyHeader at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  repeat' split at ok
+  all_goals try contradiction
+  cases ok
+  rename_i _ checked
+  have row : responseTuple r.result r.status.toNat r.refusal = true :=
+    (check_response_fields_iff ..).mp (by rw [← Reply.checkFields, checked]; rfl)
+  have limits : r.result < 256 ∧ r.refusal < 256 := by
+    unfold responseTuple at row
+    split at row <;> simp at row <;> omega
+  have status : r.status.toNat < 256^2 := by cases r.status <;> decide
+  simp (disch := simp) [writeBranch, methodOK, field, List.drop_append, List.drop_eq_nil_of_le]
+  rw [read_write_be _ _ status, read_write_be _ _ (by decide)]
+  simp [readBE, readLE, BitVec.toNat_ofNat, Nat.mod_eq_of_lt limits.1,
+    Nat.mod_eq_of_lt limits.2, row, ne]
+
+/-- Every bodyless emission has exactly the common header and a non-Value response row. -/
+theorem emit_reply_header (a : Agreement) (r : Reply) (bs : Bytes)
+    (ok : emitReply a r none = .ok bs) :
+    bs.length = 48 ∧ writeBranch 48 bs = .headerOnly ∧
+      methodOK .response bs = true ∧ field bs 4 4 = 48 := by
+  unfold emitReply at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  repeat' split at ok
+  all_goals try contradiction
+  all_goals try cases ok
+  rename_i ne _ front hf _
+  simp only [List.append_nil]
+  exact ⟨by simp [reply_header_length _ _ _ hf], checked_header_branch r front _ hf ne⟩
+
+/-- Rounding up for a valid agreement never places the inner value inside the header. -/
+theorem header_before_value (a : Agreement) (h : Nat) (ok : setup a h = none) : h ≤ offset a h := by
+  have pos := Nat.pos_of_ne_zero (setup_boundaries _ _ ok).2.1
+  let n := h + a.expected.alignment - 1
+  have bound := Nat.mod_lt n pos
+  have total := Nat.div_add_mod n a.expected.alignment
+  unfold offset
+  rw [Nat.mul_comm]
+  dsimp [n] at bound total
+  omega
+
+/-- A successful setup reserves at least the entire header, even with no readable fields. -/
+theorem header_fits (a : Agreement) (h : Nat) (ok : setup a h = none) : h ≤ extent a h :=
+  Nat.le_trans (header_before_value a h ok) (Nat.le_add_right _ _)
+
+/-- Every setup-approved transport can send initialized storage on its fixed path. -/
+theorem prepared_can_send (pr : PreparedRoute) (bs : Bytes) (part : Partition) :
+    ∃ k, transmit (.initialized pr.transport bs part) = some (.sent k) := by
+  have valid := pr.forwardOK
+  cases path : pr.transport with
+  | zeroCopy => exact ⟨0, rfl⟩
+  | owned => exact ⟨1, rfl⟩
+  | forwarding addr align safe =>
+    simp only [path, forwardingOK, Bool.and_eq_true, decide_eq_true_eq] at valid
+    exact ⟨1, by simp [transmit, valid.1.1, valid.1.2]⟩
+
+private theorem response_value_branch (r : Reply) (n : Nat) (front tail : Bytes)
+    (ok : replyHeader r n = .ok front) (zero : r.result = 0) :
+    writeBranch 48 (front ++ tail) = .value := by
+  unfold replyHeader at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  repeat' split at ok
+  all_goals try contradiction
+  cases ok
+  simp (disch := simp) [writeBranch, field, List.drop_append, List.drop_eq_nil_of_le,
+    readBE, readLE, zero]
+
+/-- A present body always selects Value, even when it has size zero and E = H. -/
+theorem emit_reply_value (a : Agreement) (r : Reply) (body bs : Bytes)
+    (setupOK : setup a 48 = none) (ok : emitReply a r (some body) = .ok bs) :
+    bs.length = extent a 48 ∧ writeBranch 48 bs = .value := by
+  have rounded := header_before_value _ _ setupOK
+  unfold emitReply at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  repeat' split at ok
+  all_goals try contradiction
+  all_goals try cases ok
+  rename_i valid _ front hf _
+  simp at valid
+  constructor
+  · simp [reply_header_length _ _ _ hf, extent, valid.2]
+    omega
+  · rw [List.append_assoc]
+    exact response_value_branch _ _ _ _ hf valid.1
+
+/-- Full Value replies use the prepared Value partition and the entire grant. -/
+theorem value_reply_reachable (pr : PreparedRoute) (h : pr.headerLen = 48) (r : Reply)
+    (body bs : Bytes) (em : emitReply pr.agreement r (some body) = .ok bs) :
+    let ready := Tx.initialized pr.transport bs pr.partition
+    bs.length = extent pr.agreement pr.headerLen ∧ PreparedTxReachable pr ready ∧
+      ∃ k, transmit ready = some (.sent k) ∧ PreparedTxReachable pr (.sent k) := by
+  have ok := pr.setupOK
+  rw [h] at ok
+  obtain ⟨len, br⟩ := emit_reply_value _ _ _ _ ok em
+  rw [← h] at len br
+  have written : writeOnce (.granted pr.transport (extent pr.agreement pr.headerLen))
+      pr.agreement pr.headerLen bs = some (.initialized pr.transport bs pr.partition) := by
+    apply (write_once_eq_some ..).mpr
+    refine ⟨_, _, rfl, pr.setupOK, pr.forwardOK, ?_, ?_, Nat.le_of_eq len, ?_, rfl⟩
+    · rw [br]; exact pr.partOK
+    · rw [br]; exact len
+    · simp [br]
+  have wit : ProducerWitness pr bs (writeBranch pr.headerLen bs) := by
+    rw [br]
+    exact .reply r (some body) bs h em
+  have init : PreparedTxReachable pr (.initialized pr.transport bs pr.partition) :=
+    .step (.step .start .grant) (.init wit written)
+  obtain ⟨k, sent⟩ := prepared_can_send pr bs pr.partition
+  exact ⟨len, init, k, sent, .step init (.send sent)⟩
+
+/-- A checked bodyless emission reaches initialization and send on every prepared RPC
+transport. There is no premise about strict inequality between the maximum E and H. -/
+theorem header_reply_reachable (pr : PreparedRoute) (h : pr.headerLen = 48) (r : Reply)
+    (bs : Bytes) (em : emitReply pr.agreement r none = .ok bs) :
+    let ready := Tx.initialized pr.transport bs ⟨.headerOnly, List.range 48, [], []⟩
+    bs.length = 48 ∧ PreparedTxReachable pr ready ∧
+      ∃ k, transmit ready = some (.sent k) ∧ PreparedTxReachable pr (.sent k) := by
+  obtain ⟨len, br, row⟩ := emit_reply_header _ _ _ em
+  have choice : writeBranch pr.headerLen bs = .headerOnly := h.symm ▸ br
+  let part := Partition.mk .headerOnly (List.range 48) [] []
+  have written : writeOnce (.granted pr.transport (extent pr.agreement pr.headerLen))
+      pr.agreement pr.headerLen bs = some (.initialized pr.transport bs part) := by
+    apply (write_once_eq_some ..).mpr
+    refine ⟨_, _, rfl, pr.setupOK, pr.forwardOK, ?_, ?_, ?_, fun _ => row, rfl⟩
+    · rw [choice, h]; rfl
+    · rw [choice, h]; exact len
+    · rw [len, ← h]; exact header_fits _ _ pr.setupOK
+  have wit : ProducerWitness pr bs (writeBranch pr.headerLen bs) := by
+    rw [choice]
+    exact .reply r none bs h em
+  have init : PreparedTxReachable pr (.initialized pr.transport bs part) :=
+    .step (.step .start .grant) (.init wit written)
+  obtain ⟨k, sent⟩ := prepared_can_send pr bs part
+  exact ⟨len, init, k, sent, .step init (.send sent)⟩
+
+/-- Concrete checked representatives for all three header-only rows, for any prepared RPC
+route, including a zero-size Value and a larger Value on an over-aligned layout. -/
+theorem prepared_header_rows (pr : PreparedRoute) (h : pr.headerLen = 48) (result kind : Nat)
+    (row : (result = 1 ∧ kind = 0) ∨ (result = 2 ∧ kind = 4) ∨ (result = 3 ∧ kind = 5)) :
+    ∃ bs k, emitReply pr.agreement ⟨1,1,⟨0,1⟩,result,.aborted,kind⟩ none = .ok bs ∧
+      bs.length = 48 ∧
+      PreparedTxReachable pr (.initialized pr.transport bs ⟨.headerOnly, List.range 48, [], []⟩) ∧
+      PreparedTxReachable pr (.sent k) := by
+  have ok := pr.setupOK
+  rw [h] at ok
+  let r : Reply := ⟨1,1,⟨0,1⟩,result,.aborted,kind⟩
+  have em : ∃ bs, emitReply pr.agreement r none = .ok bs := by
+    rcases row with ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ <;>
+      simp only [emitReply, ok] <;> exact ⟨_, rfl⟩
+  obtain ⟨bs, em⟩ := em
+  obtain ⟨len, init, k, _, sent⟩ := header_reply_reachable _ h _ _ em
+  exact ⟨bs, k, em, len, init, sent⟩
+
+/-- A prepared route always has a producer family, without a sent-state premise. -/
+theorem prepared_supported (pr : PreparedRoute) :
+    pr.headerLen = 0 ∨ pr.headerLen = 32 ∨ pr.headerLen = 48 :=
+  (setup_boundaries _ _ pr.setupOK).1
+
+/-- Unsupported lengths have the same named failure throughout preparation. -/
+theorem unsupported_no_write (a : Agreement) (h : Nat) (p : Transport) (tx : Tx) (bs : Bytes)
+    (bad : supportedHeader h = false) :
+    setup a h = some ⟨a.route, a.expected.typeID, .header⟩ ∧
+    prepareRoute a h p = .error ⟨a.route, a.expected.typeID, .header⟩ ∧
+    writeOnce tx a h bs = none := by
+  have no := setup_header_refused a h bad
+  exact ⟨no, rejected_setup_no_prepare _ _ _ _ no, rejected_setup_no_write _ _ _ _ _ no⟩
+
+/-- `reachable_forwarding_aligned` (ODD-B-B09,
+`req~wire-native-carrier-crossing-alignment-preserved~1`):
+every send of a prepared protected forwarding route consumes at most one copy and lands at an
+address aligned to both the transport alignment and the agreed native alignment `A`. -/
+theorem reachable_forwarding_aligned (pr : PreparedRoute) (k addr align : Nat) (rf : Bool)
+    (hT : pr.transport = .forwarding addr align rf) (hProt : pr.headerLen ≠ 0)
+    (hr : PreparedTxReachable pr (.sent k)) :
+    k ≤ 1 ∧ rf = true ∧ 0 < align ∧ addr % align = 0 ∧
+      addr % pr.agreement.expected.alignment = 0 := by
+  have hk := (prepared_reachable_sent_from_producer pr k hr).1
+  have hf := pr.forwardOK
+  rw [hT] at hf
+  simp only [forwardingOK, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq,
+    hProt, false_or] at hf
+  exact ⟨hk, hf.1.1, hf.1.2.1, hf.1.2.2, hf.2⟩
 
 /-- A key is revoked when the store holds a lease there that is no longer live. -/
 def Revoked (store : LeaseStore) (k : Key) : Prop :=
@@ -342,5 +1244,236 @@ theorem revoked_unreadable (store : LeaseStore) (v : View m a f) (k : Key)
   cases h : l.owner
   · exact absurd h dead
   all_goals simp [readField, h, guard]
+
+/-! ## Executable verification checks (`req~wire-native-deadline-acceptance-events~4`,
+`LRC-58`, `LRC-60`, `LRC-61`) -/
+
+-- Stage 5 `req~wire-native-deadline-acceptance-events~4`: distinct nested waits vs enclosing op.
+private def liveEnclosing : Wait := .bounded ⟨50, some 10⟩ (some ⟨200, some 100⟩)
+private def expiredEnclosing : Wait := .bounded ⟨50, some 60⟩ (some ⟨200, some 100⟩)
+#guard settleNested .pending liveEnclosing .expired == .failed
+#guard settleNested .pending liveEnclosing .cancelled == .cancelled
+#guard settleNested .pending liveEnclosing .success == .pending
+#guard settleNested .pending expiredEnclosing .expired == .expired
+#guard settleNested .cancelled liveEnclosing .success == .cancelled
+#guard settleNested .expired liveEnclosing .expired == .expired
+
+-- `LRC-60` / `03:W12`: padding-only differences never cause `readField` to fail.
+private def padLayout : Layout := .field "val" 0 2 2 (.scalar .u16 1 2)
+private def padIdent : Identity := ⟨"PadU16", 4, 2, padLayout, "le64", true⟩
+private def padAgr : Agreement :=
+  ⟨"r", padIdent, padIdent, 0xf0e2, none, 1, ⟨some 0xf0e2, []⟩,
+    .direct ⟨some 2, 2, true, 2⟩, none, none⟩
+private def padSrc : RawSource := ⟨"pub.example", 1, 1, 1, 0x8001⟩
+private def padFrame (p0 p1 : Octet) : Frame :=
+  ⟨⟨[11, 0, p0, p1], padSrc, none, 0xf0e2, true⟩, 64, 4,
+    some ⟨padIdent, 1, none⟩, 7, 4, true, .owned⟩
+private def padLoanA := (borrow .plain padAgr (padFrame 0x00 0x00) .idle).loan
+private def padLoanB := (borrow .plain padAgr (padFrame 0xAA 0x55) .idle).loan
+#guard padLoanA.isSome && padLoanB.isSome
+#guard (padLoanA.bind fun (vA, _) => padLoanB.bind fun (_, lB) =>
+  readField vA lB ["val"] 0) == some ⟨.u16, 11⟩
+#guard (padLoanB.bind fun (vB, _) => padLoanA.bind fun (_, lA) =>
+  readField vB lA ["val"] 0) == some ⟨.u16, 11⟩
+
+-- `LRC-58` / `03:W10`: `borrow` threads response age (`created=10, ttl=9` at `wall=20, D=20`).
+private def ageKey : RouteKey := ⟨.response, 1, none, .explicitNone⟩
+private def ageSrc : RawSource := ⟨"srv.example", 1, 1, 1, 1⟩
+private def agePlan : Plan := ⟨ageKey, [⟨"srv", ageSrc, ageKey, .unconfigured⟩], .unconfigured⟩
+private def ageClient : Rpc.Client :=
+  { tenure := ⟨1, 42, 0⟩, plan := agePlan, clientID := 1, sent := ⟨0, 1⟩, deadline := 20 }
+private def ageFrame : Frame :=
+  ⟨⟨List.replicate 52 0, ageSrc, none, 0xf0e2, true⟩, 64, 52,
+    some ⟨padIdent, 1, none⟩, 1, 52, true, .owned⟩
+private def agedAcq :=
+  borrow (.reply ageClient ⟨1, 42, 0⟩) padAgr ageFrame
+    (.bounded ⟨10, some 10⟩ (some ⟨20, some 20⟩)) (some 10) (some 9)
+#guard agedAcq.loan.isNone
+#guard match agedAcq.report.outcome with | .error .responseAge => true | _ => false
+#guard agedAcq.report.client.map (·.call.openCall) == some true
+#guard agedAcq.report.client.bind Rpc.Update.timeout == none
+
+-- `LRC-61` / `03:W13`: a mismatched built layout fails both `prepareRoute` and `writeOnce`.
+private def badBuiltIdent : Identity := {padIdent with size := 8}
+private def badSetupAgr : Agreement := {padAgr with built := badBuiltIdent}
+#guard (prepareRoute badSetupAgr 0 .zeroCopy).toOption.isNone
+#guard (writeOnce (.granted .zeroCopy 4) badSetupAgr 0 [11, 0, 0, 0]).isNone
+#guard (prepareRoute padAgr 0 .zeroCopy).toOption.isSome
+#guard (writeOnce (.granted .zeroCopy 4) padAgr 0 [11, 0, 0, 0]).bind transmit == some (.sent 0)
+
+-- PRECHECK B07/B08, ODD-B-B08: the arrival is judged before any copy; a copy-route image is
+-- made only after the pre-copy admission and is never replaced by caller bytes.
+private def u16Ident : Identity := ⟨"U16", 2, 2, .field "val" 0 2 2 (.scalar .u16 1 2), "le", true⟩
+private def u16Agr (p : Path) : Agreement :=
+  ⟨"r", u16Ident, u16Ident, 0xf0e2, none, 1, ⟨some 0xf0e2, []⟩, p, none, none⟩
+private def copyA : Agreement := u16Agr (.copy 1024 64 true true)
+private def directA : Agreement := u16Agr (.direct ⟨some 2, 2, true, 2⟩)
+private def u16Frame (bs : Bytes) (gen : Nat := 7) (w : Option Writer := some ⟨u16Ident, 1, none⟩) :
+    Frame :=
+  ⟨⟨bs, padSrc, none, 0xf0e2, true⟩, 64, 64, w, gen, bs.length, true, .owned⟩
+private def copyAcq := borrow .plain copyA (u16Frame [7, 0]) .idle
+-- A valid copy acquisition reads 7 from its single private image, one payload copy, no staging.
+#guard (copyAcq.loan.bind fun (v, l) => readField v l ["val"] 0) == some ⟨.u16, 7⟩
+#guard copyAcq.copies == [2] && copyAcq.staging == [] && copyAcq.image.isSome
+-- Mutating the shared source afterwards changes nothing read through the retained lease.
+#guard ((borrow .plain copyA (u16Frame [99, 0]) .idle).loan.bind fun (vMut, _) =>
+  copyAcq.loan.bind fun (_, l) => readField vMut l ["val"] 0) == some ⟨.u16, 7⟩
+-- A short (one-byte) arrival is refused before any copy, and no caller can substitute bytes.
+#guard (borrow .plain copyA (u16Frame [99]) .idle).loan.isNone
+#guard (borrow .plain copyA (u16Frame [99]) .idle).copies == []
+#guard (borrow .plain copyA (u16Frame [99]) .idle).image.isNone
+-- A direct lease holds exactly the arrival bytes; no image, no copy.
+#guard ((borrow .plain directA (u16Frame [7, 0]) .idle).loan.any fun (_, l) => l.bytes == [7, 0])
+#guard (borrow .plain directA (u16Frame [7, 0]) .idle).copies == []
+#guard (borrow .plain directA (u16Frame [7, 0]) .idle).image.isNone
+-- A lease of another storage generation reads nothing.
+#guard ((borrow .plain copyA (u16Frame [7, 0] 8) .idle).loan.bind fun (vOther, _) =>
+  copyAcq.loan.bind fun (_, l) => readField vOther l ["val"] 0) == none
+-- Wrong writer generation and missing writer: refused before any copy.
+#guard (borrow .plain copyA (u16Frame [7, 0] 7 (some ⟨u16Ident, 2, none⟩)) .idle).loan.isNone
+#guard (borrow .plain copyA (u16Frame [7, 0] 7 (some ⟨u16Ident, 2, none⟩)) .idle).copies == []
+#guard match (borrow .plain copyA (u16Frame [7, 0] 7 none) .idle).report.outcome with
+  | .error .writer => true
+  | _ => false
+#guard (borrow .plain copyA (u16Frame [7, 0] 7 none) .idle).copies == []
+
+-- ODD-B-B09: a protected `A = 2` route refuses forwarding address 1 even under transport
+-- alignment 1, accepts aligned address 2, and keeps the transport-specific failures.
+private def protU16 : Agreement :=
+  { directA with release := some ⟨u16Ident, 0xf0e2, [⟨0, 2⟩], "e2e-native-v1"⟩ }
+#guard setup protU16 48 == none
+#guard (prepareRoute protU16 48 (.forwarding 1 1 true)).toOption.isNone
+#guard (prepareRoute protU16 48 (.forwarding 2 1 true)).toOption.isSome
+#guard (prepareRoute protU16 48 (.forwarding 2 4 true)).toOption.isNone
+#guard (prepareRoute protU16 48 (.forwarding 2 2 false)).toOption.isNone
+#guard (prepareRoute protU16 48 (.forwarding 2 0 true)).toOption.isNone
+#guard (writeOnce (.granted (.forwarding 1 1 true) 50) protU16 48 (List.replicate 50 0)).isNone
+#guard ((writeOnce (.granted (.forwarding 2 1 true) 50) protU16 48 (List.replicate 50 0)).bind
+  transmit) == some (.sent 1)
+-- Unprotected forwarding keeps the transport-only rule.
+#guard (prepareRoute directA 0 (.forwarding 1 1 true)).toOption.isSome
+
+-- Late and failed observations apply even when the inner operation succeeds or stays pending.
+#guard [Progress.pending, .success].all fun p =>
+  settleNested .pending expiredEnclosing p == .expired &&
+  settleNested .pending (.bounded ⟨10,some 10⟩ (some ⟨20,none⟩)) p == .expired &&
+  settleNested .success expiredEnclosing p == .success &&
+  settleNested .pending (.bounded ⟨10,some 10⟩ none) p == .pending
+
+-- SL8. Only trust varies across these direct views of the same aligned, initialized Value.
+private def directRead (t : Trust) : Option Word :=
+  (borrow .plain (u16Agr (.direct t)) (u16Frame [7,0]) .idle).loan.bind fun (v,l) =>
+    readField v l ["val"] 0
+#guard directRead ⟨some 2,2,true,2⟩ == some ⟨.u16,7⟩
+#guard directRead ⟨some 3,2,true,2⟩ == some ⟨.u16,7⟩
+#guard directRead ⟨some 3,2,false,1⟩ == some ⟨.u16,7⟩
+#guard (directRead ⟨some 1,2,false,2⟩).isNone
+#guard (directRead ⟨none,2,false,2⟩).isNone
+#guard (directRead ⟨some 3,2,true,1⟩).isNone
+#guard (directRead ⟨some 2,2,true,3⟩).isNone
+
+-- Shared records must fit. The copy mechanism tolerates racing writers, a direct view cannot.
+private def racingRead (a : Agreement) (size : Nat) : Option Word := do
+  let records ← acquireRecords size ⟨0,8⟩ ⟨8,24⟩ true true
+  let f := {u16Frame [7,0] with exclusive := false, records}
+  let (v,l) ← (borrow .plain a f .idle).loan
+  readField v l ["val"] 0
+#guard (racingRead directA 32).isNone && racingRead copyA 32 == some ⟨.u16,7⟩
+#guard (racingRead copyA 31).isNone
+#guard (borrow .plain copyA {u16Frame [7,0] with base := 1024} .idle).image.isNone
+#guard (borrow .plain copyA {u16Frame [7,0] with initialized := 1} .idle).image.isNone
+#guard copyAcq.loan.any fun (v,l) =>
+  let d := release l false
+  let done := release d true
+  d.owner == .deferred && (readField v d ["val"] 0).isNone && release d false == d &&
+    done.owner == .returned && release done false == done && release done true == done &&
+    (readField v done ["val"] 0).isNone
+
+private def writerRefusal (w : Option Writer) : Bool :=
+  let acq := borrow .plain copyA (u16Frame [7,0] 7 w) .idle
+  let counts := fun (_ : String) => 6
+  match acq.report.outcome, acq.report.plainWriter with
+  | .error .writer, some d =>
+    d.route == copyA.route && d.post counts copyA.route == 7 && d.post counts "other" == 6 &&
+    d.owner == .deferred && acq.report.charge.isNone && acq.image.isNone &&
+    acq.copies.isEmpty && acq.loan.isNone
+  | _, _ => false
+#guard writerRefusal none
+#guard writerRefusal (some ⟨{u16Ident with abi := "other"},1,none⟩)
+#guard writerRefusal (some ⟨{u16Ident with typeID := "other"},1,none⟩)
+#guard writerRefusal (some ⟨{u16Ident with typeID := "other", abi := "other"},1,none⟩)
+
+private def copyResponse := {protU16 with path := copyA.path}
+private def emptyResponse : Agreement :=
+  let i : Identity := ⟨"Empty",0,16,.empty,"le",true⟩
+  { copyResponse with
+    expected := i, built := i,
+    release := some ⟨i,0xf0e2,[],"e2e-native-v1"⟩ }
+private def replyRow (result kind : Nat) : Reply :=
+  ⟨(deriveID ageKey ageSrc).getD 0,1,⟨0,1⟩,result,if result = 0 then .ok else .aborted,kind⟩
+private def threeRows := [replyRow 1 0, replyRow 2 4, replyRow 3 5]
+private def liveReply := Mode.reply ageClient ageClient.tenure
+private def atDeadline : Wait := .bounded ⟨9,some 9⟩ (some ⟨20,some 20⟩)
+private def replyFrame (a : Agreement) (r : Reply) (body : Option Bytes) : Frame :=
+  let bs := (emitReply a r body).toOption.getD []
+  let writer := if body.isSome then some (Writer.mk a.expected 1 none) else none
+  ⟨⟨bs, ageSrc, some (Int32.ofNat r.status.toNat), a.encoding, true⟩,
+    65, 64, writer, 7, bs.length, false, .owned⟩
+private def headerRoundTrip (a : Agreement) (r : Reply) : Bool :=
+  let f := replyFrame a r none
+  let path := Transport.forwarding 16 1 true
+  let acq := borrow liveReply a f atDeadline
+  let maxSize := extent a 48
+  let shape := if r.result = 1 then Shape.failed else
+    if r.result = 2 then .finalControl else .advisoryControl
+  let wr := writeOnce (.granted path maxSize) a 48 f.packet.bytes
+  (prepareRoute a 48 path).isOk && f.packet.bytes.length == 48 &&
+    wr == some (.initialized path f.packet.bytes ⟨.headerOnly, List.range 48, [], []⟩) &&
+    wr.bind transmit == some (.sent 1) && acq.report.outcome.toOption == some shape &&
+    acq.report.charge.isNone && acq.report.plainWriter.isNone && acq.loan.isNone &&
+    acq.image.isSome && acq.staging ++ acq.copies == [48]
+#guard extent copyResponse 48 == 50 && threeRows.all (headerRoundTrip copyResponse)
+#guard extent emptyResponse 48 == 48 && threeRows.all (headerRoundTrip emptyResponse)
+#guard setup copyResponse 1 == some ⟨"r", "U16", .header⟩
+#guard !(prepareRoute copyResponse 1 (.forwarding 2 1 true)).isOk
+#guard (writeOnce (.granted (.forwarding 2 1 true) 4) copyResponse 1 [0,0,7,0]).isNone
+#guard (writeOnce (.granted .owned 48) copyResponse 48
+  (replyFrame copyResponse (replyRow 1 0) none).packet.bytes).isNone
+#guard (writeOnce (.granted .owned 50) copyResponse 48
+  ((replyFrame copyResponse (replyRow 1 0) none).packet.bytes.set 29 4)).isNone
+
+private def validResponse := replyFrame copyResponse (replyRow 0 0) (some [7,0])
+private def validTie := replyFrame emptyResponse (replyRow 0 0) (some [])
+#guard [validResponse, validTie].all fun f =>
+  let a := if f.packet.bytes.length == 48 then emptyResponse else copyResponse
+  let wr := writeOnce (.granted .owned (extent a 48)) a 48 f.packet.bytes
+  (wr.any fun tx => match tx with
+    | .initialized _ bs part => part.branch == .value && bs.length == extent a 48
+    | _ => false) && wr.bind transmit == some (.sent 1) &&
+  (borrow liveReply a f atDeadline).loan.isSome
+#guard ((borrow liveReply copyResponse validResponse atDeadline).loan.bind fun (v,l) =>
+  readField v l ["val"] 0) == some ⟨.u16,7⟩
+
+private def badIdentifier (a : Agreement) (f : Frame) : Bool :=
+  [ {f.packet with encoding := a.encoding + 1}, {f.packet with present := false} ].all fun p =>
+    let acq := borrow liveReply a {f with packet := p} atDeadline
+    acq.image.isNone && acq.loan.isNone && acq.staging.isEmpty && acq.copies.isEmpty &&
+      acq.report.charge == some (Rpc.debit ageKey .unprotected)
+#guard badIdentifier copyResponse validResponse && badIdentifier emptyResponse validTie
+#guard [copyResponse, emptyResponse].all fun a =>
+  threeRows.all fun r => badIdentifier a (replyFrame a r none)
+
+-- Distinguish an acquired writer failure from a private header tie and a later CRC failure.
+#guard (let acq := borrow liveReply copyResponse {validResponse with writer := none} atDeadline
+  acq.report.charge == some (Rpc.debit ageKey .writer) && acq.report.plainWriter.isNone &&
+    acq.image.isNone && acq.copies.isEmpty && acq.loan.isNone)
+#guard (let acq := borrow liveReply emptyResponse {validTie with writer := none} atDeadline
+  acq.report.charge == some (Rpc.debit ageKey .writer) && acq.report.plainWriter.isNone &&
+    acq.staging == [48] && acq.copies.isEmpty && acq.loan.isNone)
+#guard (let f := validResponse
+  let torn := {f with packet := {f.packet with bytes := f.packet.bytes.set 48 8}}
+  let acq := borrow liveReply copyResponse torn atDeadline
+  acq.report.charge == some (Rpc.debit ageKey (.wire .corrupt)) && acq.copies == [50] &&
+    acq.loan.isNone)
 
 end UPProtocol.Wires.Native

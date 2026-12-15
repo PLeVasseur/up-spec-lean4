@@ -22,13 +22,13 @@ import UPProtocol.Spec.Safety.PendingCleanup
   `req~ssr-peer-failure-no-shared-work-release~1`,
   `req~ssr-peer-restart-no-shared-work-release~1`
 * safety/requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc
-  `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~1`
+  `req~ssr-service-autonomous~1`, `req~ssr-cleanup-wait-scoped~2`
 * safety/requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc
   `req~ssr-nonwaiting-release-service-starts-autonomously~1`,
   `req~ssr-nonwaiting-release-service-destroys~3`,
   `req~ssr-nonwaiting-drop-ineligible-context-handoff~2`
 * safety/requirements/up-rust/up-l2/execution/pending-cleanup-isolation.adoc
-  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~3`
+  `req~ssr-async-unisolatable-refused~3`, `req~ssr-async-unisolatable-refused-layer~4`
 -/
 
 namespace UPProtocol.Safety
@@ -256,7 +256,7 @@ theorem waiting_route_eligible_and_no_service (proven releasesHeap : Bool) (ctx 
   cases ctx <;> simp [selectEndingPath, excludedForMode]
 
 /-- Asynchronous pending-cleanup isolation (`req~ssr-async-unisolatable-refused~3`,
-`req~ssr-async-unisolatable-refused-layer~3`): Trigger (4) — in BOTH sub-run 4a (native-related
+`req~ssr-async-unisolatable-refused-layer~4`): Trigger (4) — in BOTH sub-run 4a (native-related
 work) and sub-run 4b (peer-death/restart shared solely with a heap-class-`none` route, with no
 native route) and for both lease drops and non-drop transitions — MUST be refused when the
 scheduler cannot isolate pending cleanup, and admitted when it can. -/
@@ -264,5 +264,63 @@ theorem trigger4_both_subruns_require_isolation (cause : DestructionCause) (subr
     asyncCompositionAdmitted [.mandatoryReleaseService cause subrun4b] false = false ∧
     asyncCompositionAdmitted [.mandatoryReleaseService cause subrun4b] true = true := by
   simp [asyncCompositionAdmitted]
+
+
+/-- (`req~ssr-async-unisolatable-refused-layer~4`): trigger (4) arises from every excluded
+ending on a non-waiting release route whatever the destruction cause, and its presence does not
+depend on whether the release is proven non-waiting; the governing branch is then the release
+service. -/
+theorem trigger4_independent_of_proof (releasesHeap provenNonWaiting : Bool)
+    (cause : DestructionCause) (ctx : ExecContext)
+    (h : (releaseServiceTrigger true releasesHeap cause ctx).isSome) :
+    selectEndingPath true provenNonWaiting releasesHeap ctx = .releaseService := by
+  unfold releaseServiceTrigger at h
+  split at h
+  · rename_i m
+    simp only [mustHandoffToReleaseService, excludedContext, Bool.true_and] at m
+    simp [selectEndingPath, m]
+  · simp at h
+
+/-- (`req~ssr-async-unisolatable-refused-layer~4`): an asynchronous layer refuses any composition
+with a trigger unless its scheduler isolates the pending cleanup. -/
+theorem layer_refuses_unisolated (t : AsyncCleanupTrigger) (ts : List AsyncCleanupTrigger) :
+    asyncLayerRefuses (t :: ts) false = true := by
+  simp [asyncLayerRefuses, asyncCompositionAdmitted]
+
+/-- (`req~ssr-cleanup-wait-scoped~2`): the worker loop never borrows the unbounded-wait exception,
+and a cleanup item has it only behind a policy-named dependency. -/
+theorem worker_loop_never_unbounded (named : Bool) :
+    unboundedWaitPermitted .workerLoop named = false ∧
+      unboundedWaitPermitted .cleanupItem false = false := by
+  simp [unboundedWaitPermitted]
+
+-- Sub-run 4b needs a peer-failure ending that would release heap storage.
+#guard releaseServiceTrigger true true .nonDropTransition (.peerFailureSharedHeapNone .peerDeath) ==
+  some (.mandatoryReleaseService .nonDropTransition true)
+#guard (releaseServiceTrigger true false .nonDropTransition
+  (.peerFailureSharedHeapNone .peerRestart)).isNone
+-- Sub-run 4a: native-related work, by lease drop or non-drop transition.
+#guard releaseServiceTrigger true false .leaseDrop .nativeCaused ==
+  some (.mandatoryReleaseService .leaseDrop false)
+#guard (releaseServiceTrigger false true .leaseDrop .nativeWork).isNone
+#guard (releaseServiceTrigger true true .leaseDrop .eligible).isNone
+#guard asyncLayerRefuses [.waitingDependency] false && !asyncLayerRefuses [.waitingDependency] true
+#guard !asyncLayerRefuses [] false
+-- An approved unbounded wait of one executing cleanup item keeps its charge and waits; an
+-- unnamed one is a contract failure.
+#guard unboundedWaitPermitted .cleanupItem true && !unboundedWaitPermitted .workerLoop true
+#guard (stepCell { partition := 0, route := 1, instanceId := 0, approved := [(.element, 0, 7)] } 0
+  { stage := .executing, issued := 1 }
+    (.confirm ⟨⟨0, 1, 0, [(.element, 0, 7)]⟩, 0, .element, 1⟩
+    (.waits ⟨.element, 0, 7, false⟩))).2 == .waiting
+#guard (stepCell { partition := 0, route := 1, instanceId := 0 } 0
+  { stage := .executing, issued := 1 } (.confirm ⟨⟨0, 1, 0, []⟩, 0, .element, 1⟩
+    (.waits ⟨.element, 0, 7, false⟩))).2 == .failed
+
+/-- Native-caused private work is excluded even if it never shares a worker. -/
+theorem independent_ending_excludes_native (ctx : ExecContext) :
+    independentEnding ctx = true ↔
+      ctx ≠ .nativeWork ∧ ctx ≠ .nativeCaused ∧ ctx ≠ .nativeShared := by
+  cases ctx <;> simp [independentEnding]
 
 end UPProtocol.Safety
