@@ -2848,14 +2848,14 @@ def check_all(args) -> int:
     try:
         rc, out = run(py + [layering], root, env, log)
         line = next((x for x in out.splitlines() if x.startswith("LAYERING_CHECK=")), "")
-        step("check_layering.py", rc == 0 and "MODULES=150 " in line and "EDGES=397 " in line,
+        step("check_layering.py", rc == 0 and "MODULES=160 " in line and "EDGES=430 " in line,
              line[:90])
         rc, out = run(py + [layering, "--source-scan"], root, env, log)
     finally:
         if pinned_layering:
             pinned_layering.unlink(missing_ok=True)
     line = next((x for x in out.splitlines() if x.startswith("SOURCE_SCAN_FILES=")), "")
-    step("check_layering.py --source-scan", rc == 0 and line.startswith("SOURCE_SCAN_FILES=150 "),
+    step("check_layering.py --source-scan", rc == 0 and line.startswith("SOURCE_SCAN_FILES=160 "),
          line[:90])
     step("ci-layering", ci_layering(root, pin) == 0, "UPProtocolCI tree rules")
     rc, out = run(["lake", "build", "--wfail", "UPProtocol", "UPProtocolCI"], root, env, log)
