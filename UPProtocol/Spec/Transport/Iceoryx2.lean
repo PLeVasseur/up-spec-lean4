@@ -5,7 +5,9 @@ import UPProtocol.Spec.Transport.Routes
 
 ## Main definitions
 
-`Endian`, `Layout`, `header`, `checkLayout`, `check`, `extract`, `write`.
+`Endian`, `Layout`, `Limits`, `Limits.coherent`, `Limits.withAddressMax`, `Limits.validated`,
+`header`, `checkLayout`, `check`, `checkedLayout`, `checkedCheck`, `extract`, `write`,
+`checkedWrite`.
 
 ## Main theorems
 
@@ -64,7 +66,10 @@ def layout (order : Endian) (bs : Bytes) : Layout :=
 /-- Limits belong to the receiver and are independent of the claimed frame size. Neutral
 policies separate the target unsigned address ceiling, the single-object byte-offset ceiling,
 the implementation alignment ceiling, any enclosing byte-region ceiling, and nonzero-metadata
-enforcement (`def~up-transport-iceoryx2-receive-envelope~2`). -/
+enforcement (`def~up-transport-iceoryx2-receive-envelope~2`). The single-object and alignment
+ceilings stay independent fields, but their defaults follow `addressMax`, so narrowing the
+target width alone cannot leave a wider object ceiling behind. `Limits.coherent` states the
+sealed width caps for values that set the ceilings explicitly. -/
 structure Limits where
   /-- Maximum metadata length. -/
   metadata : Nat
@@ -74,12 +79,16 @@ structure Limits where
   alignment : Nat
   /-- Largest addressable target unsigned size (`2^W - 1` on a `W`-bit target). -/
   addressMax : Nat := 2^64 - 1
+  /-- Whether the target's pointer arithmetic uses signed displacements. A target lifts the
+  `2^(W - 1) - 1` single-object cap only by declaring `false` here. -/
+  signedDisplacements : Bool := true
   /-- Maximum single-object byte offset and extent within the byte region
-  (at most `2^(W - 1) - 1` where pointer arithmetic uses signed displacements). -/
-  objectMax : Nat := 2^63 - 1
+  (at most `2^(W - 1) - 1` where pointer arithmetic uses signed displacements). The default is
+  that cap for `addressMax`, or `addressMax` itself under declared unsigned displacements. -/
+  objectMax : Nat := if signedDisplacements then addressMax / 2 else addressMax
   /-- Maximum payload alignment supported by the receiving implementation
-  (at most `2^(W - 1)` on a `W`-bit target). -/
-  alignmentMax : Nat := 2^63
+  (at most `2^(W - 1)` on a `W`-bit target). The default is that cap for `addressMax`. -/
+  alignmentMax : Nat := (addressMax + 1) / 2
   /-- Native processor order. -/
   order : Endian := .littleEndian
   /-- Optional enclosing byte-region ceiling (`none` allows arbitrarily long aligned gaps). -/
@@ -87,6 +96,28 @@ structure Limits where
   /-- Whether the route's contract requires nonzero metadata (`m > 0`). -/
   metadataRequired : Bool := false
   deriving DecidableEq
+
+/-- Width coherence of the receive envelope's addressable-fields condition
+(`def~up-transport-iceoryx2-receive-envelope~2`): the single-object ceiling never exceeds the
+address ceiling and stays within `addressMax / 2` (`2^(W - 1) - 1`) unless the target declares
+unsigned displacements, and the alignment ceiling stays within `(addressMax + 1) / 2`
+(`2^(W - 1)`). Narrower declared ceilings remain coherent. -/
+def Limits.coherent (r : Limits) : Bool :=
+  decide (r.objectMax ≤ (if r.signedDisplacements then r.addressMax / 2 else r.addressMax) ∧
+    r.alignmentMax ≤ (r.addressMax + 1) / 2)
+
+/-- Rebuild limits for target width `addressMax`, recomputing the dependent single-object and
+alignment ceilings from it. A plain structure update (`{ r with addressMax := w }`) keeps the
+old ceilings, so narrowing the width that way can leave the signed `2^(W - 1) - 1` cap behind
+(`def~up-transport-iceoryx2-receive-envelope~2`). This constructor cannot. -/
+def Limits.withAddressMax (r : Limits) (addressMax : Nat) : Limits :=
+  { metadata := r.metadata, payload := r.payload, alignment := r.alignment, addressMax
+    signedDisplacements := r.signedDisplacements, order := r.order
+    enclosingMax := r.enclosingMax, metadataRequired := r.metadataRequired }
+
+/-- Admit a receive envelope only when its ceilings are coherent with its width. -/
+def Limits.validated (r : Limits) : Option Limits :=
+  if r.coherent then some r else none
 
 /-- An aligned user header is separate from the byte region. -/
 structure Frame where
@@ -165,9 +196,21 @@ def check (r : Limits) (f : Frame) : Option Failure :=
   else if (bs.drop 1 |>.take 7).any (· != 0) then some .reserved
   else checkLayout r f.base f.region.length (layout r.order bs)
 
-/-- Neutral physical extraction returns the metadata bytes and declared payload length. -/
+/-- Coherence-checked layout entry: incoherent limits (a width narrowed by structure update,
+or a declared ceiling above the width's signed cap) are a target-width refusal before any
+field is judged. Otherwise exactly `checkLayout`. -/
+def checkedLayout (r : Limits) (base size : Nat) (h : Layout) : Option Failure :=
+  if !r.coherent then some .width else checkLayout r base size h
+
+/-- Coherence-checked frame entry: `.width` on incoherent limits, otherwise exactly `check`. -/
+def checkedCheck (r : Limits) (f : Frame) : Option Failure :=
+  if !r.coherent then some .width else check r f
+
+/-- Neutral physical extraction returns the metadata bytes and declared payload length. Limits
+whose ceilings are incoherent with their width are refused with `.width` before any check, so
+a structure-updated width cannot widen the signed single-object cap. -/
 def extract (r : Limits) (f : Frame) : Except Failure (Bytes × Nat) :=
-  match check r f with
+  match checkedCheck r f with
   | some reason => .error reason
   | none =>
     let h := layout r.order f.headerBytes
@@ -186,5 +229,10 @@ def write (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)
   guard ((checkLayout r base (offset + payload.length + tail) h).isNone)
   return { headerBase, headerBytes := header r.order h, base
            region := metadata ++ List.replicate gap 0 ++ payload ++ List.replicate tail 0 }
+
+/-- Coherence-checked writer: no frame under incoherent limits, otherwise exactly `write`. -/
+def checkedWrite (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)
+    (tail := 0) : Option Frame :=
+  if r.coherent then write r headerBase base metadata payload tail else none
 
 end UPProtocol.Transport.Iceoryx2

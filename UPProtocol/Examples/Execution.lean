@@ -309,6 +309,52 @@ private def collision : Frame :=
 #guard (transfer { route with nativePath := .sourceAccess }
   { frame with payload := .native 1 4 4 9 }).readPath = some .sourceAccess
 
+-- Three coverage states of the protection claim
+-- (`req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`).
+private def detector : MetadataSemantics :=
+  { decodeEgress := fun _ _ => some ([], 0), coveredInputChanged := fun _ a _ b => a != b }
+private def guarded : Frame := { frame with claimed := true, metadata := { raw := [1] } }
+private def reencoded : Frame :=
+  { guarded with metadata := { raw := [1], sameMeaning := false, conversion := some [2] } }
+-- Verified unchanged: bound evidence reports the reused bytes as unchanged, the claim survives.
+#guard (transfer { route with semantics := detector } guarded).claimed
+#guard (transfer { route with semantics := detector, outputLayout := 2 } guarded).claimed
+-- Changed: the same evidence reports the converted bytes, the claim is cleared.
+#guard !(transfer { route with semantics := detector, outputLayout := 2 } reencoded).claimed
+-- Unknown: a route binding no semantics has no evidence. It clears the claim for reused
+-- identical bytes, for a relocation and for a conversion alike.
+#guard !(transfer route guarded).claimed
+#guard !(transfer { route with outputLayout := 2 } guarded).claimed
+#guard !(transfer { route with outputLayout := 2 } reencoded).claimed
+#guard (transfer { route with outputLayout := 2 } reencoded).metadata = [2]
+-- Without evidence a specified sound conversion is selected over raw reuse. Otherwise the
+-- reusable bytes are placed afresh. Both stay faithful and neither keeps the claim.
+#guard let f := { guarded with metadata := { raw := [1], conversion := some [2] } }
+  let t := transfer route f
+  t.converted && t.metadata == [2] && !t.claimed && faithful route f t
+#guard let t := transfer route guarded
+  !t.converted && t.metadata == [1] && !t.claimed && faithful route guarded t
+#guard let f := { guarded with metadata := { raw := [1], conversion := some [2] } }
+  let t := transfer { route with semantics := detector } f
+  !t.converted && t.metadata == [1] && t.claimed
+-- Two-hop control: a bound detector clears the claim at the converting hop, while the stale
+-- original frame presented to the next hop would still carry it.
+private def strict : MetadataSemantics :=
+  { decodeEgress := fun layout data =>
+      if ((layout == 1 || layout == 3) && data == [1]) ||
+         ((layout == 2 || layout == 3) && data == [2]) then some ([9], 17) else none
+    coveredInputChanged := fun _ a _ b => a != b }
+private def original : Frame :=
+  { guarded with layout := 1, metadata := { raw := [1], conversion := some [2] }
+                 meaning := [9], protection := 17 }
+private def intoGateway : Route := { route with outputLayout := 2, semantics := strict }
+private def onward : Route := { route with outputLayout := 3, semantics := strict }
+#guard let t := transfer intoGateway original
+  t.converted && !t.claimed && t.frame.claimed && t.metadata == [2] && t.layout == 2 &&
+    faithful intoGateway original t
+#guard let t := transfer onward original
+  t.claimed && t.metadata == [1] && faithful onward original t
+
 private def multi := shared { route with capacity := 1 } route {} {} 2 1
   [(true, take frame), (true, take frame), (true, start), (false, take frame)]
 #guard multi.left.occupied = [0] && multi.right.occupied = [0]
@@ -363,6 +409,13 @@ private def newLease : Options := { expiry := some 1000, period := some 50 }
   some (.error .invalidArgument)
 -- Last v4 holder expiring with pending start sends ONE stop.
 #guard sends (run {} [.join 1 newLease, .tick 1001]) = [(.start, 0), (.stop, 1)]
+-- A departing v4 peer client owes the stop only when it leaves nobody tracked. A client
+-- served directly on the publisher's host withholds it. V3 stops a pending member regardless.
+private def directKey : Uri := ⟨"b", 80, 1, 2, 0⟩
+#guard sends (run {} [.join 1 {}, .leave 1]) = [(.start, 0), (.stop, 1)]
+#guard sends (run {} [.joinUri 7 directKey {}, .join 1 {}, .leave 1]) = [(.start, 0)]
+#guard (run {} [.joinUri 7 directKey {}, .join 1 {}, .leave 1]).read 7 = .active
+#guard sends (run v3 [.join 7 {}, .join 1 {}, .leave 1]) = [(.start, 0), (.stop, 1)]
 -- 100 ms holder then 10 ms holder; start 1 supersedes start 0.
 private def slowOpts : Options := { period := some 100 }
 private def fastOpts : Options := { period := some 10 }

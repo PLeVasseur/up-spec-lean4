@@ -553,7 +553,7 @@ theorem dispatch_current (t : Service) (now : Nat) (i : Invocation)
       simp only [Option.some.injEq] at h
       subst h
       simp only [Bool.and_eq_true, beq_iff_eq] at c
-      exact c.1.2
+      exact c.1.1.2
     · simp at h
 
 /-- A successful unregistration removes the tuple's current generation. -/
@@ -1000,7 +1000,8 @@ theorem mqtt_packet_limit_step4 (c : Config) (remote : Bool) (m : Message) (lim 
     (hmap : c.mapping = if remote then .mqttRemote else .mqttLocal)
     (noEarly : (c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone) = false)
     (inDom : mqttDomain c.emissionName remote m = true)
-    (authOk : c.senders.any (fun names => !names.contains m.source.authority) = false)
+    (authOk : c.senders.any
+      (fun names => !names.contains (resolveAuthority c m.source.authority)) = false)
     (hlim : c.maxPacketBytes = some lim)
     (over : mqttPacketSize c.emissionName remote m > lim) :
     gate c m = some .negotiated := by
@@ -1137,7 +1138,7 @@ theorem ipvfuture_binding_isolation
 only reads the separate emission host. -/
 theorem gate_ignores_local_name (c : Config) (x : Option String) (m : Message) :
     gate { c with localName := x } m = gate c m := by
-  simp [gate, Config.emissionName, exceedsMqttPacketLimit]
+  simp [gate, Config.emissionName, exceedsMqttPacketLimit, resolveAuthority]
 
 /-- Setup refuses a segmented mapping without an emission host, but optional omitted-sink matching
 stays optional. -/
@@ -1981,6 +1982,308 @@ def fixtureParser : TextParser where
     return ⟨UInt64.ofNat (n / 2^64), UInt64.ofNat (n % 2^64)⟩
   nat s := s.toNat?
   int s := s.toInt?
+
+
+/-! ## W0C-HAMMERFIX-A1 `H2-02`: resolved authority checks; `H3-04`: draining unregistration -/
+
+/-- A barred pattern is refused with `PermissionDenied` before capacity, repeats and support. -/
+theorem registerChecked_denied (s : Service) (k : Registration) (hp : s.config.push = true)
+    (hv : k.pattern.valid = true) (hd : patternDenied s.config k.pattern = true) :
+    registerChecked s k = (.permissionDenied, s) := by
+  simp [registerChecked, hp, hv, hd]
+
+/-- While any authority is denied, a wildcard source filter is refused with `PermissionDenied`
+(`req~utransport-registerlistener-permission-denied~1`). -/
+theorem registerChecked_wildcard (s : Service) (k : Registration) (hp : s.config.push = true)
+    (hv : k.pattern.valid = true) (hw : k.pattern.source.authority = "*")
+    (hne : s.config.denied ≠ []) : registerChecked s k = (.permissionDenied, s) := by
+  apply registerChecked_denied s k hp hv
+  cases h : s.config.denied with
+  | nil => exact absurd h hne
+  | cons x xs => simp [patternDenied, authorityDenied, hw, h]
+
+/-- An unbarred pattern is registered exactly as by the held `register`. -/
+theorem registerChecked_allowed (s : Service) (k : Registration)
+    (hd : patternDenied s.config k.pattern = false) : registerChecked s k = register s k := by
+  unfold registerChecked register
+  by_cases hp : s.config.push = true <;> by_cases hv : k.pattern.valid = true <;> simp [hp, hv, hd]
+
+/-- A committed invocation for a message from or to a denied authority never starts; it is
+discharged from the queue (`req~utransport-registerlistener-prevent-unauthorized-access~2`). -/
+theorem dispatch_denied (s : Service) (now : Nat) (call : Invocation) (xs : List Invocation)
+    (ho : s.owed = call :: xs) (hd : messageDenied s.config call.message = true) :
+    dispatch s now = (none, { s with owed := xs }) := by
+  simp [dispatch, ho, hd]
+
+/-- A checked arrival never changes the registrations. -/
+theorem arriveChecked_listeners (s : Service) (pdu : Option Message) (now : Nat) :
+    (arriveChecked s pdu now).listeners = s.listeners := rfl
+
+/-- A message from or to a denied authority commits no invocation. -/
+theorem arriveChecked_denied (s : Service) (m : Message) (now : Nat)
+    (hd : messageDenied s.config m = true) : (arriveChecked s (some m) now).owed = s.owed := by
+  simp [arriveChecked, arrive, hd]
+
+/-- Every invocation a checked arrival adds belongs to a registration whose current generation
+is not draining. -/
+theorem arriveChecked_commits_shown (s : Service) (pdu : Option Message) (now : Nat) :
+    ∀ i ∈ (arriveChecked s pdu now).owed, i ∈ s.owed ∨
+      (i.key ∈ s.listeners ∧ s.drainingKey i.key = false) := by
+  intro i hi
+  simp only [arriveChecked, arrive, List.mem_append] at hi
+  rcases hi with hi | hi
+  · exact Or.inl hi
+  · right
+    rw [List.mem_filterMap] at hi
+    obtain ⟨⟨k, n⟩, hk, he⟩ := hi
+    have hmem := List.fst_mem_of_mem_zipIdx hk
+    cases pdu with
+    | none => simp at he
+    | some m =>
+      simp only [Option.map_some, Option.some.injEq] at he
+      subst he
+      simp only [List.mem_filter] at hmem
+      obtain ⟨hshown, _⟩ := hmem
+      by_cases hd : messageDenied s.config m = true
+      · simp [hd] at hshown
+      · simp only [Option.any_some, hd, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
+          Bool.not_eq_true'] at hshown
+        exact ⟨hshown.1, hshown.2⟩
+
+namespace HammerFixA1
+
+private def secretCfg : Config :=
+  { mapping := .cloudEvents, push := true, pull := true, limit := 4, perPattern := 4
+    localName := some "ecusecret", hostName := some "ecusecret", denied := ["ecusecret"]
+    senders := some ["ecusecret"] }
+private def secretSvc : Service := { config := secretCfg }
+private def directReg : Registration := ⟨⟨⟨"ecusecret", 1, 1, 1, 0x8000⟩, none⟩, 1⟩
+private def wildcardReg : Registration := ⟨⟨⟨"*", 1, 1, 1, 0x8000⟩, none⟩, 1⟩
+private def emptyLocalReg : Registration := ⟨⟨⟨"", 1, 1, 1, 0x8000⟩, none⟩, 2⟩
+private def secretMsg : Message :=
+  { id := ⟨0x0190000000007001, 0x8000000000000001⟩, kind := .publish
+    source := ⟨"ecusecret", 1, 1, 1, 0x8000⟩, sink := none, ttl := none }
+private def emptyLocalMsg : Message := { secretMsg with source := ⟨"", 1, 1, 1, 0x8000⟩ }
+
+/-- `H2-02` regression on the Hammer-2 fixture: the wildcard and empty-local registrations are
+refused like the direct one, the authority check precedes capacity, the gate resolves the empty
+local authority, and even a raw-registered wildcard listener never starts the denied callback. -/
+theorem h2_02_authority_regression :
+    (registerChecked secretSvc directReg).1 = .permissionDenied ∧
+    (registerChecked secretSvc wildcardReg).1 = .permissionDenied ∧
+    (registerChecked secretSvc emptyLocalReg).1 = .permissionDenied ∧
+    (registerChecked { config := { secretCfg with limit := 0 } } directReg).1 =
+      .permissionDenied ∧
+    gate secretCfg emptyLocalMsg = none ∧
+    (arriveChecked (register secretSvc wildcardReg).2 (some secretMsg) 10).owed = [] ∧
+    (dispatch (arrive (register secretSvc wildcardReg).2 (some secretMsg) 10) 10).1 = none := by
+  decide
+
+private def pushCfg : Config := { mapping := .cloudEvents, localName := some "local", limit := 2 }
+private def msg (n : Nat) : Message :=
+  { id := ⟨UInt64.ofNat (1000 * 65536 + 0x7000 + n), 0x8000000000000001⟩
+    source := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩, kind := .publish, priority := .cs1, ttl := some 50 }
+private def reg : Registration := ⟨⟨(msg 0).source, none⟩, 42⟩
+
+/-- `H3-04` Classic regression on the Hammer-3 fixture: after a draining start, the new arrival
+commits nothing to the ending generation, no fresh callback starts, and once the in-flight
+callback returns the unregistration completes and clears its mark. -/
+theorem h3_04_classic_drain_regression :
+    (let s0 := (register { config := pushCfg } reg).2
+     let s1 := arriveChecked s0 (some (msg 0)) 1000
+     let (inv0, s2) := dispatch s1 1000
+     let (uRes, s3) := startUnregisterDraining s2 reg none
+     let s4 := arriveChecked s3 (some (msg 1)) 1001
+     let (inv1, s5) := dispatch s4 1001
+     let s6 := returned s5 0
+     match inv0, uRes, inv1 with
+     | some i0, .waiting p, none =>
+       i0.number == 0 && p.generation == 0 && s4.owed.isEmpty &&
+       (resumeUnregisterDraining s6 p).1 == .done .ok &&
+       (resumeUnregisterDraining s6 p).2.draining.isEmpty
+     | _, _, _ => false) = true := by
+  decide
+
+/-- `S1-1` overlap regression on the Hammer-3 fixture (Seat 1 trace). Outside callers A and B
+both start draining generation 0 while callback 0 runs. After the return, A completes and the
+registration comes back as generation 1, whose callback 1 runs while outside caller Q drains it.
+B's stale generation-0 token then completes with `NotFound` and keeps Q's live mark
+`(reg, 1)`, so the next checked arrival commits nothing; without that mark it would commit one
+invocation. Once callback 1 returns, Q completes and clears its own mark. -/
+theorem s1_1_classic_stale_token_regression :
+    (let s0 := (register { config := pushCfg } reg).2
+     let s1 := arriveChecked s0 (some (msg 0)) 1000
+     let (inv0, s2) := dispatch s1 1000
+     let (uA, s3) := startUnregisterDraining s2 reg none
+     let (uB, s4) := startUnregisterDraining s3 reg none
+     let s5 := returned s4 0
+     match inv0, uA, uB with
+     | some _, .waiting pA, .waiting pB =>
+       let (rA, s6) := resumeUnregisterDraining s5 pA
+       let (c1, s7) := register s6 reg
+       let s8 := arriveChecked s7 (some (msg 1)) 1000
+       let (inv1, s9) := dispatch s8 1000
+       match inv1, startUnregisterDraining s9 reg none with
+       | some i1, (.waiting pQ, s10) =>
+         let (rB, s11) := resumeUnregisterDraining s10 pB
+         let s12 := arriveChecked s11 (some (msg 2)) 1000
+         let (rQ, s13) := resumeUnregisterDraining (returned s12 1) pQ
+         rA == .done .ok && c1 == .ok && pA.generation == 0 && pB.generation == 0 &&
+         i1.generation == 1 && pQ.generation == 1 && s10.draining == [(reg, 1)] &&
+         rB == .done .notFound && s11.draining == [(reg, 1)] && s11.drainingKey reg &&
+         s11.owed.isEmpty && s12.owed.isEmpty && (dispatch s12 1000).1.isNone &&
+         (arriveChecked { s11 with draining := [] } (some (msg 2)) 1000).owed.length == 1 &&
+         rQ == .done .ok && s13.draining.isEmpty
+       | _, _ => false
+     | _, _, _ => false) = true := by
+  decide
+
+end HammerFixA1
+
+/-! ## Draining unregistration (`startUnregisterDraining`, `resumeUnregisterDraining`) -/
+
+/-- The draining start reports exactly the held `startUnregister` result. -/
+theorem startUnregisterDraining_fst (s : Service) (k : Registration) (caller : Option Nat) :
+    (startUnregisterDraining s k caller).1 = (startUnregister s k caller).1 := by
+  rcases h : startUnregister s k caller with ⟨code | p, t⟩ <;>
+    simp [startUnregisterDraining, h]
+
+/-- A waiting start marks exactly the captured generation as draining, replacing any older mark
+for the same registration. -/
+theorem startUnregisterDraining_waiting (s : Service) (k : Registration) (caller : Option Nat)
+    (p : PendingUnregister) (t : Service) (h : startUnregister s k caller = (.waiting p, t)) :
+    startUnregisterDraining s k caller =
+      (.waiting p, { t with draining :=
+        (p.key, p.generation) :: t.draining.filter (·.1 != p.key) }) := by
+  simp [startUnregisterDraining, h]
+
+/-- A completed start leaves no draining mark for the registration. -/
+theorem startUnregisterDraining_done (s : Service) (k : Registration) (caller : Option Nat)
+    (code : UCode) (t : Service) (h : startUnregister s k caller = (.done code, t)) :
+    startUnregisterDraining s k caller =
+      (.done code, { t with draining := t.draining.filter (·.1 != k) }) := by
+  simp [startUnregisterDraining, h]
+
+/-- The draining start changes only the draining marks of the held start's service. -/
+theorem startUnregisterDraining_snd (s : Service) (k : Registration) (caller : Option Nat) :
+    { (startUnregisterDraining s k caller).2 with draining := [] } =
+      { (startUnregister s k caller).2 with draining := [] } := by
+  rcases h : startUnregister s k caller with ⟨code | p, t⟩ <;>
+    simp [startUnregisterDraining, h]
+
+/-- The draining resume reports exactly the held `resumeUnregister` result. -/
+theorem resumeUnregisterDraining_fst (s : Service) (p : PendingUnregister) :
+    (resumeUnregisterDraining s p).1 = (resumeUnregister s p).1 := by
+  rcases h : resumeUnregister s p with ⟨code | q, t⟩ <;>
+    simp [resumeUnregisterDraining, h]
+
+/-- A resume that still waits keeps the held service, draining mark included. -/
+theorem resumeUnregisterDraining_waiting (s : Service) (p q : PendingUnregister) (t : Service)
+    (h : resumeUnregister s p = (.waiting q, t)) :
+    resumeUnregisterDraining s p = (.waiting q, t) := by
+  simp [resumeUnregisterDraining, h]
+
+/-- A completed resume clears exactly the token's own draining mark `(p.key, p.generation)`. -/
+theorem resumeUnregisterDraining_done (s : Service) (p : PendingUnregister) (code : UCode)
+    (t : Service) (h : resumeUnregister s p = (.done code, t)) :
+    resumeUnregisterDraining s p =
+      (.done code, { t with draining := t.draining.filter (· != (p.key, p.generation)) }) := by
+  simp [resumeUnregisterDraining, h]
+
+/-- A completed resume keeps every draining mark other than the token's own exact pair. -/
+theorem resumeUnregisterDraining_done_keeps_other (s : Service) (p : PendingUnregister)
+    (code : UCode) (t : Service) (h : resumeUnregister s p = (.done code, t))
+    (m : Registration × Nat) (hm : m ∈ t.draining) (hne : m ≠ (p.key, p.generation)) :
+    m ∈ (resumeUnregisterDraining s p).2.draining := by
+  rw [resumeUnregisterDraining_done s p code t h]
+  simp [List.mem_filter, hm, hne]
+
+/-- A token whose generation is not the registration's current one leaves the held service
+unchanged: it waits on its own generation's running callbacks or completes with `NotFound`. -/
+theorem resumeUnregister_stale (s : Service) (p : PendingUnregister)
+    (hg : generation s p.key ≠ some p.generation) :
+    resumeUnregister s p = (if p.blocked s then .waiting p else .done .notFound, s) := by
+  have hact : (s.listeners.contains p.key && generation s p.key == some p.generation) = false := by
+    simp [hg]
+  unfold resumeUnregister
+  simp only [hact, Bool.false_eq_true, ↓reduceIte]
+  split <;> rfl
+
+/-- Draining-mark removal of the pair `x` preserves `Service.drainingKey` whenever `x` is not the
+service's current generation of its registration. -/
+theorem drainingKey_filter_stale (s : Service) (x : Registration × Nat)
+    (hx : generation s x.1 ≠ some x.2) (k : Registration) :
+    { s with draining := s.draining.filter (· != x) }.drainingKey k = s.drainingKey k := by
+  unfold Service.drainingKey
+  simp only [generation] at hx ⊢
+  induction s.draining with
+  | nil => rfl
+  | cons y ys ih =>
+    by_cases hy : y = x
+    · subst hy
+      have hf : (y.1 == k && s.generations.lookup k == some y.2) = false := by
+        by_cases hk : y.1 = k
+        · subst hk; simp [hx]
+        · simp [hk]
+      simp [List.any_cons, hf, ih]
+    · simp [List.any_cons, hy, ih]
+
+/-- `S1-1` (stale completion): a token for a generation that is no longer current completes with
+`NotFound` once unblocked and changes nothing but its own, already dead, draining mark. -/
+theorem resumeUnregisterDraining_stale_notFound (s : Service) (p : PendingUnregister)
+    (hg : generation s p.key ≠ some p.generation) (hb : p.blocked s = false) :
+    resumeUnregisterDraining s p =
+      (.done .notFound, { s with draining := s.draining.filter (· != (p.key, p.generation)) }) :=
+  resumeUnregisterDraining_done s p .notFound s (by simp [resumeUnregister_stale s p hg, hb])
+
+/-- `S1-1` (stale completion): whatever a stale token's resume returns, every registration keeps
+its draining status, so a replacement generation that is draining stays hidden. -/
+theorem resumeUnregisterDraining_stale_drainingKey (s : Service) (p : PendingUnregister)
+    (hg : generation s p.key ≠ some p.generation) (k : Registration) :
+    (resumeUnregisterDraining s p).2.drainingKey k = s.drainingKey k := by
+  cases hb : p.blocked s
+  · rw [resumeUnregisterDraining_stale_notFound s p hg hb]
+    exact drainingKey_filter_stale s (p.key, p.generation) hg k
+  · rw [resumeUnregisterDraining_waiting s p p s (by simp [resumeUnregister_stale s p hg, hb])]
+
+/-- `S1-1` (stale completion): the live mark `(p.key, g')` of a replacement generation `g'`
+survives a stale token's resume. -/
+theorem resumeUnregisterDraining_stale_keeps_replacement (s : Service) (p : PendingUnregister)
+    (hg : generation s p.key ≠ some p.generation) (g' : Nat) (hne : g' ≠ p.generation)
+    (hm : (p.key, g') ∈ s.draining) :
+    (p.key, g') ∈ (resumeUnregisterDraining s p).2.draining := by
+  cases hb : p.blocked s
+  · rw [resumeUnregisterDraining_stale_notFound s p hg hb]
+    simp [List.mem_filter, hm, hne]
+  · rw [resumeUnregisterDraining_waiting s p p s (by simp [resumeUnregister_stale s p hg, hb])]
+    exact hm
+
+/-- `S1-1` (stale completion): while registration `k`'s current generation drains, a stale
+token's resume leaves the queue as it was and the next checked arrival commits nothing to `k`. -/
+theorem resumeUnregisterDraining_stale_blocks_arrival (s : Service) (p : PendingUnregister)
+    (hg : generation s p.key ≠ some p.generation) (k : Registration)
+    (hk : s.drainingKey k = true) (pdu : Option Message) (now : Nat) :
+    (resumeUnregisterDraining s p).2.owed = s.owed ∧
+      ∀ i ∈ (arriveChecked (resumeUnregisterDraining s p).2 pdu now).owed,
+        i ∈ s.owed ∨ i.key ≠ k := by
+  have howed : (resumeUnregisterDraining s p).2.owed = s.owed := by
+    cases hb : p.blocked s
+    · rw [resumeUnregisterDraining_stale_notFound s p hg hb]
+    · rw [resumeUnregisterDraining_waiting s p p s (by simp [resumeUnregister_stale s p hg, hb])]
+  refine ⟨howed, fun i hi => ?_⟩
+  rcases arriveChecked_commits_shown _ pdu now i hi with hold | ⟨_, hfree⟩
+  · exact Or.inl (howed ▸ hold)
+  · right
+    intro hik
+    rw [hik, resumeUnregisterDraining_stale_drainingKey s p hg k, hk] at hfree
+    exact Bool.noConfusion hfree
+
+/-- The draining resume changes only the draining marks of the held resume's service. -/
+theorem resumeUnregisterDraining_snd (s : Service) (p : PendingUnregister) :
+    { (resumeUnregisterDraining s p).2 with draining := [] } =
+      { (resumeUnregister s p).2 with draining := [] } := by
+  rcases h : resumeUnregister s p with ⟨code | q, t⟩ <;>
+    simp [resumeUnregisterDraining, h]
 
 end Classic
 

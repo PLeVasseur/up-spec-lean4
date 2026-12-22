@@ -5,16 +5,21 @@ import UPProtocol.Spec.Transport.Iceoryx2
 
 ## Main definitions
 
-* `Layout`, `header`, `checkLayout`, `check`, `extract`, `write`.
+* `Layout`, `Limits.coherent`, `header`, `checkLayout`, `check`, `extract`, `write`,
+  `Limits.withAddressMax`, `Limits.validated`, `checkedLayout`, `checkedCheck`, `checkedWrite`.
 
 ## Main theorems
 
 * `word_size`, `header_size`, `checked_end`, `version_first`,
-  `neutral_long_gap_accepted`, `metadata_required_rejects_zero`,
+  `default_limits_coherent`, `default_limits_64`, `coherent_checked_end`,
+  `neutral_long_gap_accepted`, `signed_width8_object_cap`, `metadata_required_rejects_zero`,
   `object_max_rejects_metadata`, `object_max_rejects_offset`,
   `object_max_rejects_payload`, `object_max_rejects_extent`,
   `alignment_max_rejects`, `extract_rejects_object_or_alignment_overflow`,
   `object_and_alignment_ceiling_regression`.
+* RTFIX-A `CL-1A` / `RT-07`: `withAddressMax_coherent`, `withAddressMax_objectMax`,
+  `validated_spec`, `checked_incoherent_width`, `checked_coherent_same`,
+  `width_update_regression`.
 
 ## up-spec References
 
@@ -129,7 +134,8 @@ theorem extract_rejects_object_or_alignment_overflow (r : Limits) (f : Frame)
     unfold check
     simp only [hLen, hAlign, hVer, hRes, hck, Nat.not_lt.mpr hAddr, bne_self_eq_false,
       Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte]
-  simp [extract, hCheck]
+  unfold extract checkedCheck
+  cases r.coherent <;> simp [hCheck]
 
 /-- Check 1 wins over corrupt reserved bytes and invalid region geometry. -/
 theorem version_first (r : Limits) (f : Frame) (width : f.headerBytes.length = 40)
@@ -137,13 +143,79 @@ theorem version_first (r : Limits) (f : Frame) (width : f.headerBytes.length = 4
     (bad : f.headerBytes.head? ≠ some 0) : check r f = some .version := by
   simp [check, width, aligned, Nat.not_lt.mpr fits, bad]
 
+/-- Ceilings left to their defaults are coherent for every address ceiling and either
+displacement declaration (`def~up-transport-iceoryx2-receive-envelope~2`). -/
+theorem default_limits_coherent (m p a addressMax : Nat) (signedDisplacements : Bool) :
+    ({ metadata := m, payload := p, alignment := a, addressMax, signedDisplacements } :
+      Limits).coherent = true := by
+  simp [Limits.coherent]
+
+/-- Deriving the single-object and alignment ceilings from `addressMax` leaves the 64-bit
+defaults exactly as before: `2^64 - 1`, signed displacements, `2^63 - 1` and `2^63`. -/
+theorem default_limits_64 (m p a : Nat) :
+    let lim : Limits := { metadata := m, payload := p, alignment := a }
+    lim.addressMax = 2^64 - 1 ∧ lim.signedDisplacements = true ∧
+    lim.objectMax = 2^63 - 1 ∧ lim.alignmentMax = 2^63 ∧ lim.coherent = true :=
+  ⟨rfl, rfl, rfl, rfl, default_limits_coherent m p a _ true⟩
+
+/-- On coherent limits an accepted layout meets the sealed width caps themselves: the alignment
+is at most `2^(W - 1)`, every offset and extent is within the address ceiling, and under signed
+displacements each of `m`, `o`, `n` and `o + n` is at most `2^(W - 1) - 1`
+(`def~up-transport-iceoryx2-receive-envelope~2`). -/
+theorem coherent_checked_end (r : Limits) (base size : Nat) (h : Layout)
+    (coherent : r.coherent = true) (ok : checkLayout r base size h = none) :
+    h.alignment.toNat ≤ (r.addressMax + 1) / 2 ∧
+    h.offset.toNat + h.payload.toNat ≤ r.addressMax ∧
+    (r.signedDisplacements = true →
+      h.metadata.toNat ≤ r.addressMax / 2 ∧ h.offset.toNat ≤ r.addressMax / 2 ∧
+      h.payload.toNat ≤ r.addressMax / 2 ∧
+      h.offset.toNat + h.payload.toNat ≤ r.addressMax / 2) := by
+  have ends := checked_end r base size h ok
+  simp only [Limits.coherent, decide_eq_true_eq] at coherent
+  refine ⟨by omega, by omega, fun signed => ?_⟩
+  have cap : r.objectMax ≤ r.addressMax / 2 := by simpa [signed] using coherent.1
+  omega
+
 /-- Without an explicit enclosing ceiling, neutral `checkLayout` accepts an aligned,
 non-overlapping long-gap region (`M=P=1, A=8, offset=16, size=17`), whereas setting an
-explicit enclosing bound `M + P + A - 1 = 9` rejects it. -/
+explicit enclosing bound `M + P + A - 1 = 9` rejects it. The limits are a coherent signed
+8-bit target: the ceilings follow `addressMax := 255` as `127` and `128`. -/
 theorem neutral_long_gap_accepted :
     let lim : Limits := { metadata := 1, payload := 1, alignment := 8, addressMax := 255 }
+    lim.coherent = true ∧ lim.objectMax = 127 ∧ lim.alignmentMax = 128 ∧
     checkLayout lim 8 17 ⟨1, 16, 1, 8⟩ = none ∧
     checkLayout { lim with enclosingMax := some 9 } 8 17 ⟨1, 16, 1, 8⟩ = some .extent := by
+  decide +kernel
+
+/-- Regression for `DMC1-C3-02` (`def~up-transport-iceoryx2-receive-envelope~2`): narrowing only
+`addressMax` to `255` now describes a signed 8-bit receiver. It refuses offset `128` and extent
+`129`, separately and together, and accepts the last extent `127` and the alignment `128`. A
+target that declares unsigned displacements is coherent with the ceiling `255` and accepts the
+same layout. Restoring the former `2^63 - 1` ceiling by hand accepts it too, but that value is
+not coherent. -/
+theorem signed_width8_object_cap :
+    let lim : Limits := { metadata := 1, payload := 1, alignment := 8, addressMax := 255 }
+    let wide : Limits :=
+      { metadata := 1, payload := 1, alignment := 8, addressMax := 255
+        signedDisplacements := false }
+    let hybrid : Limits := { lim with objectMax := 2^63 - 1, alignmentMax := 2^63 }
+    -- Offset 128 with extent 129, offset 128 alone and extent 129 alone
+    checkLayout lim 8 129 ⟨1, 128, 1, 8⟩ = some .width ∧
+    checkLayout { lim with payload := 0 } 8 128 ⟨1, 128, 0, 8⟩ = some .width ∧
+    checkLayout { lim with payload := 9 } 8 129 ⟨1, 120, 9, 8⟩ = some .width ∧
+    -- Last accepted extent and alignment, first refused alignment
+    checkLayout { lim with payload := 7 } 8 127 ⟨1, 120, 7, 8⟩ = none ∧
+    checkLayout lim 128 0 ⟨0, 0, 0, 128⟩ = none ∧
+    checkLayout { lim with alignmentMax := 127 } 128 0 ⟨0, 0, 0, 128⟩ = some .width ∧
+    -- Declared unsigned displacements
+    wide.coherent = true ∧ wide.objectMax = 255 ∧ wide.alignmentMax = 128 ∧
+    checkLayout wide 8 129 ⟨1, 128, 1, 8⟩ = none ∧
+    -- The former default pairing is reported as incoherent
+    hybrid.coherent = false ∧ { lim with objectMax := 128 }.coherent = false ∧
+    { lim with alignmentMax := 129 }.coherent = false ∧
+    { wide with objectMax := 256 }.coherent = false ∧
+    { lim with objectMax := 54, alignmentMax := 8 }.coherent = true ∧
+    checkLayout hybrid 8 129 ⟨1, 128, 1, 8⟩ = none := by
   decide +kernel
 
 /-- When `metadataRequired = true`, zero metadata length is rejected with `.extent`;
@@ -195,5 +267,64 @@ theorem object_and_alignment_ceiling_regression :
     checkLayout lim64 (2^63) 0 ⟨0, 0, 0, UInt64.ofNat (2^63)⟩ = none := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-! ### RTFIX-A `CL-1A` / `RT-07`: a width change cannot widen the signed ceilings -/
+
+/-- Rebuilding limits for any width yields coherent ceilings, signed or unsigned. -/
+theorem withAddressMax_coherent (r : Limits) (w : Nat) :
+    (r.withAddressMax w).coherent = true := by
+  cases hs : r.signedDisplacements <;>
+    simp [Limits.withAddressMax, Limits.coherent, hs]
+
+/-- The rebuilt single-object ceiling is exactly the width's cap: `2^(W - 1) - 1` (`w / 2`)
+under signed displacements, `w` under declared unsigned displacements. -/
+theorem withAddressMax_objectMax (r : Limits) (w : Nat) :
+    (r.withAddressMax w).objectMax = (if r.signedDisplacements then w / 2 else w) ∧
+      (r.withAddressMax w).alignmentMax = (w + 1) / 2 ∧
+      (r.withAddressMax w).addressMax = w := ⟨rfl, rfl, rfl⟩
+
+/-- `Limits.validated` admits exactly the coherent limits, unchanged. -/
+theorem validated_spec (r : Limits) :
+    (r.coherent = true → r.validated = some r) ∧ (r.coherent = false → r.validated = none) :=
+  ⟨fun ok => by simp [Limits.validated, ok], fun bad => by simp [Limits.validated, bad]⟩
+
+/-- Incoherent limits are a `.width` refusal at every checked neutral entry. -/
+theorem checked_incoherent_width (r : Limits) (base size : Nat) (h : Layout) (f : Frame)
+    (hb b : Nat) (m p : Bytes) (tail : Nat) (bad : r.coherent = false) :
+    checkedLayout r base size h = some .width ∧ checkedCheck r f = some .width ∧
+      extract r f = .error .width ∧ checkedWrite r hb b m p tail = none := by
+  simp [checkedLayout, checkedCheck, extract, checkedWrite, bad]
+
+/-- Coherent limits leave every checked neutral entry equal to its held original. -/
+theorem checked_coherent_same (r : Limits) (base size : Nat) (h : Layout) (f : Frame)
+    (hb b : Nat) (m p : Bytes) (tail : Nat) (ok : r.coherent = true) :
+    checkedLayout r base size h = checkLayout r base size h ∧ checkedCheck r f = check r f ∧
+      checkedWrite r hb b m p tail = write r hb b m p tail := by
+  simp [checkedLayout, checkedCheck, checkedWrite, ok]
+
+/-- Default signed 64-bit limits with one byte of metadata and payload and alignment 8. -/
+private def wide : Limits := { metadata := 1, payload := 1, alignment := 8 }
+
+/-- Default signed 64-bit limits admitting a 127-byte payload. -/
+private def wide127 : Limits := { metadata := 8, payload := 127, alignment := 8 }
+
+/-- RTFIX-A `RT-07` regression. The structure update `{ wide with addressMax := 255 }` keeps
+`objectMax = 2^63 - 1` (incoherent) and its raw `checkLayout` still accepts offset 128 > 127,
+but every checked entry refuses it with `.width`. The rebuilt `wide.withAddressMax 255` is
+coherent and refuses offset 128; at 8 bits `o + n = 127` passes and `o + n = 128` is `.width`. -/
+theorem width_update_regression :
+    ({ wide with addressMax := 255 } : Limits).coherent = false ∧
+    checkLayout { wide with addressMax := 255 } 8 129 ⟨1, 128, 1, 8⟩ = none ∧
+    checkedLayout { wide with addressMax := 255 } 8 129 ⟨1, 128, 1, 8⟩ = some .width ∧
+    (wide.withAddressMax 255).objectMax = 127 ∧
+    checkLayout (wide.withAddressMax 255) 8 129 ⟨1, 128, 1, 8⟩ = some .width ∧
+    checkedLayout (wide127.withAddressMax 255) 8 127 ⟨1, 120, 7, 8⟩ = none ∧
+    checkedLayout (wide127.withAddressMax 255) 8 128 ⟨1, 120, 8, 8⟩ = some .width ∧
+    (wide.withAddressMax (2^32 - 1)).objectMax = 2^31 - 1 ∧
+    checkedLayout { wide with addressMax := 2^32 - 1 } 0 (2^31 + 8)
+      ⟨1, UInt64.ofNat (2^31), 0, 8⟩ = some .width ∧
+    checkedLayout (wide.withAddressMax (2^32 - 1)) 0 (2^31 + 8)
+      ⟨1, UInt64.ofNat (2^31), 0, 8⟩ = some .width := by
+  decide
 
 end UPProtocol.Transport.Iceoryx2

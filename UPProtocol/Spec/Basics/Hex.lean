@@ -11,6 +11,10 @@ import UPProtocol.Spec.Prelude
 
 ## up-spec References
 basics/uri.adoc:801–803, `dsn~uri-path-leading-zeros~1`.
+basics/uri.adoc:738–740,756–758,774–776,792–794,810–812 (hexadecimal path segments),
+`dsn~uri-path-ue-type-id-base16~2`, `dsn~uri-path-ue-instance-id-base16~2`,
+`dsn~uri-path-ue-version-major-base16~2`, `dsn~uri-path-resource-id-base16~2`,
+`dsn~uri-path-accept-lowercase~1`.
 basics/uuid.adoc:163–165, `req~uuid-hex-and-dash-read~1`.
 -/
 

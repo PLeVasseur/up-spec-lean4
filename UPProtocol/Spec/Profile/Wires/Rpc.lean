@@ -19,7 +19,7 @@ committed outcome is preserved against later timers or clock-read failures.
 
 ## Main definitions
 
-`arbitrateStep`, `rustFinal`, `profileAnswer`, `rustCeiling`, `rustSlot`, `rustTable`,
+`callDue`, `arbitrateStep`, `rustFinal`, `profileAnswer`, `rustCeiling`, `rustSlot`, `rustTable`,
 `RouteAssurance`, `WireSelection`, `StrictInitMode`, `StrictApplicability`,
 `strictApplicable`, `rustPolicy`, `RustTable`, `ResponseTie`, `decideTenure`, `profileTime`.
 
@@ -58,21 +58,27 @@ open UPProtocol.Wires.E2E
 open UPProtocol.Wires.Replay
 open UPProtocol.Wires.Rpc
 
+/-- The call is due at instant `now`: it is still open and either strictly past its deadline
+(`D < t`) or the wall reading failed (`now = none`). A due call ends with expiry before any
+frame of that instant is tied to it (`req~ssr-rpc-ttl-end-names-cause~2`,
+`req~ssr-clock-failure-expired~1`). At exactly `t = D` the call is not due. -/
+def callDue (c : Client) (now : Option Nat) : Bool :=
+  c.openCall && now.all (fun t => c.deadline < t)
+
 /-- Frame-and-timeout arbitration step at instant `now` (`req~ssr-wait-returns~5`):
-1. Execute the frame/event transition (`Rpc.step c now ev`): a timely terminal completion
-   at `t ≤ D` wins and closes the call, while a membership refusal preserves its exact
-   membership short-circuit without checking TTL on the rejected frame.
-2. Independently run the timer closing step at `now`: if the call is STILL open, unclaimed
-   and strictly past its deadline (`D < t`), or the wall reading failed (`now = none`), expire
-   it with `timeoutName` (surfacing any advisory received at or before `D`). At exactly `t = D`
-   a still-pending call stays open, so a later same-instant terminal response still commits.
+1. A due call (`callDue`) expires FIRST, by the timer step alone, with `timeoutName` of the
+   state it had before this instant: the latest timely refusal or advisory. Whatever arrives
+   with a reading strictly after `D`, or with a failed wall read, is too late to be tied, so it
+   can neither complete the call nor replace the cause its expiry names
+   (`req~ssr-rpc-ttl-end-names-last-refusal~3`, `req~ssr-deadline-late-refused~1`).
+2. Otherwise the frame/event transition runs (`Rpc.step c now ev`): a timely terminal
+   completion at `t ≤ D` wins and closes the call, a timely refusal is recorded and leaves it
+   pending, and a membership refusal keeps its exact membership short-circuit without checking
+   TTL on the rejected frame. At exactly `t = D` a still-pending call stays open, so a later
+   same-instant terminal response still commits.
    Once committed (`openCall = false`), no subsequent timer or clock failure alters it. -/
 def arbitrateStep {α : Type} (c : Client) (now : Option Nat) (ev : Event c α) : Update :=
-  let first := Rpc.step c now ev
-  if first.call.openCall && !first.call.claimed &&
-      now.all (fun t => first.call.deadline < t) then
-    Rpc.step (α := Unit) first.call now .timer
-  else first
+  if callDue c now then Rpc.step (α := Unit) c now .timer else Rpc.step c now ev
 
 /-- The Rust-profile finality decision: an answer is final exactly in the listed cases where
 the neutral replay predicate holds. Its history interpretation requires a valid reference,
@@ -247,11 +253,17 @@ def postTie (counts : TieRefusal → Nat) (why : TieRefusal) (bin : TieRefusal) 
   counts bin + if why = bin then 1 else 0
 
 /-- Missing matched TTL or a missing positive-TTL creation instant blocks admission.
-Call expiry and failed call clocks still take precedence. Explicit zero skips frame age. -/
+Call expiry and failed call clocks still take precedence. Explicit zero skips frame age.
+A missed operation bound keeps its own name. The one exception is a positive matched TTL with no
+creation instant: the message expiry rule already refuses that frame at the age gate, which
+precedes the operation gate (`dsn~up-attributes-ttl-timeout~3`). A merely absent matched TTL
+is missing evidence, never an observed age fault, so it cannot rename the observed operation
+fault (`req~rpc-ttl-order~1`). -/
 def profileTime (deadline : Nat) (k : Clocks) : Verdict :=
   match timeVerdict deadline k with
   | .onTime => if k.ageDecided then .onTime else .responseAged
-  | .operationExpired => if k.ageDecided then .operationExpired else .responseAged
+  | .operationExpired =>
+    if k.ttl.any (0 < ·) && k.created.isNone then .responseAged else .operationExpired
   | v => v
 
 end UPProtocol.Profile.Wires.Rpc

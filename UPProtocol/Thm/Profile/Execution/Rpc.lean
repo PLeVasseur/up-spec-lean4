@@ -58,6 +58,9 @@ import UPProtocol.Thm.Profile.Wires.Serialized
 * Fresh response IDs: `AnswerStep.fresh`, `stepProfile_fresh`, `runProfile_fresh`,
   `stepInstant_fresh`, `runProfileInstants_fresh`, `runProfile_answer_ids_unique`,
   `serverAdmit_wire_exact`.
+* RTFIX-A `CL-3A` adapter order: `serialized_corrupt_first_any_sender`,
+  `serialized_ceiling_any_sender`, `serialized_unbound_undeclared`,
+  `serialized_unbound_declared_mismatch`.
 -/
 
 namespace UPProtocol.Profile.Execution.Rpc
@@ -709,7 +712,7 @@ private theorem driveSettled_preserves_closed_wall (s : ProfileSlot) (w : Nat) (
           · simp [closeSlotIfDue, hWall]
       | closeDeadline => simp [drivePending, closeSlotIfDue, ho, hr, hNotLt, hWall]
       | abandon pass => simp [drivePending, releaseOwners, closeSlotIfDue, hWall]
-      | dropLease => simp [drivePending, closeSlotIfDue, ho, hr, hNotLt, hWall]
+      | dropLease => simp [drivePending, closeSlotIfDue, hWall]
       | cleanup pass => simp [drivePending, releaseOwners, closeSlotIfDue, ho, hr, hNotLt, hWall]
       | observe => exact hClosed
 
@@ -815,6 +818,16 @@ private theorem serverAdmit_preserves_clock_slots (m : ProfileSystem) (req : Ser
       · split
         · exact ⟨rfl,rfl,rfl⟩
         · split <;> exact ⟨rfl,rfl,rfl⟩
+
+private theorem serverAdmitChecked_preserves_clock_slots (m : ProfileSystem)
+    (req : ServerRequest) (revOk : Bool) :
+    (serverAdmitChecked m req revOk).2.monoNow = m.monoNow ∧
+    (serverAdmitChecked m req revOk).2.wallNow = m.wallNow ∧
+    (serverAdmitChecked m req revOk).2.slots = m.slots := by
+  unfold serverAdmitChecked
+  split
+  · exact ⟨rfl, rfl, rfl⟩
+  · exact serverAdmit_preserves_clock_slots m req revOk
 
 private theorem serverComplete_preserves_clock_slots (m : ProfileSystem) (res : Finish)
     (revOk : Bool) :
@@ -933,7 +946,7 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
       split
       · rfl
       · split <;> rfl
-    | serverAdmit req revOk => exact (serverAdmit_preserves_clock_slots t req revOk).1
+    | serverAdmit req revOk => exact (serverAdmitChecked_preserves_clock_slots t req revOk).1
     | serverComplete res revOk => exact (serverComplete_preserves_clock_slots t res revOk).1
     | deliver i gen ev => exact (deliverIngress_preserves_clock t i gen ev).1
   · cases e with
@@ -950,7 +963,7 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
       simp only [stepProfile]
       split <;> (try split) <;> exact hTW
     | serverAdmit req revOk =>
-      exact (serverAdmit_preserves_clock_slots t req revOk).2.1.trans hTW
+      exact (serverAdmitChecked_preserves_clock_slots t req revOk).2.1.trans hTW
     | serverComplete res revOk =>
       exact (serverComplete_preserves_clock_slots t res revOk).2.1.trans hTW
     | deliver i gen ev =>
@@ -999,8 +1012,8 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
       · exact hTSW w hw i s hs
       · split at hs <;> exact hTSW w hw i s hs
     | serverAdmit req revOk =>
-      change (serverAdmit t req revOk).2.slots i = some s at hs
-      rw [(serverAdmit_preserves_clock_slots t req revOk).2.2] at hs
+      change (serverAdmitChecked t req revOk).2.slots i = some s at hs
+      rw [(serverAdmitChecked_preserves_clock_slots t req revOk).2.2] at hs
       exact hTSW w hw i s hs
     | serverComplete res revOk =>
       change (serverComplete t res revOk).slots i = some s at hs
@@ -1079,8 +1092,8 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
       · exact hTSN hw i s r hs ho
       · split at hs <;> exact hTSN hw i s r hs ho
     | serverAdmit req revOk =>
-      change (serverAdmit t req revOk).2.slots i = some s at hs
-      rw [(serverAdmit_preserves_clock_slots t req revOk).2.2] at hs
+      change (serverAdmitChecked t req revOk).2.slots i = some s at hs
+      rw [(serverAdmitChecked_preserves_clock_slots t req revOk).2.2] at hs
       exact hTSN hw i s r hs ho
     | serverComplete res revOk =>
       change (serverComplete t res revOk).slots i = some s at hs
@@ -1682,7 +1695,8 @@ open UPProtocol.Wires.Native
 open UPProtocol.Wires.Serialized
 
 /-- Old or closed generation is one execution debit. Neither transport reopens the
-call, touches payload data, or supplies an additional frame charge. -/
+call, touches payload data, or supplies an additional frame charge. If the wire call is itself
+due at that instant it expires by the timer alone; otherwise it is left exactly as it was. -/
 theorem late_dispositions_agree {α : Type} (m : ProfileSystem) (i : Bool) (gen : Nat)
     (ev : ArrivalEvidence) (s : ProfileSlot) (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
     (d : UPProtocol.Wires.Serialized.Composition α) (p : UPProtocol.Wires.Rpc.Packet)
@@ -1694,25 +1708,36 @@ theorem late_dispositions_agree {α : Type} (m : ProfileSystem) (i : Bool) (gen 
     let sr := receiveReplyArbitrated c tie d p k true
     let nr := (assessCopy ctx (.reply c tie) a f k.wall).1
     let h := deliverIngress m i gen ev
-    sr.tieDebit = some .late ∧ sr.charge = none ∧ sr.gates = [] ∧ sr.update = {call := c} ∧
-    nr.tieDebit = some .late ∧ nr.charge = none ∧ nr.gates = [] ∧ nr.client = some {call := c} ∧
+    let kept : UPProtocol.Wires.Rpc.Update :=
+      if callDue c k.wall then UPProtocol.Wires.Rpc.step (α := Unit) c k.wall .timer
+      else {call := c}
+    sr.tieDebit = some .late ∧ sr.charge = none ∧ sr.gates = [] ∧ sr.update = kept ∧
+    nr.tieDebit = some .late ∧ nr.charge = none ∧ nr.gates = [] ∧ nr.client = some kept ∧
     h.ingress.lateResponses = m.ingress.lateResponses + 1 ∧ h.slots = m.slots := by
-  have wire : decideTenure c tie = .error .late := by
-    apply ended_or_reused
-    rcases late with ne | done
-    · right; rw [binding,seen]; exact Ne.symm ne
-    · left; rw [pending]; cases ho : s.outcome <;> simp_all
   have ex : checkTenureTie (m.slots i) gen ev = .late := by
     simp only [checkTenureTie, slot]
     rcases late with ne | done
     · simp [bne_iff_ne.mpr ne]
     · simp [done]
-  have sr := serialized_failed_tie c tie d p k true .late wire
-  have nr := failed_tie_zero_reads ctx c tie a f k.wall (fun _ => true) none none .stable
-    .late wire
-  refine ⟨sr.1,sr.2.1,sr.2.2.1,sr.2.2.2.2,nr.2.2.2.2.1,nr.2.2.2.1,
-    nr.2.2.2.2.2.1,nr.2.2.1,?_⟩
-  simp [deliverIngress, ex, recordClient, IngressCounters.recordClientRefusal]
+  have counted : (deliverIngress m i gen ev).ingress.lateResponses =
+      m.ingress.lateResponses + 1 ∧ (deliverIngress m i gen ev).slots = m.slots := by
+    simp [deliverIngress, ex, recordClient, IngressCounters.recordClientRefusal]
+  cases due : callDue c k.wall with
+  | true =>
+    simp only [receiveReplyArbitrated, assessCopy, assessRoute, transition, due, ↓reduceIte]
+    exact ⟨trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial, counted⟩
+  | false =>
+    have wire : decideTenure c tie = .error .late := by
+      apply ended_or_reused
+      rcases late with ne | done
+      · right; rw [binding,seen]; exact Ne.symm ne
+      · left; rw [pending]; cases ho : s.outcome <;> simp_all
+    have sr := serialized_failed_tie c tie d p k true .late due wire
+    have nr := failed_tie_zero_reads ctx c tie a f k.wall (fun _ => true) none none .stable
+      .late due wire
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    exact ⟨sr.1,sr.2.1,sr.2.2.1,sr.2.2.2.2,nr.2.2.2.2.1,nr.2.2.2.1,
+      nr.2.2.2.2.2.1,nr.2.2.1,counted⟩
 
 /-- Matched age evidence, including explicit zero, never takes the omitted-age path. -/
 theorem profile_time_for_response (ev : ArrivalEvidence) (wallNow : Option Nat) (deadline : Nat) :
@@ -1724,6 +1749,60 @@ theorem profile_time_for_response (ev : ArrivalEvidence) (wallNow : Option Nat) 
 
 
 end WireBridge
+
+section DueBridge
+open UPProtocol.Profile.Wires.Rpc
+open UPProtocol.Profile.Wires.Native
+open UPProtocol.Profile.Wires.Serialized
+open UPProtocol.Wires.Native
+open UPProtocol.Wires.Serialized
+
+/-- A due call gets one and the same disposition in both wire profiles and in the execution
+layer, whoever sent the arriving frame. At an instant strictly after `D`, or with a failed wall
+read, the call expires first; the frame is then one `late` debit, with no membership count, no
+frame debit and no change to the cause the wire call names. The execution statement is for a
+single pending call in the false slot with the other slot empty. -/
+theorem due_dispositions_agree {α : Type} (m : ProfileSystem) (gen : Nat)
+    (ev : ArrivalEvidence) (s : ProfileSlot) (r : Request) (c : UPProtocol.Wires.Rpc.Client)
+    (tie : ResponseTie) (d : UPProtocol.Wires.Serialized.Composition α)
+    (p : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
+    (ctx : ProfileContext) (a : Agreement) (f : Frame) (raw : ClockSample)
+    (slot : m.slots false = some s) (other : m.slots true = none)
+    (request : s.request = some r) (pendingSlot : s.outcome = none)
+    (open_ : c.openCall = true) (deadline : c.deadline = callDeadline r)
+    (instant : raw.wall = k.wall) (due : ∀ t, k.wall = some t → callDeadline r < t) :
+    let sr := receiveReplyArbitrated c tie d p k true
+    let nr := (assessCopy ctx (.reply c tie) a f k.wall).1
+    let h := stepProfile m raw (.deliver false gen ev)
+    sr.tieDebit = some .late ∧ sr.charge = none ∧ sr.gates = [] ∧
+    sr.update.call.openCall = false ∧ sr.update.call.last = c.last ∧
+    nr.tieDebit = some .late ∧ nr.charge = none ∧ nr.gates = [] ∧
+    h.ingress.lateResponses = m.ingress.lateResponses + 1 ∧
+    h.ingress.undeclaredSource = m.ingress.undeclaredSource ∧
+    (h.slots false).bind ProfileSlot.outcome =
+      some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded)) := by
+  have wireDue : callDue c k.wall = true := by
+    rw [call_due_iff]
+    exact ⟨open_, fun t at_ => deadline ▸ due t at_⟩
+  have sr := receive_reply_arbitrated_due_expires_first c tie d p k true wireDue
+  have nr := due_reply_expires_first ctx c tie a f k.wall (fun _ => true) none none .stable
+    wireDue
+  refine ⟨sr.1, sr.2.2.1, sr.2.1, sr.2.2.2.2.1, sr.2.2.2.2.2.1, nr.2.2.2.1, nr.2.2.2.2.1,
+    nr.2.2.2.2.2.1, ?_⟩
+  cases wall : k.wall with
+  | none =>
+    have failed : raw.wall = none := instant.trans wall
+    simp [stepProfile, closeAllDue, ClockSample.normalize, failed, expireIndexOnClockFailure,
+      slot, other, request, pendingSlot, expireSlotOnClockFailure, deliverIngress,
+      checkTenureTie, recordClient, IngressCounters.recordClientRefusal]
+  | some t =>
+    have read : raw.wall = some t := instant.trans wall
+    have late := due t wall
+    simp [stepProfile, closeAllDue, ClockSample.normalize, read, slot, closeSlotIfDue, request,
+      pendingSlot, late, deliverIngress, checkTenureTie, recordClient,
+      IngressCounters.recordClientRefusal]
+
+end DueBridge
 
 /-- End-to-end zero TTL exclusion, independent of protection, later checks or a lost peer. -/
 theorem zero_ttl_never_debited (m : ProfileSystem) (i : Bool) (g : Nat)
@@ -1912,6 +1991,284 @@ theorem crossed_reader_rejected (r : BoundResponder) (t : RustTable) (input : Re
     exact (ne eq).elim
 
 end CheckedResponder
+
+/-! ## Source binding order on the protected server, and plain error diagnostics -/
+
+section SourceBindingOrder
+open UPProtocol.Wires.E2E
+open UPProtocol.Profile.Wires.Sender (BoundResponder RequestInput checkRequest)
+open UPProtocol.Profile.Wires.Rpc (RustTable)
+
+/-- The route-fixed preflight is the protected preflight of every snapshot of that route. -/
+theorem serverPreflight_wire (x : ServerWire) (src : Uri) (p : Payload) :
+    serverPreflight x src p = x.wire.preflight src p := rfl
+
+/-- The route-fixed preflight of a serialized route: only a serialized image of a set-up request
+composition within the outer ceiling passes; anything else is the `encoding` refusal. -/
+theorem wire_preflight_serialized
+    (d : UPProtocol.Wires.Serialized.Composition UPProtocol.Wires.Bytes) (src : Uri) (enc : Nat)
+    (bs : UPProtocol.Wires.Bytes) (available : Bool) (f : UPProtocol.Wires.Native.Frame)
+    (checks : UPProtocol.Profile.Wires.Native.ValueEvidence) :
+    Composition.preflight (.serialized d) src (.serialized enc bs available) =
+      (if !UPProtocol.Wires.Serialized.setup d || d.kind != .request ||
+          bs.length > d.outerCeiling then some .encoding else none) ∧
+    Composition.preflight (.serialized d) src (.native f checks) = some .encoding :=
+  ⟨rfl, rfl⟩
+
+/-- The route-fixed preflight of a native route, branch by branch: another payload kind or
+another sender is `nativeShape`; an unestablished writer is `nativeAgreement`; every other
+native failure is `nativeShape`; and an admitted frame passes only with complete evidence. -/
+theorem wire_preflight_native (a : UPProtocol.Wires.Native.Agreement)
+    (ctx : UPProtocol.Profile.Wires.Native.ProfileContext)
+    (ok : UPProtocol.Wires.Native.setup a 48 = none) (src : Uri) (enc : Nat)
+    (bs : UPProtocol.Wires.Bytes) (available : Bool) (f : UPProtocol.Wires.Native.Frame)
+    (checks : UPProtocol.Profile.Wires.Native.ValueEvidence) :
+    Composition.preflight (.native a ctx ok) src (.serialized enc bs available) =
+      some .nativeShape ∧
+    (f.packet.sender ≠ rawFields src →
+      Composition.preflight (.native a ctx ok) src (.native f checks) = some .nativeShape) ∧
+    (f.packet.sender = rawFields src →
+      (nativePreflight ctx a f ok false = .error .agreement →
+        Composition.preflight (.native a ctx ok) src (.native f checks) =
+          some .nativeAgreement) ∧
+      (∀ why, nativePreflight ctx a f ok false = .error why → why ≠ .agreement →
+        Composition.preflight (.native a ctx ok) src (.native f checks) = some .nativeShape) ∧
+      (∀ shape, nativePreflight ctx a f ok false = .ok shape →
+        Composition.preflight (.native a ctx ok) src (.native f checks) =
+          if checks.complete then none else some .nativeShape)) := by
+  refine ⟨rfl, fun other => ?_, fun same => ⟨fun bad => ?_, fun why bad named => ?_,
+    fun shape good => ?_⟩⟩
+  · simp [Composition.preflight, other]
+  · simp [Composition.preflight, same, bad]
+  · cases why <;> first
+      | exact absurd rfl named
+      | simp [Composition.preflight, same, bad]
+  · simp [Composition.preflight, same, good]
+
+/-- A request image that fails the composition's integrity test is corrupt on the wire,
+whatever numbers are bound for its source. -/
+theorem requestWire_not_intact (x : ServerWire) (p : Payload)
+    (bad : x.wire.intact p = false) : requestWire x p = .corrupt := by
+  unfold Composition.intact at bad
+  unfold requestWire
+  simp only [bad, Bool.not_false, ↓reduceIte]
+
+/-- On a protected route, past the undeclared-source and TTL gates, the protected screen is the
+whole decision. -/
+private theorem screenServer_protected (wall : Option Nat) (rx : Receiver) (plain : PlainWire)
+    (req : ServerRequest) (declared : rx.admitsSource req.source = true)
+    (timely : requestTimeCheck wall true req = none) :
+    screenServer wall (some rx) plain req = screenProtected rx req := by
+  simp [screenServer, declared, timely]
+
+/-- A declared sender is never the undeclared-source admission. -/
+private theorem declared_not_undeclared (p : Plan) (s : RawSource) (declared : member p s = true) :
+    bindSource p s ≠ .undeclaredSource := by
+  unfold bindSource
+  simp only [declared, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  split <;> simp
+
+/-- An absent payload on a protected route is `unprotected` (`UNAUTHENTICATED`) whether or not
+the source binds numbers. Malformed source metadata cannot rename it. -/
+theorem unprotected_precedes_source_binding (wall : Option Nat) (rx : Receiver)
+    (plain : PlainWire) (req : ServerRequest) (declared : rx.admitsSource req.source = true)
+    (timely : requestTimeCheck wall true req = none)
+    (method : rx.responder.role.sender = rawFields req.method)
+    (enabled : bindSource rx.current.table.plan (rawFields req.source) ≠ .setup)
+    (absent : req.payload.filter Payload.present = none) :
+    (screenServer wall (some rx) plain req).decision =
+      ⟨.unprotected, some .unprotected, .silent⟩ ∧
+    (screenServer wall (some rx) plain req).decision.verdict.localCode = .unauthenticated ∧
+    (screenServer wall (some rx) plain req).next = some rx := by
+  have member : member rx.current.table.plan (rawFields req.source) = true := declared
+  rw [screenServer_protected wall rx plain req declared timely]
+  unfold screenProtected
+  cases bound : bindSource rx.current.table.plan (rawFields req.source) with
+  | undeclaredSource => exact absurd bound (declared_not_undeclared _ _ member)
+  | setup => exact absurd bound enabled
+  | invalidMetadata => simp [method, absent, earlyScreen, ServerAdmitVerdict.localCode]
+  | bound n => simp [method, absent, earlyScreen, ServerAdmitVerdict.localCode]
+
+/-- A present payload under another encoding is equally `unprotected` ahead of the source's
+numerical binding. -/
+theorem other_encoding_precedes_source_binding (wall : Option Nat) (rx : Receiver)
+    (plain : PlainWire) (req : ServerRequest) (p : Payload)
+    (declared : rx.admitsSource req.source = true)
+    (timely : requestTimeCheck wall true req = none)
+    (method : rx.responder.role.sender = rawFields req.method)
+    (enabled : bindSource rx.current.table.plan (rawFields req.source) ≠ .setup)
+    (present : req.payload.filter Payload.present = some p)
+    (other : p.encoding ≠ rx.codec.composition.encoding) :
+    (screenServer wall (some rx) plain req).decision =
+      ⟨.unprotected, some .unprotected, .silent⟩ ∧
+    (screenServer wall (some rx) plain req).next = some rx := by
+  have member : member rx.current.table.plan (rawFields req.source) = true := declared
+  rw [screenServer_protected wall rx plain req declared timely]
+  unfold screenProtected
+  cases bound : bindSource rx.current.table.plan (rawFields req.source) with
+  | undeclaredSource => exact absurd bound (declared_not_undeclared _ _ member)
+  | setup => exact absurd bound enabled
+  | invalidMetadata => simp [method, present, other, earlyScreen]
+  | bound n => simp [method, present, other, earlyScreen]
+
+/-- The decision for a declared sender whose source binds no numbers, on a present payload of
+the route's protected encoding. The image is judged first, in the wire's own order: the
+route-fixed preflight, then integrity, then an undeclared Data-ID. Only an intact frame with a
+declared Data-ID ends as the source-metadata refusal. Every case is silent, keeps the receiver
+and saves no tag. -/
+theorem unbound_source_decision (wall : Option Nat) (rx : Receiver) (plain : PlainWire)
+    (req : ServerRequest) (p : Payload) (declared : rx.admitsSource req.source = true)
+    (timely : requestTimeCheck wall true req = none)
+    (method : rx.responder.role.sender = rawFields req.method)
+    (unbound : bindSource rx.current.table.plan (rawFields req.source) = .invalidMetadata)
+    (present : req.payload.filter Payload.present = some p)
+    (encoded : p.encoding = rx.codec.composition.encoding) :
+    let q := screenServer wall (some rx) plain req
+    q.next = some rx ∧ q.saved.tag = none ∧ q.decision.reply = .silent ∧
+    (∀ c, rx.codec.composition.preflight req.source p = some c →
+      q.decision = ⟨.preflightFailed, some c, .silent⟩) ∧
+    (rx.codec.composition.preflight req.source p = none →
+      (rx.codec.composition.intact p = false →
+        q.decision = ⟨.wireRefused .corrupt, some .wireCorrupt, .silent⟩ ∧
+        q.decision.verdict.localCode = .dataLoss) ∧
+      (rx.codec.composition.intact p = true →
+        ((unboundFault rx.current.table.plan (field p.bytes 0 4)).isSome = true →
+          q.decision = ⟨.wireRefused .undeclaredDataId, some .wireUndeclaredId, .silent⟩) ∧
+        ((unboundFault rx.current.table.plan (field p.bytes 0 4)).isSome = false →
+          q.decision = ⟨.preflightFailed, some .encoding, .silent⟩))) := by
+  intro q
+  have shape : q = screenProtected rx req :=
+    screenServer_protected wall rx plain req declared timely
+  rw [shape]
+  unfold screenProtected
+  simp only [method, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, unbound, present, encoded]
+  cases pre : rx.codec.composition.preflight req.source p with
+  | some c => simp [earlyScreen]
+  | none =>
+    cases whole : rx.codec.composition.intact p with
+    | false => simp [earlyScreen, ServerAdmitVerdict.localCode]
+    | true =>
+      cases named : (unboundFault rx.current.table.plan (field p.bytes 0 4)).isSome <;>
+        simp [earlyScreen]
+
+end SourceBindingOrder
+
+/-- A non-OK plain response is admitted on its status alone exactly when its diagnostic
+projection is the one read from its retained body; otherwise it is refused as corrupt. -/
+theorem checkPlain_error_status (binding : Binding) (r : Request) (ev : ArrivalEvidence)
+    (wall : Option Nat) (failed : ev.response.code.getD 0 ≠ 0) :
+    checkPlain binding r ev wall =
+      if ev.response.parsed = parsedDetail ev.response.body then .terminal
+      else .refused .wireCorrupt := by
+  unfold checkPlain
+  simp only [bne_iff_ne, ne_eq, failed, not_false_eq_true, ↓reduceIte, beq_iff_eq]
+
+/-- An absent payload never refuses a non-OK plain response: with no body and no diagnostic the
+status alone completes the call (`req~rpc-nonprotected-error-admission~1`). -/
+theorem checkPlain_error_without_payload (binding : Binding) (r : Request)
+    (ev : ArrivalEvidence) (wall : Option Nat) (failed : ev.response.code.getD 0 ≠ 0)
+    (empty : ev.response.body = none) (plain : ev.response.parsed = none) :
+    checkPlain binding r ev wall = .terminal := by
+  rw [checkPlain_error_status binding r ev wall failed]
+  simp [empty, plain, parsedDetail]
+
+/-- A diagnostic projection that the retained body does not carry is refused as corrupt and
+never delivered. -/
+theorem checkPlain_fabricated_diagnostic (binding : Binding) (r : Request)
+    (ev : ArrivalEvidence) (wall : Option Nat) (failed : ev.response.code.getD 0 ≠ 0)
+    (forged : ev.response.parsed ≠ parsedDetail ev.response.body) :
+    checkPlain binding r ev wall = .refused .wireCorrupt := by
+  rw [checkPlain_error_status binding r ev wall failed]
+  simp [forged]
+
+section SourceBindingTraces
+set_option maxRecDepth 9000
+
+open UPProtocol.Wires.E2E
+open UPProtocol.Wires.Serialized
+open UPProtocol.Profile.Wires.Rpc
+open UPProtocol.Profile.Wires.Sender
+
+private def orderKey : RouteKey := ⟨.request, 1, some ⟨"ecusrv", 1, 1, 1, 1⟩, .named "ecusrv"⟩
+
+private def orderComp : UPProtocol.Wires.Serialized.Composition UPProtocol.Wires.Bytes :=
+  let dep : UPProtocol.Wires.Rpc.Deployment :=
+    { native := none, serialized := [(0xF010, ⟨0xF001, Codec.raw.grammar, 1, none, none⟩)] }
+  { inner :=
+      { valid := true, encoding := 0xF001, grammar := Codec.raw.grammar, version := 1,
+        minimum := 0, maximum := some 16, maxInput := some 16, grammarMax := some 16,
+        allocateWrite := false, allocateRead := false, encode := fun bs => some bs,
+        decode := fun bs => some bs, binding := ⟨0xF001, Codec.raw.grammar, 1⟩ }
+    deployment := dep, outer := 0xF010, kind := .request, maxExtent := 100, routeBound := 100,
+    policy := { deployment := dep, ceilings := [(0xF010, 100)] } }
+
+private def orderReceiver : Option Receiver := do
+  let role : SendingRole :=
+    ⟨"srv", ⟨.response, 1, none, .named "ecusrv"⟩, ⟨"ecusrv", 1, 1, 1, 1⟩, .name "ecusrv"⟩
+  let responder ← (openBoundResponder role none).toOption
+  let plan : Plan :=
+    { key := orderKey
+      senders := [⟨"cli", ⟨"ecucli", 2, 1, 1, 0⟩, orderKey, .name "ecucli"⟩]
+      configured := .name "ecusrv" }
+  let table ← (rustTable plan (fun _ => .counter) ⟨.qm, .e2e, .off⟩
+    (fun _ => ⟨1, by decide, by decide⟩)).toOption
+  return ⟨responder, table, .serialized orderComp⟩
+
+/-- A request to the protected method from the given source authority. -/
+private def orderRequest (host : String) (payload : Option Payload) : ServerRequest :=
+  { id := 1, method := ⟨"ecusrv", 1, 1, 1, 1⟩, source := ⟨host, 2, 1, 1, 0⟩, createdAt := 10,
+    ttl := 100, payload := payload }
+
+private def orderDecision (host : String) (payload : Option Payload) : Option ServerDecision :=
+  orderReceiver.map fun rx =>
+    (screenServer (some 20) (some rx) (.serialized 0) (orderRequest host payload)).decision
+
+-- H2-10 regression on a declared sender whose authority `BAD/HOST` binds no numbers. An absent
+-- payload is `unprotected` (`UNAUTHENTICATED`) and a corrupt E2E image is `corrupt`
+-- (`DATA_LOSS`), exactly as for the bindable sender `ecucli`; neither is the `INVALID_ARGUMENT`
+-- encoding refusal. An oversized image is still the route preflight. Authority normalization
+-- does not reduce in the kernel, so this fixture is evaluated; the order itself is proved
+-- for every receiver in `unprotected_precedes_source_binding` and `unbound_source_decision`.
+#guard
+  let corrupt := some (Payload.serialized 0xF010 (List.replicate 48 0) true)
+  let oversize := some (Payload.serialized 0xF010 (List.replicate 200 0) true)
+  orderReceiver.isSome &&
+    orderReceiver.map (·.admitsSource ⟨"BAD/HOST", 2, 1, 1, 0⟩) == some true &&
+    orderDecision "ecucli" none == some ⟨.unprotected, some .unprotected, .silent⟩ &&
+    orderDecision "BAD/HOST" none == some ⟨.unprotected, some .unprotected, .silent⟩ &&
+    orderDecision "BAD/HOST" (some (.serialized 0xF011 [] true)) ==
+      some ⟨.unprotected, some .unprotected, .silent⟩ &&
+    orderDecision "BAD/HOST" corrupt ==
+      some ⟨.wireRefused .corrupt, some .wireCorrupt, .silent⟩ &&
+    orderDecision "ecucli" corrupt == some ⟨.wireRefused .corrupt, some .wireCorrupt, .silent⟩ &&
+    orderDecision "BAD/HOST" oversize == some ⟨.preflightFailed, some .encoding, .silent⟩ &&
+    ServerAdmitVerdict.unprotected.localCode == .unauthenticated &&
+    (ServerAdmitVerdict.wireRefused .corrupt).localCode == .dataLoss &&
+    ServerAdmitVerdict.preflightFailed.localCode == .invalidArgument
+
+end SourceBindingTraces
+
+private def plainFailure (parsed : Option ReceivedStatus) (body : Option Bytes) :
+    ArrivalEvidence :=
+  { response :=
+      { id := 2, reqid := 1, source := ⟨"ecusrv", 1, 1, 1, 1⟩, sink := ⟨"ecucli", 2, 1, 1, 0⟩,
+        ttl := 0, priority := .cs4, code := some 3, body := body, parsed := parsed }
+    responseCreatedAt := 10, outer := none }
+
+private def plainCall : Request :=
+  { id := 1, start := 0, method := ⟨"ecusrv", 1, 1, 1, 1⟩, source := ⟨"ecucli", 2, 1, 1, 0⟩,
+    ttl := 200, priority := .cs4, payload := none, protectedRoute := false }
+
+/-- H2-10 regression on the plain client path. A non-OK response without a body completes on its
+status alone, and one that fabricates a diagnostic its body does not carry is refused as
+corrupt. -/
+theorem plain_error_diagnostic_regression :
+    let binding : Binding := { exactReceivers := false, protection := none, plain := .serialized 0 }
+    checkPlain binding plainCall (plainFailure none none) (some 20) = .terminal ∧
+    checkPlain binding plainCall
+      (plainFailure (some ⟨3, some "forged", [[0xDE, 0xAD]]⟩) none) (some 20) =
+        .refused .wireCorrupt := by
+  decide
 
 /-- The wire supplies both the bit and the kind using the same history, stamp and cause. -/
 theorem classifier_exact (x : ServerWire) (tag : UPProtocol.Wires.E2E.Stamp)
@@ -2178,6 +2535,14 @@ theorem serverAdmit_step (m : ProfileSystem) (req : ServerRequest) (send : Bool)
           · exact .refl m
           · exact .refl m
 
+/-- Checked server admission allocates at most one fresh ID; a capacity drop allocates none. -/
+theorem serverAdmitChecked_step (m : ProfileSystem) (req : ServerRequest) (send : Bool) :
+    AnswerStep m (serverAdmitChecked m req send).2 := by
+  unfold serverAdmitChecked
+  split
+  · exact .refl m
+  · exact serverAdmit_step m req send
+
 /-- Handler completion allocates at most one fresh ID. -/
 theorem serverComplete_step (m : ProfileSystem) (result : Finish) (send : Bool) :
     AnswerStep m (serverComplete m result send) := by
@@ -2241,7 +2606,7 @@ theorem stepProfile_step (m : ProfileSystem) (clk : ClockSample) (e : ProfileEve
     split
     · exact .refl t
     · split <;> exact .refl t
-  | serverAdmit req send => exact serverAdmit_step t req send
+  | serverAdmit req send => exact serverAdmitChecked_step t req send
   | serverComplete res send => exact serverComplete_step t res send
   | deliver i g ev =>
     have := deliverIngress_same t i g ev
@@ -3221,7 +3586,7 @@ private theorem good_native (req : ServerRequest)
       .bound ⟨rId,[rId,altId]⟩ := by decide +kernel
   have hpre : serverPreflight (activeNative.snapshot ⟨rId,[rId,altId]⟩)
       pSrc (.native goodFrame completeChecks) = none := by decide +kernel
-  have henc : (activeNative.snapshot ⟨rId,[rId,altId]⟩).wire.encoding =
+  have henc : activeNative.codec.composition.encoding =
       (Payload.native goodFrame completeChecks).encoding := by decide +kernel
   have success := screen_success activeNative req ⟨rId,[rId,altId]⟩
     (.native goodFrame completeChecks) _ rfl (by decide +kernel) native_ok
@@ -3250,7 +3615,7 @@ theorem server_native_agreement :
     have hpre : serverPreflight (activeNative.snapshot ⟨rId,[rId,altId]⟩) pSrc
         (image pSrc (requestBytes rId valueBody) false) = some .nativeAgreement := by
       decide +kernel
-    have henc : (activeNative.snapshot ⟨rId,[rId,altId]⟩).wire.encoding =
+    have henc : activeNative.codec.composition.encoding =
         (image pSrc (requestBytes rId valueBody) false).encoding := by decide +kernel
     have hf : bad.payload.filter Payload.present =
         some (image pSrc (requestBytes rId valueBody) false) := rfl
@@ -3260,6 +3625,7 @@ theorem server_native_agreement :
     have httl : bad.ttl = 10 := rfl
     have hmem : activeNative.admitsSource pSrc = true := by decide +kernel
     simp [m,acceptAt,stepProfile,ClockSample.both,ClockSample.normalize,closeAllDue,
+      serverAdmitChecked,capacityDrop,
       serverAdmit,screenServer,requestTimeCheck,hmem,screenProtected,hmeth,hsrc,hstart,httl,
       hrole,hn,hf,henc,hpre,earlyScreen,refuseRequest,IngressCounters.recordServerRefusal,
       IngressCounters.totalServerRefusals, IngressCounters.serverDecodeRefusals]
@@ -3273,6 +3639,7 @@ theorem server_native_agreement :
   have src : good.source = pSrc := rfl
   have hmem : activeNative.admitsSource pSrc = true := by decide +kernel
   simp [accepted,acceptAt,stepProfile,ClockSample.both,ClockSample.normalize,closeAllDue,
+    serverAdmitChecked,capacityDrop,
     serverAdmit,hm,meth,hs,screenServer,requestTimeCheck,src,hmem,ttl,start,ok,hh,hd,id]
 
 /-- A real checked table before and after the same request. The duplicate's mandated
@@ -3314,7 +3681,8 @@ private def checkedDuplicate : Bool :=
 theorem checked_duplicate_advisory : checkedDuplicate = true := by decide +kernel
 
 /-- The declared name and its raw empty-host alias derive the same ID. Only the former
-is declared. Neither an old copy nor a failed age read can bypass the membership refusal. -/
+is declared. Neither an old copy nor a failed age read can bypass the membership refusal.
+A forged cached number cannot admit an ID outside the plan: it is refused as undeclared. -/
 theorem named_only_rejects_raw :
     let base := pBase pProtInv
     let raw := { pOk with rawSource := pBare }
@@ -3331,7 +3699,8 @@ theorem named_only_rejects_raw :
     bindSource pPlan (rawFields pBare) = .undeclaredSource ∧
     refused raw = true ∧ refused { raw with responseCreatedAt := 1 } = true ∧
     refused { raw with ageRead := .separate none } = true ∧
-    crossed.ingress.identityMismatch = 1 ∧ pOutcome crossed = none := by decide +kernel
+    crossed.ingress.undeclaredId = 1 ∧ crossed.ingress.identityMismatch = 0 ∧
+    pOutcome crossed = none := by decide +kernel
 
 /-- Incomplete preflight evidence is silent even with a damaged CRC or a held sender.
 There is one refusal, one owner submission and no competing debit. -/
@@ -3421,12 +3790,14 @@ theorem delivered_duplicate_never_final :
     test srv = true ∧ test { srv with protection := some forged } = true ∧
     test { srv with id := 7, protection := none } = true := by decide +kernel
 
-/-- Every checked serialized error on a consistently bound route survives the adapter.
-Neither the wire reader nor its reported cause depends on an extra execution clock sample. -/
+/-- Every checked serialized error survives the adapter, whether or not the sender binds:
+the wire judgment itself orders corruption, the physical ceiling, the undeclared Data-ID and
+the identity mismatch (`req~wire-e2e-corrupt-first~1`,
+`req~wire-e2e-undeclared-before-mismatch~1`). Neither the wire reader nor its reported cause
+depends on an extra execution clock sample. -/
 theorem serialized_refusal_projection (s : ProfileSlot) (r : Request) (cfg : Protection)
     (ev : ArrivalEvidence) (d : Serialized.Composition UPProtocol.Wires.Bytes)
     (pkt : UPProtocol.Wires.Rpc.Packet) (available : Bool) (why : UPProtocol.Wires.Rpc.Failure)
-    (bound : bindSource cfg.plan pkt.sender = .bound cfg.numbers)
     (failed : Serialized.checkReply (wireClient s r cfg) d pkt available = .error why) :
     verifySerialized cfg ev d pkt available = .error (PayloadFailure.ofWire why) := by
   let c : UPProtocol.Wires.Rpc.Client :=
@@ -3434,7 +3805,7 @@ theorem serialized_refusal_projection (s : ProfileSlot) (r : Request) (cfg : Pro
       plan := cfg.plan, clientID := cfg.tag.client, sent := cfg.tag.sent }
   have actual : Serialized.checkReply c d pkt available = .error why := failed
   unfold c at actual
-  simp only [verifySerialized, actual, bound, bne_self_eq_false]
+  simp only [verifySerialized, actual]
   cases why <;> try rfl
   rename_i fault
   cases fault <;> rfl
@@ -3464,10 +3835,10 @@ private def mixedSender (other : Locality) : Bool := Id.run do
   let t := sendTo m ev
   return pOutcome t == pDelivOk && t.ingress.totalClientRefusals == 0 &&
     age.ingress.wallClockInvalid == 1 && age.ingress.undeclaredSource == 0 &&
-    id.ingress.identityMismatch == 1 && pOutcome id == none
+    id.ingress.identityMismatch == 0 && pOutcome id == pDelivOk
 
-/-- An unrelated explicit sender can use either locality. A crossed number cannot refuse
-membership, suppress an age failure or turn into a successful delivery. -/
+/-- An unrelated explicit sender can use either locality. A crossed cached number cannot refuse
+membership, suppress an age failure or refuse the correctly identified reply. -/
 theorem mixed_declared_sender :
     mixedSender (.named "b") = true ∧ mixedSender .explicitNone = true := by
   constructor <;> decide +kernel
@@ -3990,5 +4361,609 @@ theorem misbound_receiving_setup_diagnostics :
     [rawFields bare2, rawFields { bare2 with service := 8 }]⟩
 
 end ServerTraces
+
+/-! ## Batch 0E Profile repairs (`R2-PRO-12`, `R2-PRO-13`, `R2-PRO-14`) -/
+
+section Batch0EProfile
+
+/-- `R2-PRO-12`: the cached `numbers` field takes no part in serialized response verification.
+Identity comes from the validated plan (`req~ssr-e2e-declared-ids-only~1`). -/
+theorem verifySerialized_ignores_numbers (cfg : Protection) (ns : Numbers) (ev : ArrivalEvidence)
+    (d : UPProtocol.Wires.Serialized.Composition UPProtocol.Wires.Bytes)
+    (pkt : UPProtocol.Wires.Rpc.Packet) (available : Bool) :
+    verifySerialized { cfg with numbers := ns } ev d pkt available =
+      verifySerialized cfg ev d pkt available := rfl
+
+/-- `R2-PRO-12` native erratum: the native path also binds identity from the plan, so the cached
+`numbers` field cannot change a native verification either. -/
+theorem verifyResponse_ignores_numbers (cfg : Protection) (ns : Numbers) (ev : ArrivalEvidence)
+    (p : Payload) :
+    verifyResponse { cfg with numbers := ns } ev p = verifyResponse cfg ev p := rfl
+
+/-- `R2-PRO-12` on the whole protected check, both paths. -/
+theorem checkProtected_ignores_numbers (cfg : Protection) (ns : Numbers) (r : Request)
+    (ev : ArrivalEvidence) (wall : Option Nat) :
+    checkProtected { cfg with numbers := ns } r ev wall = checkProtected cfg r ev wall := rfl
+
+/-- `R2-PRO-12` differential trace. A stale cached sender set no longer refuses a reply from the
+declared sender with the derived ID (formerly a false `identityMismatch`). A reply carrying an
+ID outside the plan's declared set is still refused as undeclared, and the undeclared raw alias
+is still refused for membership, whatever the cache holds
+(`req~ssr-e2e-undeclared-id-refused~1`). -/
+theorem stale_numbers_no_false_identity_refusal :
+    let stale := pBase pProtInv none { protection := some { pCfg with numbers := ⟨5,[5]⟩ } }
+    let good := sendTo stale pOk
+    let other := sendTo stale (pEv pAns (pReply 0 0 0 [1] pTag 5))
+    let alias := sendTo stale { pOk with rawSource := pBare }
+    pOutcome good = pDelivOk ∧ good.ingress.totalClientRefusals = 0 ∧
+    good.ingress.identityMismatch = 0 ∧
+    pOutcome other = none ∧ other.ingress.undeclaredId = 1 ∧
+    other.ingress.identityMismatch = 0 ∧
+    pOutcome alias = none ∧ alias.ingress.undeclaredSource = 1 := by
+  refine ⟨?_,?_,?_,?_,?_,?_,?_,?_⟩ <;> decide +kernel
+
+/-- `R2-PRO-13`: a serialized plain selection always carries an identifier in `0x0000`..`0xFFFF`
+(`dsn~up-attributes-payload-encoding-id-range~1`). -/
+theorem plainWire_serialized_encoding_lt (e : UPProtocol.Basics.Id16) :
+    (PlainWire.serialized e).encoding < 65536 := e.isLt
+
+/-- `R2-PRO-13` checked adapter: every in-range raw identifier round-trips unchanged. -/
+theorem plainWire_serialized?_roundtrip (n : Nat) (h : n < 65536) :
+    (PlainWire.serialized? n).map PlainWire.encoding = some n := by
+  simp [PlainWire.serialized?, h, PlainWire.encoding]
+
+/-- `R2-PRO-13` checked adapter: an out-of-range raw identifier is refused, never wrapped,
+truncated or clamped (`req~uattributes-data-model-proto-read-width~2`). -/
+theorem plainWire_serialized?_wide (n : Nat) (h : 65536 ≤ n) :
+    PlainWire.serialized? n = none := by
+  simp [PlainWire.serialized?, Nat.not_lt.mpr h]
+
+/-- `R2-PRO-13` plain check: a present payload whose raw identifier exceeds `0xFFFF` is refused as
+an encoding mismatch on every serialized plain route, so no selection can accept it. -/
+theorem checkPlain_wide_encoding_refused (binding : Binding) (e : UPProtocol.Basics.Id16)
+    (r : Request) (ev : ArrivalEvidence) (wall : Option Nat) (n : Nat)
+    (bs : UPProtocol.Wires.Bytes) (ok : Bool) (sel : binding.plain = .serialized e)
+    (code : ev.response.code.getD 0 = 0) (outer : ev.outer = some (.serialized n bs ok))
+    (wide : 65536 ≤ n) :
+    checkPlain binding r ev wall = .refused .encoding := by
+  have ne : n ≠ e.val := by have := e.isLt; omega
+  simp [checkPlain, code, outer, sel, Option.filter_some, Payload.present, Payload.encoding,
+    PlainWire.encoding, ne]
+
+/-- `R2-PRO-13` concrete trace (the `PP2-02` probe, ported well typed). The checked adapter refuses
+`65536` and keeps the opaque top value `65535`. A route selecting `65535` delivers a matching
+payload and refuses one tagged `65536` as an encoding mismatch. -/
+theorem plain_encoding_width :
+    let top := pBase pInv none { plain := .serialized 65535 }
+    let wide := sendTo top { pPlain with outer := some (.serialized 65536 [1] true) }
+    PlainWire.serialized? 65536 = none ∧
+    (PlainWire.serialized? 65535).map PlainWire.encoding = some 65535 ∧
+    pOutcome (sendTo top { pPlain with outer := some (.serialized 65535 [1] true) }) =
+      pDelivOk ∧
+    pOutcome wide = none ∧ wide.ingress.encoding = 1 := by
+  refine ⟨?_,?_,?_,?_,?_⟩ <;> decide +kernel
+
+/-- `R2-PRO-14`: a failed required clock read on a pending call keys the expiry by the retained
+response route's method, else by the requested method, exactly as `recordClient` keys refusals
+(`req~ssr-clock-failure-counted~1`, `req~ssr-rpc-refused-counted~1`). -/
+theorem expireIndexOnClockFailure_routeFaults (m : ProfileSystem) (i : Bool) (s : ProfileSlot)
+    (r : Request) (hs : m.slots i = some s) (pending : s.outcome = none)
+    (req : s.request = some r) :
+    (expireIndexOnClockFailure m i).routeFaults =
+      bumpFault m.routeFaults ((s.responseRoute.map ResponseRoute.method).getD r.method)
+        .deadlineClockFailure := by
+  simp [expireIndexOnClockFailure, hs, pending, req]
+
+/-- `R2-PRO-14` with no retained route: the requested method keys the expiry. -/
+theorem expireIndexOnClockFailure_no_route (m : ProfileSystem) (i : Bool) (s : ProfileSlot)
+    (r : Request) (hs : m.slots i = some s) (pending : s.outcome = none)
+    (req : s.request = some r) (none_route : s.responseRoute = none) :
+    (expireIndexOnClockFailure m i).routeFaults =
+      bumpFault m.routeFaults r.method .deadlineClockFailure := by
+  simp [expireIndexOnClockFailure, hs, pending, req, none_route]
+
+/-- `R2-PRO-14` concrete trace (the `PP2-03` probe). A call to the empty-host alias of the method
+resolves to the method. A tied encoding refusal and the later failed wall read count under the
+same resolved method, never under the alias. The expiry counts once and adds no frame refusal,
+and a repeated failure on the now terminal slot changes nothing. -/
+theorem clock_failure_keyed_by_resolved_method :
+    let s := sendTo (pBase { pInv with method := pBare, localAuthority := "b" })
+      { pPlain with outer := some (.serialized 1 [1] true) }
+    let t := stepProfile s (.wallFailed 106) .closeDue
+    let again := stepProfile t (.wallFailed 107) .closeDue
+    resolveLocal "b" pBare = pMeth ∧
+    pOutcome t = pExpired ∧ t.ingress.encoding = 1 ∧ t.ingress.totalClientRefusals = 1 ∧
+    t.ingress.deadlineClockFailures = 1 ∧
+    faultObservation t pMeth (.client .encoding) = 1 ∧
+    faultObservation t pMeth .deadlineClockFailure = 1 ∧
+    faultObservation t pBare .deadlineClockFailure = 0 ∧
+    again.ingress.deadlineClockFailures = 1 ∧
+    faultObservation again pMeth .deadlineClockFailure = 1 := by
+  refine ⟨?_,?_,?_,?_,?_,?_,?_,?_,?_,?_⟩ <;> decide +kernel
+
+end Batch0EProfile
+
+section RtfixACL3A
+
+open UPProtocol.Wires
+
+/-! ### RTFIX-A `CL-3A`: the serialized adapter keeps the wire refusal order for any sender -/
+
+/-- The checked client that `verifySerialized` builds for one arrival. -/
+private abbrev serialClient (cfg : Protection) (ev : ArrivalEvidence) :
+    UPProtocol.Wires.Rpc.Client :=
+  { tenure := ⟨cfg.method.resource.toNat,ev.response.reqid,0⟩, deadline := 0
+    plan := cfg.plan, clientID := cfg.tag.client, sent := cfg.tag.sent }
+
+/-- `req~wire-e2e-corrupt-first~1`: within the ceiling a corrupt serialized response from a
+declared sender is `.wireCorrupt` whether or not that sender binds, an unbindable explicit
+sender included. -/
+theorem serialized_corrupt_first_any_sender (cfg : Protection) (ev : ArrivalEvidence)
+    (d : Serialized.Composition UPProtocol.Wires.Bytes) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (available : Bool) (hs : Serialized.setup d = true) (hk : d.kind = .response)
+    (known : E2E.member cfg.plan pkt.sender = true) (fits : pkt.bytes.length ≤ d.outerCeiling)
+    (bad : UPProtocol.Wires.E2E.integrity .response pkt.bytes (pkt.bytes.drop 48)
+      (UPProtocol.Wires.E2E.field pkt.bytes 29 1 == 0 ||
+        (Serialized.details d (UPProtocol.Wires.E2E.field pkt.bytes 29 1)).isSome ||
+        (pkt.bytes.drop 48).isEmpty) = false) :
+    verifySerialized cfg ev d pkt available = .error .wireCorrupt := by
+  have h := Serialized.integrity_precedes (serialClient cfg ev) d pkt available hs hk known fits
+    bad
+  simp only [verifySerialized, serialClient] at h ⊢
+  simp only [h]
+  rfl
+
+/-- The physical ceiling precedes source binding in the adapter: one octet past
+`outerCeiling` is `.encoding` for any declared sender, bound or not. -/
+theorem serialized_ceiling_any_sender (cfg : Protection) (ev : ArrivalEvidence)
+    (d : Serialized.Composition UPProtocol.Wires.Bytes) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (available : Bool) (hs : Serialized.setup d = true) (hk : d.kind = .response)
+    (known : E2E.member cfg.plan pkt.sender = true) (over : d.outerCeiling < pkt.bytes.length) :
+    verifySerialized cfg ev d pkt available = .error .encoding := by
+  have h := Serialized.ceiling_precedes_source (serialClient cfg ev) d pkt available hs hk known
+    over
+  simp only [verifySerialized, serialClient] at h ⊢
+  simp only [h]
+  rfl
+
+/-- `req~wire-e2e-undeclared-before-mismatch~1`: an intact response from an unbindable sender
+naming a Data-ID outside the route's declared IDs is `.undeclaredId`. -/
+theorem serialized_unbound_undeclared (cfg : Protection) (ev : ArrivalEvidence)
+    (d : Serialized.Composition UPProtocol.Wires.Bytes) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (available : Bool) (ids : List Nat) (hs : Serialized.setup d = true)
+    (hk : d.kind = .response) (known : E2E.member cfg.plan pkt.sender = true)
+    (fits : pkt.bytes.length ≤ d.outerCeiling)
+    (good : UPProtocol.Wires.E2E.integrity .response pkt.bytes (pkt.bytes.drop 48)
+      (UPProtocol.Wires.E2E.field pkt.bytes 29 1 == 0 ||
+        (Serialized.details d (UPProtocol.Wires.E2E.field pkt.bytes 29 1)).isSome ||
+        (pkt.bytes.drop 48).isEmpty) = true)
+    (unbound : ∀ n, UPProtocol.Wires.E2E.bindSource cfg.plan pkt.sender ≠ .bound n)
+    (route : UPProtocol.Wires.E2E.configureRoute cfg.plan = some ids)
+    (outside : UPProtocol.Wires.E2E.field pkt.bytes 0 4 ∉ ids) :
+    verifySerialized cfg ev d pkt available = .error .undeclaredId := by
+  have h := Serialized.unbound_undeclared_precedes_mismatch (serialClient cfg ev) d pkt
+    available ids hs hk known fits good unbound route outside
+  simp only [verifySerialized, serialClient] at h ⊢
+  simp only [h]
+  rfl
+
+/-- Control: an intact response from an unbindable sender naming a declared Data-ID stays an
+identity mismatch. -/
+theorem serialized_unbound_declared_mismatch (cfg : Protection) (ev : ArrivalEvidence)
+    (d : Serialized.Composition UPProtocol.Wires.Bytes) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (available : Bool) (hs : Serialized.setup d = true)
+    (hk : d.kind = .response) (known : E2E.member cfg.plan pkt.sender = true)
+    (fits : pkt.bytes.length ≤ d.outerCeiling)
+    (good : UPProtocol.Wires.E2E.integrity .response pkt.bytes (pkt.bytes.drop 48)
+      (UPProtocol.Wires.E2E.field pkt.bytes 29 1 == 0 ||
+        (Serialized.details d (UPProtocol.Wires.E2E.field pkt.bytes 29 1)).isSome ||
+        (pkt.bytes.drop 48).isEmpty) = true)
+    (unbound : ∀ n, UPProtocol.Wires.E2E.bindSource cfg.plan pkt.sender ≠ .bound n)
+    (inside : ∀ ids, UPProtocol.Wires.E2E.configureRoute cfg.plan = some ids →
+      UPProtocol.Wires.E2E.field pkt.bytes 0 4 ∈ ids) :
+    verifySerialized cfg ev d pkt available = .error .identityMismatch := by
+  have h := Serialized.unbound_declared_mismatch (serialClient cfg ev) d pkt
+    available hs hk known fits good unbound inside
+  simp only [verifySerialized, serialClient] at h ⊢
+  simp only [h]
+  rfl
+
+end RtfixACL3A
+
+/-! ## Lease drop on a pending call -/
+
+/-- Dropping the lease of a still-pending call at a readable instant is its cancellation: the
+tenure ends as abandoned at that instant and the lease is consumed in the same step, exactly as
+`abandon` with the empty release pass does (`req~ssr-peer-rpc-tenure-ended-cancellation~1`). -/
+theorem pending_drop_lease_cancels (s : ProfileSlot) (w : Nat) :
+    (drivePending s (some w) .dropLease).outcome = some .abandoned ∧
+    (drivePending s (some w) .dropLease).leaseHeld = false ∧
+    (drivePending s (some w) .dropLease).logicalClosedAt = some w ∧
+    (drivePending s (some w) .dropLease).owned = s.owned ∧
+    drivePending s (some w) .dropLease = drivePending s (some w) (.abandon {}) := by
+  refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+  have keep : s.owned.filter (fun _ => true) = s.owned :=
+    List.filter_eq_self.mpr fun _ _ => rfl
+  simp [drivePending, releaseOwners, gatedPass, clean, Pass.canFree, keep]
+
+/-- Without a readable wall value neither cancellation path acts on a pending call: the lease
+stays attached and the call stays pending until the failed read expires it. -/
+theorem pending_drop_lease_needs_clock (s : ProfileSlot) (p : Pass) :
+    drivePending s none .dropLease = s ∧ drivePending s none (.abandon p) = s :=
+  ⟨rfl, rfl⟩
+
+/-- No caller action detaches the lease from an open call. After any `drivePending` step a slot
+that is still pending still holds the lease it held before, so no later response can complete a
+call whose caller has let go of it (`req~sdk-owned-frame-async-kept-stale-completion~1`). -/
+theorem pending_lease_never_detached (s : ProfileSlot) (wall : Option Nat) (a : ProfileAction)
+    (held : s.leaseHeld = true) (pending : (drivePending s wall a).outcome = none) :
+    (drivePending s wall a).leaseHeld = true := by
+  cases a with
+  | report event =>
+    simp only [drivePending, applyReport] at pending ⊢
+    repeat' split
+    all_goals first | exact held | skip
+  | submit code =>
+    cases wall with
+    | none => exact held
+    | some w =>
+      simp only [drivePending] at pending ⊢
+      repeat' split
+      all_goals first | exact held | skip
+  | closeDeadline => exact held
+  | abandon pass =>
+    cases wall with
+    | none => exact held
+    | some w => simp [drivePending, releaseOwners] at pending
+  | observe => exact held
+  | dropLease =>
+    cases wall with
+    | none => exact held
+    | some w => simp [drivePending] at pending
+  | cleanup pass => simpa [drivePending, releaseOwners] using held
+
+/-- A committed outcome is never reopened by a caller action. -/
+private theorem settled_outcome_kept (s : ProfileSlot) (wall : Option Nat) (a : ProfileAction)
+    (e : ProfileEnd) (done : s.outcome = some e) : (driveSettled s wall a).outcome = some e := by
+  unfold driveSettled
+  cases e with
+  | delivered d =>
+    simp only [done]
+    cases a <;> simp only [driveDelivered, releaseOwners] <;> first | exact done | skip
+    split <;> exact done
+  | abandoned =>
+    simp only [done]
+    cases a <;> simp only [driveAbandoned, releaseOwners] <;> exact done
+  | lost => simp only [done]
+
+/-- The same guarantee through the clocked public driver: a slot that held its lease and is
+still pending after the step still holds it. -/
+theorem driven_pending_keeps_lease (s : ProfileSlot) (gen wall : Nat) (a : ProfileAction)
+    (held : s.leaseHeld = true) (pending : (driveProfile s gen wall a).outcome = none) :
+    (driveProfile s gen wall a).leaseHeld = true := by
+  unfold driveProfile at pending ⊢
+  split
+  · exact held
+  · rename_i same
+    simp only [same, Bool.false_eq_true, ↓reduceIte] at pending
+    have closedHeld : (closeSlotIfDue s wall).leaseHeld = true := by
+      unfold closeSlotIfDue
+      repeat' split
+      all_goals exact held
+    generalize closeSlotIfDue s wall = s1 at pending closedHeld ⊢
+    cases ho : s1.outcome with
+    | some e => rw [settled_outcome_kept s1 _ a e ho] at pending; cases pending
+    | none =>
+      unfold driveSettled at pending ⊢
+      simp only [ho] at pending ⊢
+      cases hr : s1.request with
+      | none => simpa [hr] using closedHeld
+      | some r =>
+        simp only [hr] at pending ⊢
+        exact pending_lease_never_detached s1 _ a closedHeld pending
+
+/-- The unclocked public driver gives the same guarantee: the failed read expires a pending
+call first, so no action can leave it pending without its lease. -/
+theorem driven_unclocked_keeps_lease (s : ProfileSlot) (gen : Nat) (a : ProfileAction)
+    (held : s.leaseHeld = true) (pending : (driveProfileUnclocked s gen a).outcome = none) :
+    (driveProfileUnclocked s gen a).leaseHeld = true := by
+  unfold driveProfileUnclocked at pending ⊢
+  split
+  · exact held
+  · rename_i same
+    simp only [same, Bool.false_eq_true, ↓reduceIte] at pending
+    have expiredHeld : (expireSlotOnClockFailure s).1.leaseHeld = true := by
+      unfold expireSlotOnClockFailure
+      repeat' split
+      all_goals exact held
+    generalize (expireSlotOnClockFailure s).1 = s1 at pending expiredHeld ⊢
+    cases ho : s1.outcome with
+    | some e => rw [settled_outcome_kept s1 _ a e ho] at pending; cases pending
+    | none =>
+      unfold driveSettled at pending ⊢
+      simp only [ho] at pending ⊢
+      cases hr : s1.request with
+      | none => simpa [hr] using expiredHeld
+      | some r =>
+        simp only [hr] at pending ⊢
+        exact pending_lease_never_detached s1 _ a expiredHeld pending
+
+/-- Strictly past the deadline the call expires first and the lease drop then acts on the
+committed expiry: the outcome is `DEADLINE_EXCEEDED`, never a cancellation, and the lease is
+consumed. -/
+theorem late_lease_drop_expires (s : ProfileSlot) (r : Request) (wall : Nat)
+    (request : s.request = some r) (pending : s.outcome = none)
+    (late : callDeadline r < wall) :
+    (driveProfile s s.tenure wall .dropLease).outcome =
+      some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded)) ∧
+    (driveProfile s s.tenure wall .dropLease).leaseHeld = false := by
+  simp [driveProfile, driveSettled, driveDelivered, closeSlotIfDue, request, pending, late]
+
+/-- At or before the deadline a lease drop on a pending call is its cancellation at that
+instant. -/
+theorem timely_lease_drop_abandons (s : ProfileSlot) (r : Request) (wall : Nat)
+    (request : s.request = some r) (pending : s.outcome = none)
+    (timely : wall ≤ callDeadline r) :
+    (driveProfile s s.tenure wall .dropLease).outcome = some .abandoned ∧
+    (driveProfile s s.tenure wall .dropLease).leaseHeld = false ∧
+    (driveProfile s s.tenure wall .dropLease).logicalClosedAt = some wall := by
+  simp [driveProfile, driveSettled, drivePending, closeSlotIfDue, request, pending,
+    Nat.not_lt.mpr timely]
+
+/-- A response that arrives after a pending call's lease was dropped is refused as late: it is
+counted once and no slot changes, so it can never complete the cancelled call
+(`req~ssr-peer-rpc-tenure-ended-cancellation~1`). -/
+theorem late_response_after_lease_drop (m : ProfileSystem) (i : Bool) (s : ProfileSlot)
+    (r : Request) (wall gen : Nat) (ev : ArrivalEvidence) (request : s.request = some r)
+    (pending : s.outcome = none) (timely : wall ≤ callDeadline r)
+    (slot : m.slots i = some (driveProfile s s.tenure wall .dropLease)) :
+    (deliverIngress m i gen ev).slots = m.slots ∧
+    (deliverIngress m i gen ev).ingress.lateResponses = m.ingress.lateResponses + 1 := by
+  have ended := (timely_lease_drop_abandons s r wall request pending timely).1
+  have h := late_response_counts_once_and_preserves_slots m i gen ev _ slot
+    (.inr (by rw [ended]; rfl))
+  exact ⟨h.2, h.1⟩
+
+/-- No caller action produces the `lost` terminal. It is not reachable from the drivers: a
+handle that is leaked without a drop is simply the trace with no further action, where the
+lease stays held and the owners stay charged. -/
+theorem drivers_never_lose (s : ProfileSlot) (wall : Option Nat) (a : ProfileAction)
+    (kept : s.outcome ≠ some .lost) : (driveSettled s wall a).outcome ≠ some .lost := by
+  cases ho : s.outcome with
+  | some e => rw [settled_outcome_kept s wall a e ho]; exact ho ▸ kept
+  | none =>
+    unfold driveSettled
+    simp only [ho]
+    cases hr : s.request with
+    | none => simp [ho]
+    | some r =>
+      simp only []
+      cases a with
+      | report event =>
+        simp only [drivePending, applyReport]
+        repeat' split
+        all_goals simp [ho]
+      | submit code =>
+        cases wall with
+        | none => simp [drivePending, ho]
+        | some w =>
+          simp only [drivePending]
+          repeat' split
+          all_goals simp [ho]
+      | closeDeadline => simp [drivePending, ho]
+      | abandon pass => cases wall <;> simp [drivePending, releaseOwners, ho]
+      | observe => simp [drivePending, ho]
+      | dropLease => cases wall <;> simp [drivePending, ho]
+      | cleanup pass => simp [drivePending, releaseOwners, ho]
+
+private def cancelInvocation : Invocation :=
+  { source := ⟨"client", 1, 1, 1, 0⟩, method := ⟨"server", 2, 1, 1, 1⟩, micros := 10000,
+    payload := some [1], protectedRoute := false }
+
+private def cancelResponse : ArrivalEvidence :=
+  { response :=
+      ⟨1, 0, cancelInvocation.method, cancelInvocation.source, 10, .cs4, some 0, some [9], none⟩
+    responseCreatedAt := 101
+    rawSource := cancelInvocation.method
+    outer := some (.serialized 0 [9] true)
+    ageRead := .sameAsDeadline }
+
+private def cancelPass : Pass := { ready := [.request, .result, .callback] }
+
+/-- H1-05 regression. A lease drop at 101 on the call pending since 100 cancels it: the response
+arriving at 102 is counted late and never becomes the outcome, nothing is observable, and the
+slot is reusable only as an abandoned call whose owners were released. Control: without the
+drop the same response is delivered at 102 and observed at 103, and the slot is not reusable
+while the lease is held. -/
+theorem pending_lease_drop_regression :
+    let m0 := stepInstant {} (.both 100)
+      [.invoke false cancelInvocation none {}, .act false 0 (.submit .ok)]
+    let m1 := stepProfile m0 (.both 101) (.act false 0 .dropLease)
+    let m2 := stepProfile m1 (.both 102) (.deliver false 0 cancelResponse)
+    let m3 := stepInstant m2 (.both 103)
+      [.act false 0 .observe, .act false 0 (.cleanup cancelPass)]
+    let c2 := stepProfile m0 (.both 102) (.deliver false 0 cancelResponse)
+    let c3 := stepInstant c2 (.both 103)
+      [.act false 0 .observe, .act false 0 (.cleanup cancelPass)]
+    (m1.slots false).map (fun s => (s.leaseHeld, s.outcome)) = some (false, some .abandoned) ∧
+    (m2.slots false).map (·.outcome) = some (some .abandoned) ∧
+    m2.ingress.lateResponses = 1 ∧ m1.ingress.lateResponses = 0 ∧
+    (m3.slots false).map (fun s => (s.observed.isSome, s.owned, slotAvailable s)) =
+      some (false, [], true) ∧
+    c2.ingress.lateResponses = 0 ∧
+    (c2.slots false).map (fun s => (s.leaseHeld, s.outcome == some .abandoned,
+      s.outcome.isSome)) = some (true, false, true) ∧
+    (c3.slots false).map (fun s => (s.observed.isSome, slotAvailable s)) =
+      some (true, false) := by
+  decide +kernel
+
+/-! ## Capacity drops and the installed receiver -/
+
+/-- The runtime dispatches every server request through the checked admission. -/
+theorem step_server_admit_checked (m : ProfileSystem) (raw : ClockSample) (req : ServerRequest)
+    (reverseCanSend : Bool) :
+    stepProfile m raw (.serverAdmit req reverseCanSend) =
+      (serverAdmitChecked (closeAllDue m (raw.normalize m.monoNow)) req reverseCanSend).2 := rfl
+
+/-- A request that passes every ordered check while the handler is busy is dropped with
+`RESOURCE_EXHAUSTED` and commits nothing: the installed receiver, with its replay history, is
+exactly as before, nothing is dispatched or counted as a check refusal, and only the frame's
+return and the capacity refusal are recorded. -/
+theorem busy_drop_commits_nothing (m : ProfileSystem) (req : ServerRequest) (send : Bool)
+    (u : Uri) (k : ResultType) (registered : m.method = some (u, k)) (matched : req.method = u)
+    (clean : (screenServer m.wallNow m.receiver m.plain req).decision.cause = none)
+    (busy : m.handler.isSome = true) :
+    serverAdmitChecked m req send = (.unmatched, unavailable m req .resourceExhausted) ∧
+    (serverAdmitChecked m req send).2.receiver = m.receiver ∧
+    (serverAdmitChecked m req send).2.handler = m.handler ∧
+    (serverAdmitChecked m req send).2.dispatched = m.dispatched ∧
+    (serverAdmitChecked m req send).2.ingress = m.ingress ∧
+    (serverAdmitChecked m req send).2.refusals = m.refusals ++ [.resourceExhausted] := by
+  have drop : capacityDrop m req = some .resourceExhausted := by
+    simp [capacityDrop, registered, matched, clean, busy]
+  simp [serverAdmitChecked, drop, unavailable]
+
+/-- A request whose ID was already dispatched is dropped with `FAILED_PRECONDITION` on an idle
+handler and commits nothing either. -/
+theorem duplicate_drop_commits_nothing (m : ProfileSystem) (req : ServerRequest) (send : Bool)
+    (u : Uri) (k : ResultType) (registered : m.method = some (u, k)) (matched : req.method = u)
+    (clean : (screenServer m.wallNow m.receiver m.plain req).decision.cause = none)
+    (idle : m.handler = none) (again : m.dispatched.contains req.id = true) :
+    serverAdmitChecked m req send = (.unmatched, unavailable m req .failedPrecondition) ∧
+    (serverAdmitChecked m req send).2.receiver = m.receiver ∧
+    (serverAdmitChecked m req send).2.dispatched = m.dispatched ∧
+    (serverAdmitChecked m req send).2.ingress = m.ingress ∧
+    (serverAdmitChecked m req send).2.refusals = m.refusals ++ [.failedPrecondition] := by
+  have listed : req.id ∈ m.dispatched := by simpa using again
+  have drop : capacityDrop m req = some .failedPrecondition := by
+    simp [capacityDrop, registered, matched, clean, idle, listed]
+  simp [serverAdmitChecked, drop, unavailable]
+
+/-- Whenever capacity does not drop the request, the checked admission is the ordered admission
+itself: every refusal, including one that commits its screened stamp, and every dispatch is
+unchanged. -/
+theorem checked_admit_is_ordered (m : ProfileSystem) (req : ServerRequest) (send : Bool)
+    (kept : capacityDrop m req = none) :
+    serverAdmitChecked m req send = serverAdmit m req send := by
+  simp [serverAdmitChecked, kept]
+
+/-- A capacity drop is the ordered admission's own outcome with the receiver left uncommitted:
+the verdict, the refusal code and the returned frame are the same, and the two results differ in
+the installed receiver alone. -/
+theorem capacity_drop_only_restores_receiver (m : ProfileSystem) (req : ServerRequest)
+    (send : Bool) (why : UCode) (dropped : capacityDrop m req = some why) :
+    (serverAdmitChecked m req send).1 = (serverAdmit m req send).1 ∧
+    (serverAdmitChecked m req send).2 =
+      { (serverAdmit m req send).2 with receiver := m.receiver } := by
+  unfold capacityDrop at dropped
+  cases registered : m.method with
+  | none => simp [registered] at dropped
+  | some pair =>
+    obtain ⟨u, k⟩ := pair
+    simp only [registered] at dropped
+    split at dropped
+    · cases dropped
+    rename_i matched
+    split at dropped
+    · cases dropped
+    rename_i clean
+    have noCause : (screenServer m.wallNow m.receiver m.plain req).decision.cause = none := by
+      cases c : (screenServer m.wallNow m.receiver m.plain req).decision.cause with
+      | none => rfl
+      | some _ => simp [c] at clean
+    split at dropped
+    · rename_i busy
+      cases dropped
+      have drop : capacityDrop m req = some .resourceExhausted := by
+        simp [capacityDrop, registered, matched, noCause, busy]
+      simp [serverAdmitChecked, drop, serverAdmit, registered, matched, noCause, busy,
+        unavailable]
+    · rename_i idle
+      split at dropped
+      · rename_i again
+        cases dropped
+        have listed : req.id ∈ m.dispatched := by simpa using again
+        have drop : capacityDrop m req = some .failedPrecondition := by
+          simp [capacityDrop, registered, matched, noCause, idle, listed]
+        simp [serverAdmitChecked, drop, serverAdmit, registered, matched, noCause, idle, listed,
+          unavailable]
+      · cases dropped
+
+/-- Held boundary. The governed `serverAdmit` is unchanged: called directly on a busy handler it
+still installs the screened receiver before the capacity drop. The runtime no longer reaches it
+on that path. -/
+theorem raw_admit_busy_installs_screen (m : ProfileSystem) (req : ServerRequest) (send : Bool)
+    (u : Uri) (k : ResultType) (registered : m.method = some (u, k)) (matched : req.method = u)
+    (clean : (screenServer m.wallNow m.receiver m.plain req).decision.cause = none)
+    (busy : m.handler.isSome = true) :
+    (serverAdmit m req send).2.receiver =
+      (screenServer m.wallNow m.receiver m.plain req).next := by
+  simp [serverAdmit, registered, matched, clean, busy, unavailable]
+
+section CapacityDropTraces
+set_option maxRecDepth 9000
+
+open UPProtocol.Wires
+open UPProtocol.Wires.E2E
+open UPProtocol.Profile.Wires.Rpc
+open UPProtocol.Profile.Wires.Sender
+
+private def busyMethod : Uri :=
+  { host := "srv", service := 1, instanceId := 1, major := 1, resource := 1 }
+
+private def busyCaller : Uri :=
+  { host := "cli", service := 2, instanceId := 1, major := 1, resource := 0 }
+
+private def busyKey : RouteKey := ⟨.request, 1, some (rawFields busyMethod), .explicitNone⟩
+
+private def busyComp (k : Kind) : Serialized.Composition UPProtocol.Wires.Bytes :=
+  let dep : UPProtocol.Wires.Rpc.Deployment := ⟨none, [(0xf001, ⟨0xf002, 2, 1, none, none⟩)]⟩
+  { inner := Serialized.bytesContract ⟨.raw, 0xf002, 1, false, false⟩, deployment := dep,
+    outer := 0xf001, kind := k, maxExtent := 80, routeBound := 80,
+    policy := ⟨dep, [(0xf001, 80)], []⟩ }
+
+private def busyCallerId : Nat := (deriveID busyKey (rawFields busyCaller)).getD 0
+
+private def busyReceiver : Option Receiver := do
+  let role : SendingRole :=
+    ⟨"srv", ⟨.response, 1, none, .explicitNone⟩, rawFields busyMethod, .unconfigured⟩
+  let responder ← (openBoundResponder role none).toOption
+  let caller : Relation := ⟨"cli", rawFields busyCaller, busyKey, .unconfigured⟩
+  let table ← (rustTable ⟨busyKey, [caller], .unconfigured⟩ (fun _ => .counter)
+    ⟨.asil, .e2e, .locked⟩ (fun _ => ⟨2, by decide, by decide⟩)).toOption
+  return ⟨responder, table, .serialized (busyComp .request)⟩
+
+/-- A fresh protected request with message ID `id` and E2E counter `counter`. -/
+private def busyRequest (id counter : Nat) : ServerRequest :=
+  let sender : E2E.Sender := ⟨.ofNat 32 busyCallerId, 10, 11, counter, false⟩
+  { id := id, method := busyMethod, source := busyCaller, createdAt := 100, ttl := 20,
+    protection := busyReceiver.map (·.snapshot ⟨busyCallerId, [busyCallerId]⟩),
+    payload := some (.serialized (busyComp .request).outer
+      ((Serialized.sendProtected (busyComp .request) sender [1] true).2.toOption.getD []) true) }
+
+/-- H3-05 regression. Request 1 (counter 2) arrives while the handler runs request 0 (counter 1)
+and is dropped with `RESOURCE_EXHAUSTED`. The drop commits no replay state, so after the handler
+completes the same request is admitted and dispatched, with no wire refusal answer. Replay
+protection is intact: the already delivered counter 1 is still refused as repeated. The governed
+`serverAdmit`, called directly, keeps the held behaviour and refuses the retry. -/
+theorem busy_drop_retry_regression :
+    let m0 := stepProfile { receiver := busyReceiver } (.both 100) (.register busyMethod .record)
+    let m1 := stepProfile m0 (.both 101) (.serverAdmit (busyRequest 0 1) true)
+    let m2 := stepProfile m1 (.both 101) (.serverAdmit (busyRequest 1 2) true)
+    let m3 := stepProfile m2 (.both 102) (.serverComplete (.success [42]) true)
+    let m4 := stepProfile m3 (.both 102) (.serverAdmit (busyRequest 1 2) true)
+    let replay := stepProfile m3 (.both 102) (.serverAdmit (busyRequest 2 1) true)
+    let raw := serverAdmit (stepProfile (serverAdmit m1 (busyRequest 1 2) true).2 (.both 102)
+      (.serverComplete (.success [42]) true)) (busyRequest 1 2) true
+    m1.dispatched = [0] ∧ m2.dispatched = [0] ∧ m2.refusals = [.resourceExhausted] ∧
+    m2.ingress = m1.ingress ∧ m3.handler.isNone = true ∧
+    m4.dispatched = [0, 1] ∧ m4.handler.isSome = true ∧
+    m4.refusals = [.resourceExhausted] ∧ m4.serverAnswers.map (·.wireRefusal) = [none] ∧
+    replay.dispatched = [0] ∧
+    replay.serverAnswers.map (·.wireRefusal) = [none, some (.advisory, .repeated)] ∧
+    raw.1 = .wireRefused (.refused .advisory .repeated) := by
+  decide +kernel
+
+end CapacityDropTraces
 
 end UPProtocol.Profile.Execution.Rpc

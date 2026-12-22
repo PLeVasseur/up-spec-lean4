@@ -507,4 +507,95 @@ theorem edit_list_native_write_once {cfg : Setup} (ops : List ZeroCopy.Edit)
       ↓reduceIte, Bind.bind, Option.bind, option_pure_eq_some, option_failure_eq_none]
   · simp only [hLen, guard, ↓reduceIte, Bind.bind, Option.bind, option_failure_eq_none]
 
+
+/-! ## W0C-HAMMERFIX-A1 `H2-06b/c`: checked LoLa geometry and concrete source hints -/
+
+/-- The checked fit refuses the null mapping base. -/
+theorem fitsChecked_null_base (h : Fields) (r : Limits) (size : Nat) :
+    fitsChecked h r 0 size = false := by simp [fitsChecked]
+
+/-- The checked fit refuses an alignment that is not a power of two. -/
+theorem fitsChecked_alignment (h : Fields) (r : Limits) (base size : Nat)
+    (bad : alignmentOk r.alignment = false) : fitsChecked h r base size = false := by
+  simp [fitsChecked, bad]
+
+/-- A checked fit has a non-null base, a power-of-two alignment, and an end within the inclusive
+address ceiling. -/
+theorem fitsChecked_ceiling (h : Fields) (r : Limits) (base size : Nat)
+    (ok : fitsChecked h r base size = true) :
+    0 < base ∧ alignmentOk r.alignment = true ∧ base + size ≤ r.addressMax + 1 := by
+  simp only [fitsChecked, fits, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨ok.1.1, ok.1.2, ok.2.2.2.2.2.2.2.1⟩
+
+/-- Checked inspection refuses the null mapping base. -/
+theorem inspectChecked_null_base (r : Limits) (bs : Bytes) : inspectChecked r 0 bs = none := by
+  simp [inspectChecked, guard, failure]
+
+/-- Checked inspection refuses an alignment that is not a power of two. -/
+theorem inspectChecked_alignment (r : Limits) (base : Nat) (bs : Bytes)
+    (bad : alignmentOk r.alignment = false) : inspectChecked r base bs = none := by
+  simp [inspectChecked, bad, guard, failure]
+
+/-- Everything checked inspection admits passed the held `inspect` (under the inclusive ceiling)
+and carries a concrete source hint. -/
+theorem inspectChecked_sound (r : Limits) (base : Nat) (bs : Bytes) (h : Fields)
+    (ok : inspectChecked r base bs = some h) :
+    0 < base ∧ alignmentOk r.alignment = true ∧
+      inspect { r with addressMax := r.addressMax + 1 } base bs = some h ∧
+      (hintUri ((bs.drop 24).take h.sourceHint)).any Uri.concrete = true := by
+  unfold inspectChecked at ok
+  by_cases hb : (decide (0 < base) && alignmentOk r.alignment) = true
+  · simp only [hb, guard, ite_true] at ok
+    cases hi : inspect { r with addressMax := r.addressMax + 1 } base bs with
+    | none => simp [hi] at ok
+    | some g =>
+      simp only [hi] at ok
+      by_cases hs : ((hintUri ((bs.drop 24).take g.sourceHint)).any Uri.concrete) = true
+      · simp [hs] at ok
+        subst ok
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+        exact ⟨hb.1, hb.2, rfl, hs⟩
+      · simp [hs, failure] at ok
+  · simp [hb, guard, failure] at ok
+
+namespace HammerFixA1
+
+private def nonPow2 : Limits := { metadata := 64, payload := 64, alignment := 3 }
+private def align1 : Limits := { metadata := 64, payload := 64, alignment := 1 }
+private def fields : Fields :=
+  { metadata := 1, payload := 1, offset := 30, sourceHint := 5, sinkHint := 0 }
+
+/-- `H2-06b` regression on the Hammer-2 fixture: the checked fit refuses the null base and the
+alignment `3`, and admits the mapping whose last byte is the top address. -/
+theorem h2_06b_checked_fit_regression :
+    fitsChecked fields nonPow2 0 31 = false ∧ fitsChecked fields nonPow2 64 31 = false ∧
+    fitsChecked fields align1 (2^64 - 31) 31 = true ∧
+    fits fields align1 (2^64 - 31) 31 = false := by
+  decide
+
+end HammerFixA1
+
+/-! ## Checked sender round trip (`checkEnvelopeChecked`) -/
+
+/-- The checked round trip splits exactly the envelope `inspectChecked` admits. -/
+theorem checkEnvelopeChecked_some (r : Limits) (base : Nat) (bs : Bytes) (p : Parts)
+    (h : checkEnvelopeChecked r base bs = some p) :
+    ∃ f, inspectChecked r base bs = some f ∧ splitSample bs f = p := by
+  simpa [checkEnvelopeChecked] using h
+
+/-- The checked round trip refuses exactly what `inspectChecked` refuses. -/
+theorem checkEnvelopeChecked_none_iff (r : Limits) (base : Nat) (bs : Bytes) :
+    checkEnvelopeChecked r base bs = none ↔ inspectChecked r base bs = none := by
+  simp [checkEnvelopeChecked]
+
+/-- The null base never round-trips. -/
+theorem checkEnvelopeChecked_null_base (r : Limits) (bs : Bytes) :
+    checkEnvelopeChecked r 0 bs = none := by
+  simp [checkEnvelopeChecked, inspectChecked, guard, failure]
+
+/-- A non-power-of-two alignment never round-trips. -/
+theorem checkEnvelopeChecked_bad_alignment (r : Limits) (base : Nat) (bs : Bytes)
+    (h : alignmentOk r.alignment = false) : checkEnvelopeChecked r base bs = none := by
+  simp [checkEnvelopeChecked, inspectChecked, h, guard, failure]
+
 end UPProtocol.Transport.LoLa

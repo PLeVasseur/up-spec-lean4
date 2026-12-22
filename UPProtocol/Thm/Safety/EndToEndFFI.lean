@@ -28,6 +28,10 @@ import UPProtocol.Thm.Safety.Timing
   `req~ssr-bound-work-peer-independent~1`, `req~ssr-no-drain-until-silent~1`
 * safety/elements/up-rust/assumptions-of-use/timing-budgets-and-fit.adoc
   `aou~seooc-deployment-within-timing-package~1`
+* safety/elements/up-rust/strict-mode/how-checks-run.adoc
+  `req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`
+* safety/elements/up-rust/strict-mode/states.adoc
+  `req~ssr-strict-default-state-locked~1`
 -/
 
 namespace UPProtocol.Safety
@@ -520,6 +524,52 @@ theorem installed_settings (b : Boundaries) (p actual : Package) (s : Setup)
       (by simpa only [Setup.resolvedRoutes, routes, List.map_cons, List.map_nil] using
         entry_admits_all s pass p.route (by simp [routes]))
 
+/-- Neither `install` nor `installChecked` admits a setup with a non-`Locked` mode when either
+the binary image or the setup carries the strict-build lock
+(`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`,
+`req~ssr-strict-default-state-locked~1`). -/
+theorem strict_lock_no_install (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat)
+    (locked : p.image.locked = true ∨ s.locked = true) (nonLocked : s.mode ≠ .locked) :
+    install b p actual s serial = none ∧
+    ∀ r, installChecked b p actual s serial ≠ .ok r := by
+  have hEither : qualified p s = false ∨ (prepare s).errors ≠ [] := by
+    rcases locked with hImg | hSetup
+    · left
+      have hIm : imageMode p.image s.mode = false := by
+        cases hm : s.mode <;> simp_all [imageMode, selectMode]
+      simp [qualified, hIm]
+    · right
+      exact (strict_lock_refuses_prepare s hSetup nonLocked).1
+  refine ⟨?_, ?_⟩
+  · unfold install
+    rcases hEither with hQ | hPrep
+    · simp [hQ]
+    · simp [hPrep]
+  · intro r hOk
+    unfold installChecked at hOk
+    split at hOk
+    · contradiction
+    split at hOk
+    · contradiction
+    split at hOk
+    · contradiction
+    cases hCh : checkChannel p.channel with
+    | error ce => simp [hCh] at hOk
+    | ok _ =>
+      simp only [hCh] at hOk
+      split at hOk
+      · contradiction
+      split at hOk
+      · contradiction
+      · rename_i hEmpty
+        split at hOk
+        · contradiction
+        · rename_i hQual
+          rcases hEither with hQ | hPrep
+          · simp [hQ] at hQual
+          · simp at hEmpty
+            exact hPrep hEmpty
+
 private theorem take_refines (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
     (busy : Bool) :
     (planStep p s (.take i wall busy)).work =
@@ -908,5 +958,700 @@ private def lrc83ZeroTextEnv : Envelope :=
 -- Expired pull take stops at `[.preflight, .ttl]` with `⟨1, 1, 0, 0⟩`:
 #guard (receiveCore lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == ⟨1, 1, 0, 0⟩
 #guard (receiveTrace lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == [.preflight, .ttl]
+
+
+/-! ## Image-bound strict-lock qualification and installation (`W0C-SAF-02` hardening, `CL-4A`) -/
+
+/-- Image-bound qualification requires the setup lock to equal the image lock, on top of every
+governed `qualified` gate (`req~ssr-strict-lock~1`, `CL-4A`). -/
+theorem qualifiedLocked_spec (p : Package) (s : Setup) :
+    qualifiedLocked p s = true ↔ s.locked = p.image.locked ∧ qualified p s = true := by
+  simp [qualifiedLocked]
+
+/-- A setup whose lock differs from the package image's lock is never image-bound qualified, even
+though the governed `qualified` is invariant to `Setup.locked` (`CL-4A`). -/
+theorem qualifiedLocked_rejects_drift (p : Package) (s : Setup)
+    (drift : s.locked ≠ p.image.locked) :
+    qualifiedLocked p s = false := by
+  simp [qualifiedLocked, drift]
+
+/-- When the setup already carries the image lock, image-bound installation is exactly the
+governed `installChecked`. -/
+theorem installImageBound_eq (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat)
+    (bound : s.locked = p.image.locked) :
+    installImageBound b p actual s serial = installChecked b p actual s serial := by
+  have : ({ s with locked := p.image.locked } : Setup) = s := by
+    cases s; simp only at bound; simp [bound]
+  simp [installImageBound, this]
+
+/-- On a locked image, a non-`Locked` deployment state is never installed and never masked as
+`.notQualified`: once the preceding package, serial, boundary, channel and access gates pass, the
+refusal is the named setup refusal carrying the strict-lock finding
+(`req~ssr-strict-lock-deployment-data-refused~1`, `CL-4A`). -/
+theorem installImageBound_lock_refused (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (lockedImage : p.image.locked = true) (nonLocked : s.mode ≠ .locked) :
+    (∀ r, installImageBound b p actual s serial ≠ .ok r) ∧
+    installImageBound b p actual s serial ≠ .error .notQualified := by
+  have hc : strictLockConflict { s with locked := p.image.locked } = true := by
+    cases hm : s.mode <;> simp_all [strictLockConflict, selectMode]
+  have hne := prepare_lock_refused _ hc
+  have hErr : (prepare { s with locked := p.image.locked }).errors.isEmpty = false := by
+    cases h : (prepare { s with locked := p.image.locked }).errors with
+    | nil => exact absurd h hne
+    | cons _ _ => rfl
+  unfold installImageBound installChecked
+  refine ⟨fun r => ?_, ?_⟩ <;>
+  · split
+    · simp
+    · split
+      · simp
+      · split
+        · simp
+        · split
+          · simp
+          · split
+            · simp
+            · simp [hErr]
+
+/-! ## `HAMMER-FIX-B` `H3-01`: timely pull reports are never blocked
+
+The governed report path (`reportOK`, `freshCredit`, `planStep`, `track`, `updateReports`;
+OQ-84) stays byte-identical. `stepTimely` is the receiver step that accepts and records timely
+pull reports independently of interleaved service points and later queue boundaries. -/
+
+/-- Every report the governed `reportOK` accepts is still accepted. -/
+theorem reportOK_accepted (p : Package) (s : Receiver p) (a : QueueReport)
+    (ok : reportOK p s a = true) : reportAccepted p s a = true := by
+  simp [reportAccepted, ok]
+
+/-- Exact acceptance condition: a fresh credit, a stamp-valid report and an emission not before
+the last recorded emission (or the governed ordering). -/
+theorem reportAccepted_iff (p : Package) (s : Receiver p) (a : QueueReport) :
+    reportAccepted p s a = true ↔ freshCredit s a = true ∧ a.actual ≤ a.recorded ∧
+      (s.monitor.origin ≤ a.recorded ∨
+        (s.monitor.now ≤ a.recorded ∧ s.lastBoundary ≤ a.recorded)) := by
+  unfold reportAccepted reportOK
+  cases freshCredit s a <;> simp only [Bool.false_and, Bool.or_false, Bool.true_and,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.false_eq_true, false_and, true_and] <;>
+    constructor <;> intro h <;> omega
+
+/-- (`H3-01` prongs A, B and C, `req~ssr-binding-arrival-reports~1`): neither any monitor state
+with the same last recorded emission (service points, publications, reads, reactions) nor any
+later queue boundary can make a fresh, stamp-valid report unacceptable. -/
+theorem timely_report_unblocked (p : Package) (s : Receiver p) (a : QueueReport)
+    (fresh : freshCredit s a = true) (stamp : a.actual ≤ a.recorded)
+    (m : Monitor) (anchored : m.origin ≤ a.recorded) (boundary : Nat) :
+    reportAccepted p ({ s with monitor := m, lastBoundary := boundary } : Receiver p) a = true := by
+  have f : freshCredit ({ s with monitor := m, lastBoundary := boundary } : Receiver p) a =
+      true := by
+    simpa [freshCredit] using fresh
+  exact (reportAccepted_iff _ _ a).2 ⟨f, stamp, .inl anchored⟩
+
+/-- (`H3-01`, `req~ssr-qos-arrival-pull~2`): every pending pull credit can be discharged: the
+report of its own queue tick stamped no earlier than the last recorded emission is accepted. -/
+theorem pending_report_dischargeable (p : Package) (s : Receiver p) (i t : Nat)
+    (pull : p.timing.binding = .pull true) (acquired : i < s.binding.acquired)
+    (pending : s.pendingReport i = some t) :
+    reportAccepted p s ⟨⟨t, max s.monitor.origin t⟩, s.instanceId, i⟩ = true := by
+  refine (reportAccepted_iff p s _).2 ⟨?_, Nat.le_max_right _ _, .inl (Nat.le_max_left _ _)⟩
+  simp [freshCredit, pull, acquired, pending]
+
+/-- (`H3-01`): an accepted report is committed exactly once: no refusal or loss, one monitor
+advance at its emission tick with a monotone clock, its credit spent and every other credit,
+the queue, the owner table and the queue boundary unchanged. -/
+theorem stepTimely_report_accepted (p : Package) (s : Receiver p) (a : QueueReport)
+    (ok : reportAccepted p s a = true) :
+    let out := stepTimely p s (.report a)
+    out.refusal = none ∧ out.loss = none ∧
+    out.next.monitor = recordDelayedReport p.timing ceiling s.monitor a.toArrival false ∧
+    out.next.monitor.serial = s.monitor.serial + 1 ∧
+    out.next.monitor.origin = a.recorded ∧
+    out.next.monitor.now = max s.monitor.now a.recorded ∧
+    out.next.pendingReport a.occurrence = none ∧
+    (∀ i, i ≠ a.occurrence → out.next.pendingReport i = s.pendingReport i) ∧
+    out.next.binding = s.binding ∧ out.next.cells = s.cells ∧
+    out.next.lastBoundary = s.lastBoundary ∧ out.next.lastActual = a.actual ∧
+    out.next.instanceId = s.instanceId := by
+  have stamp := ((reportAccepted_iff p s a).1 ok).2.1
+  have spec := recordDelayedReport_spec p.timing ceiling s.monitor a.toArrival false stamp
+  simp only at spec
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    (simp only [stepTimely, planStepTimely, ok, commitTimely, trackTimely, Movement.boundary,
+      updateReports, lossEvent, applyUpdate, move, ite_true, Option.bind_none,
+      Option.getD_none] <;>
+      first | rfl | exact spec.1 | exact spec.2.1 | exact spec.2.2.1 |
+        (intro i hi; simp [hi]) | simp)
+
+/-- (`H3-01`): a refused report changes no monitor, credit or queue state and is named exactly:
+`.arrivalReport` for a fresh credit with invalid stamps, `.staleReport` otherwise. -/
+theorem stepTimely_report_refused (p : Package) (s : Receiver p) (a : QueueReport)
+    (bad : reportAccepted p s a = false) :
+    let out := stepTimely p s (.report a)
+    (freshCredit s a = true → out.refusal = some .arrivalReport) ∧
+    (freshCredit s a = false → out.refusal = some .staleReport) ∧
+    out.next.monitor = s.monitor ∧ out.next.pendingReport = s.pendingReport ∧
+    out.next.binding = s.binding ∧ out.next.lastActual = s.lastActual := by
+  refine ⟨fun h => ?_, fun h => ?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp_all [stepTimely, planStepTimely, commitTimely, trackTimely, Movement.boundary,
+      updateReports, move, track, Plan.emitted]
+
+/-- Only a report input plans a report. -/
+theorem planStep_report_none (p : Package) (s : Receiver p) (x : Input)
+    (notReport : ∀ a, x ≠ .report a) : (planStep p s x).report = none := by
+  cases x with
+  | report a => exact absurd rfl (notReport a)
+  | offer w e wall a =>
+    simp only [planStep, offerPlan]
+    repeat' split
+    all_goals rfl
+  | take i wall busy | received i _ wall busy =>
+    simp only [planStep, takePlan]
+    repeat' split
+    all_goals rfl
+  | _ => rfl
+
+/-- (`H3-01`, conservative extension): on every input whose report, if any, is not behind the
+monitor or the latest queue boundary, `stepTimely` is exactly the governed `step`. -/
+theorem stepTimely_eq_step (p : Package) (s : Receiver p) (x : Input)
+    (ordered : ∀ a, x = .report a → s.monitor.now ≤ a.recorded ∧ s.lastBoundary ≤ a.recorded) :
+    stepTimely p s x = step p s x := by
+  rcases (show (∃ a, x = .report a) ∨ ∀ a, x ≠ .report a by cases x <;> simp) with
+    ⟨a, rfl⟩ | notReport
+  · have o := ordered a rfl
+    have same : reportAccepted p s a = reportOK p s a := by
+      cases h : reportOK p s a
+      · cases h' : reportAccepted p s a
+        · rfl
+        · have := (reportAccepted_iff p s a).1 h'
+          simp only [reportOK, Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
+          rcases h with h | h
+          · exact absurd this.1 (by simp [h])
+          · omega
+      · exact reportOK_accepted p s a h
+    have hplan : planStepTimely p s (.report a) = planStep p s (.report a) := by
+      simp only [planStepTimely, planStep, same]
+    have htrack : trackTimely p s (planStep p s (.report a)) =
+        track p s (planStep p s (.report a)) := by
+      simp only [planStep]
+      split
+      · simp only [trackTimely, track, Plan.emitted, Movement.boundary, Option.map_some]
+        rw [recordDelayedReport_eq_recordReport _ _ _ _ _ o.1]
+      · simp [trackTimely]
+    simp only [stepTimely, step, commitTimely, commit, hplan, htrack]
+  · have hplan : planStepTimely p s x = planStep p s x := by
+      cases x <;> first | rfl | exact absurd rfl (notReport _)
+    have hr := planStep_report_none p s x notReport
+    have htrack : trackTimely p s (planStep p s x) = track p s (planStep p s x) := by
+      unfold trackTimely
+      split
+      · next h => simp [hr] at h
+      · rfl
+    simp only [stepTimely, step, commitTimely, commit, hplan, htrack]
+
+/-- (`H3-01` deadlock freedom): from a state whose queue is empty, whose owner cells are free and
+which still owes exactly one report, any accepted report makes same-backing reinstallation
+exactly a fresh installation at the next serial. -/
+theorem stepTimely_report_reinstall (b : Boundaries) (p actual : Package) (cfg : Setup)
+    (s : Receiver p) (a : QueueReport) (ok : reportAccepted p s a = true)
+    (empty : s.binding.queued = none)
+    (free : (List.range p.slots).all (fun i => (s.cells i).stage == .free) = true)
+    (owed : s.monitor.serial + 1 = s.binding.acquired) :
+    reinstall b p actual cfg (stepTimely p s (.report a)).next =
+      install b p actual cfg (s.instanceId + 1) ∧
+    reinstallChecked b p actual cfg (stepTimely p s (.report a)).next =
+      installChecked b p actual cfg (s.instanceId + 1) := by
+  obtain ⟨_, _, _, serial, _, _, _, _, binding, cells, _, _, inst⟩ :=
+    stepTimely_report_accepted p s a ok
+  constructor
+  · simp [reinstall, serial, binding, cells, inst, empty, BindingQueue.sample, free, owed]
+  · simp [reinstallChecked, serial, binding, cells, inst, empty, free, owed]
+
+/-- (`H3-01` flipped, non-vacuous, for every pull package): on the exact deadlock shape of the
+probe (one credit pending at tick `10`, monitor clock and queue boundary both at `35`), the
+governed `reportOK` refuses the timely report stamped `20`, `reportAccepted` accepts it, and the
+committed step brings the gap serial up to the acquisition count. -/
+theorem hammer_b_h3_01_blocked (p : Package) (pull : p.timing.binding = .pull true) :
+    let s : Receiver p :=
+      { instanceId := 1, binding := { acquired := 1 },
+        pendingReport := fun i => if i = 0 then some 10 else none,
+        monitor := { origin := 0, now := 35 }, lastBoundary := 35 }
+    let a : QueueReport := { actual := 10, recorded := 20, instanceId := 1, occurrence := 0 }
+    reportOK p s a = false ∧ reportAccepted p s a = true ∧
+    (stepTimely p s (.report a)).refusal = none ∧
+    (stepTimely p s (.report a)).next.monitor.serial =
+      (stepTimely p s (.report a)).next.binding.acquired := by
+  intro s a
+  have fresh : freshCredit s a = true := by simp [s, a, freshCredit, pull]
+  have refused : reportOK p s a = false := by simp [reportOK, fresh, s, a]
+  have ok : reportAccepted p s a = true :=
+    (reportAccepted_iff p s a).2 ⟨fresh, by simp [a], .inl (by simp [s, a])⟩
+  obtain ⟨none_, _, _, serial, _, _, _, _, binding, _⟩ := stepTimely_report_accepted p s a ok
+  exact ⟨refused, ok, none_, by rw [serial, binding]⟩
+
+/-! ## `SPW-4-SAFETY`: universal laws for `qualified`, `refusalLoss`, `lossEvent`,
+`installChecked`, `pushCheck`, `arrivalCheckTrace`, `offerPlan`, `takePlan`,
+`commit`, `commitTimely`, `runTimely`, and `observedWork` -/
+
+/-- `qualified` is `false` whenever the route does not request `some .asilB` assurance. -/
+theorem qualified_false_of_assurance_ne_asilB (p : Package) (s : Setup)
+    (h : p.route.assurance ≠ some .asilB) :
+    qualified p s = false := by
+  unfold qualified
+  have hd : ¬(s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
+      s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
+      s.evidence.members = some p.image.linked ∧
+      s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
+      s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
+      p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
+      p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
+      Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
+      reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
+      0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
+      0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
+      worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) :=
+    fun hc => h hc.2.2.2.2.2.2.2.2.2.1
+  simp [decide_eq_false hd]
+
+/-- Every `qualified` package pins `assurance = some .asilB`, depth `1`, positive slots,
+`worst p ≤ routeLimit`, and `epoch < 2^80`. -/
+theorem qualified_implies_assurance_asilB_and_bounds (p : Package) (s : Setup)
+    (h : qualified p s = true) :
+    p.route.assurance = some .asilB ∧ p.route.requested.depth = 1 ∧ 0 < p.slots ∧
+      worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80 := by
+  unfold qualified at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h.1.1.1.1.1.1.1.1 with
+    ⟨_, _, _, _, _, _, _, _, hdepth, hasil, _, _, _, _, _, _, _, _, hslots,
+     _, _, _, _, _, hbudget, hepoch⟩
+  exact ⟨hasil, hdepth, hslots, hbudget, hepoch⟩
+
+/-- `qualified` is `false` whenever `worst p` exceeds `p.budget.routeLimit` (`limit + 1`). -/
+theorem qualified_false_of_budget_exceeded (p : Package) (s : Setup)
+    (h : p.budget.routeLimit < worst p) :
+    qualified p s = false := by
+  have hnot : ¬(worst p ≤ p.budget.routeLimit) := Nat.not_le.mpr h
+  unfold qualified
+  have hd : ¬(s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
+      s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
+      s.evidence.members = some p.image.linked ∧
+      s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
+      s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
+      p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
+      p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
+      Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
+      reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
+      0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
+      0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
+      worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) :=
+    fun hc => hnot hc.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  simp [decide_eq_false hd]
+
+/-- `qualified` is `false` at or above the `2^80` epoch boundary. -/
+theorem qualified_false_of_epoch_at_limit (p : Package) (s : Setup) (h : 2^80 ≤ p.epoch) :
+    qualified p s = false := by
+  have hnot : ¬(p.epoch < 2^80) := Nat.not_lt.mpr h
+  unfold qualified
+  have hd : ¬(s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
+      s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
+      s.evidence.members = some p.image.linked ∧
+      s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
+      s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
+      p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
+      p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
+      Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
+      reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
+      0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
+      0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
+      worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) :=
+    fun hc => hnot hc.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  simp [decide_eq_false hd]
+
+/-- Exact characterization of faults that map to `refusalLoss = none`. -/
+theorem refusalLoss_none_iff (f : Fault) :
+    refusalLoss f = none ↔ f = .pressure ∨ f = .staleReport ∨ f = .arrivalReport := by
+  cases f <;> simp [refusalLoss]
+
+/-- Exact characterization of `refusalLoss f = some .unprotected`. -/
+theorem refusalLoss_unprotected_iff (f : Fault) :
+    refusalLoss f = some .unprotected ↔ f = .unprotected := by
+  cases f <;> simp [refusalLoss]
+
+/-- Exact characterization of all nine E2E faults mapping to `refusalLoss f = some .e2e`. -/
+theorem refusalLoss_e2e_iff (f : Fault) :
+    refusalLoss f = some .e2e ↔
+      f = .corrupt ∨ f = .undeclaredId ∨ f = .mismatch ∨ f = .busy ∨
+      f = .belowFloor ∨ f = .outside ∨ f = .duplicate ∨ f = .late ∨ f = .stale := by
+  cases f <;> simp [refusalLoss]
+
+/-- Every remaining fault maps to `some (.other f)`. -/
+theorem refusalLoss_other_iff (f : Fault) :
+    refusalLoss f = some (.other f) ↔
+      f = .metadata ∨ f = .expired ∨ f = .clock ∨ f = .oversized ∨
+      f = .undeclaredSource ∨ f = .inner ∨ f = .exhausted ∨ f = .encode ∨ f = .excluded := by
+  cases f <;> simp [refusalLoss]
+
+/-- No refusal fault can produce queue-overflow loss constructors `.newest` or `.oldest`. -/
+theorem refusalLoss_ne_queue_loss (f : Fault) :
+    refusalLoss f ≠ some .newest ∧ refusalLoss f ≠ some .oldest := by
+  cases f <;> simp [refusalLoss]
+
+/-- Storing into an empty queue produces no loss event. -/
+theorem lossEvent_store_empty (q : BindingQueue) (s : QueuedSample) (t : Nat)
+    (why : Option Fault) (h : q.queued = none) :
+    lossEvent q (.store s t) why = none := by
+  simp [lossEvent, BindingQueue.sample, h]
+
+/-- Storing into an occupied queue evicts the prior sample and pins `some .oldest`. -/
+theorem lossEvent_store_full (q : BindingQueue) (prev s : QueuedSample) (t : Nat)
+    (why : Option Fault) (h : q.queued = some prev) :
+    lossEvent q (.store s t) why = some .oldest := by
+  simp [lossEvent, BindingQueue.sample, h]
+
+/-- Dropping an incoming arrival always pins `some .newest`, independently of `why`. -/
+theorem lossEvent_drop (q : BindingQueue) (t : Nat) (why : Option Fault) :
+    lossEvent q (.drop t) why = some .newest := rfl
+
+/-- `lossEvent` on `.stay` delegates strictly to `why.bind refusalLoss`. -/
+theorem lossEvent_stay (q : BindingQueue) (why : Option Fault) :
+    lossEvent q .stay why = why.bind refusalLoss := rfl
+
+/-- `lossEvent` on `.take` delegates strictly to `why.bind refusalLoss`. -/
+theorem lossEvent_take (q : BindingQueue) (why : Option Fault) :
+    lossEvent q .take why = why.bind refusalLoss := rfl
+
+/-- `installChecked` refuses mismatched binary packages with `.error .packageMismatch`. -/
+theorem installChecked_packageMismatch (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (hne : p ≠ actual) :
+    installChecked b p actual s serial = .error .packageMismatch := by
+  simp [installChecked, hne]
+
+/-- `installChecked` refuses non-fresh installation serials with `.error (.staleSerial ...)`. -/
+theorem installChecked_staleSerial (b : Boundaries) (p : Package) (s : Setup) (serial : Nat)
+    (hstale : b.fresh p.memory.readerRegion serial = false) :
+    installChecked b p p s serial = .error (.staleSerial p.memory.readerRegion serial) := by
+  simp [installChecked, hstale]
+
+/-- `installChecked` refuses failed platform boundaries with `.error .boundaryFailed`. -/
+theorem installChecked_boundaryFailed (b : Boundaries) (p : Package) (s : Setup) (serial : Nat)
+    (hfresh : b.fresh p.memory.readerRegion serial = true)
+    (hbd : boundaryChecks p b = false) :
+    installChecked b p p s serial = .error .boundaryFailed := by
+  simp [installChecked, hfresh, hbd]
+
+/-- When every installation gate succeeds, `installChecked` returns
+`.ok { instanceId := serial }`. -/
+theorem installChecked_ok_of_all_gates (b : Boundaries) (p : Package) (s : Setup) (serial : Nat)
+    (hfresh : b.fresh p.memory.readerRegion serial = true)
+    (hbd : boundaryChecks p b = true)
+    (vp : Profile.Wires.Identity.ValidatedPlan (channelReceivingPlan p.channel))
+    (hch : checkChannel p.channel = .ok vp)
+    (hacc : access p.memory p.writer = true)
+    (hprep : (prepare s).errors = [])
+    (hqual : qualified p s = true) :
+    installChecked b p p s serial = .ok { instanceId := serial } := by
+  simp [installChecked, hfresh, hbd, hch, hacc, hprep, hqual]
+
+/-- `pushCheck` stops at `preflight` whenever `preflight` returns `some why`. -/
+theorem pushCheck_preflight_refused (c : Channel) (e : Envelope) (wall : Option Nat)
+    (why : Fault) (h : preflight c e = some why) :
+    pushCheck c e wall = some why := by
+  simp [pushCheck, pushCheckTrace, h]
+
+/-- `pushCheck` reports `expiry` when `preflight` succeeds and `expiry` fails. -/
+theorem pushCheck_expiry_refused (c : Channel) (e : Envelope) (wall : Option Nat)
+    (why : Fault) (hpre : preflight c e = none) (hexp : expiry e wall = some why) :
+    pushCheck c e wall = some why := by
+  simp [pushCheck, pushCheckTrace, hpre, hexp]
+
+/-- `pushCheck` delegates to `protection` once `preflight` and `expiry` succeed. -/
+theorem pushCheck_protection (c : Channel) (e : Envelope) (wall : Option Nat)
+    (hpre : preflight c e = none) (hexp : expiry e wall = none) :
+    pushCheck c e wall = protection c e := by
+  simp [pushCheck, pushCheckTrace, hpre, hexp]
+
+/-- `pushCheck` accepts if and only if `preflight`, `expiry`, and `protection` all pass. -/
+theorem pushCheck_none_iff (c : Channel) (e : Envelope) (wall : Option Nat) :
+    pushCheck c e wall = none ↔
+      preflight c e = none ∧ expiry e wall = none ∧ protection c e = none := by
+  unfold pushCheck pushCheckTrace
+  cases hpre : preflight c e with
+  | some why => simp
+  | none =>
+    cases hexp : expiry e wall with
+    | some why => simp
+    | none => simp
+
+/-- On a push binding, `arrivalCheckTrace` delegates directly to `pushCheckTrace`. -/
+theorem arrivalCheckTrace_push (p : Package) (e : Envelope) (wall : Option Nat)
+    (h : p.timing.binding = .push) :
+    arrivalCheckTrace p e wall = pushCheckTrace p.channel e wall := by
+  simp [arrivalCheckTrace, h]
+
+/-- On a pull binding, an outer payload strictly exceeding `32 + maxInner` yields
+`(some .oversized, [])`. -/
+theorem arrivalCheckTrace_pull_oversized_outer (p : Package) (e : Envelope) (wall : Option Nat)
+    (rep : Bool) (h : p.timing.binding = .pull rep)
+    (hov : 32 + p.channel.maxInner < e.outer.size) :
+    arrivalCheckTrace p e wall = (some .oversized, []) := by
+  simp [arrivalCheckTrace, h, hov]
+
+/-- On a pull binding, raw metadata bytes strictly exceeding `maxMetadataBytes` yield
+`(some .oversized, [])`. -/
+theorem arrivalCheckTrace_pull_oversized_meta (p : Package) (e : Envelope) (wall : Option Nat)
+    (rep : Bool) (h : p.timing.binding = .pull rep)
+    (hov : p.channel.maxMetadataBytes < e.metadataWorkBytes) :
+    arrivalCheckTrace p e wall = (some .oversized, []) := by
+  simp [arrivalCheckTrace, h, hov]
+
+/-- On a pull binding, an envelope within both payload and metadata bounds (including exact
+equality) is accepted with `(none, [])`. -/
+theorem arrivalCheckTrace_pull_accepted (p : Package) (e : Envelope) (wall : Option Nat)
+    (rep : Bool) (h : p.timing.binding = .pull rep)
+    (ho : e.outer.size ≤ 32 + p.channel.maxInner)
+    (hm : e.metadataWorkBytes ≤ p.channel.maxMetadataBytes) :
+    arrivalCheckTrace p e wall = (none, []) := by
+  simp [arrivalCheckTrace, h, Nat.not_lt.mpr ho, Nat.not_lt.mpr hm]
+
+/-- Exact pull outer-size boundary for `arrivalCheckTrace`: `32 + maxInner` is accepted while
+`32 + maxInner + 1` is refused as `(some .oversized, [])`. -/
+theorem arrivalCheckTrace_pull_exact_outer_boundary (p : Package) (e : Envelope)
+    (wall : Option Nat) (rep : Bool) (h : p.timing.binding = .pull rep)
+    (hm : e.metadataWorkBytes ≤ p.channel.maxMetadataBytes) :
+    (e.outer.size = 32 + p.channel.maxInner → arrivalCheckTrace p e wall = (none, [])) ∧
+      (e.outer.size = 32 + p.channel.maxInner + 1 →
+        arrivalCheckTrace p e wall = (some .oversized, [])) := by
+  refine ⟨fun heq => ?_, fun heq => ?_⟩
+  · exact arrivalCheckTrace_pull_accepted p e wall rep h (Nat.le_of_eq heq) hm
+  · exact arrivalCheckTrace_pull_oversized_outer p e wall rep h (by omega)
+
+/-- `offerPlan` refuses any unauthorized writer with `error = some .excluded` and zero work. -/
+theorem offerPlan_excluded_writer (p : Package) (s : Receiver p) (writer : Nat)
+    (e : Envelope) (wall : Option Nat) (a : QueueArrival) (hne : writer ≠ p.writer) :
+    offerPlan p s writer e wall a = { history := s.history, error := some .excluded } := by
+  simp [offerPlan, hne]
+
+/-- `offerPlan` propagates any arrival-check refusal without moving the queue. -/
+theorem offerPlan_arrival_refused (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (why : Fault) (stages : List AdmissionStage)
+    (hchk : arrivalCheckTrace p e wall = (some why, stages)) :
+    (offerPlan p s p.writer e wall a).error = some why ∧
+      (offerPlan p s p.writer e wall a).movement = .stay ∧
+      (offerPlan p s p.writer e wall a).admissionStages = stages := by
+  simp [offerPlan, hchk]
+
+/-- When arrival checks pass but `boundaryOK` is `false`, `offerPlan` pins `.arrivalReport`
+(fresh credit) or `.staleReport` (stale credit) and leaves the queue unmoved. -/
+theorem offerPlan_boundary_refused (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (stages : List AdmissionStage)
+    (hchk : arrivalCheckTrace p e wall = (none, stages)) (hbd : boundaryOK s a = false) :
+    (offerPlan p s p.writer e wall a).error =
+        some (if nextCredit s a then .arrivalReport else .staleReport) ∧
+      (offerPlan p s p.writer e wall a).movement = .stay := by
+  simp [offerPlan, hchk, hbd]
+
+/-- When the queue is occupied and `dropOldest = false`, an accepted offer drops the incoming
+sample (`.drop a.actual`) with no error. -/
+theorem offerPlan_drop_newest_when_full (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (prev : QueuedSample) (stages : List AdmissionStage)
+    (hchk : arrivalCheckTrace p e wall = (none, stages)) (hbd : boundaryOK s a = true)
+    (hfull : s.binding.queued = some prev) (hdrop : p.route.requested.dropOldest = false) :
+    (offerPlan p s p.writer e wall a).movement = .drop a.actual ∧
+      (offerPlan p s p.writer e wall a).error = none := by
+  simp [offerPlan, hchk, hbd, BindingQueue.sample, hfull, hdrop]
+
+/-- On a push binding with an empty queue, an accepted offer stages `.validatedPush e`. -/
+theorem offerPlan_store_push_empty (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (stages : List AdmissionStage)
+    (hpush : p.timing.binding = .push)
+    (hchk : arrivalCheckTrace p e wall = (none, stages)) (hbd : boundaryOK s a = true)
+    (hempty : s.binding.queued = none) :
+    (offerPlan p s p.writer e wall a).movement = .store (.validatedPush e) a.actual ∧
+      (offerPlan p s p.writer e wall a).error = none := by
+  simp [offerPlan, hpush, hchk, hbd, BindingQueue.sample, hempty]
+
+/-- On a pull binding with an empty queue, an accepted offer stages `.rawPull e`. -/
+theorem offerPlan_store_pull_empty (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (rep : Bool) (stages : List AdmissionStage)
+    (hpull : p.timing.binding = .pull rep)
+    (hchk : arrivalCheckTrace p e wall = (none, stages)) (hbd : boundaryOK s a = true)
+    (hempty : s.binding.queued = none) :
+    (offerPlan p s p.writer e wall a).movement = .store (.rawPull e) a.actual ∧
+      (offerPlan p s p.writer e wall a).error = none := by
+  simp [offerPlan, hpull, hchk, hbd, BindingQueue.sample, hempty]
+
+/-- `takePlan` refuses any slot index `idx ≥ p.slots` (including exact boundary `idx = p.slots`)
+with `error = some .pressure`. -/
+theorem takePlan_pressure_out_of_bounds (p : Package) (s : Receiver p) (idx : Nat)
+    (wall : Option Nat) (busy : Bool) (hge : p.slots ≤ idx) :
+    takePlan p s idx wall busy =
+      { history := s.history, probe := some idx, error := some .pressure } := by
+  simp [takePlan, hge]
+
+/-- `takePlan` refuses any non-free owner cell with `error = some .pressure`. -/
+theorem takePlan_pressure_busy_cell (p : Package) (s : Receiver p) (idx : Nat)
+    (wall : Option Nat) (busy : Bool) (hne : (s.cells idx).stage ≠ .free) :
+    takePlan p s idx wall busy =
+      { history := s.history, probe := some idx, error := some .pressure } := by
+  simp [takePlan, hne]
+
+/-- With an in-bounds free slot (`idx < p.slots`) and empty queue, `takePlan` returns no error
+and `.stay`. -/
+theorem takePlan_empty_queue (p : Package) (s : Receiver p) (idx : Nat)
+    (wall : Option Nat) (busy : Bool) (hlt : idx < p.slots)
+    (hfree : (s.cells idx).stage = .free) (hempty : s.binding.queued = none) :
+    takePlan p s idx wall busy = { history := s.history, probe := some idx } := by
+  simp [takePlan, Nat.not_le.mpr hlt, hfree, hempty]
+
+/-- On a staged `.validatedPush` sample whose outer payload or authority bytes exceed bounds,
+`takePlan` consumes the slot (`.take`) and pins `error = some .oversized`. -/
+theorem takePlan_push_oversized (p : Package) (s : Receiver p) (idx : Nat)
+    (e : Envelope) (wall : Option Nat) (busy : Bool) (hlt : idx < p.slots)
+    (hfree : (s.cells idx).stage = .free) (hq : s.binding.queued = some (.validatedPush e))
+    (hov : 32 + p.channel.maxInner < e.outer.size ∨ p.channel.maxMetadataBytes < e.idBytes) :
+    (takePlan p s idx wall busy).error = some .oversized ∧
+      (takePlan p s idx wall busy).movement = .take := by
+  rcases hov with ho | hm
+  · simp [takePlan, Nat.not_le.mpr hlt, hfree, hq, ho]
+  · simp [takePlan, Nat.not_le.mpr hlt, hfree, hq, hm]
+
+/-- On a staged `.rawPull` sample whose outer payload or metadata exceeds bounds, `takePlan`
+consumes the slot with `admissionStages = [.preflight]` and `error = some .oversized`. -/
+theorem takePlan_pull_oversized (p : Package) (s : Receiver p) (idx : Nat)
+    (e : Envelope) (wall : Option Nat) (busy : Bool) (hlt : idx < p.slots)
+    (hfree : (s.cells idx).stage = .free) (hq : s.binding.queued = some (.rawPull e))
+    (hov : 32 + p.channel.maxInner < e.outer.size ∨
+      p.channel.maxMetadataBytes < e.metadataWorkBytes) :
+    (takePlan p s idx wall busy).error = some .oversized ∧
+      (takePlan p s idx wall busy).admissionStages = [.preflight] ∧
+      (takePlan p s idx wall busy).movement = .take := by
+  rcases hov with ho | hm
+  · simp [takePlan, Nat.not_le.mpr hlt, hfree, hq, ho]
+  · simp [takePlan, Nat.not_le.mpr hlt, hfree, hq, hm]
+
+/-- `commit` increments `blockedPolls` via `saturating` and preserves `refusal = some .pressure`
+on a `.pressure` plan. -/
+theorem commit_pressure_increments_blockedPolls (p : Package) (s : Receiver p) (d : Plan)
+    (h : d.error = some .pressure) :
+    (commit p s d).next.blockedPolls = saturating s.blockedPolls 1 ∧
+      (commit p s d).refusal = some .pressure := by
+  simp [commit, h]
+
+/-- `commit` adds zero to `blockedPolls` whenever `d.error ≠ some .pressure` (leaving
+`blockedPolls` unchanged whenever it is within the 32-bit saturating ceiling). -/
+theorem commit_non_pressure_keeps_blockedPolls (p : Package) (s : Receiver p) (d : Plan)
+    (h : d.error ≠ some .pressure) :
+    (commit p s d).next.blockedPolls = saturating s.blockedPolls 0 ∧
+      (s.blockedPolls ≤ 2^32 - 1 → (commit p s d).next.blockedPolls = s.blockedPolls) := by
+  refine ⟨by simp [commit, h], fun hb => ?_⟩
+  simp only [commit, h, decide_false, Bool.toNat_false, saturating, Nat.add_zero]
+  exact Nat.min_eq_right hb
+
+/-- `commit` computes `loss` via `lossEvent` and `cost` via `charge`. -/
+theorem commit_loss_and_cost (p : Package) (s : Receiver p) (d : Plan) :
+    (commit p s d).loss = lossEvent s.binding d.movement d.error ∧
+      (commit p s d).cost = charge p.costs d.work := by
+  simp [commit]
+
+/-- `commit` applies `move` to `binding` and replaces `history` with `d.history`. -/
+theorem commit_binding_and_history (p : Package) (s : Receiver p) (d : Plan) :
+    (commit p s d).next.binding = move s.binding d.movement ∧
+      (commit p s d).next.history = d.history := by
+  simp [commit]
+
+/-- `commitTimely` increments `blockedPolls` and preserves `refusal = some .pressure` on a
+`.pressure` plan. -/
+theorem commitTimely_pressure_increments_blockedPolls (p : Package) (s : Receiver p) (d : Plan)
+    (h : d.error = some .pressure) :
+    (commitTimely p s d).next.blockedPolls = saturating s.blockedPolls 1 ∧
+      (commitTimely p s d).refusal = some .pressure := by
+  simp [commitTimely, h]
+
+/-- `commitTimely` adds zero to `blockedPolls` whenever `d.error ≠ some .pressure` (leaving
+`blockedPolls` unchanged whenever it is within the 32-bit saturating ceiling). -/
+theorem commitTimely_non_pressure_keeps_blockedPolls (p : Package) (s : Receiver p) (d : Plan)
+    (h : d.error ≠ some .pressure) :
+    (commitTimely p s d).next.blockedPolls = saturating s.blockedPolls 0 ∧
+      (s.blockedPolls ≤ 2^32 - 1 → (commitTimely p s d).next.blockedPolls = s.blockedPolls) := by
+  refine ⟨by simp [commitTimely, h], fun hb => ?_⟩
+  simp only [commitTimely, h, decide_false, Bool.toNat_false, saturating, Nat.add_zero]
+  exact Nat.min_eq_right hb
+
+/-- Whenever `d.report = none`, `commitTimely` is identically equal to governed `commit`. -/
+theorem commitTimely_eq_commit_of_no_report (p : Package) (s : Receiver p) (d : Plan)
+    (h : d.report = none) :
+    commitTimely p s d = commit p s d := by
+  have htr : trackTimely p s d = track p s d := by
+    unfold trackTimely
+    cases d.movement.boundary <;> simp [h]
+  simp only [commitTimely, commit, htr]
+
+/-- `commitTimely` computes `loss` via `lossEvent` and `cost` via `charge`. -/
+theorem commitTimely_loss_and_cost (p : Package) (s : Receiver p) (d : Plan) :
+    (commitTimely p s d).loss = lossEvent s.binding d.movement d.error ∧
+      (commitTimely p s d).cost = charge p.costs d.work := by
+  simp [commitTimely]
+
+/-- `runTimely` on an empty input trace leaves the receiver state unchanged. -/
+theorem runTimely_nil (p : Package) (s : Receiver p) :
+    runTimely p s [] = s := rfl
+
+/-- `runTimely` unfolds one `stepTimely` at the head of a cons trace. -/
+theorem runTimely_cons (p : Package) (s : Receiver p) (e : Input) (xs : List Input) :
+    runTimely p s (e :: xs) = runTimely p (stepTimely p s e).next xs := rfl
+
+/-- `runTimely` is compositional across trace concatenation (`xs ++ ys`). -/
+theorem runTimely_append (p : Package) (s : Receiver p) (xs ys : List Input) :
+    runTimely p s (xs ++ ys) = runTimely p (runTimely p s xs) ys := by
+  simp [runTimely, List.foldl_append]
+
+/-- On any trace containing no `.report` inputs, `runTimely` agrees identically with `run`. -/
+theorem runTimely_eq_run_of_no_reports (p : Package) (s : Receiver p) (xs : List Input)
+    (h : ∀ x ∈ xs, ∀ a, x ≠ .report a) :
+    runTimely p s xs = run p s xs := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons e es ih =>
+    have he : ∀ a, e ≠ .report a := h e List.mem_cons_self
+    have hstep : stepTimely p s e = step p s e :=
+      stepTimely_eq_step p s e (fun a ha => absurd ha (he a))
+    simp only [runTimely, run, List.foldl_cons, hstep]
+    exact ih (step p s e).next (fun x hx => h x (List.mem_cons_of_mem e hx))
+
+/-- `observedWork` charges zero for an offer from an unauthorized writer. -/
+theorem observedWork_offer_excluded (p : Package) (s : Receiver p) (writer : Nat)
+    (e : Envelope) (wall : Option Nat) (a : QueueArrival) (out : Step p)
+    (hne : writer ≠ p.writer) :
+    observedWork p s (.offer writer e wall a) out = {} := by
+  simp [observedWork, hne]
+
+/-- When an authorized offer drops the newest frame (`out.loss = some .newest`), `observedWork`
+charges zero payload bytes and `offerMetaBytes p e`. -/
+theorem observedWork_offer_loss_newest (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (out : Step p)
+    (hloss : out.loss = some .newest) :
+    observedWork p s (.offer p.writer e wall a) out = ⟨0, 0, offerMetaBytes p e⟩ := by
+  simp [observedWork, hloss]
+
+/-- When an authorized offer is accepted without refusal or `.newest` drop, `observedWork`
+charges `e.outer.size` payload bytes and `offerMetaBytes p e`. -/
+theorem observedWork_offer_accepted (p : Package) (s : Receiver p) (e : Envelope)
+    (wall : Option Nat) (a : QueueArrival) (out : Step p)
+    (href : out.refusal = none) (hloss : out.loss ≠ some .newest) :
+    observedWork p s (.offer p.writer e wall a) out =
+      ⟨0, e.outer.size, offerMetaBytes p e⟩ := by
+  simp [observedWork, href, hloss]
+
+/-- `observedWork` charges zero for both `.report` and `.observe` inputs. -/
+theorem observedWork_report_and_observe (p : Package) (s : Receiver p) (a : QueueReport)
+    (obs : Observation) (out : Step p) :
+    observedWork p s (.report a) out = {} ∧ observedWork p s (.observe obs) out = {} :=
+  ⟨rfl, rfl⟩
+
+/-- `observedWork` charges one slot probe on an empty-queue `.take` and on `.service`. -/
+theorem observedWork_take_empty_and_service (p : Package) (s : Receiver p) (i : Nat)
+    (wall : Option Nat) (busy : Bool) (out : Step p) (hempty : s.binding.queued = none) :
+    observedWork p s (.take i wall busy) out = ⟨1, 0, 0⟩ ∧
+      observedWork p s (.service i) out = ⟨1, 0, 0⟩ := by
+  simp [observedWork, hempty]
 
 end UPProtocol.Safety

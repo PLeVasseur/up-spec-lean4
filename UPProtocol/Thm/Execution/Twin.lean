@@ -257,4 +257,57 @@ theorem field_round_trip (rs : List Response) : decode (encode rs) = some rs := 
     unfold decode encode at *
     simp [List.mapM_cons, ih]
 
+/-! ### `findResult` universal error-pinning and lookup theorems -/
+
+/-- Looking up any topic in an empty response list yields `.error .malformed`. -/
+theorem findResult_nil (k : Uri) : findResult k [] = .error .malformed := rfl
+
+/-- When no response in `rs` matches topic `k`, `findResult` returns `.error .malformed`. -/
+theorem findResult_missing (k : Uri) (rs : List Response) (hNone : ∀ r ∈ rs, r.topic ≠ k) :
+    findResult k rs = .error .malformed := by
+  have hFind : rs.find? (·.topic == k) = none := by
+    rw [List.find?_eq_none]
+    intro r hr
+    simp [hNone r hr]
+  simp [findResult, hFind]
+
+/-- When the first matching response for `k` carries a valid matching publication with status
+`.ok`, `findResult` returns `.ok p`. -/
+theorem findResult_found_ok (k : Uri) (rs : List Response) (r : Response) (p : Publication)
+    (hFind : rs.find? (·.topic == k) = some r) (hMsg : r.message = some p)
+    (hCode : r.status.code = .ok) (hTop : p.topic = r.topic) (hVal : p.valid = true) :
+    findResult k rs = .ok p := by
+  simp [findResult, hFind, consume, hMsg, hCode, hTop, hVal]
+
+/-- When the first matching response for `k` carries no message and a non-`.ok` status,
+`findResult` preserves the exact remote status as `.error (.remote r.status)`. -/
+theorem findResult_found_remote_error (k : Uri) (rs : List Response) (r : Response)
+    (hFind : rs.find? (·.topic == k) = some r) (hMsg : r.message = none)
+    (hCode : r.status.code ≠ .ok) :
+    findResult k rs = .error (.remote r.status) := by
+  simp [findResult, hFind, consume, hMsg, hCode]
+
+/-- When the first matching response for `k` has status `.ok` but no message, `findResult`
+returns `.error .malformed`. -/
+theorem findResult_found_malformed_empty_ok (k : Uri) (rs : List Response) (r : Response)
+    (hFind : rs.find? (·.topic == k) = some r) (hMsg : r.message = none)
+    (hCode : r.status.code = .ok) :
+    findResult k rs = .error .malformed := by
+  simp [findResult, hFind, consume, hMsg, hCode]
+
+/-- When the first matching response for `k` carries a message whose status is not `.ok`, whose
+topic disagrees with `r.topic`, or which is invalid, `findResult` returns `.error .malformed`. -/
+theorem findResult_found_malformed_bad_pub (k : Uri) (rs : List Response) (r : Response)
+    (p : Publication) (hFind : rs.find? (·.topic == k) = some r) (hMsg : r.message = some p)
+    (hBad : r.status.code ≠ .ok ∨ p.topic ≠ r.topic ∨ p.valid = false) :
+    findResult k rs = .error .malformed := by
+  rcases hBad with h | h | h <;> simp [findResult, hFind, consume, hMsg, h]
+
+/-- Non-matching leading entries are skipped independently of response order. -/
+theorem findResult_skips_nonmatching (k : Uri) (r : Response) (rs : List Response)
+    (hNe : r.topic ≠ k) :
+    findResult k (r :: rs) = findResult k rs := by
+  have hBeq : (r.topic == k) = false := beq_eq_false_iff_ne.mpr hNe
+  simp [findResult, List.find?, hBeq]
+
 end UPProtocol.Execution.Twin

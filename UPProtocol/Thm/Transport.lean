@@ -2,6 +2,7 @@ import UPProtocol.Thm.Transport.Classic
 import UPProtocol.Thm.Transport.Custody
 import UPProtocol.Thm.Transport.Iceoryx2
 import UPProtocol.Thm.Transport.LoLa
+import UPProtocol.Thm.Transport.Message
 import UPProtocol.Thm.Transport.SomeIp
 import UPProtocol.Thm.Transport.ZeroCopy
 

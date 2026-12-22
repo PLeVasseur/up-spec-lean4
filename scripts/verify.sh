@@ -126,7 +126,7 @@ open UPProtocol.Transport
 def successPath (name : Name) : List SuccessStep :=
   let guards := fun n => List.replicate n SuccessStep.guardElse
   match name with
-  | `grantTransmit => guards 8 ++
+  | `grantTransmit => guards 9 ++
       [.arm 1 [``ZeroCopy.grant], .arm 0 [``ZeroCopy.lookup], .guardElse]
   | `writeTransmit =>
       guards 3 ++ [.dep true] ++ guards 2 ++ [.dep true] ++ guards 6 ++ [.arm 1 [`edited]]

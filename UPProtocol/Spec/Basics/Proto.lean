@@ -35,6 +35,8 @@ basics/uuid.adoc:133–148, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
 basics/uri.adoc:104–162,220–222,273–330, `req~uri-data-model-proto-read-width-type-id~2`,
 `dsn~uri-schema-generation-no-trial~1`, `dsn~uri-schema-generation-adapter-explicit~1`,
 `dsn~uri-schema-generation-no-default~3`.
+basics/uri.adoc:107–109,116–118, `req~uri-data-model-proto-write~1`,
+`req~uri-data-model-proto-read~1`.
 basics/error_model.adoc:37–93, `req~ustatus-data-model-impl~4`,
 `req~ustatus-data-model-proto-read~2`, `req~ustatus-data-model-proto-write~2`.
 basics/uattributes.adoc:63–85, `req~uattributes-data-model-proto-write~2`,

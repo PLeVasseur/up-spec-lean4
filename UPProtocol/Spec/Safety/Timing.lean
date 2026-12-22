@@ -141,9 +141,12 @@ structure Count where
   saturated : Bool := false
   deriving DecidableEq
 
-/-- Increment with a configurable reporting ceiling. -/
+/-- Increment with a configurable reporting ceiling. A saturated count stays exactly where it
+saturated, value and flag (`req~ssr-fault-counter-stays-saturated~1`,
+`req~ssr-qos-miss-count-saturates~1`). -/
 def Count.bump (c : Count) (limit : Nat) : Count :=
-  { value := min limit (c.value + 1), saturated := decide (limit ≤ c.value + 1) }
+  if c.saturated then c
+  else { value := min limit (c.value + 1), saturated := decide (limit ≤ c.value + 1) }
 
 /-- The gap serial and origin are captured together. Entry creates gap zero. -/
 structure Monitor where
@@ -257,6 +260,21 @@ binding's latency promise (`lateReport`) and actual-time order are separate bind
 def recordReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival) (early : Bool) :
     Monitor :=
   monitorStep t limit s a.recorded (.arrival a.actual early)
+
+/-- Record a fresh pull report whose emission tick `a.recorded` may precede the monitor's latest
+linearization time (`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). The
+binding stamps the report independently and may emit it after an interleaved service point or a
+later queue boundary. The report still closes the current gap at its own emission tick, advances
+the gap serial exactly once and anchors the next gap at that emission tick (OQ-84 keeps the
+report emission time as the silence anchor). The linearization time never moves backward. This
+is exactly `recordReport` whenever the report is not behind the monitor
+(`recordDelayedReport_eq_recordReport`). -/
+def recordDelayedReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival) (early : Bool) :
+    Monitor :=
+  if a.actual > a.recorded then s else
+  let closed := checkGap t limit { s with now := max s.now a.recorded } s.serial a.recorded early
+  { closed with serial := s.serial + 1, origin := a.recorded, credited := false,
+                visible := closed.count }
 
 /-- Committed terminal outcome of a blocking non-idle wait (
 `req~ssr-bound-work-iterations~4`, `req~ssr-wait-returns~5`). -/
@@ -452,7 +470,7 @@ def decideWait (s : WaitLoop) (e : WaitEvent) : WaitLoop :=
   | .atDeadline =>
     let f := s.finalizationSteps + 1
     match e with
-    | .check t ready =>
+    | .check t ready | .wake t ready =>
       if t > s.deadline then { s with stage := .done .expired, finalizationSteps := f }
       else if ready then { s with stage := .done .ready, finalizationSteps := f }
       else s
@@ -468,11 +486,6 @@ def decideWait (s : WaitLoop) (e : WaitEvent) : WaitLoop :=
     | .clockFail => { s with stage := .done .expired, finalizationSteps := f }
     | _ => s
 
-/-- One serialized step: normalize the reading at the checked clock boundary, decide, then hold
-the successful reading. Committed outcomes are never changed. -/
-def stepWait (s : WaitLoop) (e : WaitEvent) : WaitLoop :=
-  let e' := s.normalize e
-  { decideWait s e' with clock := s.clock.observe e' }
 
 /-- Admission of a normalized event (`req~ssr-wait-returns~5`,
 `req~ssr-wait-wake-pass-limit-time-only~1`). The time-only continuation admits filtered signals,
@@ -494,11 +507,21 @@ def admittedDecision (s : WaitLoop) (e : WaitEvent) : Bool :=
   | .timeOnly, .clockFail => true
   | .timeOnly, .check t ready | .timeOnly, .wake t ready =>
     !(decide (t < s.deadline) && !ready)
-  | .atDeadline, .check t ready => decide (t > s.deadline) || ready
+  | .atDeadline, .check t ready | .atDeadline, .wake t ready => decide (t > s.deadline) || ready
   | .atDeadline, .peerDeath _ | .atDeadline, .sendFail _ | .atDeadline, .cancel _
   | .atDeadline, .clockFail => true
-  | .atDeadline, .wake _ _ | .atDeadline, .timerInterrupt _
+  | .atDeadline, .timerInterrupt _
   | .atDeadline, .timerResume _ _ | .atDeadline, .signal => false
+
+/-- One serialized step: normalize the reading at the checked clock boundary, decide, then hold
+the successful reading of an admitted decision only (`req~ssr-wait-acceptance-event~1`,
+`req~ssr-clock-failure-expired~1`). A reading carried by an out-of-phase or otherwise unadmitted
+event is never adopted, so it cannot turn a later timely reading into a spurious rollback.
+Committed outcomes are never changed. -/
+def stepWait (s : WaitLoop) (e : WaitEvent) : WaitLoop :=
+  let e' := s.normalize e
+  { decideWait s e' with
+    clock := if admittedDecision s e' then s.clock.observe e' else s.clock }
 
 /-- Admitted single step of a wait trace, judged on the normalized event. -/
 def admittedWaitStep (s : WaitLoop) (e : WaitEvent) : Bool :=

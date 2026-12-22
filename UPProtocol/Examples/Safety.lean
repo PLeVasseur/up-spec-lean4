@@ -240,7 +240,9 @@ private def dev4Acks : Evidence :=
 #guard (finding 19 [ack] { deviation with failure := true }).severity = .forbidden
 #guard (selectMode true (some .enforce)).isNone
 #guard (selectMode true none).isSome
-#guard (advance (.init 1) (.enter 1 { setup with utcNs := none })).2 = some .clocks
+#guard (advance (.init 1) (.enter 1 { setup with utcNs := none })).2 =
+  some ⟨.transport, .clocks setup.provider .nonSetter, some setup.provider,
+    .nonSetter .clockUnreadable, []⟩
 #guard (buildRoute .off { route with finite := some (.detection 1083) } strict).error =
   some (.timing (.detection 1083))
 #guard (buildRoute .locked { route with finite := some (.detection 1084) } strict).error = none
@@ -255,16 +257,36 @@ private def dev4Acks : Evidence :=
 
 private def refused : Setup := { setup with check := { setup.check with passed := false } }
 
-#guard advance (.init 1) (.enter 1 refused) = (.init 2, some .providerFailed)
-#guard advance (.init 2) (.enter 1 setup) = (.init 2, some .consumed)
+#guard advance (.init 1) (.enter 1 refused) =
+  (.init 2, some ⟨.transport, .providerFailed refused.provider .providerSetter,
+    some refused.provider, .setter .clockProvider, []⟩)
+#guard advance (.init 2) (.enter 1 setup) =
+  (.init 2, some ⟨.setup, .consumed, none, .nonSetter .handleConsumed, []⟩)
 #guard advance (.init 2) (.enter 2 setup) = (.running [route], none)
-#guard (advance (.running [route]) (.enter 3 setup)).2 = some .runtime
-#guard (advance (.safeStop [route]) .traffic).2 = some .stopped
+#guard (advance (.running [route]) (.enter 3 setup)).2 =
+  some ⟨.transport, .runtime, none, .nonSetter .invalidPhase, []⟩
+#guard (advance (.safeStop [route]) .traffic).2 =
+  some ⟨.transport, .stopped, none, .nonSetter .instanceStopped, []⟩
 #guard (enterGroup ⟨.locked, [⟨1, 1, 1, setup⟩, ⟨2, 1, 1, refused⟩], [],
     4096, setup.repository, setup.statuses⟩).outcomes.map
   GroupOutcome.phase =
   [.running [route], .init 2]
-#guard restartGroup [.running [route], .safeStop [route]] 5 = [.init 5, .init 5]
+private def endedGroup : List Phase := [.running [route], .safeStop [route]]
+
+private def endedGroupEvidence : SupervisorDomainEnd endedGroup :=
+  { domain := ⟨1, 0, endedGroup, [⟨1, true⟩, ⟨2, true⟩], [1, 4]⟩,
+    coversWholeDomain := rfl,
+    participantsUnique := by decide,
+    coversParticipants := by decide,
+    domainEnded := rfl,
+    historyCoversLive := by intro n hn; simp [endedGroup] at hn,
+    historyPerMember := by decide,
+    nextIncarnation := 1,
+    freshIncarnation := by decide,
+    freshToken := 5,
+    tokenFresh := by intro n hn; simp at hn; omega }
+
+#guard restartGroup endedGroup endedGroupEvidence = [.init 5, .init 5]
 
 -- The caller lists every live setup once. ID 4 represents an omitted setup in disjoint memory.
 -- Setup 2 fails its provider check before setup 3 can run.
@@ -280,7 +302,8 @@ private def partialCall : GroupCall :=
     out.preflight.isNone && !out.success &&
     out.outcomes.map GroupOutcome.attempted == [true, true, false] &&
     out.outcomes.map GroupOutcome.phase == [.running [route], .init 2, .init 1] &&
-    out.outcomes.map GroupOutcome.errors == [[], [(.transport, .providerFailed)], []] &&
+    out.outcomes.map GroupOutcome.errors ==
+      [[], [(.transport, .providerFailed refused.provider .providerSetter)], []] &&
     out.report.any fun r =>
       groupRows r ≤ c && r.finalCheck == .failed && r.members == out.outcomes &&
         r.findings == [2, 3, 4].map (fun id => (id, survivorFinding)) &&
@@ -320,11 +343,11 @@ private def pair (q : QoS) : Setup := { setup with routes := [route, peerEndpoin
 #guard disagreements route { peerEndpoint { qos with reliable := false } with routeId := 13 } = []
 #guard (prepare { setup with routes := [route, route] }).errors = [(.setup, .duplicateKey)]
 #guard ordinary { route with requested := { qos with depth := 2 } }
-  setup.evidence = some .capability
+  setup.evidence = some (.qosMismatch [.depth])
 #guard ordinary { route with requested := { qos with priority := .cs5 } }
-  setup.evidence = some .capability
+  setup.evidence = some (.qosMismatch [.priority])
 #guard ordinary { route with requested := { qos with timing := none } }
-  setup.evidence = some .capability
+  setup.evidence = some (.qosMismatch [.timing])
 
 private def helper : UseSite :=
   { part := .part 8 3, kind := .helper, role := 2, permitted := [1],
@@ -590,9 +613,10 @@ private def adoptedReport := reportFor { setup with
   (reportFor { setup with evidence := both }).items
 #guard (prepare { setup with capacity := requiredCapacity setup }).written
 #guard prepare { setup with capacity := requiredCapacity setup - 1 } = ⟨[], [(.setup, .storage)],
-  none, none⟩
+  none, none, []⟩
 #guard rows (reportFor setup) ≤ requiredCapacity setup
-#guard (prepare { setup with provider := 17 }).errors = [(.transport, .providerFailed)]
+#guard (prepare { setup with provider := 17 }).errors =
+  [(.transport, .providerFailed 17 .providerSetter)]
 #guard (install platform pkg pkg { setup with provider := 17 } 1).isNone
 #guard (install platform pkg pkg { setup with contract := .package 7 3 } 1).isNone
 #guard (install platform pkg pkg setup 0).isNone
@@ -1199,10 +1223,11 @@ Each counterexample is replayed against the fixed model and must now be defeated
 
 -- Active-mode preflight shortage leaves zero builds, no report and one storage cause.
 private def shortage : Setup := { setup with capacity := 0, evidence := { strict with acks := [] } }
-#guard prepare shortage = ⟨[], [(.setup, .storage)], none, none⟩
-#guard advance (.init 0) (.enter 0 shortage) = (.init 1, some .storage)
+#guard prepare shortage = ⟨[], [(.setup, .storage)], none, none, []⟩
+#guard advance (.init 0) (.enter 0 shortage) =
+  (.init 1, some ⟨.setup, .storage, none, .setter .reportCapacity, []⟩)
 #guard prepare { shortage with capacity := requiredCapacity shortage - 1 } =
-  ⟨[], [(.setup, .storage)], none, none⟩
+  ⟨[], [(.setup, .storage)], none, none, []⟩
 #guard (prepare { shortage with capacity := requiredCapacity shortage }).stored.any fun r =>
   r = reportFor shortage && !r.findings.isEmpty && !r.refusals.isEmpty
 #guard (prepare { shortage with mode := .off }).report.isNone
@@ -1216,10 +1241,206 @@ private def shortage : Setup := { setup with capacity := 0, evidence := { strict
   let s := { refused with mode := m }
   let c := requiredCapacity s
   let out := prepare { s with capacity := c }
-  prepare { s with capacity := c - 1 } == ⟨[], [(.setup, .storage)], none, none⟩ &&
-    out.errors == [(.transport, .providerFailed)] && out.builds.length == 1 &&
+  prepare { s with capacity := c - 1 } == ⟨[], [(.setup, .storage)], none, none, []⟩ &&
+    out.errors == [(.transport, .providerFailed refused.provider .providerSetter)] &&
+    out.builds.length == 1 &&
     out.stored == out.report && out.stored.any fun r =>
       r == reportFor s && rows r ≤ c && r.refusals == out.errors
+
+-- R2-SAF-03 (Q191): dual recovery + throughput claims surface both named refusals while keeping
+-- recovery as the primary control cause, and fit requiredCapacity.
+private def dualRoute : Route := { route with recovery := some 10, throughput := some 4 }
+private def dualSetup : Setup := { setup with mode := .report, routes := [dualRoute] }
+#guard buildErrors dualSetup = [(.route 12, .recovery 10), (.route 12, .throughput 4)]
+#guard advance (.init 0) (.enter 0 dualSetup) =
+  (.init 1, some ⟨.route 12, .recovery 10, none, .setter .claimSupport, []⟩)
+#guard rows (reportFor dualSetup) ≤ requiredCapacity dualSetup
+-- R2-SAF-06 (Cov-4:A05/A06): advance preserves route 12, provider identity, and distinguishes
+-- report-capacity shortage from physical placement failure.
+#guard advance (.init 0) (.enter 0 { setup with routes := [zeroDepth] }) =
+  (.init 1, some ⟨.route 12, .depth, none, .setter .queueDepth, []⟩)
+#guard advance (.init 0) (.enter 0 { setup with provider := 17 }) =
+  (.init 1, some ⟨.transport, .providerFailed 17 .providerSetter, some 17,
+    .setter .clockProvider, []⟩)
+#guard advance (.init 0) (.enter 0 { setup with placed := false }) =
+  (.init 1, some ⟨.transport, .storage, none, .nonSetter .placementFailed, []⟩)
+#guard (advance (.init 0) (.enter 0 shortage)).2 ≠
+  (advance (.init 0) (.enter 0 { setup with placed := false })).2
+
+-- W0C-SAF-02 (DMC2-A07): strict-build lock refuses Off (even at capacity 0), Report, and explicit
+-- Enforce across prepare, advance, enterGroup, install, and installChecked, while admitting
+-- Locked and keeping unlocked defaults invariant.
+#guard [Mode.off, .report, .enforce].all fun m =>
+  let s := { setup with locked := true, mode := m, capacity := if m == .off then 0 else 4096 }
+  let g : GroupCall := ⟨m, [⟨1, 1, 1, s⟩], [], 4096, setup.repository, setup.statuses⟩
+  let out := enterGroup g
+  (prepare s).errors == [(.setup, .policy strictLockFinding)] &&
+    (m != .off || (prepare s).builds.isEmpty) &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.setup, .policy strictLockFinding, none,
+        .setter (.policy "req~ssr-strict-lock-deployment-data-refused~1"), []⟩) &&
+    !out.success &&
+    (out.outcomes.all fun o => match o.phase with | .running _ => false | _ => true) &&
+    (install platform pkg pkg s 1).isNone &&
+    match installChecked platform pkg pkg s 1 with
+    | .error (.setupRefused errs) => errs == [(.setup, .policy strictLockFinding)]
+    | _ => false
+#guard
+  let lockedOk := setup.withSelection .locked
+  let g : GroupCall := ⟨.locked, [⟨1, 1, 1, lockedOk⟩], [], 4096,
+    setup.repository, setup.statuses⟩
+  lockedOk.locked && lockedOk.mode == .locked && (prepare lockedOk).errors.isEmpty &&
+    advance (.init 0) (.enter 0 lockedOk) == (.running [route], none) &&
+    (enterGroup g).success && (install platform pkg pkg lockedOk 1).isSome
+
+-- W0C-SAF-04 (DMC2-A03): refused initialization completes one pre-established disposition per
+-- owned resource on the refusing path (Returned, Destroyed, Retained) while leaving unowned /
+-- already-transferred resources untouched; stale token stays refused with empty dispositions,
+-- and fresh token recomputes everything from scratch.
+private def trackedResources : List SetupResource :=
+  [ ⟨10, .returned, true, false⟩,
+    ⟨11, .destroyed, true, false⟩,
+    ⟨12, .retained, true, true⟩,
+    ⟨13, .destroyed, false, false⟩ ]
+
+#guard
+  let bad := { refused with ownedResources := trackedResources }
+  let res := advance (.init 1) (.enter 1 bad)
+  let expected : List DispositionRecord :=
+    [ ⟨10, .returned, true, false, false⟩,
+      ⟨11, .destroyed, true, false, false⟩,
+      ⟨12, .retained, true, false, false⟩ ]
+  trackedResources.all SetupResource.lawfulDisposition &&
+    res == (.init 2, some ⟨.transport, .providerFailed refused.provider .providerSetter,
+      some refused.provider, .setter .clockProvider, expected⟩) &&
+    unaccountedOwned trackedResources expected == [] &&
+    dispositionCount 11 expected == 1 && dispositionCount 13 expected == 0 &&
+    advance res.1 (.enter 1 setup) ==
+      (.init 2, some ⟨.setup, .consumed, none, .nonSetter .handleConsumed, []⟩) &&
+    advance res.1 (.enter 2 setup) == (.running [route], none) &&
+    (prepare { setup with ownedResources := trackedResources }).dispositions == []
+
+-- W0C-SAF-05 (DMC2-A04 / DEEP-32:F-L-01): element actions never unfreeze a running or safe-stop
+-- member; an unterminated participant leaves `wholeDomainEnded = false`; whole-domain restart
+-- requires an external-supervisor `SupervisorDomainEnd` witness with fresh incarnation & tokens.
+#guard
+  let g1 := groupElementStep endedGroup 0 (.enter 0 setup)
+  let g2 := groupElementStep g1 1 .traffic
+  let liveDomain : ResetDomain := ⟨1, 0, endedGroup, [⟨1, true⟩, ⟨2, false⟩], [1, 4]⟩
+  g1 == endedGroup && g2 == endedGroup &&
+    liveDomain.wholeDomainEnded == false &&
+    endedGroupEvidence.domain.wholeDomainEnded == true &&
+    restartGroup endedGroup endedGroupEvidence == [.init 5, .init 5]
+
+-- W0C2-SAF-01 (EC6 / Opus F-02): custom platform naming no contract-test evidence records a
+-- forbidden finding in Report without refusing, refuses in Enforce and Locked across prepare,
+-- advance, enterGroup, install, and installChecked, admits when named evidence is supplied, and
+-- leaves non-custom findingBound/requiredCapacity unchanged.
+#guard
+  let sOff := { setup with mode := .off, customPlatform := true }
+  let sRep := { setup with mode := .report, customPlatform := true }
+  let sEnf := { setup with mode := .enforce, customPlatform := true }
+  let sLock := { setup with mode := .locked, customPlatform := true }
+  let sOk : Setup :=
+    { setup with mode := .locked, customPlatform := true,
+                 customEvidence := some "plat-contract-v1" }
+  let gLock : GroupCall := ⟨.locked, [⟨1, 1, 1, sLock⟩], [], 8192, setup.repository, setup.statuses⟩
+  let gOk : GroupCall := ⟨.locked, [⟨1, 1, 1, sOk⟩], [], 8192, setup.repository, setup.statuses⟩
+  let key : CheckKey := (.setup, "req~ssr-strict-rule-custom-platform~1")
+  (prepare sOff).errors.isEmpty && (allFindings sOff).isEmpty &&
+    (prepare sRep).errors.isEmpty &&
+    (reportFor sRep).findings.contains customPlatformFinding &&
+    (reportFor sRep).checks.contains ⟨key, .failed, [customPlatformFinding]⟩ &&
+    (prepare sEnf).errors == [(.setup, .policy customPlatformFinding)] &&
+    (prepare sLock).errors == [(.setup, .policy customPlatformFinding)] &&
+    advance (.init 0) (.enter 0 sLock) ==
+      (.init 1, some ⟨.setup, .policy customPlatformFinding, none,
+        .setter (.policy "req~ssr-strict-rule-custom-platform~1"), []⟩) &&
+    !(enterGroup gLock).success &&
+    (install platform pkg pkg sLock 1).isNone &&
+    (match installChecked platform pkg pkg sLock 1 with
+     | .error (.setupRefused errs) => errs == [(.setup, .policy customPlatformFinding)]
+     | _ => false) &&
+    (prepare sOk).errors.isEmpty &&
+    (enterGroup gOk).success &&
+    (reportFor sOk).checks.contains ⟨key, .passed, []⟩ &&
+    (install platform pkg pkg sOk 1).isSome &&
+    findingBound setup == findingBound { setup with customEvidence := some "ignored" } &&
+    requiredCapacity setup == requiredCapacity { setup with customEvidence := some "ignored" }
+
+-- W0C2-SAF-03 (D22-04 / Opus F-04): providers 4 vs 5 with unreadable wall clock produce distinct
+-- errors across all four modes through coreErrors, prepare, enterGroup, advance, and
+-- installChecked; unreadability stays distinct from provider-check failure; both setter and
+-- non-setter diagnosis alternatives are supported.
+#guard [Mode.off, .report, .enforce, .locked].all fun m =>
+  let s4 : Setup := { setup with mode := m, provider := 4, utcNs := none,
+                                 check := ⟨4, setup.contract, true⟩ }
+  let s5 : Setup := { setup with mode := m, provider := 5, utcNs := none,
+                                 check := ⟨5, setup.contract, true⟩ }
+  let f4 : Setup := { setup with mode := m, provider := 4,
+                                 check := ⟨4, setup.contract, false⟩ }
+  let errOf : Except InstallError (Receiver pkg) → Option InstallError
+    | .error e => some e
+    | .ok _ => none
+  let r4 := errOf (installChecked platform pkg pkg s4 1)
+  let r5 := errOf (installChecked platform pkg pkg s5 1)
+  let rf4 := errOf (installChecked platform pkg pkg f4 1)
+  coreErrors s4 == [(.transport, .clocks 4 .nonSetter)] &&
+    coreErrors s5 == [(.transport, .clocks 5 .nonSetter)] &&
+    r4 == some (.setupRefused [(.transport, .clocks 4 .nonSetter)]) &&
+    r5 == some (.setupRefused [(.transport, .clocks 5 .nonSetter)]) &&
+    r4 != r5 &&
+    rf4 == some (.setupRefused [(.transport, .providerFailed 4 .providerSetter)]) &&
+    r4 != rf4 &&
+    advance (.init 0) (.enter 0 { s5 with clockReadDiagnosis := .providerSetter }) ==
+      (.init 1, some ⟨.transport, .clocks 5 .providerSetter, some 5,
+        .setter .clockProvider, []⟩)
+
+-- W0C2-SAF-02 (D22-03 / Opus F-01 + F-03): seven distinct-cause guards (one per QoS field)
+-- proving every QoS capability mismatch produces a distinct named `Cause.qosMismatch` through
+-- `ordinary`, `prepare`, `advance`, and `installChecked` while leaving nullary `Cause.capability`
+-- and governed `enterGroup` byte-identical.
+private def qosMismatchOk (r : Route) (field : QoSSetting) : Bool :=
+  let s : Setup := { setup with routes := [r] }
+  let errOf : Except InstallError (Receiver pkg) → Option InstallError
+    | .error e => some e
+    | .ok _ => none
+  ordinary r setup.evidence == some (.qosMismatch [field]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [field])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [field], none,
+        .setter (.qosSettings [field]), []⟩) &&
+    errOf (installChecked platform pkg pkg s 1) ==
+      some (.setupRefused [(.route 12, .qosMismatch [field])])
+
+#guard qosMismatchOk { route with requested := { qos with depth := 2 } } .depth
+#guard qosMismatchOk { route with requested := { qos with priority := .cs5 } } .priority
+#guard qosMismatchOk { route with requested := { qos with reliable := false } } .reliable
+#guard qosMismatchOk { route with requested := { qos with history := 1 } } .history
+#guard qosMismatchOk { route with requested := { qos with dropOldest := true } } .dropOldest
+#guard qosMismatchOk
+  { route with requested := { qos with timing := some { timing with deadline := 1025 } } } .timing
+#guard qosMismatchOk
+  { route with requested := { qos with timing := none, eventOnly := true },
+               offered := { qos with timing := none, eventOnly := false },
+               finite := none, detector := false } .eventOnly
+#guard
+  let allSeven : List (Route × QoSSetting) :=
+    [({ route with requested := { qos with depth := 2 } }, .depth),
+     ({ route with requested := { qos with priority := .cs5 } }, .priority),
+     ({ route with requested := { qos with reliable := false } }, .reliable),
+     ({ route with requested := { qos with history := 1 } }, .history),
+     ({ route with requested := { qos with dropOldest := true } }, .dropOldest),
+     ({ route with requested := { qos with timing := some { timing with deadline := 1025 } } },
+       .timing),
+     ({ route with requested := { qos with timing := none, eventOnly := true },
+                   offered := { qos with timing := none, eventOnly := false },
+                   finite := none, detector := false }, .eventOnly)]
+  let errs := allSeven.map fun (r, _) => (prepare { setup with routes := [r] }).errors
+  let mixed : GroupCall :=
+    ⟨.locked, [⟨1, 1, 1, { setup with mode := .report }⟩], [], 4096,
+      setup.repository, setup.statuses⟩
+  errs.eraseDups.length == 7 && (enterGroup mixed).preflight == some .capability
 
 -- A deadline endpoint without J or a local budget cannot escape the route budget.
 private def q2 : QoS := { qos with timing := some { timing with publication := none } }
@@ -1600,6 +1821,48 @@ private def waitEarlyResume : WaitLoop :=
   (prepare s).errors == [(.route 12, .detectorDeadline [] [19])] &&
     (allFindings s).isEmpty
 
+
+-- `RTFIX-B` (`CL-4A` part 3): on the locked package image, the governed `installChecked` reports a
+-- deployment-selected `Enforce` only as `.notQualified`; the image-bound wrapper names the
+-- strict-lock refusal, rejects lock drift, and still installs the image's own `Locked` setup.
+#guard
+  let drift := { setup with mode := .enforce }
+  pkg.image.locked && !setup.locked &&
+  (match installChecked platform pkg pkg drift 1 with
+   | .error .notQualified => true
+   | _ => false) &&
+  (match installImageBound platform pkg pkg drift 1 with
+   | .error (.setupRefused errs) => errs.head? == some (.setup, .policy strictLockFinding)
+   | _ => false) &&
+  qualified pkg setup && !qualifiedLocked pkg setup &&
+  qualifiedLocked pkg { setup with locked := true } &&
+  ((installImageBound platform pkg pkg setup 1).toOption.any fun r => r.instanceId == 1)
+
+-- `RTFIX-B` (`RT-12`, `CL-4A` part 2): the setup helper keeps an image lock, the image-bound
+-- constructor takes the lock from the image, and a mixed-lock group runs nobody.
+#guard
+  let relaxed := (setup.withSelection .locked).withSelection .off
+  relaxed.locked && !(prepare relaxed).errors.isEmpty &&
+  (setup.forImage image .locked).locked == image.locked &&
+  (prepare (setup.forImage image .locked)).errors.isEmpty &&
+  (enterGroupLocked ⟨.locked, [⟨1, 1, 1, setup⟩, ⟨2, 1, 1, { setup with locked := true }⟩], [],
+    16384, setup.repository, setup.statuses⟩).outcomes.isEmpty
+
+-- `RTFIX-B` (`CL-4B`, `CL-4C`, `CL-4D`): whitespace evidence keeps the finding, duplicate and
+-- unlawful dispositions never double-destroy or retain non-startup storage.
+private def rtfixFailing : Setup :=
+  { setup with
+    check := { setup.check with passed := false }
+    ownedResources := [⟨7, .destroyed, true, false⟩, ⟨7, .destroyed, true, false⟩,
+      ⟨8, .retained, true, false⟩] }
+
+#guard
+  let ws := { setup with customPlatform := true, customEvidence := some " \t\n" }
+  customPlatformFindings ws == [customPlatformFinding] && !(prepare ws).errors.isEmpty &&
+  (prepare rtfixFailing).dispositions == [⟨7, .destroyed, true, false, false⟩] &&
+  unaccountedOwned rtfixFailing.ownedResources (prepare rtfixFailing).dispositions ==
+    [⟨8, .retained, true, false⟩]
+
 end Examples
 
 /-! ## Element configurations (moved from the Safety Spec root, S10)
@@ -1662,6 +1925,247 @@ private def uncited : Route :=
         (if m == .report then none else some (.route 1))
 
 end ElementConfigurations
+
+/-! ## `HAMMER-FIX-B` replay of the Hammer-3/Hammer-2 exploit traces against the hardened paths
+
+Fixtures are copied verbatim from `Hammer3DistributedProbes.H3_01`. Every trace is driven by
+`stepTimely`, which equals the governed `step` on every offer, take, service and observation
+(`stepTimely_eq_step`). -/
+namespace HammerFixB
+
+/-- Pull receiver timing configuration (`latency = 24`, `deadline = 1024`). -/
+def timing : Timing :=
+  { clock := ⟨1, 65535⟩, binding := .pull true, deadline := 1024, latency := 24,
+    resolution := 2, publication := some 10 }
+
+/-- Fitted reaction budget for the pull receiver. -/
+def budget : Budget :=
+  { period := 980, jitter := 20, readDelay := 20, reaction := 30,
+    routeLimit := 1134, ftti := 1134 }
+
+/-- Dedicated single-slot pull QoS. -/
+def qos : QoS :=
+  { depth := 1, priority := .cs4, reliable := true, dropOldest := false, timing := some timing }
+
+/-- Declared component inventory for setup qualification. -/
+def parts : List Source := [.package 7 2, .part 8 3]
+
+/-- Qualified ASIL-B route fixture matching `UPProtocol.Safety.Examples`. -/
+def route : Route :=
+  { routeId := 12, key := 19, requested := qos, offered := qos, finite := some (.response 182),
+    responseBound := some 182, assurance := some .asilB, assessed := some .asilB,
+    budget := some budget.routeLimit, sources := parts, fact := none, contexts := [6],
+    timingSupport := { phases := .given [1], reset := .given (.scope 3),
+                       faults := .given [5, 7], configuration := .given (.package 7 2),
+                       record := .given (.part 8 3, .established) },
+    endingSources := ⟨some (some (.declared 1)), none⟩, endingContext := some (1, .eligible),
+    assuranceSupport := { configuration := .given (.package 7 2),
+                          record := .given (.package 7 2, .established) } }
+
+/-- Setup record qualifying `route`. -/
+def setup : Setup :=
+  { mode := .locked, routes := [route],
+    evidence := { declared := parts, graph := some parts, members := some parts, asil := true,
+                  level := some .b,
+                  certificates := [⟨12, .timing (.response 182), route.timingSupport, [6]⟩,
+                    ⟨12, .timing (.detection 1084), route.timingSupport, [6]⟩,
+                    ⟨12, .assurance .asilB, route.assuranceSupport, [6]⟩],
+                  packages := [{ id := 7, revision := 2, authority := some .supported }],
+                  compatibility := [.package 7 2],
+                  compatRecords := [{ package := .package 7 2, releaser := .supported,
+                                      components := [.part 8 3], contexts := [6] }] },
+    capacity := 4096, provider := 4, contract := .package 7 2,
+    reachability := [⟨.route 12, .acquire, 77, [1], [1]⟩],
+    operations := [⟨.package 7 2, .supported, .part 8 3, .route 12, .acquire, 77, 1⟩],
+    utcNs := some 0, releaseDay := 0, check := ⟨4, .package 7 2, true⟩, placed := true }
+
+/-- Qualified component inventory. -/
+def inventory : Inventory :=
+  { baseline := [⟨1, 9⟩], compiled := [⟨1, 9⟩], released := [⟨1, 9⟩],
+    buildReviews := [], releaseReviews := [] }
+
+/-- Locked release image matching `setup`. -/
+def image : Image :=
+  { revision := 14, element := inventory, wire := inventory, binding := inventory,
+    linked := parts, locked := true, embedded := true, abort := true, overflowChecks := true,
+    testConfigured := false, testLinked := false }
+
+/-- Dependency path helper. -/
+def depPath (op : Operation) (i : Nat) : Path :=
+  { operation := op, worker := i, dispatch := i + 1, wake := i + 2,
+    callback := i + 3, atomic := i + 4, waitsFor := none }
+
+/-- Valid dependency graph covering two owner slots (`index := 0` and `index := 1`). -/
+def graph : Graph :=
+  { edges := [(54, 75), (75, 76)], named := [76],
+    paths := [depPath .traffic 10, depPath .arrival 20, depPath .deadline 30, depPath .health 40,
+      depPath .send 100, depPath .drop 110, depPath .handoff 120, depPath .expiry 130,
+      depPath .peerFailure 140, depPath .capacity 150,
+      { depPath (.release .element) 50 with waitsFor := some 76 },
+      depPath (.release .binding) 60,
+      { depPath (.release .element) 80 with index := 1 },
+      { depPath (.release .binding) 90 with index := 1 }] }
+
+/-- Memory isolation record. -/
+def memory : Access :=
+  { transport := 1, level := some .b, writer := some .qm, readerRegion := 21,
+    peerRegion := 22, immutable := true, protectedCopy := true, serviceWriters := [8] }
+
+/-- Declared publisher UUri. -/
+def publisher : UPProtocol.Basics.UUri :=
+  { authorityName := "publisher.example", typeId := 0x1234, instanceId := 1,
+    major := 1, resourceId := 0x8001 }
+
+/-- Local format assignment. -/
+def formats : Formats := ⟨0xf001, 0xf002, 0xf003, [0xf004], true⟩
+
+/-- Protected topic channel. -/
+def channel : Channel :=
+  { source := publisher, resource := 0x8001, locality := .explicitNone, peer := .explicitNone,
+    dataId := 0x75B13AE9, maxInner := 8, formats, increasing := true, limit := 2 }
+
+/-- Qualified pull receiver package. -/
+def pkg : Package :=
+  { id := 7, revision := 2, provider := 4, epoch := 42, writer := 8, context := 6, image,
+    records := setup.evidence, channel, route, timing, budget, slots := 2, graph, memory,
+    costs := { dispatch := 4, fixed := 6, slot := 2, perByte := 1 } }
+
+/-- Platform boundaries admitting serials `≥ 1`. -/
+def platform : Boundaries :=
+  { fresh := fun region n => decide (region = 21 ∧ n ≥ 1),
+    transport := fun ctx a => decide (ctx = 6 ∧ a = memory),
+    placed := fun region n size => decide (region = 21 ∧ n = 2 ∧ size = 40),
+    execution := fun ctx c => decide (ctx = 6 ∧ c = pkg.costs) }
+
+/-- Minimal raw envelope accepted at pull enqueue boundary (within `32 + maxInner`). -/
+def rawEnvelope : Envelope :=
+  { attributes := { kind := .publish, source := some publisher },
+    metadataBytes := 0, payload := none }
+
+/-- The installed receiver at serial `1`. -/
+def rx0 : Receiver pkg := { instanceId := 1 }
+
+#guard (install platform pkg pkg setup 1).isSome
+
+/-- Pull offer at `actual = 10` (occurrence `0`). -/
+def rxAfterOffer : Receiver pkg :=
+  (stepTimely pkg rx0 (.offer pkg.writer rawEnvelope none ⟨10, 1, 0⟩)).next
+
+/-- Prong A: a service tick at `30` runs before occurrence `0` is reported. -/
+def rxAfterService30 : Receiver pkg :=
+  (stepTimely pkg rxAfterOffer (.observe (.service 30))).next
+
+/-- Strictly timely report of occurrence `0` (`recorded = 20 ≤ 10 + 24`). -/
+def timelyReport20 : QueueReport :=
+  { actual := 10, recorded := 20, instanceId := 1, occurrence := 0 }
+
+/-- Prong B: the completed take at `35` drains the queue and frees every owner cell. -/
+def rxB : Receiver pkg :=
+  (stepTimely pkg rxAfterOffer (.received 0 35 none false)).next
+
+/-- Prong C: a second offer at `35` (dropped as newest) advances the queue boundary to `35`. -/
+def rxC : Receiver pkg :=
+  (stepTimely pkg rxAfterOffer (.offer pkg.writer rawEnvelope none ⟨35, 1, 1⟩)).next
+
+private theorem rx_facts :
+    rxB.instanceId = 1 ∧ rxB.binding.acquired = 1 ∧ rxB.pendingReport 0 = some 10 ∧
+    rxB.monitor.origin = 0 ∧ rxB.monitor.now = 35 ∧ rxB.monitor.serial = 0 ∧
+    rxB.binding.queued = none ∧
+    (List.range pkg.slots).all (fun i => (rxB.cells i).stage == .free) = true ∧
+    rxC.instanceId = 1 ∧ rxC.binding.acquired = 2 ∧ rxC.pendingReport 0 = some 10 ∧
+    rxC.monitor.origin = 0 ∧ rxC.lastBoundary = 35 := by
+  decide +kernel
+
+/-- **`H3-01` prong A blocked:** after the interleaved service tick the timely report is
+accepted, spends its credit and advances the gap serial to the acquisition count. -/
+theorem h3_01_prongA_blocked :
+    let out := stepTimely pkg rxAfterService30 (.report timelyReport20)
+    out.refusal = none ∧ out.next.monitor.serial = 1 ∧ out.next.binding.acquired = 1 ∧
+    out.next.pendingReport 0 = none ∧ out.next.monitor.now = 30 ∧
+    out.next.monitor.origin = 20 := by
+  decide +kernel
+
+/-- Every stamp-valid report of occurrence `0` on this installation is accepted on `s`. -/
+private theorem occ0_accepted (s : Receiver pkg) (inst : s.instanceId = 1)
+    (acq : 0 < s.binding.acquired) (pend : s.pendingReport 0 = some 10)
+    (origin : s.monitor.origin = 0) (a : QueueReport) (hi : a.instanceId = 1)
+    (ho : a.occurrence = 0) (ha : a.actual = 10) (stamp : a.actual ≤ a.recorded) :
+    reportAccepted pkg s a = true := by
+  refine (reportAccepted_iff pkg s a).2 ⟨?_, stamp, .inl (by omega)⟩
+  have pull : pkg.timing.binding = .pull true := rfl
+  simp [freshCredit, pull, inst, hi, ho, ha, acq, pend]
+
+/-- **`H3-01` prong B blocked (universal):** on the drained state every stamp-valid report of
+occurrence `0`, timely or late, is accepted, and after it same-backing reinstallation is exactly
+a fresh installation at serial `2` (which succeeds, by the evaluated guard below). -/
+theorem h3_01_prongB_blocked :
+    (∀ a : QueueReport, a.instanceId = 1 → a.occurrence = 0 → a.actual = 10 →
+      a.actual ≤ a.recorded → reportAccepted pkg rxB a = true) ∧
+    reinstall platform pkg pkg setup (stepTimely pkg rxB (.report timelyReport20)).next =
+      install platform pkg pkg setup 2 := by
+  obtain ⟨i, acq, pend, orig, _, ser, q, free, _⟩ := rx_facts
+  refine ⟨fun a hi ho ha hs => occ0_accepted rxB i (by omega) pend orig a hi ho ha hs, ?_⟩
+  · have ok := occ0_accepted rxB i (by omega) pend orig timelyReport20 rfl rfl rfl (by decide)
+    have r := (stepTimely_report_reinstall platform pkg pkg setup rxB timelyReport20 ok q free
+      (by omega)).1
+    rw [r, i]
+
+-- The fresh installation at serial `2` succeeds, so the drained receiver is no longer deadlocked;
+-- the governed `step` path still refuses the same report (the OQ-84 boundary).
+#guard (install platform pkg pkg setup 2).isSome &&
+  (reinstall platform pkg pkg setup (stepTimely pkg rxB (.report timelyReport20)).next).isSome &&
+  (step pkg rxB (.report timelyReport20)).refusal == some .arrivalReport
+
+/-- **`H3-01` prong C blocked (universal):** the later queue boundary at `35` no longer blocks
+any stamp-valid report of occurrence `0`; both credits are then spent in emission order and the
+gap serial reaches the acquisition count. -/
+theorem h3_01_prongC_blocked :
+    (∀ a : QueueReport, a.instanceId = 1 → a.occurrence = 0 → a.actual = 10 →
+      a.actual ≤ a.recorded → reportAccepted pkg rxC a = true) ∧
+    (let r0 := (stepTimely pkg rxC (.report timelyReport20)).next
+     let r1 := (stepTimely pkg r0 (.report ⟨⟨35, 36⟩, 1, 1⟩)).next
+     r1.monitor.serial = 2 ∧ r1.binding.acquired = 2 ∧ r1.pendingReport 0 = none ∧
+       r1.pendingReport 1 = none) := by
+  obtain ⟨_, _, _, _, _, _, _, _, i, acq, pend, orig, _⟩ := rx_facts
+  exact ⟨fun a hi ho ha hs => occ0_accepted rxC i (by omega) pend orig a hi ho ha hs,
+    by decide +kernel⟩
+
+/-- Emission order is still enforced: a report stamped before the last recorded emission is
+refused as `.arrivalReport` and spends nothing. -/
+theorem h3_01_emission_order_kept :
+    let r0 := (stepTimely pkg rxC (.report timelyReport20)).next
+    let late := stepTimely pkg r0 (.report ⟨⟨35, 19⟩, 1, 1⟩)
+    late.refusal = some .arrivalReport ∧ late.next.pendingReport 1 = some 35 ∧
+      late.next.monitor = r0.monitor := by
+  decide +kernel
+
+-- `H2-11b` blocked: blank adoption words are reported as Draft; recorded words are kept; a
+-- malformed identifier is refused by name instead of being given revision `0`. Malformed
+-- identifiers are assembled from pieces so that no source literal looks like a cited item.
+private def adoptionSid : String := "req~ssr-strict-report-status-words-adoption~1"
+#guard (statusAtReported "repo@1" [⟨"repo@1", adoptionSid, 1, some ""⟩]
+  adoptionSid).adoption == some "Draft"
+#guard (statusAtReported "repo@1" [⟨"repo@1", adoptionSid, 1, some "   "⟩]
+  adoptionSid).adoption == some "Draft"
+#guard (statusAtReported "repo@1" [⟨"repo@1", adoptionSid, 1, some "Adopted"⟩]
+  adoptionSid).adoption == some "Adopted"
+#guard match statusAtChecked "repo@1" [] "malformed-sid-no-rev" with
+  | .error (.malformedSid sid) => sid == "malformed-sid-no-rev"
+  | .ok _ => false
+#guard
+  let t := "~"
+  let k := "req"
+  sidRevision? adoptionSid == some 1 &&
+    [k ++ t ++ "x" ++ t ++ "0", k ++ t ++ t ++ "1", k ++ t ++ "a" ++ t ++ "b" ++ t ++ "1",
+      " " ++ t ++ "x" ++ t ++ "1", k ++ t ++ "x" ++ t, "malformed-sid-no-rev"].all
+      (sidRevision? · == none)
+-- Every item the canonical example report cites has a strict identifier and that revision.
+#guard (reportFor Examples.setup).items.all fun row =>
+  sidRevision? row.sid == some row.revision &&
+    (statusAtChecked Examples.setup.repository Examples.setup.statuses row.sid).toOption.any
+      (· == row)
+
+end HammerFixB
 
 end UPProtocol.Safety
 

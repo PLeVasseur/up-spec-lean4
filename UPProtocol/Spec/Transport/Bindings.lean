@@ -22,6 +22,8 @@ See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
 
 * `basics/upriority.adoc`
   * `dsn~upriority-default-class~1`
+* `up-l1/utransport.adoc`
+  * `dsn~utransport-send-error-invalid-parameter~2`
 * `up-l1/bindings/mqtt_5.adoc`
   * `dsn~up-transport-mqtt5-attributes-mapping~6`
   * `dsn~up-transport-mqtt5-property-presence-receipt~1`

@@ -10,6 +10,7 @@ import UPProtocol.Spec.Transport.ZeroCopy
 ## Main theorems
 
 * `ticket_pins`, `history_consistent`, `never_publish`, `cooperative_schedule`.
+* `step_consistent`, `step_evolves`, `outcome_not_rejected`, `advance_consistent`.
 * `set_length_over_capacity_refused`, `set_length_after_consume_refused`,
   `clear_after_consume_preserved`, `close_waits_outside`.
 
@@ -216,22 +217,6 @@ theorem callback_progress (h : Handle) (p : Pool) (c : Callback)
     contradiction
   simp [advance,outcome,pass,ev,changed,moved]
 
-/-- Every accepted transaction preserves unique custody, pinned generations and pool size. -/
-theorem advance_consistent (h : Handle) (p : Pool) (e : Event) (ok : consistent h p) :
-    consistent h (advance h p e) = true := by
-  dsimp only [advance]
-  split
-  · rename_i test
-    exact (Bool.and_eq_true_iff.mp test).1
-  · exact ok
-
-/-- The custody invariant holds after arbitrary edits, sends, returns and teardown. -/
-theorem history_consistent (h : Handle) (p : Pool) (es : List Event) (ok : consistent h p) :
-    consistent h (es.foldl (advance h) p) = true := by
-  induction es generalizing p with
-  | nil => exact ok
-  | cons e es ih => exact ih _ (advance_consistent h p e ok)
-
 /-- Every outstanding ticket, pending ones included, pins a specific shared message. -/
 theorem ticket_pins (h : Handle) (p : Pool) (t : Ticket) (ok : consistent h p)
     (mem : t ∈ p.port.tickets) : ∃ m, lookup h p t.key = some (.shared m) := by
@@ -242,25 +227,6 @@ theorem ticket_pins (h : Handle) (p : Pool) (t : Ticket) (ok : consistent h p)
   · rename_i m eq
     exact ⟨m,eq⟩
   · contradiction
-
-/-- No event in the checked machine can reopen a closed route. -/
-theorem closed_absorbing (h : Handle) (p : Pool) (e : Event) (closed : p.port.closed) :
-    (advance h p e).port.closed = true := by
-  dsimp only [advance]
-  split
-  · rename_i checks
-    have ev := (Bool.and_eq_true_iff.mp checks).2
-    simp [evolves,closed] at ev
-    exact ev.1
-  · exact closed
-
-/-- No suffix of a closed route history can report successful publication. -/
-theorem never_publish (h : Handle) (p : Pool) (es : List Event) (k : Key) (r : Nat)
-    (ev : Signal) (closed : p.port.closed) :
-    (submit h (es.foldl (advance h) p) k r ev).1 = .notFound := by
-  induction es generalizing p with
-  | nil => simp [submit,closed]
-  | cons e es ih => exact ih _ (closed_absorbing h p e closed)
 
 /-- Ticket work in the explicit cooperative schedule excludes scheduling latency. -/
 theorem drain_cost (p : Pool) :
@@ -384,16 +350,6 @@ theorem physical_aligned (base : Nat) (r : Route) (i : Nat) (aligned : base % r.
   rw [physical_formula, Nat.add_zero, Nat.add_mod, aligned, Nat.zero_add, Nat.mod_mod]
   simp [Route.stride, ← Nat.mul_assoc]
 
-/-- Closure prevents callback entry even after later edits, cancellations or cleanup. -/
-theorem never_callback (h : Handle) (p : Pool) (es : List Event) (i : Nat)
-    (closed : p.port.closed) :
-    takeNext h (es.foldl (advance h) p).port i true = .error .notFound := by
-  induction es generalizing p with
-  | nil =>
-    simp only [List.foldl_nil, takeNext, closed]
-    rfl
-  | cons e es ih => exact ih _ (closed_absorbing h p e closed)
-
 /-- Shrinking never grows the loan. Each surrendered byte is initialized before reuse. -/
 theorem shortened_tail (r : Route) (w v : Slot) (n : Nat)
     (ok : shorten r w n = some v) :
@@ -466,6 +422,573 @@ theorem raw_history_pins (h : Handle) (p : Pool) (es : List Event)
   induction es generalizing p with
   | nil => exact ok
   | cons e es ih => exact ih _ (raw_pins h p e ok)
+
+/-! ## Direct preservation by the raw step
+
+`advance` commits a successor only if it passes `consistent` and `evolves`, so a claim about
+`advance` alone would also hold for a faulty event function. The results below prove both
+predicates for the raw `step` itself, for each of the nine events, from the handle's setup
+evidence and the ledger of the current pool. -/
+
+private def cellEvolves (a b : Cell) : Bool :=
+  a.generation < b.generation || (a.generation == b.generation &&
+    match a.owner, b.owner with
+    | .free, .free | .shared _, .free => true
+    | .writer w₁, .writer w₂ => !w₁.nativeWritten || w₂.nativeWritten
+    | .writer _, _ => true
+    | .shared x, .shared y => x == y
+    | _, _ => false)
+
+section RawStep
+
+variable {h : Handle} {p q : Pool} {i : Nat} {c : Cell} {k : Key}
+
+private def Backed (r : Route) (xs : List Cell) (t : Ticket) : Prop :=
+  t.receiver ∈ r.receivers ∧ t.key.route = r.number ∧
+    ∃ m, xs[t.key.index]? = some ⟨t.key.generation, .shared m⟩
+
+private def Positive (c : Cell) : Prop := c.owner = .free ∨ 0 < c.generation
+
+private def Pins (ts : List Ticket) (j : Nat) : Prop := ∃ t ∈ ts, t.key.index = j
+
+private def Progress (xs ys : List Cell) : Prop :=
+  ∀ (j : Nat) a b, xs[j]? = some a → ys[j]? = some b → cellEvolves a b
+
+private structure StepBase (h : Handle) (p : Pool) : Prop where
+  bound : p.bound = (h.route,h.capability)
+  size : p.cells.length = h.route.slots
+  unique : p.port.tickets.Nodup
+  depth : ∀ j ∈ h.route.receivers, (p.port.queue j).length ≤ h.route.depth
+  supports : ∀ t ∈ p.port.tickets, Backed h.route p.cells t
+  pos : ∀ (j : Nat) a, p.cells[j]? = some a → Positive a
+
+private structure StepLedger (h : Handle) (p : Pool) : Prop extends StepBase h p where
+  reverse : ∀ (j : Nat) g m, p.cells[j]? = some ⟨g,.shared m⟩ → Pins p.port.tickets j
+
+private def RawStep (h : Handle) (p q : Pool) : Prop :=
+  StepLedger h q ∧ (p.port.closed → q.port.closed) ∧ Progress p.cells q.cells
+
+private theorem cellEvolves_self (a : Cell) : cellEvolves a a := by
+  cases e : a.owner <;> simp [cellEvolves,e]
+
+private theorem same (ok : StepLedger h p) : RawStep h p p := by
+  refine ⟨ok, id, fun _ a _ x y => ?_⟩
+  cases Option.some.inj (x.symm.trans y)
+  exact cellEvolves_self a
+
+private theorem at_zip {xs : List Cell} (mem : (c,i) ∈ xs.zipIdx) : xs[i]? = some c := by
+  obtain ⟨j,hj⟩ := List.mem_iff_getElem?.mp mem
+  simp only [List.getElem?_zipIdx,Nat.zero_add] at hj
+  cases e : xs[j]? <;> simp [e] at hj
+  obtain ⟨rfl,rfl⟩ := hj
+  exact e
+
+private theorem lookup_at {o : Custody} (bd : p.bound = (h.route,h.capability)) :
+    lookup h p k = some o ↔ k.route = h.route.number ∧
+      p.cells[k.index]? = some ⟨k.generation,o⟩ := by
+  cases e : p.cells[k.index]? with
+  | none => simp [lookup,guard,bd,e]
+  | some a =>
+    cases a with | mk g v =>
+     by_cases r : k.route = h.route.number <;> by_cases f : g = k.generation <;>
+       simp [lookup,guard,bd,r,e,f,Alternative.failure]
+
+private theorem unpack (ok : consistent h p) : StepLedger h p ∧ callbacks h.route p.port := by
+  have orig := ok
+  simp only [consistent,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,
+    List.all_eq_true,List.contains_iff_mem] at ok
+  obtain ⟨⟨⟨⟨⟨⟨bd,len⟩,cb⟩,nd⟩,dep⟩,ts⟩,cs⟩ := ok
+  refine ⟨⟨⟨bd,len,nd,dep,?_,?_⟩,?_⟩,cb⟩
+  · intro t ht
+    obtain ⟨m,hm⟩ := ticket_pins h p t orig ht
+    obtain ⟨r,a⟩ := (lookup_at bd).mp hm
+    exact ⟨(ts t ht).1,r,m,a⟩
+  · intro j a ha
+    have e := (cs (a,j) (List.mem_iff_getElem?.mpr ⟨j,by simp [ha]⟩)).1
+    simpa [Positive] using e
+  · intro j g m ha
+    have e := (cs (⟨g,.shared m⟩,j) (List.mem_iff_getElem?.mpr ⟨j,by simp [ha]⟩)).2
+    simpa [Pins,List.any_eq_true] using e
+
+private theorem pack (ok : RawStep h p q) (cb : callbacks h.route q.port) :
+    consistent h q ∧ evolves p q := by
+  obtain ⟨u,cl,move⟩ := ok
+  constructor
+  · simp only [consistent,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,
+      List.all_eq_true,List.contains_iff_mem]
+    refine ⟨⟨⟨⟨⟨⟨u.bound,u.size⟩,cb⟩,u.unique⟩,u.depth⟩,?_⟩,?_⟩
+    · intro t ht
+      obtain ⟨r,n,m,a⟩ := u.supports t ht
+      exact ⟨r, by rw [(lookup_at u.bound).mpr ⟨n,a⟩]⟩
+    · rintro ⟨⟨g,o⟩,j⟩ mem
+      have e := at_zip mem
+      refine ⟨by simpa [Positive] using u.pos _ _ e,?_⟩
+      cases o with
+      | shared m => simpa [Pins,List.any_eq_true] using u.reverse j g m e
+      | _ => rfl
+  · apply Bool.and_eq_true_iff.mpr
+    refine ⟨by cases e : p.port.closed <;> simp [cl,e],List.all_eq_true.mpr ?_⟩
+    rintro ⟨a,b⟩ mem
+    obtain ⟨j,hj,eq⟩ := List.mem_iff_getElem.mp mem
+    rw [List.getElem_zip] at eq
+    cases eq
+    exact move j _ _ (List.getElem?_eq_getElem _) (List.getElem?_eq_getElem _)
+
+private theorem replace_progress {d : Cell} (atC : p.cells[i]? = some c)
+    (ed : cellEvolves c d) : Progress p.cells (p.cells.set i d) := by
+  intro j a b x y
+  by_cases he : i = j
+  · subst j
+    rw [List.getElem?_set_self (List.getElem?_eq_some_iff.mp atC).choose] at y
+    cases Option.some.inj (atC.symm.trans x)
+    cases y
+    exact ed
+  rw [List.getElem?_set_ne he] at y
+  cases Option.some.inj (x.symm.trans y)
+  exact cellEvolves_self a
+
+private theorem replace_pos {d : Cell} (ok : StepLedger h p) (atC : p.cells[i]? = some c)
+    (pos : Positive d) : ∀ (j : Nat) a, (p.cells.set i d)[j]? = some a → Positive a := by
+  intro j a e
+  by_cases he : i = j
+  · subst j
+    rw [List.getElem?_set_self (List.getElem?_eq_some_iff.mp atC).choose] at e
+    cases e
+    exact pos
+  rw [List.getElem?_set_ne he] at e
+  exact ok.pos _ _ e
+
+private theorem unpinned (ok : StepLedger h p) (atC : p.cells[i]? = some c)
+    (priv : ∀ m, c.owner ≠ .shared m) (t : Ticket) (ht : t ∈ p.port.tickets) :
+    i ≠ t.key.index := by
+  obtain ⟨_,_,m,e⟩ := ok.supports t ht
+  intro eq
+  rw [← eq,atC] at e
+  exact priv m (congrArg Cell.owner (Option.some.inj e))
+
+private theorem replace_private (ok : StepLedger h p) (atC : p.cells[i]? = some c)
+    (d : Cell) (n : Nat) (priv : ∀ m, c.owner ≠ .shared m)
+    (priv' : ∀ m, d.owner ≠ .shared m) (pos : Positive d) (ed : cellEvolves c d) :
+    RawStep h p {p with cells := p.cells.set i d, returns := n} := by
+  refine ⟨⟨⟨ok.bound,by simpa using ok.size,ok.unique,ok.depth,?_,
+    replace_pos ok atC pos⟩,?_⟩,id,replace_progress atC ed⟩
+  · intro t ht
+    obtain ⟨r,s,m,e⟩ := ok.supports t ht
+    exact ⟨r,s,m,(List.getElem?_set_ne (unpinned ok atC priv t ht)).trans e⟩
+  · intro j g m e
+    change (p.cells.set i d)[j]? = _ at e
+    by_cases he : i = j
+    · subst j
+      rw [List.getElem?_set_self (List.getElem?_eq_some_iff.mp atC).choose] at e
+      exact (priv' m (congrArg Cell.owner (Option.some.inj e))).elim
+    rw [List.getElem?_set_ne he] at e
+    exact ok.reverse _ _ _ e
+
+private theorem raw_grant (ok : StepLedger h p) (n : Nat) (m : Message) :
+    RawStep h p (step h p (.grant n m)) := by
+  simp only [step,grant,Bind.bind,Except.bind]
+  split
+  · exact same ok
+  split
+  · exact same ok
+  split
+  · rename_i a j found
+    have ac := at_zip (List.mem_of_find?_eq_some found)
+    have av := List.find?_some found
+    simp [available] at av
+    apply replace_private ok ac
+    · simp [av]
+    · simp
+    · exact Or.inr (Nat.succ_pos _)
+    · simp [cellEvolves]
+  · exact same ok
+
+private theorem edit_bit (h : Handle) (a b : Slot) (op : Edit) (run : editSlot h a op = some b) :
+    (!a.nativeWritten || b.nativeWritten) = true := by
+  cases op <;>
+    simp only [editSlot,shorten,record,guard,Bind.bind,Option.bind,Alternative.failure,
+      pure,Pure.pure] at run
+  all_goals
+    repeat' first | split at run | contradiction | cases run <;> simp <;> grind
+
+private theorem raw_edit (ok : StepLedger h p) (key : Key) (op : Edit) :
+    RawStep h p (step h p (.edit key op)) := by
+  simp [step,edit,guard,ok.bound]
+  split
+  · rename_i w hw
+    cases a : editSlot h w op with
+    | none => exact same ok
+    | some b =>
+      have ac := ((lookup_at ok.bound).mp hw).2
+      rw [← ok.bound]
+      apply replace_private ok ac
+      · simp
+      · simp
+      · simpa [Positive] using ok.pos _ _ ac
+      · simpa [cellEvolves] using edit_bit h w b op a
+  · exact same ok
+
+private theorem raw_give (ok : StepLedger h p) (key : Key) :
+    RawStep h p ((giveBack h p key).getD p) := by
+  unfold giveBack
+  split
+  · rename_i w hw
+    have ac := ((lookup_at ok.bound).mp hw).2
+    apply replace_private ok ac <;> simp [Positive,cellEvolves]
+  · exact same ok
+
+private theorem reclaim_at (s : Port) (a : Cell) (j : Nat) (e : p.cells[j]? = some a) :
+    (reconcile p s).cells[j]? = some (reclaim s (a,j)) := by simp [reconcile,e]
+
+private theorem sweep (s : Port) (base : StepBase h {q with port := s})
+    (cl : p.port.closed → s.closed) (prog : Progress p.cells q.cells) :
+    RawStep h p (reconcile q s) := by
+  have rc : ∀ (j : Nat) b, (reconcile q s).cells[j]? = some b →
+      ∃ a, q.cells[j]? = some a ∧ reclaim s (a,j) = b := by
+    intro j b e
+    cases a : q.cells[j]? with
+    | none => simp [reconcile,a] at e
+    | some x => exact ⟨x,rfl,Option.some.inj ((reclaim_at s x j a).symm.trans e)⟩
+  refine ⟨⟨⟨base.bound,?_,base.unique,base.depth,?_,?_⟩,?_⟩,cl,?_⟩
+  · simpa [reconcile] using base.size
+  · intro t ht
+    obtain ⟨r,d,m,em⟩ := base.supports t ht
+    refine ⟨r,d,m,?_⟩
+    have pin : s.tickets.any (·.key.index == t.key.index) :=
+      List.any_eq_true.mpr ⟨t,ht,beq_self_eq_true _⟩
+    rw [reclaim_at (p := q) s _ _ em]
+    simp [reclaim,pin]
+  · intro j a e
+    obtain ⟨⟨g,o⟩,hb,rfl⟩ := rc j a e
+    have pos := base.pos _ _ hb
+    cases o <;> simp [reclaim,Positive] at pos ⊢
+    · exact pos
+    · split <;> simp [pos]
+  · intro j g m e
+    obtain ⟨⟨f,o⟩,_,e'⟩ := rc j _ e
+    cases o <;> simp [reclaim] at e'
+    split at e'
+    · rename_i pin
+      simpa [reconcile,Pins,List.any_eq_true] using pin
+    · cases e'
+  · intro j a b x y
+    obtain ⟨⟨g,o⟩,hb,rfl⟩ := rc j _ y
+    have ed := prog j _ _ x hb
+    cases o with
+    | free | writer => exact ed
+    | shared m =>
+      simp only [reclaim]
+      split
+      · exact ed
+      · cases z : a.owner <;> simp [cellEvolves,z] at ed ⊢ <;> grind
+
+private theorem settings (h : Handle) : 0 < h.route.depth ∧ h.route.receivers.Nodup := by
+  have adm := h.admitted
+  have prep : prepare h.route h.capability = none := by
+    cases e : prepare h.route h.capability with
+    | none => rfl
+    | some d => simp [setup,e] at adm
+  have u : unsupported h.route h.capability = none := by
+    cases e : unsupported h.route h.capability with
+    | none => rfl
+    | some d => simp [prepare,e] at prep
+  unfold unsupported at u
+  repeat' first | split at u | contradiction
+  simp at *
+  grind
+
+private theorem planned (r : Route) (s : Port) :
+    (plan r s).Sublist r.receivers ∧
+    ∀ j ∈ plan r s, r.policy = .evict ∨ (s.queue j).length < r.depth := by
+  cases pol : r.policy <;> simp only [plan,pol]
+  all_goals
+    try split
+  all_goals first
+    | exact ⟨List.filter_sublist,fun _ m => Or.inr (of_decide_eq_true (List.mem_filter.mp m).2)⟩
+    | simp
+
+private theorem enqueued_depth (ok : StepLedger h p) (key : Key) (j : Nat)
+    (hj : j ∈ h.route.receivers) :
+    ((enqueue h.route p.port key (plan h.route p.port)).queue j).length ≤ h.route.depth := by
+  let r := h.route
+  let s := p.port
+  let targets := plan r s
+  let ds := droppedOnEnqueue r s targets
+  let keep := fun t : Ticket => !ds.contains t
+  have count : ((enqueue r s key targets).queue j).length =
+      ((s.queue j).filter keep).length + targets.count j := by
+    simp only [Port.queue,enqueue,List.filter_append,List.filter_map,List.length_append,
+      List.length_map,List.count_eq_length_filter,List.filter_filter]
+    simp [Function.comp_def,keep,ds,Bool.and_comm]
+  rw [count]
+  have nd : targets.Nodup := (planned r s).1.nodup (settings h).2
+  rw [nd.count]
+  have le : ((s.queue j).filter keep).length ≤ (s.queue j).length := List.length_filter_le _ _
+  have cap : (s.queue j).length ≤ r.depth := ok.depth j hj
+  split
+  · rename_i m
+    by_cases room : (s.queue j).length < r.depth
+    · change _ ≤ r.depth
+      omega
+    have ev := ((planned r s).2 j m).resolve_right room
+    have pos : 0 < r.depth := (settings h).1
+    have lt : ((s.queue j).filter keep).length < (s.queue j).length := by
+      apply List.length_filter_lt_length_iff_exists.mpr
+      cases eq : s.queue j with
+      | nil => simp [eq] at room; omega
+      | cons t tail =>
+        have lost : t ∈ ds := by
+          apply List.mem_filterMap.mpr
+          refine ⟨j,m,?_⟩
+          have full : r.depth ≤ (s.queue j).length := by omega
+          simp [ev,eq]
+          simpa [eq] using full
+        exact ⟨t,by simp,by simp [keep,lost]⟩
+    exact Nat.le_trans lt cap
+  · simpa using Nat.le_trans le cap
+
+private theorem new_unique (key : Key) (js : List Nat) (nd : js.Nodup) :
+    (js.map (fun j => Ticket.mk key j)).Nodup := by
+  induction js with
+  | nil => simp
+  | cons j js ih =>
+    obtain ⟨ne,nn⟩ := List.nodup_cons.mp nd
+    simp [ih nn,ne]
+
+private theorem enqueue_raw (ok : StepLedger h p) (key : Key) (w : Slot) (m : Message)
+    (rnum : key.route = h.route.number)
+    (cell : p.cells[key.index]? = some ⟨key.generation,.writer w⟩) :
+    RawStep h p (reconcile {p with cells := p.cells.set key.index ⟨key.generation,.shared m⟩}
+      (enqueue h.route p.port key (plan h.route p.port))) := by
+  let js := plan h.route p.port
+  let fresh := js.map (fun j => Ticket.mk key j)
+  let kept := p.port.queued.filter (!(droppedOnEnqueue h.route p.port js).contains ·)
+  let tail := p.port.held ++ p.port.pending
+  let s := enqueue h.route p.port key js
+  have old : (kept ++ tail).Sublist p.port.tickets := by
+    unfold Port.tickets
+    rw [List.append_assoc]
+    exact List.filter_sublist.append_right _
+  have perm : s.tickets.Perm (fresh ++ (kept ++ tail)) := by
+    change (kept ++ fresh ++ p.port.held ++ p.port.pending).Perm _
+    rw [List.append_assoc,List.append_assoc]
+    exact List.perm_append_comm_assoc _ _ _
+  have dis := unpinned ok cell (by simp)
+  have planSub : js.Sublist h.route.receivers := (planned _ _).1
+  apply sweep
+  · refine ⟨ok.bound,by simpa using ok.size,?_,enqueued_depth ok key,?_,
+      replace_pos ok cell (by simpa [Positive] using ok.pos _ _ cell)⟩
+    · apply perm.nodup_iff.mpr
+      refine List.nodup_append.mpr ⟨new_unique key js (planSub.nodup (settings h).2),
+        old.nodup ok.unique,?_⟩
+      intro a ha b hb eq
+      obtain ⟨j,_,rfl⟩ := List.mem_map.mp ha
+      subst b
+      exact dis _ (old.subset hb) rfl
+    · intro t ht
+      rcases List.mem_append.mp (perm.subset ht) with x | x
+      · obtain ⟨j,hj,rfl⟩ := List.mem_map.mp x
+        exact ⟨planSub.subset hj,rnum,m,
+          List.getElem?_set_self (List.getElem?_eq_some_iff.mp cell).choose⟩
+      · have mem := old.subset x
+        obtain ⟨hr,hn,u,a⟩ := ok.supports t mem
+        exact ⟨hr,hn,u,(List.getElem?_set_ne (dis _ mem)).trans a⟩
+  · exact id
+  · exact replace_progress cell (by simp [cellEvolves])
+
+private theorem raw_send (ok : StepLedger h p) (key : Key) (r : Nat) (sig : Signal) :
+    RawStep h p (step h p (.send key r sig)) := by
+  simp only [step,submit]
+  split
+  · exact raw_give ok _
+  split
+  · exact same ok
+  split
+  · rename_i w hw
+    obtain ⟨rnum,cell⟩ := (lookup_at ok.bound).mp hw
+    split
+    · exact raw_give ok _
+    simp only [publish]
+    repeat' first | exact raw_give ok key | exact enqueue_raw ok key w _ rnum cell | split
+  · exact same ok
+
+private theorem transfer (ok : StepLedger h p) (s : Port) (cl : p.port.closed → s.closed)
+    (queues : s.queued.Sublist p.port.queued) (perm : p.port.tickets.Perm s.tickets) :
+    RawStep h p {p with port := s} := by
+  refine ⟨⟨⟨ok.bound,ok.size,perm.nodup_iff.mp ok.unique,?_,?_,ok.pos⟩,?_⟩,cl,(same ok).2.2⟩
+  · exact fun j hj => Nat.le_trans (queues.filter (·.receiver == j)).length_le (ok.depth j hj)
+  · exact fun t ht => ok.supports t (perm.symm.subset ht)
+  · intro j g m e
+    obtain ⟨t,ht,r⟩ := ok.reverse j g m e
+    exact ⟨t,perm.subset ht,r⟩
+
+private theorem prune (ok : StepLedger h p) (s : Port) (cl : p.port.closed → s.closed)
+    (queues : s.queued.Sublist p.port.queued) (sub : s.tickets.Sublist p.port.tickets) :
+    RawStep h p (reconcile p s) := by
+  refine sweep s ⟨ok.bound,ok.size,sub.nodup ok.unique,?_,?_,ok.pos⟩ cl (same ok).2.2
+  · exact fun j hj => Nat.le_trans (queues.filter (·.receiver == j)).length_le (ok.depth j hj)
+  · exact fun t ht => ok.supports t (sub.subset ht)
+
+private theorem move_one (xs ys : List Ticket) (t : Ticket) (mem : t ∈ xs) :
+    (xs ++ ys).Perm (xs.erase t ++ t :: ys) := by
+  exact ((List.perm_cons_erase mem).append_right ys).trans List.perm_middle.symm
+
+private theorem raw_receive (ok : StepLedger h p) (j : Nat) (push : Bool) (sig : Signal) :
+    RawStep h p (step h p (.receive j push sig)) := by
+  simp only [step,takeNext]
+  repeat' first | exact same ok | split
+  all_goals
+    rename_i t hd _
+    refine transfer ok _ (by exact id) (by exact List.erase_sublist) ?_
+    change p.port.tickets.Perm (p.port.queued.erase t ++ (t :: p.port.held) ++ p.port.pending)
+    obtain ⟨_,e⟩ := List.head?_eq_some_iff.mp hd
+    have mem : t ∈ p.port.queue j := by simp [e]
+    exact (move_one _ _ t (List.mem_filter.mp mem).1).append_right _
+
+private theorem raw_drop (ok : StepLedger h p) (t : Ticket) :
+    RawStep h p (step h p (.drop t)) := by
+  simp only [step,drop]
+  split
+  · exact same ok
+  · rename_i allowed
+    have mem : t ∈ p.port.held := by simp at allowed; exact allowed.1
+    refine transfer ok _ (by exact id) (by exact List.Sublist.refl _) ?_
+    simp only [Port.tickets,Option.getD_some,List.append_assoc]
+    exact (move_one _ _ t mem).append_left _
+
+private theorem raw_returned (ok : StepLedger h p) (cb : callbacks h.route p.port) :
+    RawStep h p (step h p .returned) := by
+  simp only [step,finishCall]
+  split
+  · exact same ok
+  · rename_i c run
+    split
+    · rename_i bor
+      have mode := beq_iff_eq.mp bor
+      have held : p.port.held = [c.ticket] := by simp [callbacks,mode,run] at cb; exact cb
+      refine transfer ok _ (by exact id) (by exact List.Sublist.refl _) ?_
+      simp [Port.tickets,held]
+    · exact transfer ok _ (by exact id) (List.Sublist.refl _) (List.Perm.refl _)
+
+private theorem raw_complete (ok : StepLedger h p) (t : Ticket) :
+    RawStep h p (step h p (.complete t)) := by
+  simp only [step,cleanup]
+  split
+  · exact prune ok _ (by exact id) (List.Sublist.refl _) (List.erase_sublist.append_left _)
+  · exact prune ok _ (by exact id) (List.Sublist.refl _) (List.Sublist.refl _)
+
+private theorem raw_control (ok : StepLedger h p) (cmd : Control) (caller : Option Callback) :
+    RawStep h p (step h p (.control cmd caller)) := by
+  simp only [step,UPProtocol.Transport.control]
+  repeat' first
+    | exact prune ok _ (by exact id) (List.Sublist.refl _) (List.Sublist.refl _)
+    | exact prune ok _ (fun _ => rfl) (List.nil_sublist _)
+        (((List.nil_sublist _).append_right _).append_right _)
+    | exact prune ok _ (by exact id) (List.nil_sublist _)
+        (((List.nil_sublist _).append_right _).append_right _)
+    | split
+
+private theorem step_raw (h : Handle) (p : Pool) (e : Event) (pre : consistent h p) :
+    consistent h (step h p e) ∧ evolves p (step h p e) := by
+  obtain ⟨u,cb⟩ := unpack pre
+  refine pack ?_ (raw_pins h p e cb)
+  cases e with
+  | grant n m => exact raw_grant u n m
+  | edit key op => exact raw_edit u key op
+  | send key r sig => exact raw_send u key r sig
+  | giveBack key => exact raw_give u key
+  | receive j push sig => exact raw_receive u j push sig
+  | drop t => exact raw_drop u t
+  | complete t => exact raw_complete u t
+  | control cmd caller => exact raw_control u cmd caller
+  | returned => exact raw_returned u cb
+
+end RawStep
+
+/-- The raw event function preserves the whole custody ledger by itself: each of the nine events
+takes a consistent pool to a consistent pool, without consulting the commit test of `advance`. -/
+theorem step_consistent (h : Handle) (p : Pool) (e : Event) (ok : consistent h p) :
+    consistent h (step h p e) = true := (step_raw h p e ok).1
+
+/-- From a consistent pool every raw event is a legal linearization step: no generation
+regresses, no closed route reopens and no tenure is rewritten in place. -/
+theorem step_evolves (h : Handle) (p : Pool) (e : Event) (ok : consistent h p) :
+    evolves p (step h p e) = true := (step_raw h p e ok).2
+
+/-- From a consistent pool the commit boundary never discards a raw successor. -/
+theorem outcome_not_rejected (h : Handle) (p : Pool) (e : Event) (ok : consistent h p) :
+    outcome h p e ≠ .rejected := by
+  simp [outcome, step_consistent h p e ok, step_evolves h p e ok]
+  split <;> decide
+
+/-- From a consistent pool `advance` applies the raw successor unchanged, and that successor
+preserves unique custody, pinned generations and pool size (`step_consistent`). -/
+theorem advance_consistent (h : Handle) (p : Pool) (e : Event) (ok : consistent h p) :
+    advance h p e = step h p e ∧ consistent h (advance h p e) = true := by
+  have applied : advance h p e = step h p e := by
+    simp [advance, step_consistent h p e ok, step_evolves h p e ok]
+  exact ⟨applied, applied ▸ step_consistent h p e ok⟩
+
+/-- Checked and raw histories coincide from a consistent pool, and the custody invariant holds
+after arbitrary edits, sends, returns and teardown. -/
+theorem history_consistent (h : Handle) (p : Pool) (es : List Event) (ok : consistent h p) :
+    es.foldl (advance h) p = es.foldl (step h) p ∧
+      consistent h (es.foldl (advance h) p) = true := by
+  induction es generalizing p with
+  | nil => exact ⟨rfl, ok⟩
+  | cons e es ih =>
+    obtain ⟨applied, next⟩ := advance_consistent h p e ok
+    simp only [List.foldl_cons]
+    rw [← applied]
+    exact ih _ next
+
+/-- No event can reopen a closed route. The checked machine never does, and from a consistent
+pool neither does the raw event function (`step_evolves`). -/
+theorem closed_absorbing (h : Handle) (p : Pool) (e : Event) (closed : p.port.closed) :
+    (advance h p e).port.closed = true ∧
+      (consistent h p → (step h p e).port.closed = true) := by
+  constructor
+  · dsimp only [advance]
+    split
+    · rename_i checks
+      have ev := (Bool.and_eq_true_iff.mp checks).2
+      simp [evolves,closed] at ev
+      exact ev.1
+    · exact closed
+  · intro ok
+    have ev := step_evolves h p e ok
+    simp [evolves,closed] at ev
+    exact ev.1
+
+/-- No suffix of a closed route history can report successful publication, whether the history
+is checked or, from a consistent pool, raw. -/
+theorem never_publish (h : Handle) (p : Pool) (es : List Event) (k : Key) (r : Nat)
+    (ev : Signal) (closed : p.port.closed) :
+    (submit h (es.foldl (advance h) p) k r ev).1 = .notFound ∧
+      (consistent h p → (submit h (es.foldl (step h) p) k r ev).1 = .notFound) := by
+  have checked : (submit h (es.foldl (advance h) p) k r ev).1 = .notFound := by
+    induction es generalizing p with
+    | nil => simp [submit,closed]
+    | cons e es ih => exact ih _ (closed_absorbing h p e closed).1
+  refine ⟨checked, fun ok => ?_⟩
+  rw [← (history_consistent h p es ok).1]
+  exact checked
+
+/-- Closure prevents callback entry even after later edits, cancellations or cleanup, whether
+the history is checked or, from a consistent pool, raw. -/
+theorem never_callback (h : Handle) (p : Pool) (es : List Event) (i : Nat)
+    (closed : p.port.closed) :
+    takeNext h (es.foldl (advance h) p).port i true = .error .notFound ∧
+      (consistent h p → takeNext h (es.foldl (step h) p).port i true = .error .notFound) := by
+  have checked : takeNext h (es.foldl (advance h) p).port i true = .error .notFound := by
+    induction es generalizing p with
+    | nil =>
+      simp only [List.foldl_nil, takeNext, closed]
+      rfl
+    | cons e es ih => exact ih _ (closed_absorbing h p e closed).1
+  refine ⟨checked, fun ok => ?_⟩
+  rw [← (history_consistent h p es ok).1]
+  exact checked
 
 /-- The bounded-attempt encoder only ever sees the requested span: two encoders that
 agree at `requested` give the same outcome, whatever the physical grant. -/
@@ -583,36 +1106,24 @@ private theorem consistent_cells_len (h : Handle) (p : Pool) (ok : consistent h 
   simp only [consistent, Bool.and_eq_true] at ok
   exact beq_iff_eq.mp ok.1.1.1.1.1.2
 
-private def cellEvolves (a b : Cell) : Bool :=
-  a.generation < b.generation || (a.generation == b.generation &&
-    match a.owner, b.owner with
-    | .free, .free | .shared _, .free => true
-    | .writer w₁, .writer w₂ => !w₁.nativeWritten || w₂.nativeWritten
-    | .writer _, _ => true
-    | .shared x, .shared y => x == y
-    | _, _ => false)
-
 private theorem advance_cell_evolves (h : Handle) (p : Pool) (e : Event) (i : Nat) (c : Cell)
     (hCons : consistent h p = true) (hAt : p.cells[i]? = some c) :
-    ∃ c', (advance h p e).cells[i]? = some c' ∧ cellEvolves c c' = true := by
-  have hCons1 := advance_consistent h p e hCons
+    ∃ c', (step h p e).cells[i]? = some c' ∧ (advance h p e).cells[i]? = some c' ∧
+      cellEvolves c c' = true := by
+  have hSame := (advance_consistent h p e hCons).1
   have hL := consistent_cells_len h p hCons
-  have hL1 := consistent_cells_len h (advance h p e) hCons1
+  have hL1 := consistent_cells_len h (step h p e) (step_consistent h p e hCons)
   have hlt : i < p.cells.length := (List.getElem?_eq_some_iff.mp hAt).choose
-  have hlt1 : i < (advance h p e).cells.length := by omega
-  have hEv : evolves p (advance h p e) = true := by
-    dsimp only [advance]
-    split
-    · rename_i hCh; exact (Bool.and_eq_true_iff.mp hCh).2
-    · exact unchanged_evolves p p rfl rfl
-  have hZip : (p.cells[i], (advance h p e).cells[i]) ∈ p.cells.zip (advance h p e).cells := by
+  have hlt1 : i < (step h p e).cells.length := by omega
+  have hEv := step_evolves h p e hCons
+  have hZip : (p.cells[i], (step h p e).cells[i]) ∈ p.cells.zip (step h p e).cells := by
     refine List.mem_iff_getElem.mpr ⟨i, by simp; omega, ?_⟩
     simp [List.getElem_zip]
   simp only [evolves, Bool.and_eq_true, List.all_eq_true] at hEv
   have hPair := hEv.2 _ hZip
   have hEq : p.cells[i] = c := Option.some.inj (by simpa [hlt] using hAt)
   rw [hEq] at hPair
-  exact ⟨(advance h p e).cells[i], by simp [hlt1], hPair⟩
+  exact ⟨(step h p e).cells[i], by simp [hlt1], by rw [hSame]; simp [hlt1], hPair⟩
 
 private theorem cellEvolves_trans {a b c : Cell} (h1 : cellEvolves a b = true)
     (h2 : cellEvolves b c = true) : cellEvolves a c = true := by
@@ -629,17 +1140,18 @@ private theorem cellEvolves_trans {a b c : Cell} (h1 : cellEvolves a b = true)
       cases ha : a.owner <;> cases hb : b.owner <;> cases hc : c.owner <;>
         simp_all <;> grind
 
-/-- Across any `advance` history from a consistent pool, every cell evolves monotonically:
-generations never decrease, no released/shared cell reverts to a writer in the same generation,
-and `nativeWritten` stays `true` throughout a writer tenure, resetting only on a fresh grant. -/
+/-- Across any raw `step` history from a consistent pool, which `history_consistent` equates
+with the `advance` history, every cell evolves monotonically: generations never decrease, no
+released/shared cell reverts to a writer in the same generation, and `nativeWritten` stays
+`true` throughout a writer tenure, resetting only on a fresh grant. -/
 theorem native_written_monotone_history (h : Handle) (p : Pool) (es : List Event)
     (i g : Nat) (w₁ w₂ : Slot) (hCons : consistent h p = true)
     (h1 : p.cells[i]? = some ⟨g, .writer w₁⟩)
-    (h2 : (es.foldl (advance h) p).cells[i]? = some ⟨g, .writer w₂⟩)
+    (h2 : (es.foldl (step h) p).cells[i]? = some ⟨g, .writer w₂⟩)
     (hDone : w₁.nativeWritten = true) : w₂.nativeWritten = true := by
   have hChain : ∀ (q : Pool) (xs : List Event) (cA cB : Cell),
       consistent h q = true → q.cells[i]? = some cA →
-      (xs.foldl (advance h) q).cells[i]? = some cB → cellEvolves cA cB = true := by
+      (xs.foldl (step h) q).cells[i]? = some cB → cellEvolves cA cB = true := by
     intro q xs
     induction xs generalizing q with
     | nil =>
@@ -650,8 +1162,8 @@ theorem native_written_monotone_history (h : Handle) (p : Pool) (es : List Event
     | cons x xs ih =>
       intro cA cB hCq hA hB
       simp only [List.foldl_cons] at hB
-      obtain ⟨cM, hM, hEv⟩ := advance_cell_evolves h q x i cA hCq hA
-      exact cellEvolves_trans hEv (ih _ cM cB (advance_consistent h q x hCq) hM hB)
+      obtain ⟨cM, hM, _, hEv⟩ := advance_cell_evolves h q x i cA hCq hA
+      exact cellEvolves_trans hEv (ih _ cM cB (step_consistent h q x hCq) hM hB)
   have hRel := hChain p es ⟨g, .writer w₁⟩ ⟨g, .writer w₂⟩ hCons h1 h2
   simp [cellEvolves, hDone] at hRel
   exact hRel

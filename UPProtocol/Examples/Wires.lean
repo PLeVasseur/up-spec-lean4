@@ -1886,6 +1886,25 @@ private def nativeOnly : Agreement :=
         let a := arrival 4 [0,0,0,0]
         a.payload.length == 52 &&
           (receiveValue d nonuniform a 0xf003 true true).readback.bind Except.toOption == some [])
+-- The checked receive tests the inner input bound before its decoder on a committed frame. With
+-- no read heap an entered decoder reports `.allocationFailed`, as the held `receiveValue` does;
+-- over the bound the decoder is not entered and the frame is `.invalidInput`, charged once.
+#guard (let d := ceil {composition with inner := {bytesContractUpTo counted 0 with
+          maxInput := some 4}} 52
+        let a := arrival 4 [0,0,0,0]
+        a.payload.length == 52 && d.branchMax d.inner.effectiveMaxInput == 52 &&
+          (receiveValueChecked d nonuniform a 0xf003 true false).readback.bind failure ==
+            some .allocationFailed)
+#guard (let d := ceil {composition with inner := {bytesContractUpTo counted 0 with
+          maxInput := some 3}} 52
+        let a := arrival 4 [0,0,0,0]
+        let v := receiveValueChecked d nonuniform a 0xf003 true false
+        d.branchMax d.inner.effectiveMaxInput == 51 &&
+          (receiveValue d nonuniform a 0xf003 true false).readback.bind failure ==
+            some .allocationFailed &&
+          v.readback.bind failure == some .invalidInput &&
+          v.charge.map Rpc.Charge.cause == some .invalidInput &&
+          v.receipt.stage == (receiveValue d nonuniform a 0xf003 true false).receipt.stage)
 #guard !Serialized.setup {composition with routeBound := 51}
 #guard Serialized.setup (ceil {emptyRows with kind := .topic} 32)
 #guard !Serialized.setup (ceil {emptyRows with kind := .response} 32)

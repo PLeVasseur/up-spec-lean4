@@ -796,11 +796,14 @@ def responseDecision (rep : ProfileReport) :
   | .ok shape, some p => .ok (UPProtocol.Wires.Rpc.outcome p shape none)
   | .ok _, none => .error (callCause .storage)
 
-/-- The one profile native transition for every mode and both paths. Responses: tie first,
-then membership, then the separately judged wall reading, call deadline, response age and
-operation bound (a delayed `Rpc.timeVerdict`, never evaluated for a nonmember), then protection,
-then admission; the call is arbitrated with `arbitrateStep` from the verified row, so frame-only
-expiry leaves it pending and only call expiry or a failed clock read ends it. -/
+/-- The one profile native transition for every mode and both paths. Responses: a due call
+(`callDue`: strictly after `D`, or a failed wall read) ends with expiry first and the frame is
+the one execution debit `late`, with no membership check, no frame debit and no access to the
+frame. Otherwise tie first, then membership, then the separately judged wall reading, response
+age and operation bound (a delayed `Rpc.timeVerdict`, never evaluated for a nonmember), then
+protection, then admission; the call is arbitrated with `arbitrateStep` from the verified row, so
+frame-only expiry leaves it pending (`req~ssr-rpc-ttl-end-names-last-refusal~3`,
+`req~ssr-clock-failure-no-frame-refusal~1`). -/
 def transition (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none)
     (copy : CopyObservation := .stable) : Transition :=
@@ -819,7 +822,12 @@ def transition (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Fra
       | .checked r => r
     { r with report := { r.report with gates := q.trace } }
   | .reply c tie =>
-    match decideTenure c tie with
+    if callDue c now then
+      { report :=
+          { outcome := .error .tie
+            tieDebit := some .late
+            client := some (UPProtocol.Wires.Rpc.step (α := Unit) c now .timer) } }
+    else match decideTenure c tie with
     | .error why =>
       { report := { outcome := .error .tie, tieDebit := some why, client := some {call := c} } }
     | .ok token =>

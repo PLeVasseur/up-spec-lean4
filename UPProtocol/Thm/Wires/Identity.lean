@@ -341,4 +341,362 @@ private def relExp : Relation := ⟨"explicit", srcExp, pubKey, .unconfigured⟩
   .inr true
 #guard agreeResult (Configured.ofLocality (.named "local.example")) .explicitNone == .inr false
 
+/-! ## Systemic property wave SPW-1: resource domains, canonical tuples and authority agreement -/
+
+/-- A publish route is in domain exactly when source and route are both topic numbers. -/
+theorem resourceDomain_publish (src route : Nat) :
+    resourceDomain .publish src route none = true ↔
+      (0x8000 ≤ src ∧ src < 0xffff) ∧ (0x8000 ≤ route ∧ route < 0xffff) := by
+  simp [resourceDomain]
+
+/-- A response route is in domain exactly when source and route are both method numbers. -/
+theorem resourceDomain_response (src route : Nat) :
+    resourceDomain .response src route none = true ↔
+      (1 ≤ src ∧ src ≤ 0x7fff) ∧ (1 ≤ route ∧ route ≤ 0x7fff) := by
+  simp [resourceDomain]
+
+/-- A notification additionally requires a fixed sink with resource zero. -/
+theorem resourceDomain_notification (src route : Nat) (dest : Canonical) :
+    resourceDomain .notification src route (some dest) = true ↔
+      (0x8000 ≤ src ∧ src < 0xffff) ∧ (0x8000 ≤ route ∧ route < 0xffff) ∧
+        dest.resource = 0 := by
+  simp [resourceDomain, and_assoc]
+
+/-- A request requires a zero source resource and method numbers on route and fixed sink. -/
+theorem resourceDomain_request (src route : Nat) (dest : Canonical) :
+    resourceDomain .request src route (some dest) = true ↔
+      src = 0 ∧ (1 ≤ route ∧ route ≤ 0x7fff) ∧
+        (1 ≤ dest.resource ∧ dest.resource ≤ 0x7fff) := by
+  simp [resourceDomain, and_assoc]
+
+/-- The unspecified kind is outside every resource domain. -/
+theorem resourceDomain_unspecified (src route : Nat) (sink : Option Canonical) :
+    resourceDomain .unspecified src route sink = false := by
+  cases sink <;> simp [resourceDomain]
+
+/-- A fixed sink is not applicable to publish or response routes. -/
+theorem resourceDomain_inapplicable_sink (kind : UMessageType) (src route : Nat)
+    (dest : Canonical) (h : kind = .publish ∨ kind = .response) :
+    resourceDomain kind src route (some dest) = false := by
+  rcases h with rfl | rfl <;> simp [resourceDomain]
+
+/-- A notification or request without its fixed sink is out of domain. -/
+theorem resourceDomain_missing_sink (kind : UMessageType) (src route : Nat)
+    (h : kind = .notification ∨ kind = .request) :
+    resourceDomain kind src route none = false := by
+  rcases h with rfl | rfl <;> simp [resourceDomain]
+
+/-- Topic lower boundary: a publish source below `0x8000` is refused. -/
+theorem resourceDomain_publish_below (src route : Nat) (h : src < 0x8000) :
+    resourceDomain .publish src route none = false := by
+  simp only [resourceDomain, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  omega
+
+/-- Topic upper boundary: the wildcard `0xffff` and anything above it is refused. -/
+theorem resourceDomain_publish_wildcard (src route : Nat) (h : 0xffff ≤ src) :
+    resourceDomain .publish src route none = false := by
+  simp only [resourceDomain, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  omega
+
+/-- Method boundaries: a response source of zero or above `0x7fff` is refused. -/
+theorem resourceDomain_response_outside (src route : Nat) (h : src = 0 ∨ 0x7fff < src) :
+    resourceDomain .response src route none = false := by
+  simp only [resourceDomain, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  omega
+
+/-- A request whose source resource is nonzero is refused, whatever the route. -/
+theorem resourceDomain_request_source (src route : Nat) (dest : Canonical) (h : src ≠ 0) :
+    resourceDomain .request src route (some dest) = false := by
+  simp [resourceDomain, h]
+
+/-- A notification whose fixed sink names a nonzero resource is refused. -/
+theorem resourceDomain_notification_sink (src route : Nat) (dest : Canonical)
+    (h : dest.resource ≠ 0) : resourceDomain .notification src route (some dest) = false := by
+  simp [resourceDomain, h]
+
+/-- An out-of-domain resource combination derives no tuple. -/
+theorem canonicalTuple_out_of_domain (kind : UMessageType) (src : Canonical) (route : Nat)
+    (sink : Option Canonical) (h : resourceDomain kind src.resource route sink = false) :
+    canonicalTuple kind src route sink = none := by
+  simp [canonicalTuple, h, guard, failure, Alternative.failure]
+
+/-- The unspecified kind derives no tuple. -/
+theorem canonicalTuple_unspecified (src : Canonical) (route : Nat) (sink : Option Canonical) :
+    canonicalTuple .unspecified src route sink = none :=
+  canonicalTuple_out_of_domain _ _ _ _ (resourceDomain_unspecified _ _ _)
+
+/-- A sender that fails canonical serialization derives no tuple. -/
+theorem canonicalTuple_bad_sender (kind : UMessageType) (src : Canonical) (route : Nat)
+    (sink : Option Canonical) (h : uriBytes src = none) :
+    canonicalTuple kind src route sink = none := by
+  cases hd : resourceDomain kind src.resource route sink <;>
+    simp [canonicalTuple, h, hd, guard, failure, Alternative.failure]
+
+/-- A fixed sink that fails canonical serialization derives no tuple. -/
+theorem canonicalTuple_bad_sink (kind : UMessageType) (src dest : Canonical) (route : Nat)
+    (h : uriBytes dest = none) : canonicalTuple kind src route (some dest) = none := by
+  cases hd : resourceDomain kind src.resource route (some dest) <;>
+    cases hs : uriBytes src <;>
+    simp [canonicalTuple, h, hd, hs, guard, failure, Alternative.failure]
+
+/-- Exact publish tuple: tag `1`, the sender bytes, the route and the no-sink marker `0`. -/
+theorem canonicalTuple_publish (src : Canonical) (route : Nat) (sender : Bytes)
+    (dom : resourceDomain .publish src.resource route none = true)
+    (hs : uriBytes src = some sender) :
+    canonicalTuple .publish src route none =
+      some (derivationTag ++ [1] ++ sender ++ writeBE 2 route ++ [0]) := by
+  simp [canonicalTuple, dom, hs, guard]
+
+/-- Exact response tuple: tag `3`, the sender bytes, the route and the no-sink marker `0`. -/
+theorem canonicalTuple_response (src : Canonical) (route : Nat) (sender : Bytes)
+    (dom : resourceDomain .response src.resource route none = true)
+    (hs : uriBytes src = some sender) :
+    canonicalTuple .response src route none =
+      some (derivationTag ++ [3] ++ sender ++ writeBE 2 route ++ [0]) := by
+  simp [canonicalTuple, dom, hs, guard]
+
+/-- Exact request tuple: tag `2` and the fixed sink bytes behind the sink marker `1`. -/
+theorem canonicalTuple_request (src dest : Canonical) (route : Nat) (sender tail : Bytes)
+    (dom : resourceDomain .request src.resource route (some dest) = true)
+    (hs : uriBytes src = some sender) (hd : uriBytes dest = some tail) :
+    canonicalTuple .request src route (some dest) =
+      some (derivationTag ++ [2] ++ sender ++ writeBE 2 route ++ 1 :: tail) := by
+  simp [canonicalTuple, dom, hs, hd, guard]
+
+/-- Exact notification tuple: tag `4` and the fixed sink bytes behind the sink marker `1`. -/
+theorem canonicalTuple_notification (src dest : Canonical) (route : Nat) (sender tail : Bytes)
+    (dom : resourceDomain .notification src.resource route (some dest) = true)
+    (hs : uriBytes src = some sender) (hd : uriBytes dest = some tail) :
+    canonicalTuple .notification src route (some dest) =
+      some (derivationTag ++ [4] ++ sender ++ writeBE 2 route ++ 1 :: tail) := by
+  simp [canonicalTuple, dom, hs, hd, guard]
+
+/-- A tuple is derived exactly when the resources are in domain and the sender and any fixed
+sink serialize. -/
+theorem canonicalTuple_isSome_iff (kind : UMessageType) (src : Canonical) (route : Nat)
+    (sink : Option Canonical) :
+    (canonicalTuple kind src route sink).isSome = true ↔
+      resourceDomain kind src.resource route sink = true ∧ (uriBytes src).isSome = true ∧
+        ∀ dest, sink = some dest → (uriBytes dest).isSome = true := by
+  cases hd : resourceDomain kind src.resource route sink
+  · simp [canonicalTuple_out_of_domain kind src route sink hd]
+  cases hs : uriBytes src
+  · simp [canonicalTuple_bad_sender kind src route sink hs]
+  cases sink with
+  | none => simp [canonicalTuple, hd, hs, guard]
+  | some dest =>
+    cases ht : uriBytes dest
+    · simp [canonicalTuple_bad_sink kind src dest route ht, ht]
+    · simp [canonicalTuple, hd, hs, ht, guard]
+
+/-- Every derived tuple starts with the versioned domain separator. -/
+theorem canonicalTuple_tagged (kind : UMessageType) (src : Canonical) (route : Nat)
+    (sink : Option Canonical) (bs : Bytes) (h : canonicalTuple kind src route sink = some bs) :
+    derivationTag <+: bs := by
+  cases hd : resourceDomain kind src.resource route sink
+  · rw [canonicalTuple_out_of_domain kind src route sink hd] at h
+    cases h
+  cases hs : uriBytes src
+  · rw [canonicalTuple_bad_sender kind src route sink hs] at h
+    cases h
+  cases sink with
+  | none =>
+    simp [canonicalTuple, hd, hs, guard] at h
+    exact ⟨_, h⟩
+  | some dest =>
+    cases ht : uriBytes dest
+    · rw [canonicalTuple_bad_sink kind src dest route ht] at h
+      cases h
+    · simp [canonicalTuple, hd, hs, ht, guard] at h
+      exact ⟨_, h⟩
+
+/-- A legacy locality reads as unconfigured exactly when it is absent or explicit none. -/
+theorem ofLocality_unconfigured_iff (d : Locality) :
+    Configured.ofLocality d = .unconfigured ↔ d = .missing ∨ d = .explicitNone := by
+  cases d <;> simp [Configured.ofLocality]
+
+/-- A legacy locality reads as a configured name exactly when it declares that name. -/
+theorem ofLocality_name_iff (d : Locality) (s : String) :
+    Configured.ofLocality d = .name s ↔ d = .named s := by
+  cases d <;> simp [Configured.ofLocality]
+
+/-- A legacy named locality keeps its comparison value, so an invalid name stays invalid. -/
+theorem ofLocality_named_context (s : String) :
+    (Configured.ofLocality (.named s)).context = context (.named s) := rfl
+
+/-- Legacy absence and explicit none both compare as the distinguished empty context. -/
+theorem ofLocality_absent_context (d : Locality) (h : d = .missing ∨ d = .explicitNone) :
+    (Configured.ofLocality d).context = some "" := by
+  rcases h with rfl | rfl <;> rfl
+
+/-- A valid declaration read back as its own configuration agrees with itself. -/
+theorem ofLocality_self_agreement (d : Locality) (declared : String) (present : d ≠ .missing)
+    (valid : context d = some declared) :
+    authorityAgreement (Configured.ofLocality d) d = .ok true := by
+  cases d with
+  | missing => exact absurd rfl present
+  | explicitNone =>
+    simp [authorityAgreement, Configured.ofLocality, Configured.context, context]
+  | named s =>
+    have same : (Configured.ofLocality (.named s)).context = some declared := valid
+    simp [authorityAgreement, same, valid]
+
+/-- An absent declaration is refused first, whatever the configuration. -/
+theorem authorityAgreement_missing (c : Configured) :
+    authorityAgreement c .missing = .error .missingLocality := by
+  simp [authorityAgreement]
+
+/-- A present but invalid declaration is refused as `invalidLocality` before the configuration
+is read. -/
+theorem authorityAgreement_invalidLocality (c : Configured) (d : Locality)
+    (present : d ≠ .missing) (bad : context d = none) :
+    authorityAgreement c d = .error .invalidLocality := by
+  simp [authorityAgreement, present, bad]
+
+/-- A valid declaration against an invalid configured name is refused as
+`invalidConfiguration`, never read as intentional absence. -/
+theorem authorityAgreement_invalidConfiguration (c : Configured) (d : Locality)
+    (declared : String) (present : d ≠ .missing) (valid : context d = some declared)
+    (bad : c.context = none) : authorityAgreement c d = .error .invalidConfiguration := by
+  simp [authorityAgreement, present, valid, bad]
+
+/-- With both values valid the verdict is their exact equality. -/
+theorem authorityAgreement_compared (c : Configured) (d : Locality) (declared configured : String)
+    (present : d ≠ .missing) (valid : context d = some declared)
+    (config : c.context = some configured) :
+    authorityAgreement c d = .ok (configured == declared) := by
+  simp [authorityAgreement, present, valid, config]
+
+/-- `missingLocality` is reported for exactly an absent declaration. -/
+theorem authorityAgreement_missing_iff (c : Configured) (d : Locality) :
+    authorityAgreement c d = .error .missingLocality ↔ d = .missing := by
+  constructor
+  · intro h
+    apply Classical.byContradiction
+    intro present
+    cases hd : context d with
+    | none => rw [authorityAgreement_invalidLocality c d present hd] at h; cases h
+    | some declared =>
+      cases hc : c.context with
+      | none =>
+        rw [authorityAgreement_invalidConfiguration c d declared present hd hc] at h
+        cases h
+      | some configured =>
+        rw [authorityAgreement_compared c d declared configured present hd hc] at h
+        cases h
+  · rintro rfl
+    exact authorityAgreement_missing c
+
+/-- The refusal vocabulary is closed: agreement never reports a mismatch, conflict or collision
+as an error. -/
+theorem authorityAgreement_error_closed (c : Configured) (d : Locality) (why : Problem)
+    (h : authorityAgreement c d = .error why) :
+    why = .missingLocality ∨ why = .invalidLocality ∨ why = .invalidConfiguration := by
+  unfold authorityAgreement at h
+  repeat' split at h
+  all_goals cases h
+  all_goals simp
+
+/-- Agreement holds exactly for a present declaration whose canonical context equals the
+configured one. -/
+theorem authorityAgreement_true_iff (c : Configured) (d : Locality) :
+    authorityAgreement c d = .ok true ↔
+      d ≠ .missing ∧ ∃ a, context d = some a ∧ c.context = some a := by
+  by_cases present : d = .missing
+  · subst present
+    simp [authorityAgreement]
+  cases hd : context d with
+  | none => simp [authorityAgreement, present, hd]
+  | some declared =>
+    cases hc : c.context with
+    | none => simp [authorityAgreement, present, hd, hc]
+    | some configured =>
+      rw [authorityAgreement_compared c d declared configured present hd hc]
+      constructor
+      · intro h
+        have same : configured = declared := by simpa using h
+        exact ⟨present, declared, rfl, by rw [same]⟩
+      · rintro ⟨_, a, ha, hb⟩
+        cases ha
+        cases hb
+        simp
+
+/-- An empty declared name is an invalid locality, distinct from explicit none. -/
+theorem authorityAgreement_empty_name (c : Configured) :
+    authorityAgreement c (.named "") = .error .invalidLocality :=
+  authorityAgreement_invalidLocality c _ (fun h => nomatch h) rfl
+
+/-- An empty configured name is an invalid configuration, never an unconfigured role. -/
+theorem authorityAgreement_empty_configuration (d : Locality) (declared : String)
+    (present : d ≠ .missing) (valid : context d = some declared) :
+    authorityAgreement (.name "") d = .error .invalidConfiguration :=
+  authorityAgreement_invalidConfiguration _ d declared present valid rfl
+
+/-! The Spec keeps `normalize`, `literal`, `groups` and `dotted` file-private, so no theorem
+outside that file can name them. The following statements pin the field-range, authority and
+substitution behavior of `normalize` through its public caller `tuple`. -/
+
+private theorem normalized_fields (ctx : String) (s : RawSource) (c : Canonical)
+    (h : (do
+      let name ← authority s.authority
+      guard (0 ≤ s.typeId ∧ 1 ≤ s.instanceId ∧ 0 ≤ s.major ∧ 0 ≤ s.resource)
+      return ⟨if name.isEmpty then ctx else name, s.typeId.toNat, s.instanceId.toNat,
+        s.major.toNat, s.resource.toNat⟩ : Option Canonical) = some c) :
+    (0 ≤ s.typeId ∧ 1 ≤ s.instanceId ∧ 0 ≤ s.major ∧ 0 ≤ s.resource) ∧
+      ∃ name, authority s.authority = some name ∧
+        c = ⟨if name.isEmpty then ctx else name, s.typeId.toNat, s.instanceId.toNat,
+          s.major.toNat, s.resource.toNat⟩ := by
+  cases ha : authority s.authority with
+  | none => simp [ha] at h
+  | some name =>
+    by_cases ok : 0 ≤ s.typeId ∧ 1 ≤ s.instanceId ∧ 0 ≤ s.major ∧ 0 ≤ s.resource
+    · simp [ha, ok, guard] at h
+      exact ⟨ok, name, rfl, by simpa using h.symm⟩
+    · simp [ha, ok, guard, failure, Alternative.failure] at h
+
+/-- A derived tuple implies every signed sender field was in range: non-negative type, major
+and resource, and an instance of at least one. -/
+theorem tuple_fields_in_range (k : RouteKey) (s : RawSource) (bs : Bytes)
+    (h : tuple k s = some bs) :
+    0 ≤ s.typeId ∧ 1 ≤ s.instanceId ∧ 0 ≤ s.major ∧ 0 ≤ s.resource := by
+  unfold tuple at h
+  cases hc : context k.locality with
+  | none => simp [hc] at h
+  | some ctx =>
+    simp only [hc, Option.bind_eq_bind, Option.bind_some] at h
+    obtain ⟨c, hn, -⟩ := Option.bind_eq_some_iff.mp h
+    exact (normalized_fields ctx s c hn).1
+
+/-- Instance boundary: a sender instance of zero, or any negative signed field, derives no
+tuple. -/
+theorem tuple_field_out_of_range (k : RouteKey) (s : RawSource)
+    (bad : s.typeId < 0 ∨ s.instanceId < 1 ∨ s.major < 0 ∨ s.resource < 0) :
+    tuple k s = none := by
+  cases h : tuple k s with
+  | none => rfl
+  | some bs =>
+    have := tuple_fields_in_range k s bs h
+    omega
+
+/-- A sender authority that fails canonicalization derives no tuple. -/
+theorem tuple_bad_authority (k : RouteKey) (s : RawSource) (bad : authority s.authority = none) :
+    tuple k s = none := by
+  cases h : tuple k s with
+  | none => rfl
+  | some bs =>
+    unfold tuple at h
+    cases hc : context k.locality with
+    | none => simp [hc] at h
+    | some ctx =>
+      simp only [hc, Option.bind_eq_bind, Option.bind_some] at h
+      obtain ⟨c, hn, -⟩ := Option.bind_eq_some_iff.mp h
+      obtain ⟨-, name, ha, -⟩ := normalized_fields ctx s c hn
+      rw [bad] at ha
+      cases ha
+
+/-- A missing or invalid locality declaration derives no tuple. -/
+theorem tuple_bad_locality (k : RouteKey) (s : RawSource) (bad : context k.locality = none) :
+    tuple k s = none := by
+  simp [tuple, bad]
+
 end UPProtocol.Wires.E2E

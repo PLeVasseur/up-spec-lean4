@@ -598,4 +598,111 @@ private def lrc85Base : Channel :=
   locality := .explicitNone, receiverConfigured := .unconfigured,
   peer := .named "other.example", peerConfigured := .name "other.example" }
 
+/-! ### `carriedId` universal boundary and round-trip theorems -/
+
+/-- Any `n < 65536` (including `0` and `65535`) narrows to `some ⟨n, h⟩`. -/
+theorem carriedId_of_lt (n : Nat) (h : n < 65536) :
+    carriedId n = some ⟨n, h⟩ := by
+  simp [carriedId, h]
+
+/-- Any `n ≥ 65536` (including exact boundary `65536`) is rejected with `none`. -/
+theorem carriedId_of_ge (n : Nat) (h : 65536 ≤ n) :
+    carriedId n = none := by
+  have hNotLt : ¬ (n < 65536) := by omega
+  simp [carriedId, hNotLt]
+
+/-- Exact 16-bit boundary pair: `65535` succeeds and `65536` is rejected. -/
+theorem carriedId_boundary_pair :
+    carriedId 65535 = some ⟨65535, by omega⟩ ∧ carriedId 65536 = none :=
+  ⟨rfl, rfl⟩
+
+/-- Complete iff characterization of `carriedId`. -/
+theorem carriedId_eq_some_iff (n : Nat) (id : Basics.Id16) :
+    carriedId n = some id ↔ id.val = n := by
+  constructor
+  · intro h
+    unfold carriedId at h
+    split at h
+    · cases h; rfl
+    · cases h
+  · intro h
+    subst h
+    simp [carriedId, id.isLt]
+
+/-- Every `Basics.Id16` round-trips through `carriedId`. -/
+theorem carriedId_round_trip (id : Basics.Id16) :
+    carriedId id.val = some id := by
+  simp [carriedId, id.isLt]
+
+/-! ### `checkBlock` complete 3-error-constructor pinning and iff theorems -/
+
+/-- A header extent disagreeing with `size` is refused first with `some .corrupt`, regardless of
+CRC or ID agreement. -/
+theorem checkBlock_size_mismatch (declared expected : UInt32) (size : Nat) (b : Block)
+    (hSize : number ((b.header.drop 4).take 4) ≠ size) :
+    checkBlock declared expected size b = some .corrupt := by
+  simp [checkBlock, hSize]
+
+/-- A failing checksum (`crc (covered b) ≠ b.tag`) is refused first with `some .corrupt`,
+regardless of header ID or `declared`/`expected` agreement. -/
+theorem checkBlock_crc_mismatch (declared expected : UInt32) (size : Nat) (b : Block)
+    (hCrc : crc (covered b) ≠ b.tag) :
+    checkBlock declared expected size b = some .corrupt := by
+  simp [checkBlock, hCrc]
+
+/-- After size and CRC pass, a header Data-ID disagreeing with `declared` is refused with exact
+`some .undeclaredId` before comparing `declared` against `expected`. -/
+theorem checkBlock_undeclared_id (declared expected : UInt32) (size : Nat) (b : Block)
+    (hSize : number ((b.header.drop 4).take 4) = size) (hCrc : crc (covered b) = b.tag)
+    (hId : number (b.header.take 4) ≠ declared.toNat) :
+    checkBlock declared expected size b = some .undeclaredId := by
+  simp [checkBlock, hSize, hCrc, hId]
+
+/-- After size, CRC and header Data-ID match `declared`, a disagreement `declared ≠ expected` is
+refused with exact `some .mismatch`. -/
+theorem checkBlock_mismatch (declared expected : UInt32) (size : Nat) (b : Block)
+    (hSize : number ((b.header.drop 4).take 4) = size) (hCrc : crc (covered b) = b.tag)
+    (hId : number (b.header.take 4) = declared.toNat) (hMis : declared ≠ expected) :
+    checkBlock declared expected size b = some .mismatch := by
+  simp [checkBlock, hSize, hCrc, hId, hMis]
+
+/-- Complete acceptance iff for `checkBlock`: returns `none` iff extent, CRC, header ID and
+`declared = expected` all match. -/
+theorem checkBlock_ok_iff (declared expected : UInt32) (size : Nat) (b : Block) :
+    checkBlock declared expected size b = none ↔
+      number ((b.header.drop 4).take 4) = size ∧
+      crc (covered b) = b.tag ∧
+      number (b.header.take 4) = declared.toNat ∧
+      declared = expected := by
+  unfold checkBlock
+  split
+  · rename_i h1
+    constructor
+    · intro h; cases h
+    · rintro ⟨hs, hc, _, _⟩
+      rcases h1 with h | h
+      · exact absurd hs h
+      · exact absurd hc h
+  · rename_i h1
+    split
+    · rename_i h2
+      constructor
+      · intro h; cases h
+      · rintro ⟨_, _, hi, _⟩; exact absurd hi h2
+    · rename_i h2
+      split
+      · rename_i h3
+        constructor
+        · intro h; cases h
+        · rintro ⟨_, _, _, he⟩; exact absurd he h3
+      · rename_i h3
+        have hSize : number ((b.header.drop 4).take 4) = size :=
+          Classical.byContradiction fun hn => h1 (Or.inl hn)
+        have hCrc : crc (covered b) = b.tag :=
+          Classical.byContradiction fun hn => h1 (Or.inr hn)
+        have hId : number (b.header.take 4) = declared.toNat :=
+          Classical.byContradiction h2
+        have hEq : declared = expected := Classical.byContradiction h3
+        simp [hSize, hCrc, hId, hEq]
+
 end UPProtocol.Safety

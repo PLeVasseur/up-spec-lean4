@@ -112,4 +112,40 @@ theorem peer_bounds :
     peers.active * peers.unitBytes = 1024 ∧ peers.limit * peers.unitBytes = 1280 ∧
     peers.reconnects = some 2 := by decide
 
+-- ============================================================================
+-- SPW-3: Universal case partition for Wait.dependency
+-- ============================================================================
+
+/-- An established non-waiting operation has `.notApplicable` dependency evidence. -/
+theorem wait_dependency_immediate : Wait.dependency .immediate = .notApplicable := rfl
+
+/-- An unsupported operation has `.notApplicable` dependency evidence. -/
+theorem wait_dependency_unsupported : Wait.dependency .unsupported = .notApplicable := rfl
+
+/-- A waiting operation naming dependency `d` yields `.established d`, independent of `f`. -/
+theorem wait_dependency_waits_some (d : Nat) (f : Option Bool) :
+    Wait.dependency (.waits (some d) f) = .established d := rfl
+
+/-- A waiting operation with unknown dependency yields `.unknown`, independent of `f`. -/
+theorem wait_dependency_waits_none (f : Option Bool) :
+    Wait.dependency (.waits none f) = .unknown := rfl
+
+/-- An unknown wait policy that still names dependency `d` preserves `.established d`. -/
+theorem wait_dependency_unknown_some (d : Nat) (f : Option Bool) :
+    Wait.dependency (.unknown (some d) f) = .established d := rfl
+
+/-- An unknown wait policy without a named dependency yields `.unknown`. -/
+theorem wait_dependency_unknown_none (f : Option Bool) :
+    Wait.dependency (.unknown none f) = .unknown := rfl
+
+/-- `Wait.dependency` is `.notApplicable` if and only if the policy is `.immediate` or
+`.unsupported`. -/
+theorem wait_dependency_eq_notApplicable_iff (w : Wait) :
+    Wait.dependency w = .notApplicable ↔ w = .immediate ∨ w = .unsupported := by
+  cases w with
+  | immediate => simp [Wait.dependency]
+  | unsupported => simp [Wait.dependency]
+  | waits d f => cases d <;> simp [Wait.dependency]
+  | unknown d f => cases d <;> simp [Wait.dependency]
+
 end UPProtocol.Basics.Heap

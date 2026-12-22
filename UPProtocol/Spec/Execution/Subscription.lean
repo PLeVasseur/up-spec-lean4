@@ -52,6 +52,8 @@ combined with `Policy.remote` to determine which callers need peer commands.
 * req~usubscription-v4-caller-identity-source~2
 * req~usubscription-v4-subscribe~3
 * req~usubscription-v4-unsubscribe~3
+* req~usubscription-v4-unsubscribe-subscribe-pending~2
+* req~usubscription-v4-unsubscribe-no-remote-while-tracked~1
 * req~usubscription-v4-subscribe-remote~3
 * req~usubscription-v4-subscribe-remote-no-duplicate-send~2
 * req~usubscription-v4-remote-last-expiry-release~1
@@ -592,7 +594,9 @@ Checks `s.now ≤ c.due` before joining a live attempt. -/
 def join (p : Policy) (s : State) (id : Nat) (o : Options) : State :=
   joinWithUri p s id none o
 
-/-- Only peer-dependent members count toward an Unsubscribe-triggered stop.
+/-- Decide an Unsubscribe-triggered stop from the departing member's own relation `r`.
+`last` holds when no other client remains tracked for the topic, whether that client uses
+the peer or is served directly (`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`).
 A nonmember never sends a stop or supersedes a pending start. A genuine pending v3 member still
 sends one stop even with survivors; v4 requires the last member. -/
 def stopDue (p : Policy) (r : Relation) (member last : Bool) : Bool :=
@@ -601,7 +605,12 @@ def stopDue (p : Policy) (r : Relation) (member last : Bool) : Bool :=
     | .off => false
     | .pending => p.version == .v3 || last
 
-/-- Cancellation uses the departing holder's own status and a canonical membership test. -/
+/-- Cancellation uses the departing holder's own status and a canonical membership test.
+Only a departing key that uses the peer can owe a stop. `last` is emptiness of every remaining
+tracked row, so a surviving direct client blocks the v4 stop exactly as a surviving peer
+client does (`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`,
+`req~usubscription-v4-unsubscribe-subscribe-pending~2`). Every row of a remote v3 topic uses
+the peer, so v3 decides as before. -/
 def leaveKey (p : Policy) (s : State) (key : Option Uri) : State :=
   if !validTopic p.version p.topic || (p.remote && !p.endpointsValid) then invalid s
   else match key with
@@ -609,7 +618,7 @@ def leaveKey (p : Policy) (s : State) (key : Option Uri) : State :=
   | some k =>
     let member := s.holders.find? (·.uri == k)
     let rows := s.holders.filter (·.uri != k)
-    let last := !rows.any (fun h => p.usesPeer h.uri)
+    let last := rows.isEmpty
     let due := p.usesPeer k && stopDue p ((member.map Holder.status).getD .off) member.isSome last
     let t := retire p (persist p s rows true)
     let u := if due then issue p t .stop {} else t
@@ -623,21 +632,26 @@ def leave (p : Policy) (s : State) (id : Nat) : State :=
 def leaveUri (p : Policy) (s : State) (uri : Uri) : State :=
   leaveKey p s (p.canonicalCallerUri uri)
 
-/-- Age all holders independently. In v4, when the last holder expires with residual active or
-pending peer interest (including a confirmed grant or pending peer interest surviving a failed
-replacement `Subscribe`) — unless finite upstream expiration already ended or a required stop is
-already outstanding — issue ONE remote Unsubscribe
-(`req~usubscription-v4-remote-last-expiry-release~1`). -/
-def advance (p : Policy) (s : State) (now : Nat) : State :=
+/-- The v4 last-expiry release decision at `now`
+(`req~usubscription-v4-remote-last-expiry-release~1`). "Last" is emptiness of every surviving
+tracked row, exactly as in `leaveKey`: a surviving direct client blocks the stop just as a
+surviving peer client does (`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). Once
+the last tracked client of either kind has expired, residual peer interest is released whichever
+kind of client went last, so a peer client that expired earlier cannot orphan the upstream
+lease. A finite upstream expiration that already ended the interest, or an outstanding required
+stop, owes nothing. -/
+def expiryStopDue (p : Policy) (s : State) (now : Nat) : Bool :=
+  p.version == .v4 && p.remote && !s.holders.isEmpty &&
+    (s.holders.filter (alive now ·.options)).isEmpty &&
+    s.leases.any (alive now ·.options) &&
+    !s.calls.any (fun c => c.kind == .stop && c.phase != .superseded)
+
+/-- Age every holder, call, lease, grant and peer record to `now` without any stop. -/
+def ageAll (p : Policy) (s : State) (now : Nat) : State :=
   let surviving := s.holders.filter (alive now ·.options)
-  let lastExpired := !(s.demand p).isEmpty &&
-    (surviving.filter (fun h => p.usesPeer h.uri)).isEmpty
-  let hasResidual := s.leases.any (alive now ·.options)
-  let stopOutstanding := s.calls.any (fun c => c.kind == .stop && c.phase != .superseded)
-  let sendV4Stop := p.version == .v4 && p.remote && lastExpired && hasResidual && !stopOutstanding
   let t := retire p (persist p s surviving)
   let ended := fun (c : Call) => c.phase == .superseded && now > c.due
-  let u := { t with
+  { t with
     now
     unresolved := t.unresolved || t.calls.any ended
     calls := t.calls.filter (fun c => !ended c)
@@ -646,7 +660,13 @@ def advance (p : Policy) (s : State) (now : Nat) : State :=
     remoteStatus :=
       if t.remoteStatus == .active && !alive now t.promised then .off else t.remoteStatus
     peer := t.peer.filter (alive now) }
-  if sendV4Stop then issue p u .stop {} else u
+
+/-- Age all holders independently. In v4, when the last tracked holder expires with residual
+active or pending peer interest (including a confirmed grant or pending peer interest surviving a
+failed replacement `Subscribe`) — unless finite upstream expiration already ended or a required
+stop is already outstanding — issue ONE remote Unsubscribe (`expiryStopDue`). -/
+def advance (p : Policy) (s : State) (now : Nat) : State :=
+  if expiryStopDue p s now then issue p (ageAll p s now) .stop {} else ageAll p s now
 
 /-- Peer application is independent of local RPC completion and can be reordered.
 When `p.orderedPeer = true`, transport ordering (`peerSeq`) prevents obsolete commands (even

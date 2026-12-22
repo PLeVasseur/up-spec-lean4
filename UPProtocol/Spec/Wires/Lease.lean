@@ -81,7 +81,8 @@ inductive Signal where
   | wake
   /-- Peer failure notification (such as awaited peer death). -/
   | peerLoss
-  /-- Shutdown notification. -/
+  /-- Shutdown notification. An idle wait observes it; for a non-idle wait it is a
+  notification, not a terminating event. -/
   | shutdown
   deriving DecidableEq, Repr
 
@@ -115,16 +116,22 @@ def Wait.live : Wait → Bool
   | .bounded op ttl => timely op && ttl.all timely
 
 /-- One serialized event judged against a still-pending operation. Acceptance, terminal send/peer
-failure, or cancellation/shutdown commits only while pending and timely (`t ≤ D`); an operation
+failure, or explicit cancellation commits only while pending and timely (`t ≤ D`); an operation
 still pending at `t > D`, or whose deadline clock read failed, commits `expired` whatever the
 event (`req~wire-native-deadline-acceptance-events~4`). An observation at
-`t = D` with no terminating event commits nothing. -/
+`t = D` with no terminating event commits nothing. A shutdown notice is a notification, not a
+terminating event: a timely bounded wait stays pending, while an idle wait observes it
+(`req~wire-native-idle-waits-wake-safe~1`). -/
 def advance (w : Wait) (s : Signal) : Progress :=
   if !w.live then .expired
   else match s with
     | .accepted => .success
     | .sendFailure => .failed
-    | .cancel | .shutdown => .cancelled
+    | .cancel => .cancelled
+    | .shutdown =>
+      match w with
+      | .idle => .cancelled
+      | .bounded _ _ => .pending
     | .peerLoss => .reportedLoss
     | .wake => .pending
 
@@ -409,13 +416,14 @@ def layoutPartition (a : Agreement) (h : Nat) (br : Branch := .value) : Option P
     return ⟨.value, wire, fields, padding⟩
 
 /-- Forwarding eligibility of a transmit path under an agreement and route header length.
-Forwarding needs a positive transport alignment, a race-free transfer and an address divisible
-by the transport alignment; on a protected route (`h ≠ 0`) the landing address must also be
-divisible by the agreed native alignment `A`
-(`req~wire-native-carrier-crossing-alignment-preserved~1`). Other transports are unaffected. -/
+Forwarding needs a positive transport alignment, a race-free transfer and a non-null address
+(`addr > 0`: a divisibility test alone admits the null address `0`) divisible by the transport
+alignment; on a protected route (`h ≠ 0`) the landing address must also be divisible by the agreed
+native alignment `A` (`req~wire-native-carrier-crossing-alignment-preserved~1`, which scopes `A`
+to protected crossings only). Other transports are unaffected. -/
 def forwardingOK (a : Agreement) (h : Nat) : Transport → Bool
   | .forwarding addr align raceFree =>
-    raceFree && decide (align > 0 ∧ addr % align = 0) &&
+    raceFree && decide (addr > 0 ∧ align > 0 ∧ addr % align = 0) &&
       (h == 0 || decide (addr % a.expected.alignment = 0))
   | _ => true
 
@@ -434,12 +442,12 @@ def writeOnce (tx : Tx) (a : Agreement) (h : Nat) (bs : Bytes) : Option Tx := do
   guard (br = .headerOnly → methodOK .response bs = true ∧ field bs 4 4 = 48)
   return .initialized path bs part
 
-/-- Consume only initialized storage. Forwarding goes directly to aligned egress. -/
+/-- Consume only initialized storage. Forwarding goes directly to aligned, non-null egress. -/
 def transmit : Tx → Option Tx
   | .initialized .zeroCopy _ _ => some (.sent 0)
   | .initialized .owned _ _ => some (.sent 1)
   | .initialized (.forwarding addr align raceFree) _ _ =>
-    if raceFree ∧ align > 0 ∧ addr % align = 0 then some (.sent 1) else none
+    if raceFree ∧ addr > 0 ∧ align > 0 ∧ addr % align = 0 then some (.sent 1) else none
   | _ => none
 
 /-- End access on a failed or cancelled send, independently of pending cleanup. -/

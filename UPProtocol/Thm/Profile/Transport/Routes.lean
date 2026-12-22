@@ -41,8 +41,10 @@ physical reclamation.
 * `integrated_receiver_coverage`, `zero_budget_subscriber_regression`,
   `integrated_overflow_agreement`, `integrated_publication_agreement`, `fanout_policy_regression`,
   `native_preflight_projection`, `native_agreement_regression`
-* `receive_route_refusal`, `metadata_single_decision`, `descriptor_visits`,
-  `receive_metadata_of_write`, `single_pass_transfer_regression`
+* `receive_route_refusal`, `descriptor_visits`, `receive_metadata_of_write`,
+  `single_pass_transfer_regression`
+* Body pin and API alias, not behavioural theorems: `metadata_single_decision` (restates
+  the body of `checkDecodedFor`) and `physical_to_typed_metadata` (returns its premise)
 * `completion_unique_per_ticket`, `shared_slot_two_completions_one_reclaim`
 -/
 
@@ -1250,6 +1252,39 @@ theorem r01_qos_regressions :
       some ⟨41, .invalidArgument, .deadlineUnsupported⟩ := by
   decide +kernel
 
+private theorem checkSetupEnvelope_tail (env : ReceiverEnvelope) (sub pub comp : Nat)
+    (h5 : ¬(!bankArithmeticOk env.aggregateH env.endpointsS env.managerBound sub pub comp ||
+      ![env.ownerRowsReserved, env.endpointRecordsReserved, env.requestFlagsReserved,
+        env.returnContextsReserved, env.managerContextsReserved].all (· < u64Limit)) = true)
+    (h6 : ¬(env.aggregateH == 0 && env.returnContextsReserved != 0) = true)
+    (h7 : ¬(env.aggregateH == 0 && env.requestFlagsReserved != 0) = true)
+    (h8 : env.aggregateH ≤ env.ownerRowsReserved)
+    (h9 : env.endpointsS ≤ env.endpointRecordsReserved)
+    (h10 : env.endpointsS * env.aggregateH ≤ env.requestFlagsReserved)
+    (h11 : env.aggregateH ≤ env.returnContextsReserved)
+    (hM : ¬(env.endpointsS != 0 && env.managerBound == 0) = true)
+    (h12 : env.managerBound ≤ env.managerContextsReserved) :
+    bankArithmeticOk env.aggregateH env.endpointsS env.managerBound sub pub comp = true ∧
+    env.aggregateH ≤ env.ownerRowsReserved ∧
+    env.endpointsS ≤ env.endpointRecordsReserved ∧
+    env.endpointsS * env.aggregateH ≤ env.requestFlagsReserved ∧
+    env.aggregateH ≤ env.returnContextsReserved ∧
+    env.managerBound ≤ env.managerContextsReserved ∧
+    (env.aggregateH = 0 → env.returnContextsReserved = 0 ∧ env.requestFlagsReserved = 0) ∧
+    (env.endpointsS ≠ 0 → 0 < env.managerBound) := by
+  have hArith : bankArithmeticOk env.aggregateH env.endpointsS
+      env.managerBound sub pub comp = true := by
+    cases hb : bankArithmeticOk env.aggregateH env.endpointsS env.managerBound sub pub comp with
+    | true => rfl
+    | false => simp [hb] at h5
+  refine ⟨hArith, h8, h9, h10, h11, h12, ?_, ?_⟩
+  · intro hZero
+    constructor
+    · exact Decidable.byContradiction fun hNe => h6 (by simp [hZero, bne_iff_ne.mpr hNe])
+    · exact Decidable.byContradiction fun hNe => h7 (by simp [hZero, bne_iff_ne.mpr hNe])
+  · intro slots
+    exact Nat.pos_of_ne_zero fun zero => hM (by simp [slots, zero])
+
 private theorem checkSetupEnvelope_none (env : ReceiverEnvelope)
     (hEnv : checkReservations env = none) :
     let (sub, pub, comp) := env.queueBounds.getD (0, 0, 0)
@@ -1259,7 +1294,8 @@ private theorem checkSetupEnvelope_none (env : ReceiverEnvelope)
     env.endpointsS * env.aggregateH ≤ env.requestFlagsReserved ∧
     env.aggregateH ≤ env.returnContextsReserved ∧
     env.managerBound ≤ env.managerContextsReserved ∧
-    (env.aggregateH = 0 → env.returnContextsReserved = 0 ∧ env.requestFlagsReserved = 0) := by
+    (env.aggregateH = 0 → env.returnContextsReserved = 0 ∧ env.requestFlagsReserved = 0) ∧
+    (env.endpointsS ≠ 0 → 0 < env.managerBound) := by
   cases hqb : env.queueBounds.getD (0, 0, 0) with
   | mk sub rest =>
     cases rest with
@@ -1307,23 +1343,15 @@ private theorem checkSetupEnvelope_none (env : ReceiverEnvelope)
                           by_cases h11 : env.returnContextsReserved < env.aggregateH
                           · simp only [h11, ↓reduceIte] at hEnv; cases hEnv
                           · simp only [h11, ↓reduceIte] at hEnv
-                            by_cases h12 : env.managerContextsReserved < env.managerBound
-                            · simp only [h12, ↓reduceIte] at hEnv; cases hEnv
-                            · have hArith : bankArithmeticOk env.aggregateH env.endpointsS
-                                  env.managerBound sub pub comp = true := by
-                                cases hb : bankArithmeticOk env.aggregateH env.endpointsS
-                                    env.managerBound sub pub comp with
-                                | true => rfl
-                                | false => simp [hb] at h5
-                              refine ⟨hArith, Nat.le_of_not_lt h8, Nat.le_of_not_lt h9,
-                                Nat.le_of_not_lt h10, Nat.le_of_not_lt h11,
-                                Nat.le_of_not_lt h12, ?_⟩
-                              intro hZero
-                              constructor
-                              · exact Decidable.byContradiction fun hNe =>
-                                  h6 (by simp [hZero, bne_iff_ne.mpr hNe])
-                              · exact Decidable.byContradiction fun hNe =>
-                                  h7 (by simp [hZero, bne_iff_ne.mpr hNe])
+                            by_cases hM : (env.endpointsS != 0 && env.managerBound == 0) = true
+                            · simp only [hM, ↓reduceIte] at hEnv; cases hEnv
+                            · simp only [hM, Bool.false_eq_true, ↓reduceIte] at hEnv
+                              by_cases h12 : env.managerContextsReserved < env.managerBound
+                              · simp only [h12, ↓reduceIte] at hEnv; cases hEnv
+                              · exact checkSetupEnvelope_tail env sub pub comp h5 h6 h7
+                                  (Nat.le_of_not_lt h8) (Nat.le_of_not_lt h9)
+                                  (Nat.le_of_not_lt h10) (Nat.le_of_not_lt h11) hM
+                                  (Nat.le_of_not_lt h12)
 
 /-- Each row has an active plus retired slot decomposition, retirement reserve
 and checked bounds whenever queues are supplied. Coverage determines applicability. -/
@@ -1353,14 +1381,82 @@ theorem every_receiver_fits (ih : IntegratedSetupHandle) (e : ReceiverEnvelope)
   · intro q n kc h
     simpa [ReceiverEnvelope.queuesReserved, queuesFit, h, and_assoc] using queues
 
-/-- Every admitted receiving declaration has a row. Each matching row with slots
-has both queue reservations, independently of H, its position and the direction of
-other declarations. A zero-slot row needs no queue storage. -/
+/-- Every row of an admitted envelope that has endpoint slots has a positive manager bound,
+within its reserved manager contexts: the `H + S` (or admitted `H + M`) context reservation is
+never discharged at `M = 0` (`req~ssr-binding-iceoryx2-exec-contexts-reserved~2`). -/
+theorem admitted_manager_bound (ih : IntegratedSetupHandle) (e : ReceiverEnvelope)
+    (he : e ∈ ih.envelope.receivers) (slots : e.endpointsS ≠ 0) :
+    0 < e.managerBound ∧ e.managerBound ≤ e.managerContextsReserved := by
+  have facts := checkSetupEnvelope_none e (every_receiver_fits ih e he).1
+  cases hqb : e.queueBounds.getD (0, 0, 0) with
+  | mk sub rest =>
+    cases rest with
+    | mk pub comp =>
+      rw [hqb] at facts
+      exact ⟨facts.2.2.2.2.2.2.2 slots, facts.2.2.2.2.2.1⟩
+
+/-- A row without endpoint slots, or without an active publisher slot, covers no receive
+declaration: the refusal names the route and `endpoint_slots`. -/
+theorem slotless_row_covers_nothing (d : RouteDeclaration) (env : SetupEnvelope)
+    (recv : d.direction.hasReceiver = true) (e : ReceiverEnvelope) (he : e ∈ env.receivers)
+    (same : e.receiver = d.receiver) (empty : e.endpointsS = 0 ∨ e.activeEndpoints = 0) :
+    checkCoverage d env =
+      some ⟨d.route.number, .failedPrecondition, .setupEnvelope "endpoint_slots"⟩ := by
+  have present : (env.receivers.any (·.receiver == d.receiver)) = true :=
+    List.any_eq_true.mpr ⟨e, he, by simp [same]⟩
+  have slotless : (env.receivers.any fun x =>
+      x.receiver == d.receiver && (x.endpointsS == 0 || x.activeEndpoints == 0)) = true :=
+    List.any_eq_true.mpr ⟨e, he, by rcases empty with z | z <;> simp [same, z]⟩
+  simp only [checkCoverage, recv, present, slotless, Bool.not_true, Bool.false_eq_true,
+    ↓reduceIte]
+
+/-- A covering row whose per-connection submission capacity `Q` is below the route's declared
+depth is refused by name, once every matching row has slots and bounds
+(`def~binding-iceoryx2-service-depth-compatibility~1`). -/
+theorem shallow_queue_refused (d : RouteDeclaration) (env : SetupEnvelope)
+    (recv : d.direction.hasReceiver = true)
+    (slots : ∀ x ∈ env.receivers, x.receiver = d.receiver →
+      x.endpointsS ≠ 0 ∧ x.activeEndpoints ≠ 0 ∧ x.queueBounds ≠ none)
+    (e : ReceiverEnvelope) (he : e ∈ env.receivers) (same : e.receiver = d.receiver)
+    (q n kc : Nat) (bounds : e.queueBounds = some (q, n, kc)) (shallow : q < d.route.depth) :
+    checkCoverage d env =
+      some ⟨d.route.number, .failedPrecondition, .setupEnvelope "queue_depth"⟩ := by
+  have present : (env.receivers.any (·.receiver == d.receiver)) = true :=
+    List.any_eq_true.mpr ⟨e, he, by simp [same]⟩
+  have slotted : (env.receivers.any fun x =>
+      x.receiver == d.receiver && (x.endpointsS == 0 || x.activeEndpoints == 0)) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    by_cases m : x.receiver = d.receiver
+    · have ok := slots x hx m
+      simp [m, ok.1, ok.2.1]
+    · simp [m]
+  have bounded : (env.receivers.any fun x =>
+      x.receiver == d.receiver && x.queueBounds.isNone) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    by_cases m : x.receiver = d.receiver
+    · have ok := (slots x hx m).2.2
+      cases hq : x.queueBounds <;> simp_all
+    · simp [m]
+  have low : (env.receivers.any fun x =>
+      x.receiver == d.receiver && x.queueBounds.any (fun b => b.1 < d.route.depth)) = true :=
+    List.any_eq_true.mpr ⟨e, he, by simp [same, bounds, shallow]⟩
+  simp only [checkCoverage, recv, present, slotted, bounded, low, Bool.not_true,
+    Bool.false_eq_true, ↓reduceIte]
+
+/-- Every admitted receiving declaration has a row, and every matching row can serve it: it has
+endpoint slots with an active publisher slot, a positive manager bound within its reserved
+manager contexts, and both queue reservations with a submission capacity that supports the
+route's declared depth. This holds independently of H, the row's position and the direction of
+other declarations. No zero-slot, zero-manager or under-depth row covers a receive route. -/
 theorem integrated_receiver_coverage (ih : IntegratedSetupHandle) (d : RouteDeclaration)
     (hd : d ∈ ih.declarations) (recv : d.direction.hasReceiver = true) :
     (∃ e ∈ ih.envelope.receivers, e.receiver = d.receiver) ∧
-    ∀ e ∈ ih.envelope.receivers, e.receiver = d.receiver → 0 < e.endpointsS →
-      ∃ q n kc, e.queueBounds = some (q, n, kc) ∧ 0 < q ∧ 0 < n ∧ n ≤ kc ∧
+    ∀ e ∈ ih.envelope.receivers, e.receiver = d.receiver →
+      0 < e.endpointsS ∧ 0 < e.activeEndpoints ∧ 0 < e.managerBound ∧
+      e.managerBound ≤ e.managerContextsReserved ∧
+      ∃ q n kc, e.queueBounds = some (q, n, kc) ∧ d.route.depth ≤ q ∧ 0 < q ∧ 0 < n ∧ n ≤ kc ∧
         e.endpointsS * q ≤ e.subStorage ∧ e.endpointsS * kc ≤ e.retStorage := by
   have hp : prepareDeclaration d ih.defaults ∈ ih.plan := by
     rw [ih.prepared]
@@ -1370,15 +1466,25 @@ theorem integrated_receiver_coverage (ih : IntegratedSetupHandle) (d : RouteDecl
   split at covered; · contradiction
   rename_i present
   split at covered; · contradiction
+  rename_i slotted
+  split at covered; · contradiction
   rename_i bounds
+  split at covered; · contradiction
+  rename_i deep
   refine ⟨by simpa [List.any_eq_true] using present, ?_⟩
-  intro e he same slots
+  intro e he same
+  have slots : e.endpointsS ≠ 0 ∧ e.activeEndpoints ≠ 0 := by
+    refine ⟨fun z => slotted ?_, fun z => slotted ?_⟩ <;>
+      exact List.any_eq_true.mpr ⟨e, he, by simp [same, z]⟩
+  have managed := admitted_manager_bound ih e he slots.1
+  refine ⟨Nat.pos_of_ne_zero slots.1, Nat.pos_of_ne_zero slots.2, managed.1, managed.2, ?_⟩
   cases hq : e.queueBounds with
-  | none =>
-    exact absurd (List.any_eq_true.mpr ⟨e, he, by simp [same, Nat.ne_of_gt slots, hq]⟩) bounds
+  | none => exact absurd (List.any_eq_true.mpr ⟨e, he, by simp [same, hq]⟩) bounds
   | some tuple =>
     obtain ⟨q, n, kc⟩ := tuple
-    exact ⟨q, n, kc, rfl, (every_receiver_fits ih e he).2.2.2.2 q n kc hq⟩
+    refine ⟨q, n, kc, rfl, Nat.le_of_not_lt fun low => deep ?_,
+      (every_receiver_fits ih e he).2.2.2.2 q n kc hq⟩
+    exact List.any_eq_true.mpr ⟨e, he, by simp [same, hq, low]⟩
 
 /-- Integrated admission bounds the sum over the entire table. Every partial sum
 also fits since all reservation counts are natural numbers. -/
@@ -1416,7 +1522,7 @@ theorem admitted_envelope_fits (ih : IntegratedSetupHandle) :
     (by simp [SetupEnvelope.receivers])
   have facts := checkSetupEnvelope_none _ h
   dsimp only at facts ⊢
-  obtain ⟨a, b, c, d, f, g, z⟩ := facts
+  obtain ⟨a, b, c, d, f, g, z, _⟩ := facts
   exact ⟨a, b, c, d, f, g, z, rest⟩
 
 /-- R05 regressions: reject `wideEnv` (`H = 2^32, S = 2H + 1`) and producer-word overflow
@@ -1625,6 +1731,67 @@ theorem zero_budget_subscriber_regression :
     covered [d] withQueues = true ∧ covered [d] (pair noQueues) = true ∧
     covered [d, other] (pair noQueues) = false ∧ covered [other, d] (pair noQueues) = false ∧
     covered [d, other] (pair withQueues) = true ∧ covered [other, d] (pair withQueues) = true := by
+  decide +kernel
+
+private def deepSubscriber : RouteDeclaration :=
+  { direction := .receive, endpoint := 1, receiver := 0,
+    route :=
+      { number := 51, source := ⟨"ecu1", 0x100, 1, 1, 0x8001⟩, storage := .zeroCopy,
+        wire := .serialized, encoding := 1, maxBytes := 32, alignment := 8, depth := 4,
+        slots := 4, receivers := [0] } }
+
+private def deepCap : Capability :=
+  { storage := .zeroCopy, maxBytes := 64, alignment := 16, backingBytes := 4096 }
+
+/-- `H = 2`, `A = 1`, `E = 4`, `S = 5`, `M = 5`, `Q = N = Kc = 4`. -/
+private def served : SetupEnvelope :=
+  { aggregateH := 2, activeEndpoints := 1, extraEndpoints := 4, endpointsS := 5,
+    managerBound := 5, ownerRowsReserved := 2, endpointRecordsReserved := 5,
+    requestFlagsReserved := 10, returnContextsReserved := 2, managerContextsReserved := 5,
+    queueBounds := some (4, 4, 4), subStorage := 20, retStorage := 20,
+    contextStacksBounded := true, controlRecordsBounded := true }
+
+private def allZero : SetupEnvelope :=
+  { aggregateH := 0, endpointsS := 0, managerBound := 0, ownerRowsReserved := 0,
+    endpointRecordsReserved := 0, requestFlagsReserved := 0, returnContextsReserved := 0,
+    managerContextsReserved := 0, contextStacksBounded := true, controlRecordsBounded := true }
+
+private def deepSetup (env : SetupEnvelope) : Option ProfileDiagnosis :=
+  setupTransportProfile [deepSubscriber] deepCap {} env extOK
+
+private def deepAdmitted (env : SetupEnvelope) : Bool :=
+  (admitIntegratedSetup [deepSubscriber] deepCap {} env extOK).isOk
+
+/-- H1-03 regression on a live receive route of depth 4. An all-zero envelope, a row without an
+active publisher slot, a queue below the depth, and a slotted row with no manager bound are
+each refused under their own name. The boundary cases pass: `Q` equal to the depth, and an
+admitted composition bound `M = 1`. The manager bound and the queue depth are checked
+independently, in that order of the plan (coverage before the envelope). -/
+theorem underprovisioned_receive_regression :
+    deepSetup served = none ∧ deepAdmitted served = true ∧
+    deepSetup allZero = some ⟨51, .failedPrecondition, .setupEnvelope "endpoint_slots"⟩ ∧
+    deepAdmitted allZero = false ∧
+    deepSetup { served with activeEndpoints := 0, extraEndpoints := 5 } =
+      some ⟨51, .failedPrecondition, .setupEnvelope "endpoint_slots"⟩ ∧
+    deepSetup { served with queueBounds := none } =
+      some ⟨51, .failedPrecondition, .setupEnvelope "independent_return_queues"⟩ ∧
+    deepSetup { served with queueBounds := some (3, 4, 4) } =
+      some ⟨51, .failedPrecondition, .setupEnvelope "queue_depth"⟩ ∧
+    deepSetup
+      { served with
+        queueBounds := some (1, 1, 1), subStorage := 5, retStorage := 5,
+        managerBound := 0, managerContextsReserved := 0 } =
+      some ⟨51, .failedPrecondition, .setupEnvelope "queue_depth"⟩ ∧
+    deepSetup { served with managerBound := 0, managerContextsReserved := 0 } =
+      some ⟨0, .failedPrecondition, .setupEnvelope "manager_bound"⟩ ∧
+    deepSetup { served with managerBound := 0 } =
+      some ⟨0, .failedPrecondition, .setupEnvelope "manager_bound"⟩ ∧
+    deepAdmitted { served with managerBound := 1, managerContextsReserved := 1 } = true ∧
+    deepAdmitted { served with queueBounds := some (5, 4, 4), subStorage := 25 } = true ∧
+    checkSetupEnvelope allZero = none ∧
+    checkSetupEnvelope (zeroHManagerEnvelope 0 0) = none ∧
+    checkSetupEnvelope (zeroHManagerEnvelope 2 0) =
+      some ⟨0, .failedPrecondition, .setupEnvelope "manager_bound"⟩ := by
   decide +kernel
 
 private def perReceiver : RouteDeclaration :=
@@ -1899,7 +2066,11 @@ theorem receive_route_refusal (r : Route) (d : Decoded) (n : Nat) (sm : Option N
     (routeRefusal .bidirectional r d n sm).decide = (!descriptorsMatch r d) :=
   ⟨rfl, rfl⟩
 
-/-- The shared check has just one step-four decision, between presence and filtering. -/
+/-- Body pin, not a behavioural theorem. The statement restates the six-line body of
+`checkDecodedFor` and closes by `rfl`, so it proves nothing a reader of that body does not
+already see. It is kept so that any edit to the body, including its single step-four
+decision between presence and filtering, must be mirrored here. Behaviour is stated by
+`receive_route_refusal`, `receive_metadata_decision` and `receive_metadata_of_write`. -/
 theorem metadata_single_decision (dir : Direction) (r : Route) (d : Decoded) (n : Nat)
     (sm : Option Nat) :
     checkDecodedFor dir r d n sm =
@@ -1994,7 +2165,9 @@ theorem receive_metadata_agrees (r : Route) (d : Decoded) (n : Nat) :
   rw [hd]
   rfl
 
-/-- Successful shared admission supplies the typed metadata check directly. -/
+/-- API alias, not a behavioural theorem: `checkTypedMetadata` unfolds to
+`checkDecodedFor .receive`, so the proof returns its premise unchanged. It keeps the typed
+read's name available to callers that hold the shared admission result. -/
 theorem physical_to_typed_metadata (r : Route) (d : Decoded) (n : Nat)
     (ok : checkDecodedFor .receive r d n = .ok d) :
     checkTypedMetadata r d n = .ok d := ok

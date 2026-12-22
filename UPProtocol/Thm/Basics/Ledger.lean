@@ -1289,4 +1289,143 @@ private def mixedResize (moves : Bool) : Bool :=
 
 end DefectGuards
 
+/-! ## Systemic property wave SPW-1: exact local refusal causes in check order -/
+
+/-- A request for an object already held is refused as `duplicate` before any other check. -/
+theorem check_duplicate (b : Book s p) (r : Request) (h : duplicate b r = true) :
+    check b r = some .duplicate := by
+  unfold check
+  dsimp only
+  rw [ite_eq_left h]
+
+/-- A fresh request on a terminal or already issued operation is refused as `closed`. -/
+theorem check_closed (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (h : b.operations.closed r = true) : check b r = some .closed := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_left h]
+
+/-- An unlisted path, oversized value or mismatched selection is refused as `outside`. -/
+theorem check_outside (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (openOp : b.operations.closed r = false) (h : authorized s r = false) :
+    check b r = some .outside := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_right (by simp [openOp]), ite_eq_left (by simp [h])]
+
+/-- An authorized request that is not callable is refused as `precheck`, before any bound. -/
+theorem check_precheck (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (openOp : b.operations.closed r = false) (auth : authorized s r = true)
+    (h : callable r = false) : check b r = some .precheck := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_right (by simp [openOp]),
+    ite_eq_right (by simp [auth]), ite_eq_left (by simp [h])]
+
+/-- Peak boundary: with the book already holding `limit` units, one more is refused as `peak`. -/
+theorem check_peak (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (openOp : b.operations.closed r = false) (auth : authorized s r = true)
+    (legal : callable r = true) (full : s.config.limit ≤ b.held.length) :
+    check b r = some .peak := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_right (by simp [openOp]),
+    ite_eq_right (by simp [auth]), ite_eq_right (by simp [legal]),
+    ite_eq_left (by simpa using Nat.lt_succ_of_le full)]
+
+/-- Peak boundary: one unit below the limit is never refused as `peak`. -/
+theorem check_below_peak (b : Book s p) (r : Request) (space : b.held.length < s.config.limit) :
+    check b r ≠ some .peak := by
+  unfold check
+  dsimp only
+  repeat' split
+  all_goals first | simp; done | (rename_i over; simp at over; omega)
+
+/-- With a spare peak unit, exceeding the active-object cap is refused as `liveLimit`. -/
+theorem check_liveLimit (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (openOp : b.operations.closed r = false) (auth : authorized s r = true)
+    (legal : callable r = true) (space : b.held.length < s.config.limit)
+    (full : s.config.active < activeCount (issue b r :: b.held)) :
+    check b r = some .liveLimit := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_right (by simp [openOp]),
+    ite_eq_right (by simp [auth]), ite_eq_right (by simp [legal]),
+    ite_eq_right (by simp only [List.length_cons]; omega), ite_eq_left full]
+
+/-- With every earlier bound satisfied, any configured transition cap strictly below the overlap
+count refuses the request as `overlapLimit`. -/
+theorem check_overlapLimit (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (openOp : b.operations.closed r = false) (auth : authorized s r = true)
+    (legal : callable r = true) (space : b.held.length < s.config.limit)
+    (alive : activeCount (issue b r :: b.held) ≤ s.config.active) (cap : Nat)
+    (capped : s.config.reconnects = some cap) (over : cap < overlap (issue b r :: b.held)) :
+    check b r = some .overlapLimit := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_right (by simp [openOp]),
+    ite_eq_right (by simp [auth]), ite_eq_right (by simp [legal]),
+    ite_eq_right (by simp only [List.length_cons]; omega), ite_eq_right (by omega),
+    ite_eq_left (by simp [capped, over])]
+
+/-- `overlapLimit` is reported for exactly a request that passes every earlier check and exceeds
+some configured transition cap. -/
+theorem check_overlapLimit_iff (b : Book s p) (r : Request) :
+    check b r = some .overlapLimit ↔
+      duplicate b r = false ∧ b.operations.closed r = false ∧ authorized s r = true ∧
+      callable r = true ∧ b.held.length < s.config.limit ∧
+      activeCount (issue b r :: b.held) ≤ s.config.active ∧
+      ∃ cap, s.config.reconnects = some cap ∧ cap < overlap (issue b r :: b.held) := by
+  constructor
+  · intro h
+    unfold check at h
+    dsimp only at h
+    repeat' split at h
+    all_goals first | (cases h; done) | skip
+    rename_i dup closed auth legal peak liveCap over
+    simp only [List.length_cons] at peak
+    cases capped : s.config.reconnects with
+    | none => simp [capped] at over
+    | some cap =>
+      simp only [capped, Option.any_some, decide_eq_true_eq] at over
+      exact ⟨by simpa using dup, by simpa using closed, by simpa using auth,
+        by simpa using legal, by omega, by omega, cap, rfl, over⟩
+  · rintro ⟨fresh, openOp, auth, legal, space, alive, cap, capped, over⟩
+    exact check_overlapLimit b r fresh openOp auth legal space alive cap capped over
+
+/-- Overlap boundary: a transition count equal to the configured cap passes the local checks,
+so only a strictly greater count is refused. -/
+theorem check_overlap_at_cap (b : Book s p) (r : Request) (fresh : duplicate b r = false)
+    (openOp : b.operations.closed r = false) (auth : authorized s r = true)
+    (legal : callable r = true) (space : b.held.length < s.config.limit)
+    (alive : activeCount (issue b r :: b.held) ≤ s.config.active) (cap : Nat)
+    (capped : s.config.reconnects = some cap) (tie : overlap (issue b r :: b.held) ≤ cap) :
+    check b r = none := by
+  unfold check
+  dsimp only
+  rw [ite_eq_right (by simp [fresh]), ite_eq_right (by simp [openOp]),
+    ite_eq_right (by simp [auth]), ite_eq_right (by simp [legal]),
+    ite_eq_right (by simp only [List.length_cons]; omega), ite_eq_right (by omega),
+    ite_eq_right (by simp [capped]; omega)]
+
+/-- A configuration without a transition cap never refuses as `overlapLimit`. -/
+theorem check_uncapped (b : Book s p) (r : Request) (uncapped : s.config.reconnects = none) :
+    check b r ≠ some .overlapLimit := by
+  intro h
+  obtain ⟨_, _, _, _, _, _, cap, capped, _⟩ := (check_overlapLimit_iff b r).mp h
+  rw [uncapped] at capped
+  cases capped
+
+/-- The local refusal vocabulary is closed: `check` never reports a provider failure or an
+invalid ticket. -/
+theorem check_closed_vocabulary (b : Book s p) (r : Request) (f : Failure)
+    (h : check b r = some f) :
+    f = .duplicate ∨ f = .closed ∨ f = .outside ∨ f = .precheck ∨ f = .peak ∨
+      f = .liveLimit ∨ f = .overlapLimit := by
+  unfold check at h
+  dsimp only at h
+  repeat' split at h
+  all_goals cases h
+  all_goals simp
+
 end UPProtocol.Basics.Heap

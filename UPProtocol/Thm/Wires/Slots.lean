@@ -567,4 +567,105 @@ theorem evidence_prefix_controls :
   let bHist := remember (remember aFull ⟨0, 2⟩) ⟨1, 2⟩
   absent none bHist ⟨2, 2⟩ == .exact 0 && bHist.uncertain.length == 2 && !bHist.overflow
 
+/-! ## Systemic property wave SPW-1: cumulative reading and named preflight refusals -/
+
+/-- An incomplete figure publishes `unknown`, even when it is also saturated. -/
+theorem reading_incomplete (x : Cumulative) (h : x.incomplete = true) :
+    x.reading = .unknown := by
+  simp [Cumulative.reading, h]
+
+/-- A complete saturated figure publishes `saturated`, never its clamped value. -/
+theorem reading_saturated (x : Cumulative) (complete : x.incomplete = false)
+    (h : x.saturated = true) : x.reading = .saturated := by
+  simp [Cumulative.reading, complete, h]
+
+/-- A complete unsaturated figure publishes its exact value. -/
+theorem reading_exact (x : Cumulative) (complete : x.incomplete = false)
+    (below : x.saturated = false) : x.reading = .exact x.value := by
+  simp [Cumulative.reading, complete, below]
+
+/-- `unknown` is published for exactly an incomplete figure. -/
+theorem reading_unknown_iff (x : Cumulative) : x.reading = .unknown ↔ x.incomplete = true := by
+  cases hi : x.incomplete <;> cases hs : x.saturated <;> simp [Cumulative.reading, hi, hs]
+
+/-- `saturated` is published for exactly a complete saturated figure. -/
+theorem reading_saturated_iff (x : Cumulative) :
+    x.reading = .saturated ↔ x.incomplete = false ∧ x.saturated = true := by
+  cases hi : x.incomplete <;> cases hs : x.saturated <;> simp [Cumulative.reading, hi, hs]
+
+/-- An exact count is published for exactly a complete, unsaturated figure of that value. -/
+theorem reading_exact_iff (x : Cumulative) (n : Nat) :
+    x.reading = .exact n ↔ x.incomplete = false ∧ x.saturated = false ∧ x.value = n := by
+  cases hi : x.incomplete <;> cases hs : x.saturated <;> simp [Cumulative.reading, hi, hs]
+
+/-- One unknown contribution makes the published figure `unknown`, whatever the ceiling. -/
+theorem reading_after_unknown (c : Option Nat) (x : Cumulative) :
+    (Cumulative.add c x .unknown).reading = .unknown :=
+  reading_incomplete _ rfl
+
+/-- A raw source outside the declaration is refused as `membership` before any other check. -/
+theorem preflight_membership (t : Table) (a : Arrival) (h : member t.plan a.sender = false) :
+    preflight t a = .error .membership := by
+  simp [preflight, h]
+  rfl
+
+/-- A declared but expired arrival is refused as `ttl`. -/
+theorem preflight_ttl (t : Table) (a : Arrival) (known : member t.plan a.sender = true)
+    (h : a.onTime = false) : preflight t a = .error .ttl := by
+  simp [preflight, known, h]
+  rfl
+
+/-- A declared, timely arrival in the wrong outer format is refused as `encoding`. -/
+theorem preflight_encoding (t : Table) (a : Arrival) (known : member t.plan a.sender = true)
+    (timely : a.onTime = true) (h : a.formatOK = false) : preflight t a = .error .encoding := by
+  simp [preflight, known, timely, h]
+  rfl
+
+/-- An invalid route configuration is refused as `setup`. -/
+theorem preflight_setup (t : Table) (a : Arrival) (known : member t.plan a.sender = true)
+    (timely : a.onTime = true) (format : a.formatOK = true)
+    (h : bindSource t.plan a.sender = .setup) : preflight t a = .error .setup := by
+  simp [preflight, known, timely, format, h]
+  rfl
+
+/-- A source outside the derivation domain is refused as `metadata`. -/
+theorem preflight_metadata (t : Table) (a : Arrival) (known : member t.plan a.sender = true)
+    (timely : a.onTime = true) (format : a.formatOK = true)
+    (h : bindSource t.plan a.sender = .invalidMetadata) : preflight t a = .error .metadata := by
+  simp [preflight, known, timely, format, h]
+  rfl
+
+/-- A bound source whose frame fails serialized verification is refused as `integrity` with
+that exact fault. -/
+theorem preflight_integrity (t : Table) (a : Arrival) (n : Numbers) (why : Fault)
+    (known : member t.plan a.sender = true) (timely : a.onTime = true)
+    (format : a.formatOK = true) (hb : bindSource t.plan a.sender = .bound n)
+    (h : verifySerialized (incoming t.plan.key) n a.payload = some why) :
+    preflight t a = .error (.integrity why) := by
+  simp [preflight, known, timely, format, hb, h]
+  rfl
+
+/-- A verified frame under an ineligible sender policy, or one for another route kind, is
+refused as `setup`. -/
+theorem preflight_policy (t : Table) (a : Arrival) (n : Numbers)
+    (known : member t.plan a.sender = true) (timely : a.onTime = true)
+    (format : a.formatOK = true) (hb : bindSource t.plan a.sender = .bound n)
+    (verified : verifySerialized (incoming t.plan.key) n a.payload = none)
+    (bad : eligible (t.policy n.expected) = false ∨
+      onRoute t.plan.key (t.policy n.expected).route = false) :
+    preflight t a = .error .setup := by
+  rcases bad with bad | bad <;>
+    simp [preflight, known, timely, format, hb, verified, bad] <;> rfl
+
+/-- When every check passes the selected slot is exactly the recomputed expected Data-ID. -/
+theorem preflight_selects (t : Table) (a : Arrival) (n : Numbers)
+    (known : member t.plan a.sender = true) (timely : a.onTime = true)
+    (format : a.formatOK = true) (hb : bindSource t.plan a.sender = .bound n)
+    (verified : verifySerialized (incoming t.plan.key) n a.payload = none)
+    (ok : eligible (t.policy n.expected) = true)
+    (routed : onRoute t.plan.key (t.policy n.expected).route = true) :
+    preflight t a = .ok n.expected := by
+  simp [preflight, known, timely, format, hb, verified, ok, routed]
+  rfl
+
 end UPProtocol.Wires.Replay

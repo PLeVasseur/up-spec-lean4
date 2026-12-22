@@ -1068,4 +1068,41 @@ private def coveredAdoption (h : History) (duplicate overflow : Bool) : Bool :=
   h.adoption == some ⟨⟨2, 2^32 + 1⟩, .saturated, .saturated⟩ &&
     h.neverArrived == { value := 2^32 - 1, saturated := true }
 
+-- ============================================================================
+-- SPW-3: Universal branch and induction theorems for continuous
+-- ============================================================================
+
+/-- The empty trace is unconditionally continuous from any replay state. -/
+theorem continuous_nil (inc : Bool) (limit : Nat) (state : Option Reference) :
+    continuous inc limit state [] := trivial
+
+/-- Exact recursive unfolding of `continuous` on a non-empty trace. -/
+theorem continuous_cons_iff (inc : Bool) (limit : Nat) (state : Option Reference)
+    (x : Stamp) (xs : List Stamp) :
+    continuous inc limit state (x :: xs) ↔
+      (replay inc limit state x).change = .same ∧
+      continuous inc limit (replay inc limit state x).next xs := Iff.rfl
+
+/-- Any step whose change is not `.same` falsifies `continuous`. -/
+theorem not_continuous_of_change_ne_same (inc : Bool) (limit : Nat) (state : Option Reference)
+    (x : Stamp) (xs : List Stamp) (h : (replay inc limit state x).change ≠ .same) :
+    ¬continuous inc limit state (x :: xs) := by
+  intro hc
+  exact h hc.1
+
+/-- No non-empty trace starting from an unjoined state (`none`) is continuous (the first step
+always joins with `.joined ≠ .same`). -/
+theorem not_continuous_from_none (inc : Bool) (limit : Nat) (x : Stamp) (xs : List Stamp) :
+    ¬continuous inc limit none (x :: xs) := by
+  apply not_continuous_of_change_ne_same
+  unfold replay
+  cases Wires.Replay.configure (some limit) <;>
+    simp [stateToWires, Wires.Replay.dispatch, resultOfWires, eventToChange]
+
+/-- Continuity is closed under taking the suffix after a continuous step. -/
+theorem continuous_tail (inc : Bool) (limit : Nat) (state : Option Reference)
+    (x : Stamp) (xs : List Stamp) (h : continuous inc limit state (x :: xs)) :
+    continuous inc limit (replay inc limit state x).next xs :=
+  h.2
+
 end UPProtocol.Safety

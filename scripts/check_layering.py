@@ -725,7 +725,8 @@ _BRANCH_PATHS = {
         "Except UCode (TransmitState ph decode)",
         "let h := ph.core "
         "let pr := profileLimits r "
-        "if !ph.direction.hasSender then .error .failedPrecondition "
+        "if !ZeroCopy.routeKnown h p.toPool then .error .notFound "
+        "else if !ph.direction.hasSender then .error .failedPrecondition "
         "else if (checkLimitsForHandle pr h).isSome then .error .invalidArgument "
         "else if !mapped pr headerBase base (pr.metadata + pr.payload + pr.alignment - 1) then "
         ".error .invalidArgument "

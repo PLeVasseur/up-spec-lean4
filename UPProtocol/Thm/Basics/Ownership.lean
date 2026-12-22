@@ -255,4 +255,60 @@ theorem evict_after_failure_regression :
     (run key {} (visible ++ [.evict, .complete tok, .grant 5])).isSome ∧
     (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
 
+-- ============================================================================
+-- SPW-3: Universal branch and boundary theorems for decoded? and step
+-- ============================================================================
+
+/-- Any caller other than the token's authenticated receiver sees `none` from `decoded?`. -/
+theorem decoded?_wrong_caller_none (s : Slot) (caller : Nat) (t : Token)
+    (h : caller ≠ t.receiver) :
+    decoded? s caller t = none := by
+  simp [decoded?, h]
+
+/-- For the token's receiver, `decoded?` returns exact `s.decoded.lookup t`. -/
+theorem decoded?_owner_lookup (s : Slot) (t : Token) :
+    decoded? s t.receiver t = s.decoded.lookup t := by
+  simp [decoded?]
+
+/-- When the decoded store is empty, even the owning receiver sees `none`. -/
+theorem decoded?_owner_empty_none (s : Slot) (t : Token) (h : s.decoded = []) :
+    decoded? s t.receiver t = none := by
+  simp [decoded?, h]
+
+/-- When `(t, bs)` is at the head of `s.decoded`, the owning receiver reads `some bs`. -/
+theorem decoded?_owner_cons_head (s : Slot) (t : Token) (bs : Proto.Bytes)
+    (rest : List (Token × Proto.Bytes)) (h : s.decoded = (t, bs) :: rest) :
+    decoded? s t.receiver t = some bs := by
+  simp [decoded?, h]
+
+/-- Exact characterization of `decoded?` returning `some bs`. -/
+theorem decoded?_eq_some_iff (s : Slot) (caller : Nat) (t : Token) (bs : Proto.Bytes) :
+    decoded? s caller t = some bs ↔ caller = t.receiver ∧ s.decoded.lookup t = some bs := by
+  by_cases h : caller = t.receiver <;> simp [decoded?, h]
+
+/-- `step` addressed to key `k` leaves every other key `j ≠ k` unchanged. -/
+theorem step_other_key_unchanged (store : Store) (k j : Key) (e : Event) (h : j ≠ k) :
+    step store k e j = store j := by
+  simp [step, h]
+
+/-- A refused action (`apply? = none`) leaves the targeted key `k` unchanged. -/
+theorem step_refused_preserves_target (store : Store) (k : Key) (e : Event)
+    (h : apply? k (store k) e = none) :
+    step store k e k = store k := by
+  simp [step, h]
+
+/-- A refused action (`apply? = none`) leaves the entire store pointwise unchanged. -/
+theorem step_refused_preserves_store (store : Store) (k j : Key) (e : Event)
+    (h : apply? k (store k) e = none) :
+    step store k e j = store j := by
+  by_cases hjk : j = k
+  · subst hjk; simp [step, h]
+  · simp [step, hjk]
+
+/-- An accepted action (`apply? = some s'`) installs `s'` at the targeted key `k`. -/
+theorem step_accepted_updates_target (store : Store) (k : Key) (e : Event) (s' : Slot)
+    (h : apply? k (store k) e = some s') :
+    step store k e k = s' := by
+  simp [step, h]
+
 end UPProtocol.Basics.Ownership

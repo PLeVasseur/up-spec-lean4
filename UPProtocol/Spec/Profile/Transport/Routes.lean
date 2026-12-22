@@ -1309,7 +1309,10 @@ def checkDeclarationConflicts (decls : List RouteDeclaration) (defaults : QosDef
    naming overflow separately via `.setupEnvelopeOverflow`.
 2. At `H = 0`, enforce exactly zero return contexts and zero request flags while
    permitting manager contexts.
-3. Verify each reservation lower bound and stack/control-record bound. -/
+3. Verify each reservation lower bound and stack/control-record bound. A receiver with endpoint
+   slots (`S > 0`) needs a positive manager bound (`S` per slot, or an admitted `M ≥ 1`), so the
+   manager-context reservation is never discharged vacuously at zero
+   (`req~ssr-binding-iceoryx2-exec-contexts-reserved~2`). -/
 def checkReservations (env : ReceiverEnvelope) : Option ProfileDiagnosis :=
   let (sub, pub, comp) := env.queueBounds.getD (0, 0, 0)
   if 2 * env.aggregateH + 1 ≥ u64Limit then
@@ -1338,6 +1341,8 @@ def checkReservations (env : ReceiverEnvelope) : Option ProfileDiagnosis :=
     some ⟨0, .failedPrecondition, .setupEnvelope "request_flags"⟩
   else if env.returnContextsReserved < env.aggregateH then
     some ⟨0, .failedPrecondition, .setupEnvelope "return_contexts"⟩
+  else if env.endpointsS != 0 && env.managerBound == 0 then
+    some ⟨0, .failedPrecondition, .setupEnvelope "manager_bound"⟩
   else if env.managerContextsReserved < env.managerBound then
     some ⟨0, .failedPrecondition, .setupEnvelope "manager_contexts"⟩
   else if !env.contextStacksBounded then
@@ -1355,8 +1360,8 @@ def endpointsFit (h s a e : Nat) : Bool :=
 def queuesFit (s q n kc sub ret : Nat) : Bool :=
   q > 0 && n > 0 && n ≤ kc && s * q ≤ sub && s * kc ≤ ret
 
-/-- A zero-budget manager row can stand alone. Coverage separately requires
-bounds on every subscriber row with endpoint slots, including zero-budget rows. -/
+/-- A zero-budget manager row can stand alone. Coverage separately requires endpoint slots and
+bounds on every subscriber row that a receive declaration names, including zero-budget rows. -/
 def ReceiverEnvelope.queuesReserved (e : ReceiverEnvelope) : Bool :=
   match e.queueBounds with
   | none => e.aggregateH == 0
@@ -1382,16 +1387,25 @@ def checkSetupEnvelope (env : SetupEnvelope) : Option ProfileDiagnosis :=
     else if (env.receivers.map ReceiverEnvelope.receiver).Nodup then none
     else some ⟨0, .failedPrecondition, .setupEnvelope "duplicate_receiver"⟩
 
-/-- Every receive declaration names a subscriber. Only a row with no endpoint
-slots can discharge subscriber coverage without Q, N and Kc. The envelope check
-validates those bounds and both storage products for each row. -/
+/-- Every receive declaration names a subscriber whose row can actually serve it. The row has
+endpoint slots with at least one active publisher slot, carries its `Q`, `N` and `Kc` bounds, and
+its per-connection submission capacity `Q` supports the route's declared depth
+(`req~binding-iceoryx2-service-depth-created~2`,
+`def~binding-iceoryx2-service-depth-compatibility~1`). A row without endpoint slots covers no
+receive route, so an all-zero envelope cannot stand for a live one. The envelope check validates
+the bounds and both storage products for each row. -/
 def checkCoverage (d : RouteDeclaration) (env : SetupEnvelope) : Option ProfileDiagnosis :=
   if !d.direction.hasReceiver then none
   else if !env.receivers.any (·.receiver == d.receiver) then
     some ⟨d.route.number, .failedPrecondition, .setupEnvelope "missing_receiver"⟩
   else if env.receivers.any fun e =>
-      e.receiver == d.receiver && e.endpointsS != 0 && e.queueBounds.isNone then
+      e.receiver == d.receiver && (e.endpointsS == 0 || e.activeEndpoints == 0) then
+    some ⟨d.route.number, .failedPrecondition, .setupEnvelope "endpoint_slots"⟩
+  else if env.receivers.any fun e => e.receiver == d.receiver && e.queueBounds.isNone then
     some ⟨d.route.number, .failedPrecondition, .setupEnvelope "independent_return_queues"⟩
+  else if env.receivers.any fun e =>
+      e.receiver == d.receiver && e.queueBounds.any (fun q => q.1 < d.route.depth) then
+    some ⟨d.route.number, .failedPrecondition, .setupEnvelope "queue_depth"⟩
   else none
 
 /-- Check external runtime and physical-resource composition obligations. -/

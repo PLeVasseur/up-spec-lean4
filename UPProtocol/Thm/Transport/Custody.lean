@@ -1494,4 +1494,298 @@ theorem overflow_fanout_enqueue_regression :
     pAt2.port.queued = [⟨ka1, 0⟩] := by
   decide +kernel
 
+
+/-! ## W0C-HAMMERFIX-A1 `H2-01`: exact delivery-mode support; `H2-06d`: capability alignment -/
+
+/-- Where the binding implements the requested mode, the checked take is the held `takeNext`. -/
+theorem takeNextChecked_supported (h : Handle) (s : Port) (i : Nat) (push : Bool) (ev : Signal)
+    (b : Boundary) (ok : methodSupported h push = true) :
+    takeNextChecked h s i push ev b = takeNext h s i push ev b := by
+  simp [takeNextChecked, ok]
+
+/-- At the binding boundary an unimplemented mode is `Unimplemented`, open or closed. -/
+theorem takeNextChecked_unsupported_binding (h : Handle) (s : Port) (i : Nat) (push : Bool)
+    (ev : Signal) (no : methodSupported h push = false) :
+    takeNextChecked h s i push ev .binding = .error .unimplemented := by
+  simp [takeNextChecked, no]
+
+/-- At the Library boundary route lookup and receiver validation come first, then
+`Unimplemented`; no state is returned. -/
+theorem takeNextChecked_unsupported_library (h : Handle) (s : Port) (i : Nat) (push : Bool)
+    (ev : Signal) (no : methodSupported h push = false) :
+    takeNextChecked h s i push ev .library =
+      if s.closed then .error .notFound
+      else if !h.route.receivers.contains i then .error .invalidArgument
+      else .error .unimplemented := by
+  simp [takeNextChecked, no]
+
+/-- A pull-only binding implements no push take. -/
+theorem push_take_pull_only (h : Handle) (only : h.capability.methods = [.pull]) :
+    methodSupported h true = false := by
+  simp [methodSupported, only]
+
+/-- On a known route served by pull, `activate` and `detachSink` keep their mandatory
+`FailedPrecondition` with no state change (`req~utransport-owned-pull-activate-refused~1`,
+`req~utransport-owned-pull-detach-refused~1`). -/
+theorem controlChecked_pull_route (h : Handle) (s : Port) (b : Boundary) (cmd : Control)
+    (c : Option Callback) (open_ : s.closed = false) (pull : h.route.delivery = .pull)
+    (which : cmd = .activate ∨ cmd = .detach) :
+    controlChecked h s b cmd c = (some .failedPrecondition, s) := by
+  rcases which with rfl | rfl <;> simp [controlChecked, open_, pull]
+
+/-- On a known route not served by pull, a binding without a push method answers `Unimplemented`
+for `activate` and `detachSink` with no state change. -/
+theorem controlChecked_no_push (h : Handle) (s : Port) (b : Boundary) (cmd : Control)
+    (c : Option Callback) (open_ : s.closed = false) (served : h.route.delivery ≠ .pull)
+    (no : methodSupported h true = false) (which : cmd = .activate ∨ cmd = .detach) :
+    controlChecked h s b cmd c = (some .unimplemented, s) := by
+  rcases which with rfl | rfl <;> simp [controlChecked, open_, served, no]
+
+/-- Every other command is the held `control`. -/
+theorem controlChecked_other (h : Handle) (s : Port) (b : Boundary) (cmd : Control)
+    (c : Option Callback) (other : cmd ≠ .activate ∧ cmd ≠ .detach) :
+    controlChecked h s b cmd c = control h s b cmd c := by
+  simp [controlChecked, other.1, other.2]
+
+/-- An admitted handle's capability implements its route's delivery method, so a non-pull route
+always has a push method and a pull route a pull method. -/
+theorem admitted_supports_route (h : Handle) :
+    h.capability.methods.contains h.route.delivery := by
+  have hs := h.admitted
+  have hp : prepare h.route h.capability = none := by
+    unfold setup at hs
+    cases hp : prepare h.route h.capability with
+    | none => rfl
+    | some _ => simp [hp, Option.orElse] at hs
+  have hu : unsupported h.route h.capability = none := by
+    unfold prepare at hp
+    cases hu : unsupported h.route h.capability with
+    | none => rfl
+    | some _ => simp [hu] at hp
+  unfold unsupported at hu
+  split at hu
+  · simp at hu
+  · split at hu
+    · simp at hu
+    · split at hu
+      · simp at hu
+      · rename_i hd
+        simpa using hd
+
+/-- `H2-06d` (no defect): admission requires the route alignment to divide the capability
+alignment, so every address aligned for the capability is aligned for the route, whether or not
+the capability alignment is a power of two. -/
+theorem unsupported_none_alignment_divides (r : Route) (c : Capability)
+    (ok : unsupported r c = none) (a : Nat) (ha : a % c.alignment = 0) :
+    a % r.alignment = 0 := by
+  have hc : c.alignment % r.alignment = 0 := by
+    unfold unsupported at ok
+    repeat (split at ok; · simp at ok)
+    simp_all
+  exact Nat.mod_eq_zero_of_dvd
+    (Nat.dvd_trans (Nat.dvd_of_mod_eq_zero hc) (Nat.dvd_of_mod_eq_zero ha))
+
+namespace HammerFixA1
+
+private def pullOnlyCap : Capability :=
+  { storage := .owned, methods := [.pull], depth := 4, slots := 4, maxBytes := 256, alignment := 8
+    policies := [.refuse], backingBytes := 4096, writable := 256 }
+private def pullRoute : Route :=
+  { number := 1, source := ⟨"ecua", 1, 1, 1, 0x8000⟩, storage := .owned, delivery := .pull
+    depth := 2, slots := 2, maxBytes := 64, alignment := 8, receivers := [0], policy := .refuse
+    paths := [{ path := .send, complement := [] }] }
+private def pullHandle : Handle := ⟨pullRoute, pullOnlyCap, by decide⟩
+
+/-- `H2-01a` regression on the Hammer-2 fixture: a push take on the pull-only binding answers
+`Unimplemented` open or closed, the pull take is unchanged, and a pull route's detach keeps
+`FailedPrecondition`. -/
+theorem h2_01_checked_take_regression :
+    takeNextChecked pullHandle {} 0 true .normal .binding = .error .unimplemented ∧
+    takeNextChecked pullHandle { closed := true } 0 true .normal .binding =
+      .error .unimplemented ∧
+    takeNextChecked pullHandle {} 0 false .normal .binding = .ok (none, {}) ∧
+    (controlChecked pullHandle { sink := some 7, startup := false } .binding .detach).1 =
+      some .failedPrecondition :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+end HammerFixA1
+
+/-! ### `Adapter.deposit` and `Adapter.reasons` universal characterizations -/
+
+/-- Depositing a Classic-side message issues fresh identity `a.next` targeting `.toFrame`
+with no bound frame route, leaving ended IDs and copy/allocation counters unchanged. -/
+theorem adapter_deposit_classic (a : Adapter.Ledger) (m : Message) :
+    let d := Adapter.deposit a .classic m
+    d.next = a.next + 1 ∧
+    d.live.lookup a.next = some ⟨.toFrame, none, m⟩ ∧
+    d.ended = a.ended ∧
+    d.copies = a.copies ∧
+    d.allocations = a.allocations := by
+  simp [Adapter.deposit]
+
+/-- Depositing a frame-side message issues fresh identity `a.next` targeting `.toClassic`
+bound to `some h.route`, leaving ended IDs and copy/allocation counters unchanged. -/
+theorem adapter_deposit_frame (a : Adapter.Ledger) (h : Handle) (m : Message) :
+    let d := Adapter.deposit a (.frame h) m
+    d.next = a.next + 1 ∧
+    d.live.lookup a.next = some ⟨.toClassic, some h.route, m⟩ ∧
+    d.ended = a.ended ∧
+    d.copies = a.copies ∧
+    d.allocations = a.allocations := by
+  simp [Adapter.deposit]
+
+/-- `Adapter.deposit` does not alter lookup at any identity other than the fresh `a.next`. -/
+theorem adapter_deposit_preserves_other (a : Adapter.Ledger) (src : Adapter.Source)
+    (m : Message) (j : Nat) (hNe : j ≠ a.next) :
+    (Adapter.deposit a src m).live.lookup j = a.live.lookup j := by
+  have hBeq : (j == a.next) = false := beq_eq_false_iff_ne.mpr hNe
+  cases src <;> simp [Adapter.deposit, List.lookup_cons, hBeq]
+
+/-- Every `Adapter.deposit` prepends exactly one live entry, incrementing `live.length` by `1`. -/
+theorem adapter_deposit_live_length (a : Adapter.Ledger) (src : Adapter.Source) (m : Message) :
+    (Adapter.deposit a src m).live.length = a.live.length + 1 := by
+  cases src <;> simp [Adapter.deposit]
+
+/-- When `m` is valid on a serialized route and at least one supporting offer declares `copies ≥ 1`
+and `allocations ≥ 1` (exact boundary `1`), `Adapter.reasons` is empty. -/
+theorem adapter_reasons_empty_of_valid_offer (h : Handle) (d : Adapter.Direction) (m : Message)
+    (o : Adapter.Offer) (offers : List Adapter.Offer) (hVal : m.valid = true)
+    (hSer : h.route.wire = .serialized) (hMem : o ∈ offers)
+    (hSup : Adapter.supports h d m o = true) (hCop : 1 ≤ o.copies)
+    (hAlloc : 1 ≤ o.allocations) :
+    Adapter.reasons h d m offers = [] := by
+  have hShapeMem : o ∈ offers.filter (Adapter.supports h d m) :=
+    List.mem_filter.mpr ⟨hMem, hSup⟩
+  have hShapeNe : (offers.filter (Adapter.supports h d m)).isEmpty = false := by
+    cases hf : offers.filter (Adapter.supports h d m) with
+    | nil => simp [hf] at hShapeMem
+    | cons _ _ => rfl
+  have hCopMem : o ∈ (offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1) :=
+    List.mem_filter.mpr ⟨hShapeMem, by simpa using hCop⟩
+  have hCopNe :
+      ((offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1)).isEmpty = false := by
+    cases hf : (offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1) with
+    | nil => simp [hf] at hCopMem
+    | cons _ _ => rfl
+  have hAnyAlloc :
+      ((offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1)).any
+        (·.allocations ≥ 1) = true := by
+    rw [List.any_eq_true]
+    exact ⟨o, hCopMem, by simpa using hAlloc⟩
+  simp only [Adapter.reasons, hVal, hSer, beq_self_eq_true, ↓reduceIte, hShapeNe, hCopNe,
+    hAnyAlloc, Bool.not_true, Bool.false_eq_true, List.nil_append]
+
+/-- `.invalid` belongs to `Adapter.reasons` iff `m.valid = false`. -/
+theorem adapter_reasons_invalid_mem (h : Handle) (d : Adapter.Direction) (m : Message)
+    (offers : List Adapter.Offer) :
+    Adapter.Reason.invalid ∈ Adapter.reasons h d m offers ↔ m.valid = false := by
+  unfold Adapter.reasons
+  cases hv : m.valid with
+  | true =>
+    simp only [↓reduceIte, List.nil_append, List.mem_append]
+    constructor
+    · intro hMem
+      rcases hMem with hNat | hOff
+      · split at hNat <;> simp at hNat
+      · repeat' split at hOff <;> simp at hOff
+    · intro hF; cases hF
+  | false =>
+    simp
+
+/-- `.native d` belongs to `Adapter.reasons` iff the route's wire is not `.serialized`. -/
+theorem adapter_reasons_native_mem (h : Handle) (d : Adapter.Direction) (m : Message)
+    (offers : List Adapter.Offer) :
+    Adapter.Reason.native d ∈ Adapter.reasons h d m offers ↔ h.route.wire ≠ .serialized := by
+  unfold Adapter.reasons
+  cases hw : h.route.wire with
+  | serialized =>
+    simp only [hw, beq_self_eq_true, ↓reduceIte, List.append_nil, List.mem_append]
+    constructor
+    · intro hMem
+      rcases hMem with hInv | hOff
+      · split at hInv <;> simp at hInv
+      · repeat' split at hOff <;> simp at hOff
+    · intro hNe; exact absurd rfl hNe
+  | native id sz al =>
+    have hNe : (Wire.native id sz al == .serialized) = false := rfl
+    simp [hw, hNe]
+
+/-- On a valid serialized route with no supporting offer, `Adapter.reasons` reports exactly
+`[.unsupported h.route.number m.kind m.encoding]`. -/
+theorem adapter_reasons_unsupported (h : Handle) (d : Adapter.Direction) (m : Message)
+    (offers : List Adapter.Offer) (hVal : m.valid = true) (hSer : h.route.wire = .serialized)
+    (hNone : ∀ o ∈ offers, Adapter.supports h d m o = false) :
+    Adapter.reasons h d m offers = [.unsupported h.route.number m.kind m.encoding] := by
+  have hEmpty : offers.filter (Adapter.supports h d m) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro o ho
+    simp [hNone o ho]
+  simp [Adapter.reasons, hVal, hSer, hEmpty]
+
+/-- Exact `copies = 0` boundary: when a supporting offer exists on a valid serialized route but
+every supporting offer has `copies = 0`, `Adapter.reasons` reports `[.undeclaredCopy]`. -/
+theorem adapter_reasons_zero_copies (h : Handle) (d : Adapter.Direction) (m : Message)
+    (o : Adapter.Offer) (offers : List Adapter.Offer) (hVal : m.valid = true)
+    (hSer : h.route.wire = .serialized) (hMem : o ∈ offers)
+    (hSup : Adapter.supports h d m o = true)
+    (hZero : ∀ x ∈ offers, Adapter.supports h d m x = true → x.copies = 0) :
+    Adapter.reasons h d m offers = [.undeclaredCopy] := by
+  have hShapeMem : o ∈ offers.filter (Adapter.supports h d m) :=
+    List.mem_filter.mpr ⟨hMem, hSup⟩
+  have hShapeNe : (offers.filter (Adapter.supports h d m)).isEmpty = false := by
+    cases hf : offers.filter (Adapter.supports h d m) with
+    | nil => simp [hf] at hShapeMem
+    | cons _ _ => rfl
+  have hCopEmpty : (offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro x hx
+    obtain ⟨hxMem, hxSup⟩ := List.mem_filter.mp hx
+    have hz := hZero x hxMem hxSup
+    simp [hz]
+  simp [Adapter.reasons, hVal, hSer, hShapeNe, hCopEmpty]
+
+/-- Exact `allocations = 0` boundary: when a supporting offer with `copies ≥ 1` exists on a valid
+serialized route but every copy-capable supporting offer has `allocations = 0`, `Adapter.reasons`
+reports `[.undeclaredAllocation]`. -/
+theorem adapter_reasons_zero_allocations (h : Handle) (d : Adapter.Direction) (m : Message)
+    (o : Adapter.Offer) (offers : List Adapter.Offer) (hVal : m.valid = true)
+    (hSer : h.route.wire = .serialized) (hMem : o ∈ offers)
+    (hSup : Adapter.supports h d m o = true) (hCop : 1 ≤ o.copies)
+    (hZero : ∀ x ∈ offers, Adapter.supports h d m x = true → 1 ≤ x.copies → x.allocations = 0) :
+    Adapter.reasons h d m offers = [.undeclaredAllocation] := by
+  have hShapeMem : o ∈ offers.filter (Adapter.supports h d m) :=
+    List.mem_filter.mpr ⟨hMem, hSup⟩
+  have hShapeNe : (offers.filter (Adapter.supports h d m)).isEmpty = false := by
+    cases hf : offers.filter (Adapter.supports h d m) with
+    | nil => simp [hf] at hShapeMem
+    | cons _ _ => rfl
+  have hCopMem : o ∈ (offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1) :=
+    List.mem_filter.mpr ⟨hShapeMem, by simpa using hCop⟩
+  have hCopNe :
+      ((offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1)).isEmpty = false := by
+    cases hf : (offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1) with
+    | nil => simp [hf] at hCopMem
+    | cons _ _ => rfl
+  have hNoAlloc :
+      ((offers.filter (Adapter.supports h d m)).filter (·.copies ≥ 1)).any
+        (·.allocations ≥ 1) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    obtain ⟨hxShape, hxCop⟩ := List.mem_filter.mp hx
+    obtain ⟨hxMem, hxSup⟩ := List.mem_filter.mp hxShape
+    have hCopNat : 1 ≤ x.copies := by simpa using hxCop
+    have hz := hZero x hxMem hxSup hCopNat
+    simp [hz]
+  simp only [Adapter.reasons, hVal, hSer, beq_self_eq_true, ↓reduceIte, hShapeNe, hCopNe,
+    hNoAlloc, Bool.not_false, Bool.false_eq_true, List.nil_append]
+
+/-- Combined refusal ordering: an invalid message on a non-serialized route with empty offers
+reports `[.invalid, .native d, .unsupported h.route.number m.kind m.encoding]` in exact order. -/
+theorem adapter_reasons_combined_order (h : Handle) (d : Adapter.Direction) (m : Message)
+    (hInv : m.valid = false) (hNat : h.route.wire ≠ .serialized) :
+    Adapter.reasons h d m [] =
+      [.invalid, .native d, .unsupported h.route.number m.kind m.encoding] := by
+  have hBeq : (h.route.wire == .serialized) = false := beq_eq_false_iff_ne.mpr hNat
+  simp [Adapter.reasons, hInv, hBeq]
+
 end UPProtocol.Transport

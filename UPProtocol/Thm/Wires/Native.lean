@@ -261,11 +261,12 @@ theorem bad_tie_unchanged (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f :
 /-- Neither a clock failure nor a storage fault may mask an absent raw member. -/
 theorem reply_membership_first (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Option Nat) (op : Unit → Bool) (token : Rpc.Claim c)
-    (ok : Rpc.correlate c t = some token) (missing : member c.plan f.packet.sender = false) :
+    (ok : Rpc.correlate c t = some token) (missing : member c.plan f.packet.sender = false)
+    (timely : now.any (fun t => t ≤ c.deadline) = true) :
     let r := timedReply c t a f now op
     r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
       r.client = some {call := Rpc.refuse token .membership} := by
-  simp [timedReply,ok,screened_missing,missing,reject,callCause,Rpc.step]
+  simp [timedReply,ok,screened_missing,missing,reject,callCause,Rpc.step,timely]
 
 /-- The call's own wall deadline is necessary regardless of any other supplied bound. -/
 theorem late_no_result (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
@@ -287,14 +288,15 @@ theorem tied_releases (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Fra
   dsimp only
   split
   · rename_i why _
-    cases why <;> rfl
+    cases why <;> simp only [callCause, Rpc.step] <;> (try split) <;> rfl
   · split
     · rename_i _ image _
       simp only [Rpc.step]
       split
       · cases Rpc.outcome {f.packet with bytes := image} _ none <;> rfl
-      · rfl
-    · rfl
+      · (try split) <;> rfl
+    · simp only [Rpc.step]
+      (try split) <;> rfl
 
 /-- The CRC input length is the sum of in-bounds released span lengths. -/
 theorem coverage_length (a : Agreement) (h : Nat) (bs : Bytes) (r : Release)
@@ -542,5 +544,775 @@ theorem acquire_records_iff (n : Nat) (ctl md : Span) (reserved safe : Bool) :
 #guard (acquireRecords 31 ⟨0,8⟩ ⟨8,24⟩ true true).isNone
 #guard (acquireRecords 7 ⟨0,8⟩ ⟨0,0⟩ true true).isNone
 #guard (acquireRecords 32 ⟨0,8⟩ ⟨8,24⟩ true false).isNone
+
+/-! ## Systemic property wave SPW-1: released spans, extent classification and named refusals -/
+
+/-- One-step characterization of the span check: the head starts at or after the cursor, is
+nonempty and contained, and the tail starts at least one unreleased octet later. -/
+theorem ordered_cons (size next : Nat) (s : Span) (ss : List Span) :
+    ordered size next (s :: ss) = true ↔
+      (next ≤ s.offset ∧ 0 < s.size ∧ s.offset + s.size ≤ size) ∧
+        ordered size (s.offset + s.size + 1) ss = true := by
+  simp [ordered]
+
+/-- An empty span is refused wherever it appears first. -/
+theorem ordered_empty_span (size next : Nat) (s : Span) (ss : List Span) (h : s.size = 0) :
+    ordered size next (s :: ss) = false := by
+  simp [ordered, h]
+
+/-- A span starting before the cursor is refused: spans are in increasing order. -/
+theorem ordered_out_of_order (size next : Nat) (s : Span) (ss : List Span)
+    (h : s.offset < next) : ordered size next (s :: ss) = false := by
+  rw [Bool.eq_false_iff]
+  intro ok
+  have := ((ordered_cons size next s ss).mp ok).1.1
+  omega
+
+/-- Containment boundary: a span ending one octet past the type size is refused. -/
+theorem ordered_overrun (size next : Nat) (s : Span) (ss : List Span)
+    (h : size < s.offset + s.size) : ordered size next (s :: ss) = false := by
+  rw [Bool.eq_false_iff]
+  intro ok
+  have := ((ordered_cons size next s ss).mp ok).1.2.2
+  omega
+
+/-- Containment boundary: a single nonempty span ending exactly at the type size is accepted. -/
+theorem ordered_exact_end (size next : Nat) (s : Span) (lo : next ≤ s.offset)
+    (pos : 0 < s.size) (fit : s.offset + s.size = size) : ordered size next [s] = true := by
+  rw [ordered_cons]
+  exact ⟨⟨lo, pos, by omega⟩, rfl⟩
+
+/-- Maximal merging: a span beginning exactly where its predecessor ends is refused, so
+adjacent released spans must have been merged. -/
+theorem ordered_adjacent (size next : Nat) (s t : Span) (ss : List Span)
+    (touch : t.offset = s.offset + s.size) : ordered size next (s :: t :: ss) = false := by
+  rw [Bool.eq_false_iff]
+  intro ok
+  have := ((ordered_cons _ _ t ss).mp ((ordered_cons size next s (t :: ss)).mp ok).2).1.1
+  omega
+
+/-- Exact two-span rule: both are nonempty and contained, and at least one unreleased octet
+separates them. -/
+theorem ordered_pair (size next : Nat) (s t : Span) :
+    ordered size next [s, t] = true ↔
+      (next ≤ s.offset ∧ 0 < s.size ∧ s.offset + s.size ≤ size) ∧
+        (s.offset + s.size + 1 ≤ t.offset ∧ 0 < t.size ∧ t.offset + t.size ≤ size) := by
+  simp [ordered]
+
+/-- Every span of an accepted list is nonempty, contained and at or after the cursor. -/
+theorem ordered_contained (size next : Nat) (ss : List Span)
+    (h : ordered size next ss = true) :
+    ∀ s ∈ ss, next ≤ s.offset ∧ 0 < s.size ∧ s.offset + s.size ≤ size := by
+  induction ss generalizing next with
+  | nil => simp
+  | cons s rest ih =>
+    obtain ⟨hs, tail⟩ := (ordered_cons size next s rest).mp h
+    intro x mem
+    rcases List.mem_cons.mp mem with rfl | mem
+    · exact hs
+    · have := ih _ tail x mem
+      omega
+
+/-- A direct route judges the arrival base. -/
+theorem judgedAddress_direct (a : Agreement) (f : Frame) (t : Trust)
+    (h : a.path = .direct t) : judgedAddress a f = f.base := by
+  simp [judgedAddress, h]
+
+/-- A copy route judges its setup-reserved private destination. -/
+theorem judgedAddress_copy (a : Agreement) (f : Frame) (dest cap : Nat) (res st : Bool)
+    (h : a.path = .copy dest cap res st) : judgedAddress a f = dest := by
+  simp [judgedAddress, h]
+
+/-- On a copy route the judged address never depends on the arrival, so a different arrival
+base cannot move the alignment check. -/
+theorem judgedAddress_copy_frame_free (a : Agreement) (f g : Frame) (dest cap : Nat)
+    (res st : Bool) (h : a.path = .copy dest cap res st) :
+    judgedAddress a f = judgedAddress a g := by
+  simp [judgedAddress, h]
+
+/-- On a direct route the judged address follows the arrival base exactly. -/
+theorem judgedAddress_direct_follows (a : Agreement) (f g : Frame) (t : Trust)
+    (h : a.path = .direct t) : judgedAddress a f = judgedAddress a g ↔ f.base = g.base := by
+  simp [judgedAddress, h]
+
+/-- A permitted copy route judges a non-null, aligned address distinct from the arrival base. -/
+theorem judgedAddress_copy_permitted (a : Agreement) (f : Frame) (dest cap : Nat)
+    (res st : Bool) (h : a.path = .copy dest cap res st)
+    (ok : permitted a.path a f = true) :
+    judgedAddress a f ≠ 0 ∧ judgedAddress a f ≠ f.base ∧
+      judgedAddress a f % a.expected.alignment = 0 := by
+  rw [judgedAddress_copy a f dest cap res st h]
+  simp [permitted, h] at ok
+  exact ⟨ok.2.1, ok.2.2.1, ok.2.2.2.1⟩
+
+/-- A response route delegates to the response selector at the route's own extent. -/
+theorem select_reply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (bs : Bytes) :
+    select (.reply c tie) a bs = selectResponse (extent a 48) bs := rfl
+
+/-- An unprotected route admits exactly the extent `E` as a Value. -/
+theorem select_plain_value (a : Agreement) (bs : Bytes) (h : bs.length = extent a 0) :
+    select .plain a bs = some .value := by
+  simp [select, header, h]
+
+/-- An unprotected route refuses every other length, including `E + 1` and `E - 1`. -/
+theorem select_plain_refused (a : Agreement) (bs : Bytes) (h : bs.length ≠ extent a 0) :
+    select .plain a bs = none := by
+  simp [select, header, h]
+
+/-- A protected non-response route admits exactly its extent as a Value. -/
+theorem select_ingress_value (t : Replay.Table) (a : Agreement) (bs : Bytes)
+    (h : bs.length = extent a (header (.ingress t))) :
+    select (.ingress t) a bs = some .value := by
+  simp [select, h]
+
+/-- A protected non-response route refuses every other length. -/
+theorem select_ingress_refused (t : Replay.Table) (a : Agreement) (bs : Bytes)
+    (h : bs.length ≠ extent a (header (.ingress t))) : select (.ingress t) a bs = none := by
+  simp [select, h]
+
+/-- Only a response route can select the header-only branch. -/
+theorem select_headerOnly_reply (m : Mode) (a : Agreement) (bs : Bytes)
+    (h : select m a bs = some .headerOnly) : ∃ c tie, m = .reply c tie := by
+  cases m with
+  | plain => simp only [select] at h; split at h <;> cases h
+  | ingress t => simp only [select] at h; split at h <;> cases h
+  | reply c tie => exact ⟨c, tie, rfl⟩
+
+/-- Any selected branch has an admitted length: the route extent or the 48-octet header. -/
+theorem select_admitted_length (m : Mode) (a : Agreement) (bs : Bytes) (br : Branch)
+    (h : select m a bs = some br) : bs.length = extent a (header m) ∨ bs.length = 48 := by
+  cases m with
+  | plain => simp only [select] at h; split at h <;> first | exact Or.inl ‹_› | cases h
+  | ingress t => simp only [select] at h; split at h <;> first | exact Or.inl ‹_› | cases h
+  | reply c tie =>
+    simp only [select, selectResponse, header] at h ⊢
+    by_cases h48 : bs.length = 48
+    · exact Or.inr h48
+    · by_cases he : bs.length = extent a 48
+      · exact Or.inl he
+      · simp [h48, he] at h
+
+/-- Outside a response route the single admitted extent is `E`, classified as a Value. -/
+theorem admittedExtent_value (m : Mode) (a : Agreement) (n : Nat)
+    (nonreply : ∀ c tie, m ≠ .reply c tie) (h : n = extent a (header m)) :
+    admittedExtent m a n = some .value := by
+  cases m with
+  | plain => simp [admittedExtent, h]
+  | ingress t => simp [admittedExtent, h]
+  | reply c tie => exact absurd rfl (nonreply c tie)
+
+/-- Outside a response route every other extent is refused, including `E ± 1` and `H`. -/
+theorem admittedExtent_refused (m : Mode) (a : Agreement) (n : Nat)
+    (nonreply : ∀ c tie, m ≠ .reply c tie) (h : n ≠ extent a (header m)) :
+    admittedExtent m a n = none := by
+  cases m with
+  | plain => simp [admittedExtent, h]
+  | ingress t => simp [admittedExtent, h]
+  | reply c tie => exact absurd rfl (nonreply c tie)
+
+/-- Response tie: `P = E = H = 48` is classified `tie`, leaving the branch to the header pair. -/
+theorem admittedExtent_reply_tie (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (h : extent a 48 = 48) : admittedExtent (.reply c tie) a 48 = some .tie := by
+  simp [admittedExtent, header, h]
+
+/-- Response Value: `P = E` with `E ≠ H` is a definite Value. -/
+theorem admittedExtent_reply_value (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (n : Nat) (h : n = extent a 48) (ne : extent a 48 ≠ 48) :
+    admittedExtent (.reply c tie) a n = some .value := by
+  simp [admittedExtent, header, h, ne]
+
+/-- Response header: `P = H = 48` with `E ≠ H` is a provisional header-only response. -/
+theorem admittedExtent_reply_header (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (ne : extent a 48 ≠ 48) : admittedExtent (.reply c tie) a 48 = some .header := by
+  have ne' : ¬ (48 = extent a 48) := fun e => ne e.symm
+  simp [admittedExtent, header, ne']
+
+/-- A response extent that is neither `E` nor `H` is refused. -/
+theorem admittedExtent_reply_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (n : Nat) (h : n ≠ extent a 48) (h48 : n ≠ 48) :
+    admittedExtent (.reply c tie) a n = none := by
+  simp [admittedExtent, header, h, h48]
+
+/-- `tie` is produced for exactly a response route with `P = E = H = 48`. -/
+theorem admittedExtent_tie_iff (m : Mode) (a : Agreement) (n : Nat) :
+    admittedExtent m a n = some .tie ↔
+      (∃ c tie, m = .reply c tie) ∧ n = 48 ∧ extent a 48 = 48 := by
+  cases m with
+  | plain =>
+    simp only [admittedExtent]
+    constructor
+    · intro h
+      split at h <;> cases h
+    · rintro ⟨⟨c, tie, h⟩, -⟩
+      cases h
+  | ingress t =>
+    simp only [admittedExtent]
+    constructor
+    · intro h
+      split at h <;> cases h
+    · rintro ⟨⟨c, tie, h⟩, -⟩
+      cases h
+  | reply c tie =>
+    simp only [admittedExtent, header]
+    constructor
+    · intro h
+      by_cases hn : n = extent a 48
+      · by_cases he : extent a 48 = 48
+        · exact ⟨⟨c, tie, rfl⟩, by omega, he⟩
+        · simp [hn, he] at h
+      · by_cases h48 : n = 48
+        · subst h48
+          simp [hn] at h
+        · simp [hn, h48] at h
+    · rintro ⟨-, hn, he⟩
+      simp [hn, he]
+
+/-- `header` is produced for exactly a response route with `P = H = 48` and `E ≠ H`. -/
+theorem admittedExtent_header_iff (m : Mode) (a : Agreement) (n : Nat) :
+    admittedExtent m a n = some .header ↔
+      (∃ c tie, m = .reply c tie) ∧ n = 48 ∧ extent a 48 ≠ 48 := by
+  cases m with
+  | plain =>
+    simp only [admittedExtent]
+    constructor
+    · intro h
+      split at h <;> cases h
+    · rintro ⟨⟨c, tie, h⟩, -⟩
+      cases h
+  | ingress t =>
+    simp only [admittedExtent]
+    constructor
+    · intro h
+      split at h <;> cases h
+    · rintro ⟨⟨c, tie, h⟩, -⟩
+      cases h
+  | reply c tie =>
+    simp only [admittedExtent, header]
+    constructor
+    · intro h
+      by_cases hn : n = extent a 48
+      · by_cases he : extent a 48 = 48 <;> simp [hn, he] at h
+      · by_cases h48 : n = 48
+        · exact ⟨⟨c, tie, rfl⟩, h48, by omega⟩
+        · simp [hn, h48] at h
+    · rintro ⟨-, hn, he⟩
+      have ne' : ¬ (48 = extent a 48) := fun e => he e.symm
+      simp [hn, ne']
+
+/-- A setup issue is reported first, before any frame field is examined. -/
+theorem precopy_setup_refused (m : Mode) (a : Agreement) (f : Frame) (issue : SetupIssue)
+    (h : setup a (header m) = some issue) : precopy m a f = .error (.setup issue) := by
+  simp [precopy, h]
+  rfl
+
+/-- On the unprotected route an absent payload is refused as `missingPayload`, before any
+identifier comparison. -/
+theorem precopy_plain_missingPayload (a : Agreement) (f : Frame) (hSetup : setup a 0 = none)
+    (absent : f.packet.present = false) : precopy .plain a f = .error .missingPayload := by
+  simp [precopy, header, hSetup, absent]
+  rfl
+
+/-- On the unprotected route a present payload with another identifier is refused as
+`encoding`. -/
+theorem precopy_plain_wrong_encoding (a : Agreement) (f : Frame) (hSetup : setup a 0 = none)
+    (present : f.packet.present = true) (bad : f.packet.encoding ≠ a.encoding) :
+    precopy .plain a f = .error .encoding := by
+  simp [precopy, header, hSetup, present, bad]
+  rfl
+
+/-- Illegal source access or an ineligible path is refused as `storage`, before the extent
+comparison. -/
+theorem precopy_storage_refused (m : Mode) (a : Agreement) (f : Frame)
+    (hSetup : setup a (header m) = none)
+    (hExit : header m = 0 → f.packet.present = true ∧ f.packet.encoding = a.encoding)
+    (bad : storageOK a f = false ∨ permitted a.path a f = false) :
+    precopy m a f = .error .storage := by
+  by_cases h0 : header m = 0
+  · obtain ⟨hp, he⟩ := hExit h0
+    rw [h0] at hSetup
+    rcases bad with bad | bad <;> simp [precopy, h0, hSetup, hp, he, bad] <;> rfl
+  · rcases bad with bad | bad <;> simp [precopy, h0, hSetup, bad] <;> rfl
+
+/-- An extent outside the admitted set is refused as `length`, after legal access. -/
+theorem precopy_length_refused (m : Mode) (a : Agreement) (f : Frame)
+    (hSetup : setup a (header m) = none)
+    (hExit : header m = 0 → f.packet.present = true ∧ f.packet.encoding = a.encoding)
+    (hStore : storageOK a f = true) (hPerm : permitted a.path a f = true)
+    (hX : admittedExtent m a f.packet.bytes.length = none) :
+    precopy m a f = .error .length := by
+  by_cases h0 : header m = 0
+  · obtain ⟨hp, he⟩ := hExit h0
+    rw [h0] at hSetup
+    simp [precopy, h0, hSetup, hp, he, hStore, hPerm, hX]
+    rfl
+  · simp [precopy, h0, hSetup, hStore, hPerm, hX]
+    rfl
+
+/-- Finishing always releases the slot, on success and on every failure. -/
+theorem emitValue_releases (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes) :
+    (emitValue a s rpc body).1 = {s with busy := false} := rfl
+
+/-- Finishing without a reservation fails as `idle`. -/
+theorem emitValue_idle (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes)
+    (h : reserved s = none) : (emitValue a s rpc body).2 = .error .idle := by
+  simp [emitValue, h]
+  rfl
+
+/-- A reserved encode on a route with a setup issue fails as `encoding`. -/
+theorem emitValue_setup_issue (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes)
+    (o : Origin) (h : reserved s = some o)
+    (bad : (setup a (if rpc then 48 else 32)).isSome = true) :
+    (emitValue a s rpc body).2 = .error .encoding := by
+  simp [emitValue, h, bad]
+  rfl
+
+/-- Body length boundary: any length other than the agreed size, including one octet more or
+fewer, fails as `encoding`. -/
+theorem emitValue_wrong_length (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes)
+    (o : Origin) (h : reserved s = some o) (bad : body.length ≠ a.expected.size) :
+    (emitValue a s rpc body).2 = .error .encoding := by
+  simp [emitValue, h, bad]
+  rfl
+
+/-- The failure vocabulary is closed: finishing reports only `idle` or `encoding`. -/
+theorem emitValue_error_closed (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes)
+    (e : SendError) (h : (emitValue a s rpc body).2 = .error e) : e = .idle ∨ e = .encoding := by
+  cases hr : reserved s with
+  | none =>
+    rw [emitValue_idle a s rpc body hr] at h
+    cases h
+    exact Or.inl rfl
+  | some o =>
+    by_cases bad : (setup a (if rpc then 48 else 32)).isSome = true
+    · rw [emitValue_setup_issue a s rpc body o hr bad] at h
+      cases h
+      exact Or.inr rfl
+    · by_cases len : body.length = a.expected.size
+      · simp [emitValue, hr, bad, len] at h
+        cases h
+      · rw [emitValue_wrong_length a s rpc body o hr len] at h
+        cases h
+        exact Or.inr rfl
+
+/-- A reserved encode of an exact-size body on a valid route succeeds with the origin header,
+the CRC over header and released spans, the alignment padding and the body. -/
+theorem emitValue_emits (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes) (o : Origin)
+    (h : reserved s = some o) (valid : setup a (if rpc then 48 else 32) = none)
+    (len : body.length = a.expected.size) :
+    ∃ front inner, (emitValue a s rpc body).2 =
+        .ok (front ++ writeBE 8 (crc (front ++ meaningful a (if rpc then 48 else 32)
+          (List.replicate (if rpc then 48 else 32) 0 ++ inner))).toNat ++ inner) ∧
+      front = originHeader o (.ofNat 32 (extent a (if rpc then 48 else 32))) rpc ∧
+      inner = List.replicate
+        (offset a (if rpc then 48 else 32) - (if rpc then 48 else 32)) 0 ++ body := by
+  refine ⟨_, _, ?_, rfl, rfl⟩
+  simp [emitValue, h, valid, len]
+  rfl
+
+/-- A bound sender is a declared member, so the hardened wire order (membership, integrity,
+then source binding) passes its membership gate. -/
+private theorem member_of_bound {p : Plan} {s : RawSource} {n : Numbers}
+    (hb : bindSource p s = .bound n) : member p s = true := by
+  cases hm : member p s
+  · simp [bindSource, hm] at hb
+  · rfl
+
+/-- A sender outside the declared-sender membership is refused as `metadata` before any
+integrity check or replay transaction. -/
+theorem ingress_nonmember (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet)
+    (h : member t.plan pkt.sender = false) : ingress t a pkt = reject .metadata := by
+  simp [ingress, h]
+
+/-- A member's frame failing framing, method or CRC is refused as `wire corrupt` whatever its
+source binding or Data-ID (`req~wire-e2e-corrupt-first~1`). -/
+theorem ingress_corrupt_first (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet)
+    (hm : member t.plan pkt.sender = true)
+    (bad : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = false) :
+    ingress t a pkt = reject (.wire .corrupt) := by
+  simp [ingress, hm, bad]
+
+/-- An intact member frame whose source binds no derived numbers is refused as an undeclared
+Data-ID when it names one outside the route's declared IDs, and as `metadata` otherwise
+(`req~wire-e2e-undeclared-before-mismatch~1`). -/
+theorem ingress_unbound_intact (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet)
+    (hm : member t.plan pkt.sender = true)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (h : ∀ n, bindSource t.plan pkt.sender ≠ .bound n) :
+    ingress t a pkt =
+      reject ((unboundFault t.plan (field pkt.bytes 0 4)).elim .metadata .wire) := by
+  cases hb : bindSource t.plan pkt.sender with
+  | bound n => exact absurd hb (h n)
+  | _ => simp [ingress, hm, intact, hb]
+
+/-- A sender that does not bind to derived numbers is refused with no replay transaction: as
+`metadata` outside membership, as `wire corrupt` on a corrupt frame, and otherwise by the
+unbound-source fault. -/
+theorem ingress_unbound (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet)
+    (h : ∀ n, bindSource t.plan pkt.sender ≠ .bound n) :
+    ingress t a pkt = reject .metadata ∨ ingress t a pkt = reject (.wire .corrupt) ∨
+      ingress t a pkt =
+        reject ((unboundFault t.plan (field pkt.bytes 0 4)).elim .metadata .wire) := by
+  cases hm : member t.plan pkt.sender
+  · exact .inl (ingress_nonmember t a pkt hm)
+  · cases hi : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true
+    · exact .inr (.inl (ingress_corrupt_first t a pkt hm hi))
+    · exact .inr (.inr (ingress_unbound_intact t a pkt hm hi h))
+
+/-- A bound sender whose frame fails framing, method or CRC is refused as `wire corrupt`, with
+no replay transaction. -/
+theorem ingress_corrupt (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) (n : Numbers)
+    (hb : bindSource t.plan pkt.sender = .bound n)
+    (bad : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = false) :
+    ingress t a pkt = reject (.wire .corrupt) := by
+  simp [ingress, member_of_bound hb, bad]
+
+/-- An intact frame whose Data-ID is undeclared or mismatched is refused with that exact wire
+fault, with no replay transaction. -/
+theorem ingress_wrong_id (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) (n : Numbers)
+    (why : Fault) (hb : bindSource t.plan pkt.sender = .bound n)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (id : classifyID n (field pkt.bytes 0 4) = some why) :
+    ingress t a pkt = reject (.wire why) := by
+  simp [ingress, member_of_bound hb, hb, intact, id]
+
+/-- An ineligible sender policy, or one for another route kind, is refused as `metadata` before
+any replay transaction. -/
+theorem ingress_policy_refused (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (hb : bindSource t.plan pkt.sender = .bound n)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (bad : Replay.eligible (t.policy n.expected) = false ∨
+      Replay.onRoute t.plan.key (t.policy n.expected).route = false) :
+    ingress t a pkt = reject .metadata := by
+  rcases bad with bad | bad <;> simp [ingress, member_of_bound hb, hb, intact, id, bad] <;> rfl
+
+/-- After the wire checks the replay transaction always runs, and its receipt is reported
+whatever the verdict. -/
+theorem ingress_transacts (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) (n : Numbers)
+    (hb : bindSource t.plan pkt.sender = .bound n)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (eligible : Replay.eligible (t.policy n.expected) = true)
+    (routed : Replay.onRoute t.plan.key (t.policy n.expected).route = true) :
+    (ingress t a pkt).update = some (Replay.transact t n.expected (stamp pkt.bytes)) := by
+  simp [ingress, member_of_bound hb, hb, intact, id, eligible, routed]
+
+/-- A committed replay refusal is reported under its exact cause. -/
+theorem ingress_replay_refused (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (j : Replay.Result) (why : Replay.Cause)
+    (hb : bindSource t.plan pkt.sender = .bound n)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (eligible : Replay.eligible (t.policy n.expected) = true)
+    (routed : Replay.onRoute t.plan.key (t.policy n.expected).route = true)
+    (committed : (Replay.transact t n.expected (stamp pkt.bytes)).stage = .committed j)
+    (refused : j.refusal = some why) :
+    (ingress t a pkt).outcome = .error (.replay why) := by
+  simp [ingress, member_of_bound hb, hb, intact, id, eligible, routed, committed, refused]
+
+/-- A transaction that did not commit is reported as replay contention, never as a Value. -/
+theorem ingress_contended (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) (n : Numbers)
+    (hb : bindSource t.plan pkt.sender = .bound n)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (eligible : Replay.eligible (t.policy n.expected) = true)
+    (routed : Replay.onRoute t.plan.key (t.policy n.expected).route = true)
+    (pending : ∀ j, (Replay.transact t n.expected (stamp pkt.bytes)).stage ≠ .committed j) :
+    (ingress t a pkt).outcome = .error (.replay .contended) := by
+  simp only [ingress, member_of_bound hb, hb, intact, id, eligible, routed]
+  cases hs : (Replay.transact t n.expected (stamp pkt.bytes)).stage with
+  | committed j => exact absurd hs (pending j)
+  | _ => rfl
+
+/-- A committed acceptance exposes the Value label of the sender's own route kind. -/
+theorem ingress_accepts (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) (n : Numbers)
+    (j : Replay.Result) (hb : bindSource t.plan pkt.sender = .bound n)
+    (intact : integrity (Replay.incoming t.plan.key) pkt.bytes
+      (meaningful a (headerSize (Replay.incoming t.plan.key)) pkt.bytes) true = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (eligible : Replay.eligible (t.policy n.expected) = true)
+    (routed : Replay.onRoute t.plan.key (t.policy n.expected).route = true)
+    (committed : (Replay.transact t n.expected (stamp pkt.bytes)).stage = .committed j)
+    (accepted : j.refusal = none) :
+    (ingress t a pkt).outcome =
+      .ok (if (t.policy n.expected).route = .topic then .topicValue else .requestValue) := by
+  simp [ingress, member_of_bound hb, hb, intact, id, eligible, routed, committed, accepted]
+
+/-- A response sender outside the declared-sender membership is refused as `metadata` before
+any length or integrity check. -/
+theorem verifyReplyWire_nonmember (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (h : member c.plan pkt.sender = false) : verifyReplyWire c a pkt = reject .metadata := by
+  simp [verifyReplyWire, h]
+
+/-- An intact member response whose source binds no derived numbers is refused as an undeclared
+Data-ID when it names one outside the route's declared IDs, and as `metadata` otherwise. -/
+theorem verifyReplyWire_unbound_intact (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (br : Branch) (hm : member c.plan pkt.sender = true)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (h : ∀ n, bindSource c.plan pkt.sender ≠ .bound n) :
+    verifyReplyWire c a pkt =
+      reject ((unboundFault c.plan (field pkt.bytes 0 4)).elim .metadata .wire) := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  cases hb : bindSource c.plan pkt.sender with
+  | bound n => exact absurd hb (h n)
+  | _ => simp [verifyReplyWire, hm, sel, intact', hb]
+
+/-- A response sender that does not bind to derived numbers is never accepted: it is refused as
+`metadata` outside membership, and otherwise as `length`, `wire corrupt` or by the
+unbound-source fault. -/
+theorem verifyReplyWire_unbound (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (h : ∀ n, bindSource c.plan pkt.sender ≠ .bound n) :
+    verifyReplyWire c a pkt = reject .metadata ∨ verifyReplyWire c a pkt = reject .length ∨
+      verifyReplyWire c a pkt = reject (.wire .corrupt) ∨
+      verifyReplyWire c a pkt =
+        reject ((unboundFault c.plan (field pkt.bytes 0 4)).elim .metadata .wire) := by
+  cases hm : member c.plan pkt.sender
+  · exact .inl (verifyReplyWire_nonmember c a pkt hm)
+  · cases hs : selectResponse (extent a 48) pkt.bytes with
+    | none => exact .inr (.inl (by simp [verifyReplyWire, hm, hs]))
+    | some br =>
+      cases hi : integrity .response pkt.bytes
+          (if br = .value then meaningful a 48 pkt.bytes else [])
+          (decide (br = .value ↔ field pkt.bytes 29 1 = 0))
+      · have hi' := hi
+        simp only [Bool.decide_iff_dist] at hi'
+        exact .inr (.inr (.inl (by simp [verifyReplyWire, hm, hs, hi'])))
+      · exact .inr (.inr (.inr (verifyReplyWire_unbound_intact c a pkt br hm hs hi h)))
+
+/-- A bound response whose length is neither `E` nor `H` is refused as `length`, before any
+integrity check. -/
+theorem verifyReplyWire_length (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (hb : bindSource c.plan pkt.sender = .bound n)
+    (bad : selectResponse (extent a 48) pkt.bytes = none) :
+    verifyReplyWire c a pkt = reject .length := by
+  simp [verifyReplyWire, member_of_bound hb, bad]
+
+/-- A response failing framing, the result-row rule or CRC on its own branch is refused as
+`wire corrupt`. -/
+theorem verifyReplyWire_corrupt (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (bad : integrity .response pkt.bytes (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = false) :
+    verifyReplyWire c a pkt = reject (.wire .corrupt) := by
+  have bad' := bad
+  simp only [Bool.decide_iff_dist] at bad'
+  simp [verifyReplyWire, member_of_bound hb, sel, bad']
+
+/-- An intact response whose Data-ID is undeclared or mismatched is refused with that exact
+wire fault. -/
+theorem verifyReplyWire_wrong_id (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (why : Fault) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (id : classifyID n (field pkt.bytes 0 4) = some why) :
+    verifyReplyWire c a pkt = reject (.wire why) := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  simp [verifyReplyWire, member_of_bound hb, hb, sel, intact', id]
+
+/-- An echoed client Data-ID other than this client's is refused as `misaddressed`. -/
+theorem verifyReplyWire_misaddressed (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (echo : Rpc.checkEcho ⟨c.clientID, c.sent, pkt.outer⟩ pkt.bytes = some .misaddressed) :
+    verifyReplyWire c a pkt = reject .misaddressed := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  simp [verifyReplyWire, member_of_bound hb, hb, sel, intact', id, echo]
+
+/-- An echoed incarnation other than the outstanding request's is refused as `stale`. -/
+theorem verifyReplyWire_stale (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (echo : Rpc.checkEcho ⟨c.clientID, c.sent, pkt.outer⟩ pkt.bytes = some .stale) :
+    verifyReplyWire c a pkt = reject .stale := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  simp [verifyReplyWire, member_of_bound hb, hb, sel, intact', id, echo]
+
+/-- An echoed request counter other than the outstanding request's is refused as `wrongCall`. -/
+theorem verifyReplyWire_wrongCall (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (echo : Rpc.checkEcho ⟨c.clientID, c.sent, pkt.outer⟩ pkt.bytes = some .wrongCall) :
+    verifyReplyWire c a pkt = reject .wrongCall := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  simp [verifyReplyWire, member_of_bound hb, hb, sel, intact', id, echo]
+
+/-- A status echo that differs from the outer status is refused as `outerStatus`. -/
+theorem verifyReplyWire_outerStatus (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (echo : Rpc.checkEcho ⟨c.clientID, c.sent, pkt.outer⟩ pkt.bytes = some .outerStatus) :
+    verifyReplyWire c a pkt = reject .outerStatus := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  simp [verifyReplyWire, member_of_bound hb, hb, sel, intact', id, echo]
+
+/-- A fully verified response is labelled by its result octet alone: `0` Value, `1` failed,
+`2` final control and anything else advisory control. -/
+theorem verifyReplyWire_accepts (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet)
+    (n : Numbers) (br : Branch) (hb : bindSource c.plan pkt.sender = .bound n)
+    (sel : selectResponse (extent a 48) pkt.bytes = some br)
+    (intact : integrity .response pkt.bytes
+      (if br = .value then meaningful a 48 pkt.bytes else [])
+      (decide (br = .value ↔ field pkt.bytes 29 1 = 0)) = true)
+    (id : classifyID n (field pkt.bytes 0 4) = none)
+    (echo : Rpc.checkEcho ⟨c.clientID, c.sent, pkt.outer⟩ pkt.bytes = none) :
+    verifyReplyWire c a pkt =
+      {outcome := .ok (match field pkt.bytes 29 1 with
+        | 0 => Shape.responseValue
+        | 1 => .failed
+        | 2 => .finalControl
+        | _ => .advisoryControl)} := by
+  have intact' := intact
+  simp only [Bool.decide_iff_dist] at intact'
+  simp [verifyReplyWire, member_of_bound hb, hb, sel, intact', id, echo]
+  generalize field pkt.bytes 29 1 = r
+  rcases r with _ | _ | _ | r <;> rfl
+
+/-- The response wire stage never runs a replay transaction and never charges on its own. -/
+theorem verifyReplyWire_no_update (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) :
+    (verifyReplyWire c a pkt).update = none ∧ (verifyReplyWire c a pkt).charge = none := by
+  unfold verifyReplyWire
+  simp only [Id.run]
+  repeat' split
+  all_goals exact ⟨rfl, rfl⟩
+
+/-- A passed native inspection always records the staged extent with the judged image. -/
+theorem inspectArrival_ok_admission (m : Mode) (a : Agreement) (f : Frame)
+    (ok : Screened m a f) (shape : Shape)
+    (h : (inspectArrival m a f ok).outcome = .ok shape) :
+    ∃ x, precopy m a f = .ok x ∧
+      (inspectArrival m a f ok).admission = some (x, f.packet.bytes) := by
+  cases hp : precopy m a f with
+  | error why =>
+    simp only [inspectArrival, hp] at h
+    split at h <;> cases h
+  | ok x => exact ⟨x, rfl, by simp [inspectArrival, hp]⟩
+
+/-- A passed screen always carries the staged extent with the judged image, so a verified
+response label is never reported without its bytes. -/
+theorem screened_ok_admission (m : Mode) (a : Agreement) (f : Frame) (p : Plan)
+    (time : Unit → Bool) (late : Unit → Refusal) (shape : Shape)
+    (h : (screened m a f p time late).outcome = .ok shape) :
+    (screened m a f p time late).admission.map (·.2) = some f.packet.bytes := by
+  revert h
+  unfold screened
+  dsimp only
+  split
+  · intro h; cases h
+  · intro h; cases h
+  · intro h; cases h
+  · intro h
+    obtain ⟨x, -, hx⟩ := inspectArrival_ok_admission m a f _ shape h
+    simp [hx]
+
+/-- An arrival for another tenure is refused as `tie`, leaving the call exactly as it was. -/
+theorem timedReply_untied (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
+    (h : Rpc.correlate c tie = none) :
+    timedReply c tie a f now op created ttl = {reject .tie with client := some {call := c}} := by
+  simp [timedReply, h]
+
+/-- A tied arrival keeps the screen's own verdict, gates and charge unchanged. -/
+theorem timedReply_screen_verdict (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
+    (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token) :
+    let r := screened (.reply c tie) a f c.plan
+      (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
+      (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))
+    (timedReply c tie a f now op created ttl).outcome = r.outcome ∧
+      (timedReply c tie a f now op created ttl).gates = r.gates ∧
+      (timedReply c tie a f now op created ttl).charge = r.charge ∧
+      (timedReply c tie a f now op created ttl).admission = r.admission := by
+  simp [timedReply, tied]
+
+/-- A refused tied arrival completes nothing and steps the call with the refusal's own call
+cause. -/
+theorem timedReply_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat) (token : Rpc.Claim c)
+    (why : Refusal) (tied : Rpc.correlate c tie = some token)
+    (h : (screened (.reply c tie) a f c.plan
+      (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
+      (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).outcome =
+        .error why) :
+    (timedReply c tie a f now op created ttl).outcome = .error why ∧
+      (timedReply c tie a f now op created ttl).completion = none ∧
+      (timedReply c tie a f now op created ttl).client =
+        some (Rpc.step c now (.arrival token
+          (.error (callCause why) : Except Rpc.Failure (Rpc.Outcome Shape)))) := by
+  simp [timedReply, tied, h, Except.toOption]
+
+/-- A storage refusal of a tied arrival reaches the call as the `storage` failure, never as
+another cause. -/
+theorem timedReply_storage_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
+    (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token)
+    (h : (screened (.reply c tie) a f c.plan
+      (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
+      (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).outcome =
+        .error .storage) :
+    (timedReply c tie a f now op created ttl).client =
+      some (Rpc.step c now (.arrival token
+        (.error .storage : Except Rpc.Failure (Rpc.Outcome Shape)))) :=
+  (timedReply_refused c tie a f now op created ttl token .storage tied h).2.2
+
+/-- A verified tied arrival completes with the outcome built from the judged image: the
+defensive `storage` fallback for a verified label without an image is unreachable. -/
+theorem timedReply_completes (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat) (token : Rpc.Claim c)
+    (shape : Shape) (tied : Rpc.correlate c tie = some token)
+    (h : (screened (.reply c tie) a f c.plan
+      (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
+      (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).outcome =
+        .ok shape) :
+    (timedReply c tie a f now op created ttl).completion =
+        some (Rpc.outcome f.packet shape none) ∧
+      (timedReply c tie a f now op created ttl).client =
+        some (Rpc.step c now (.arrival token (.ok (Rpc.outcome f.packet shape none)))) := by
+  have img := screened_ok_admission _ a f c.plan _ _ shape h
+  cases hadm : (screened (.reply c tie) a f c.plan
+      (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
+      (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).admission with
+  | none => simp [hadm] at img
+  | some pair =>
+    obtain ⟨x, image⟩ := pair
+    simp only [hadm, Option.map_some, Option.some.injEq] at img
+    subst img
+    simp [timedReply, tied, h, hadm, Except.toOption]
 
 end UPProtocol.Wires.Native

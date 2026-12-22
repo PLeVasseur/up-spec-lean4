@@ -109,11 +109,11 @@ a signed 32-bit length.
 
 [`Encoding`](../UPProtocol/Examples/Basics.lean#L138) exercises nested UUIDs, both endpoints,
 negative enum values, present zero fields and empty strings. Use
-[`toDecoded`](../UPProtocol/Spec/Basics/UAttributes.lean#L289) for typed headers. The checked
-writers [`writeAttributes?`](../UPProtocol/Spec/Basics/Proto.lean#L605) and
-[`writeMessage?`](../UPProtocol/Spec/Basics/Proto.lean#L620) pair with
-[`uattributes?`](../UPProtocol/Spec/Basics/Proto.lean#L546) and
-[`umessage?`](../UPProtocol/Spec/Basics/Proto.lean#L576). Successful current-descriptor writes read
+[`toDecoded`](../UPProtocol/Spec/Basics/UAttributes.lean#L290) for typed headers. The checked
+writers [`writeAttributes?`](../UPProtocol/Spec/Basics/Proto.lean#L607) and
+[`writeMessage?`](../UPProtocol/Spec/Basics/Proto.lean#L622) pair with
+[`uattributes?`](../UPProtocol/Spec/Basics/Proto.lean#L548) and
+[`umessage?`](../UPProtocol/Spec/Basics/Proto.lean#L578). Successful current-descriptor writes read
 back exactly by [`writeAttributes_round_trip`](../UPProtocol/Thm/Basics/Proto.lean#L1083) and
 [`writeMessage_round_trip`](../UPProtocol/Thm/Basics/Proto.lean#L1154). The writers check the sizes
 of length-delimited fields. In a message, missing or empty attributes decode to the default record.
@@ -168,13 +168,13 @@ contrasts raw submission rejection with failure of the enclosing byte read.
 
 ### Validate before handover
 
-[`rawOfDecoded`](../UPProtocol/Spec/Basics/UAttributes.lean#L284) converts a width-checked header to
+[`rawOfDecoded`](../UPProtocol/Spec/Basics/UAttributes.lean#L285) converts a width-checked header to
 raw form. For a manually assembled raw header,
 [`encoding_occurrence`](../UPProtocol/Thm/Basics/UAttributes.lean#L58) checks every supplied
-encoding occurrence. [`sendBytesWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L306) passes a
-decoded message through [`sendWireWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L294) and
-[`sendRawWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L272) to checked submission with
-[`sendWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L257). Malformed bytes yield `none` by
+encoding occurrence. [`sendBytesWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L307) passes a
+decoded message through [`sendWireWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L295) and
+[`sendRawWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L273) to checked submission with
+[`sendWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L258). Malformed bytes yield `none` by
 [`sendBytes_malformed_stops_before_send`](../UPProtocol/Thm/Basics/UAttributes.lean#L425). A
 decodable unknown kind reaches validation and yields `some .invalid`.
 [`sendBytes_writeMessage_eq_send`](../UPProtocol/Thm/Basics/UAttributes.lean#L434) connects a
@@ -183,10 +183,10 @@ successful write of typed attributes and an optional payload to exactly the same
 [`validation_iff`](../UPProtocol/Thm/Basics/UAttributes.lean#L161) relates the default validator to
 the common rules and the four message shapes. Payload and encoding presence must agree. The
 validator treats a present 16-bit encoding ID opaquely.
-[`traceValueWithPolicy`](../UPProtocol/Spec/Basics/UAttributes.lean#L154) passes a later version and
+[`traceValueWithPolicy`](../UPProtocol/Spec/Basics/UAttributes.lean#L155) passes a later version and
 its optional suffix to the chosen policy, preserving the difference between no suffix and a trailing
 dash. The default accepts the known prefix. The older suffix-only adapter
-[`traceValueWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L180) collapses those cases.
+[`traceValueWith`](../UPProtocol/Spec/Basics/UAttributes.lean#L181) collapses those cases.
 [`valid_trace_chars`](../UPProtocol/Thm/Basics/UAttributes.lean#L179) bounds the characters of a
 present nonempty trace.
 
@@ -262,7 +262,7 @@ production to a decodable status matching the header.
 message, if present, uses fewer than 2³¹ bytes and that each detail is a valid serialized `Any`
 envelope shorter than 2³¹ bytes. Unknown detail types remain opaque.
 [`writeStatus_round_trip`](../UPProtocol/Thm/Basics/Proto.lean#L696) uses a successful
-[`writeStatus?`](../UPProtocol/Spec/Basics/Proto.lean#L361).
+[`writeStatus?`](../UPProtocol/Spec/Basics/Proto.lean#L363).
 [`malformed_detail_refused`](../UPProtocol/Thm/Basics/Rpc.lean#L70) rules out production with an
 invalid envelope. [`produce_message_length_boundary`](../UPProtocol/Thm/Basics/Rpc.lean#L136) tests
 the symbolic UTF-8 length limit.

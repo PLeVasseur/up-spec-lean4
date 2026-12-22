@@ -65,7 +65,9 @@ theorem stale_check (t : Timing) (s : Monitor) (n id stamp : Nat) (early : Bool)
 /-- At the reporting ceiling no further credit can wrap the count or hide saturation. -/
 theorem saturates (c : Count) (n : Nat) (full : c.value = n) :
     c.bump n = ⟨n, true⟩ := by
-  simp [Count.bump, full]
+  obtain ⟨v, sat⟩ := c
+  cases full
+  cases sat <;> simp [Count.bump]
 
 /-- Each gap may add at most one credit over any interleaving of checks. -/
 theorem silent_invariant (t : Timing) (n : Nat) (s : Monitor) (xs : List Probe) :
@@ -118,9 +120,11 @@ theorem visible_miss (t : Timing) (n : Nat) (s : Monitor) (xs : List Probe) (p :
     rw [show m.origin = s.origin from inv.1]
     omega
   have signal : (decide (0 < (s.count.bump n).value) || (s.count.bump n).saturated) = true := by
+    by_cases hs : s.count.saturated = true
+    · simp [Count.bump, hs]
     by_cases h : n ≤ s.count.value + 1
-    · simp [Count.bump, h]
-    · simp [Count.bump, h, Nat.min_eq_right (by omega : s.count.value + 1 ≤ n)]
+    · simp [Count.bump, hs, h]
+    · simp [Count.bump, hs, h, Nat.min_eq_right (by omega : s.count.value + 1 ≤ n)]
   have alarm : 0 < (s.count.bump n).value ∨ (s.count.bump n).saturated = true := by
     simpa using signal
   change m.now ≤ p.check at ordered
@@ -178,7 +182,9 @@ theorem report_recorded_at_emission (t : Timing) (limit : Nat) (s : Monitor) (a 
     (stepWait s e).finalizationSteps = (decideWait s (s.normalize e)).finalizationSteps := rfl
 
 @[simp] private theorem stepWait_clock (s : WaitLoop) (e : WaitEvent) :
-    (stepWait s e).clock = s.clock.observe (s.normalize e) := rfl
+    (stepWait s e).clock =
+      if admittedDecision s (s.normalize e) then s.clock.observe (s.normalize e) else s.clock :=
+  rfl
 
 private theorem decideWait_fixed (s : WaitLoop) (e : WaitEvent) :
     (decideWait s e).deadline = s.deadline ∧ (decideWait s e).wakeLimit = s.wakeLimit := by
@@ -200,7 +206,8 @@ private theorem normalize_ok (s : WaitLoop) (e : WaitEvent)
 /-- A non-rollback step is the decision on the raw event with its reading held. -/
 private theorem stepWait_ok (s : WaitLoop) (e : WaitEvent)
     (ok : e.reading.any s.clock.rollback = false) :
-    stepWait s e = { decideWait s e with clock := s.clock.observe e } := by
+    stepWait s e = { decideWait s e with
+      clock := if admittedDecision s e then s.clock.observe e else s.clock } := by
   unfold stepWait
   rw [normalize_ok s e ok]
 
@@ -383,7 +390,7 @@ theorem early_false_timer_resume_absorbed (s : WaitLoop) (t : Nat)
     stepWait s (.timerResume t false) = { s with clock := s.clock.hold t } := by
   rw [stepWait_ok s _ (by simp [WaitEvent.reading, hRead])]
   simp [decideWait, stepTimeOnly, resumeTimeOnly, DeadlineClock.observe, WaitEvent.reading,
-    hStage, hEarly]
+    admittedDecision, hStage, hEarly]
 
 /-- (`req~ssr-wait-returns-on-peer-death~4`, `req~ssr-wait-returns~5`, LRC-81):
 an early false resumption strictly before `D` in `timeOnly` cannot suppress a subsequent timely
@@ -462,13 +469,13 @@ theorem atDeadline_admitted_step_terminates (s : WaitLoop) (e : WaitEvent)
   cases e' <;> simp only [admittedDecision, hAt] at hAdm <;>
     simp only [decideWait, hAt] <;> (repeat' split) <;> simp_all
 
-/-- Repeated active equality checks (`.check t false` with `t ≤ D`) and extra backend waits or
-sleeps are excluded once `.atDeadline` is reached (`req~ssr-wait-returns~5`); a rollback
-reading instead fails the read. -/
+/-- Repeated active still-false rechecks (`.check t false`, `.wake t false` with `t ≤ D`) and
+extra backend waits or sleeps are excluded once `.atDeadline` is reached
+(`req~ssr-wait-returns~5`); a rollback reading instead fails the read. -/
 theorem repeated_equality_check_rejected (s : WaitLoop) (t : Nat) (ready : Bool)
     (hAt : s.stage = .atDeadline) (hLe : t ≤ s.deadline) (hRead : s.clock.rollback t = false) :
     admittedWaitStep s (.check t false) = false ∧
-    admittedWaitStep s (.wake t ready) = false ∧
+    admittedWaitStep s (.wake t false) = false ∧
     admittedWaitStep s (.timerInterrupt t) = false ∧
     admittedWaitStep s (.timerResume t ready) = false ∧
     admittedWaitStep s .signal = false := by
@@ -542,6 +549,70 @@ def successfulReads (c : DeadlineClock) : List WaitEvent → Bool
   | [] => true
   | e :: es => !(e.reading.any c.rollback) && successfulReads (c.observe e) es
 
+/-- `c'` holds no monotonic reading later than `c` does, on the same clock kind. -/
+private def clockBelow (c' c : DeadlineClock) : Prop :=
+  c'.kind = c.kind ∧ (c.kind = .monotonic → ∀ h', c'.held = some h' → ∃ h, c.held = some h ∧ h' ≤ h)
+
+private theorem clockBelow_refl (c : DeadlineClock) : clockBelow c c :=
+  ⟨rfl, fun _ h' hh => ⟨h', hh, Nat.le_refl _⟩⟩
+
+private theorem clockBelow_rollback {c' c : DeadlineClock} (hb : clockBelow c' c) (t : Nat)
+    (hr : c'.rollback t = true) : c.rollback t = true := by
+  obtain ⟨hk, hh⟩ := hb
+  simp only [DeadlineClock.rollback, Bool.and_eq_true, beq_iff_eq, Option.any_eq_true,
+    decide_eq_true_eq] at hr ⊢
+  obtain ⟨hm, h', held', lt⟩ := hr
+  obtain ⟨h, held, le⟩ := hh (hk ▸ hm) h' held'
+  exact ⟨hk ▸ hm, h, held, by omega⟩
+
+private theorem clockBelow_observe {c' c : DeadlineClock} (hb : clockBelow c' c)
+    (e : WaitEvent) : clockBelow (c'.observe e) (c.observe e) := by
+  unfold DeadlineClock.observe
+  cases e.reading with
+  | none => exact hb
+  | some t =>
+    exact ⟨hb.1, fun _ h' hh => ⟨t, rfl, by simp [DeadlineClock.hold] at hh; omega⟩⟩
+
+private theorem successfulReads_below {c' c : DeadlineClock} (hb : clockBelow c' c)
+    (es : List WaitEvent) (h : successfulReads c es = true) : successfulReads c' es = true := by
+  induction es generalizing c' c with
+  | nil => rfl
+  | cons e es ih =>
+    simp only [successfulReads, Bool.and_eq_true, Bool.not_eq_true'] at h ⊢
+    refine ⟨?_, ih (clockBelow_observe hb e) h.2⟩
+    cases hr : e.reading with
+    | none => simp
+    | some t =>
+      have h1 := h.1
+      rw [hr] at h1
+      simp only [Option.any_some] at h1 ⊢
+      cases hc : c'.rollback t
+      · rfl
+      · exact absurd (clockBelow_rollback hb t hc) (by simp [h1])
+
+/-- A non-rollback reading never lowers the held monotonic reading. -/
+private theorem clockBelow_held (c : DeadlineClock) (e : WaitEvent)
+    (ok : e.reading.any c.rollback = false) : clockBelow c (c.observe e) := by
+  unfold DeadlineClock.observe
+  cases hr : e.reading with
+  | none => exact clockBelow_refl c
+  | some t =>
+    refine ⟨rfl, fun hm h' hh => ⟨t, rfl, ?_⟩⟩
+    rw [hr] at ok
+    have hk : c.kind = .monotonic := by simpa [DeadlineClock.hold] using hm
+    simp [DeadlineClock.rollback, hk, hh] at ok
+    omega
+
+/-- Successful reads survive one step, whether or not the step adopts its reading. -/
+private theorem successfulReads_step (s : WaitLoop) (e : WaitEvent) (ys : List WaitEvent)
+    (ok : e.reading.any s.clock.rollback = false)
+    (rest : successfulReads (s.clock.observe e) ys = true) :
+    successfulReads (stepWait s e).clock ys = true := by
+  rw [stepWait_clock, normalize_ok s e ok]
+  split
+  · exact rest
+  · exact successfulReads_below (clockBelow_held s.clock e ok) ys rest
+
 private theorem decideWait_no_early_expiry (s : WaitLoop) (e : WaitEvent)
     (hNotExp : s.stage ≠ .done .expired) (hTimely : e.timely s.deadline) :
     (decideWait s e).stage ≠ .done .expired := by
@@ -576,7 +647,7 @@ theorem no_early_expiry (deadline wakeLimit : Nat) (es : List WaitEvent)
     apply ih (stepWait s e) ((stepWait_deadline s e).trans hD)
     · rw [stepWait_stage, hn]; exact decideWait_no_early_expiry s e hNE he
     · exact fun x hx => hYs x (by simp [hx])
-    · rw [stepWait_clock, hn]; exact hR.2
+    · exact successfulReads_step s e ys hR.1 hR.2
 
 /-- (`req~ssr-wait-returns~5`, `req~ssr-wait-returns-on-peer-death~4`): any terminal peer
 death or send failure observed strictly after `D` while uncommitted commits `.expired`. -/
@@ -659,7 +730,8 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   admittedWaitTrace init tr && r.stage == .done .expired && r.passes == 3 &&
     passRechecks init tr == 3
 -- CA-14-B02 (P04, P53): both spellings of a still-false recheck at `D` enter `.atDeadline`
--- with one charged pass; any further wake, interruption or resumption is rejected.
+-- with one charged pass; any further still-false wake, interruption or resumption is rejected,
+-- while a timely ready wake is the acceptance event (`req~ssr-wait-acceptance-event~1`).
 #guard
   let init : WaitLoop := { deadline := 10, wakeLimit := 0 }
   let pre : List WaitEvent := [ .check 0 false, .wake 1 false ]
@@ -670,8 +742,8 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   rw.passes == 3 && rr.passes == 3 && rc.passes == 3 &&
   !admittedWaitTrace init (pre ++ [ .wake 10 false, .wake 10 false ]) &&
   !admittedWaitTrace init (pre ++ [ .wake 10 false, .timerInterrupt 10 ]) &&
-  !admittedWaitTrace init (pre ++ [ .wake 10 false, .wake 10 true ]) &&
-  !admittedWaitTrace init (pre ++ [ .timerResume 10 false, .wake 10 true ]) &&
+  admittedWaitTrace init (pre ++ [ .wake 10 false, .wake 10 true ]) &&
+  admittedWaitTrace init (pre ++ [ .timerResume 10 false, .wake 10 true ]) &&
   admittedWaitTrace init (pre ++ [ .wake 10 false, .check 10 true ])
 -- CA-14-B02 (P60): 100 still-false wake rechecks before `D` are not admitted, whereas 100
 -- filtered signals are admitted and cost zero passes and zero rechecks.
@@ -737,5 +809,229 @@ private def reportTiming : Timing :=
     { actual := 5, recorded := 5 } false) { actual := 4, recorded := 6 } false
   deadlineError t == none && m.serial == 1 && m.origin == 26 &&
     lateReport t { actual := 1, recorded := 26 } && served.count.value == 0 && r.serial == 2
+
+/-! ## `HAMMER-FIX-B` `H2-11a`: sticky fault-counter saturation -/
+
+/-- (`H2-11a`, `req~ssr-fault-counter-stays-saturated~1`): a saturated count stays exactly where
+it saturated under every further credit and every ceiling. -/
+theorem bump_saturated_fixed (c : Count) (limit : Nat) (sat : c.saturated = true) :
+    c.bump limit = c := by
+  simp [Count.bump, sat]
+
+/-- (`H2-11a`, `req~ssr-qos-miss-count-saturates~1`): the saturation flag is the monotone
+disjunction of the prior flag and reaching the ceiling, so no credit can ever clear it. -/
+theorem bump_saturated_flag (c : Count) (limit : Nat) :
+    (c.bump limit).saturated = (c.saturated || decide (limit ≤ c.value + 1)) := by
+  cases h : c.saturated <;> simp [Count.bump, h]
+
+/-- (`H2-11a`): an unsaturated count increments up to the ceiling exactly as before. -/
+theorem bump_unsaturated (c : Count) (limit : Nat) (fresh : c.saturated = false) :
+    c.bump limit = ⟨min limit (c.value + 1), decide (limit ≤ c.value + 1)⟩ := by
+  simp [Count.bump, fresh]
+
+/-- (`H2-11a`): any number of further credits leaves a saturated count unchanged. -/
+theorem bump_iterate_saturated (c : Count) (limit n : Nat) (sat : c.saturated = true) :
+    Nat.repeat (fun x : Count => x.bump limit) n c = c := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [Nat.repeat, ih, bump_saturated_fixed c limit sat]
+
+/-- (`H2-11a` flipped, non-vacuous): the probe's saturated `⟨0, true⟩` stays saturated, and a
+ceiling-`0` counter reports saturation on its first credit (the end of its range). -/
+theorem hammer_b_h2_11a_blocked :
+    Count.bump ⟨0, true⟩ 10 = ⟨0, true⟩ ∧ (Count.bump ⟨0, true⟩ 10).saturated = true ∧
+    Count.bump ⟨0, false⟩ 0 = ⟨0, true⟩ ∧ Count.bump ⟨3, false⟩ 10 = ⟨4, false⟩ := by
+  refine ⟨bump_saturated_fixed _ _ rfl, by rw [bump_saturated_fixed _ _ rfl], ?_, ?_⟩ <;>
+    simp [Count.bump]
+
+/-! ## `HAMMER-FIX-B` `H3-02`: rejected wait events are inert; ready observations at `D` -/
+
+/-- (`H3-02`, `req~ssr-wait-acceptance-event~1`, `req~ssr-clock-failure-expired~1`): an
+unadmitted step is completely inert. Neither its stage, its pass and finalization counters nor
+its held clock reading change, so no rejected event can poison a later decision. -/
+theorem unadmitted_step_inert (s : WaitLoop) (e : WaitEvent)
+    (rejected : admittedWaitStep s e = false) : stepWait s e = s := by
+  unfold admittedWaitStep at rejected
+  unfold stepWait
+  simp only [rejected, Bool.false_eq_true, ite_false]
+  generalize s.normalize e = e' at rejected ⊢
+  have hd : decideWait s e' = s := by
+    cases hs : s.stage <;> cases e' <;> simp only [admittedDecision, hs] at rejected <;>
+      simp only [decideWait, stepTimeOnly, resumeTimeOnly, hs] <;> (repeat' split) <;>
+      simp_all
+  rw [hd]
+
+/-- (`H3-02` prongs A1/A2): a trace with any rejected event behaves exactly as the trace without
+it, so a rejected out-of-phase reading can never turn a timely reading into a rollback. -/
+theorem unadmitted_event_erased (s : WaitLoop) (e : WaitEvent) (es : List WaitEvent)
+    (rejected : admittedWaitStep s e = false) : runWait s (e :: es) = runWait s es := by
+  show runWait (stepWait s e) es = runWait s es
+  rw [unadmitted_step_inert s e rejected]
+
+/-- (`H3-02` prong B, `req~ssr-wait-acceptance-event~1`, `req~ssr-wait-returns~5`): at
+`.atDeadline` a ready observation at or before `D`, whether a check or a wake recheck, is
+admitted and commits `.ready` in the single bounded finalization step with zero extra passes. -/
+theorem atDeadline_ready_observation_accepted (s : WaitLoop) (t : Nat)
+    (hAt : s.stage = .atDeadline) (hLe : t ≤ s.deadline) (hRead : s.clock.rollback t = false) :
+    ∀ e ∈ [WaitEvent.check t true, .wake t true],
+      admittedWaitStep s e = true ∧ (stepWait s e).stage = .done .ready ∧
+      (stepWait s e).passes = s.passes ∧
+      (stepWait s e).finalizationSteps = s.finalizationSteps + 1 := by
+  intro e he
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl <;>
+    simp [admittedWaitStep, admittedDecision, stepWait, decideWait, WaitLoop.normalize,
+      WaitEvent.reading, hAt, hRead, Nat.not_lt.mpr hLe]
+
+/-- (`H3-02` prong B, `req~ssr-clock-wall-adjustment-not-rollback~1`): on a wall-clock wait at
+`.atDeadline`, an ordinary backward adjustment to any `t ≤ D` neither fails the read nor traps
+the wait. A still-false reading is inert (no re-entry, no pass, no held reading); a ready
+observation at that reading commits `.ready`; any reading past `D` commits `.expired`. -/
+theorem wall_backward_adjustment_at_deadline (s : WaitLoop) (t u : Nat)
+    (hAt : s.stage = .atDeadline) (hWall : s.clock.kind = .wall) (hLe : t ≤ s.deadline)
+    (hLate : s.deadline < u) :
+    stepWait s (.check t false) = s ∧ stepWait s (.wake t false) = s ∧
+    (stepWait (stepWait s (.check t false)) (.wake t true)).stage = .done .ready ∧
+    (stepWait (stepWait s (.check t false)) (.check u false)).stage = .done .expired := by
+  have hr : ∀ x, s.clock.rollback x = false := by simp [DeadlineClock.rollback, hWall]
+  have inert : ∀ e ∈ [WaitEvent.check t false, .wake t false], stepWait s e = s := by
+    intro e he
+    apply unadmitted_step_inert
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl <;>
+      simp [admittedWaitStep, admittedDecision, WaitLoop.normalize, WaitEvent.reading, hAt, hr,
+        Nat.not_lt.mpr hLe]
+  rw [inert _ (by simp)]
+  refine ⟨rfl, inert _ (by simp), ?_, ?_⟩
+  · exact ((atDeadline_ready_observation_accepted s t hAt hLe (hr t)) _ (by simp)).2.1
+  · simp [stepWait, decideWait, WaitLoop.normalize, WaitEvent.reading, hAt, hr, hLate]
+
+/-- (`H3-02` flipped, non-vacuous): the three probe traces now end `.ready`; the rejected
+readings are never held. -/
+theorem hammer_b_h3_02_blocked :
+    let mono : WaitLoop := { deadline := 100, wakeLimit := 2 }
+    let wall : WaitLoop := { deadline := 100, wakeLimit := 2, clock := { kind := .wall } }
+    let a1 := stepWait mono (.wake 90 false)
+    let a2 := stepWait (stepWait mono (.check 40 false)) (.check 90 false)
+    let b1 := stepWait wall (.check 100 false)
+    let b2 := stepWait b1 (.check 95 false)
+    a1 = mono ∧ (stepWait a1 (.check 50 true)).stage = .done .ready ∧
+    a2.clock.held = some 40 ∧ (stepWait a2 (.wake 50 true)).stage = .done .ready ∧
+    b1.stage = .atDeadline ∧ b2 = b1 ∧ admittedWaitStep b2 (.wake 95 true) = true ∧
+    (stepWait b2 (.wake 95 true)).stage = .done .ready := by
+  decide
+
+/-! ## `HAMMER-FIX-B` `H3-01` monitor side: delayed pull reports -/
+
+/-- (`H3-01` monitor side): a delayed report that is not behind the monitor is recorded exactly
+as the governed `recordReport` records it. -/
+theorem recordDelayedReport_eq_recordReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (ordered : s.now ≤ a.recorded) :
+    recordDelayedReport t limit s a early = recordReport t limit s a early := by
+  simp only [recordDelayedReport, recordReport, monitorStep, Nat.not_lt.mpr ordered, ite_false,
+    Nat.max_eq_right ordered]
+
+/-- (`H3-01` monitor side, `req~ssr-qos-arrival-pull~2`): a stamp-valid report, however far
+behind the monitor's linearization time, advances the gap serial exactly once, anchors the next
+gap at its own emission tick and never moves the monitor clock backward. -/
+theorem recordDelayedReport_spec (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : a.actual ≤ a.recorded) :
+    let m := recordDelayedReport t limit s a early
+    m.serial = s.serial + 1 ∧ m.origin = a.recorded ∧ m.now = max s.now a.recorded ∧
+      m.credited = false := by
+  simp only [recordDelayedReport, Nat.not_lt.mpr stamp, ite_false, checkGap]
+  split <;> simp
+
+/-! ## `SPW-4-SAFETY`: universal laws for `Timing.detection` and `DeadlineClock.adopt` -/
+
+/-- `Timing.detection` is absent exactly when no publication bound `J` is declared. -/
+theorem timing_detection_none (t : Timing) (h : t.publication = none) :
+    Timing.detection t = none := by
+  simp [Timing.detection, h]
+
+/-- `Timing.detection` is `none` if and only if `t.publication` is `none`. -/
+theorem timing_detection_eq_none_iff (t : Timing) :
+    Timing.detection t = none ↔ t.publication = none := by
+  cases h : t.publication <;> simp [Timing.detection, h]
+
+/-- With publication bound `J`, `Timing.detection` equals `D + 2L + r + J`. -/
+theorem timing_detection_some (t : Timing) (j : Nat) (h : t.publication = some j) :
+    Timing.detection t = some (t.deadline + 2 * t.latency + t.resolution + j) := by
+  simp only [Timing.detection, Timing.bandEnd, h, Option.map_some, Option.some.injEq]
+  omega
+
+/-- Exact characterization of `Timing.detection t = some d`. -/
+theorem timing_detection_eq_some_iff (t : Timing) (d : Nat) :
+    Timing.detection t = some d ↔
+      ∃ j, t.publication = some j ∧ d = t.latency + t.bandEnd + j := by
+  cases h : t.publication with
+  | none => simp [Timing.detection, h]
+  | some j => simp [Timing.detection, h, eq_comm]
+
+/-- Increasing the publication bound by `1` increases `Timing.detection` by exactly `1`. -/
+theorem timing_detection_succ_publication (t : Timing) (j : Nat) :
+    Timing.detection { t with publication := some (j + 1) } =
+      some (t.latency + t.bandEnd + j + 1) := by
+  simp only [Timing.detection, Timing.bandEnd, Option.map_some, Option.some.injEq]
+  omega
+
+/-- `Timing.detection` is monotone in the publication bound `J`. -/
+theorem timing_detection_mono (t : Timing) (j₁ j₂ d₁ d₂ : Nat)
+    (h₁ : Timing.detection { t with publication := some j₁ } = some d₁)
+    (h₂ : Timing.detection { t with publication := some j₂ } = some d₂)
+    (hle : j₁ ≤ j₂) :
+    d₁ ≤ d₂ := by
+  simp only [Timing.detection, Timing.bandEnd, Option.map_some, Option.some.injEq] at h₁ h₂
+  omega
+
+/-- `DeadlineClock.adopt` ignores readings from any different clock instance. -/
+theorem deadlineClock_adopt_wrong_source (c : DeadlineClock) (src t : Nat)
+    (hne : src ≠ c.source) :
+    DeadlineClock.adopt c src t = c := by
+  simp [DeadlineClock.adopt, hne]
+
+/-- On a monotonic clock, `DeadlineClock.adopt` rejects any reading strictly before the held one. -/
+theorem deadlineClock_adopt_monotonic_rollback_rejected (c : DeadlineClock) (h t : Nat)
+    (hk : c.kind = .monotonic) (hheld : c.held = some h) (hlt : t < h) :
+    DeadlineClock.adopt c c.source t = c := by
+  simp [DeadlineClock.adopt, DeadlineClock.rollback, hk, hheld, hlt]
+
+/-- Exact monotonic adoption boundary: reading `t = h` is accepted while `h - 1` (for `0 < h`)
+is rejected as a rollback. -/
+theorem deadlineClock_adopt_monotonic_exact_boundary (c : DeadlineClock) (h : Nat)
+    (hk : c.kind = .monotonic) (hheld : c.held = some h) :
+    DeadlineClock.adopt c c.source h = c.hold h ∧
+      (0 < h → DeadlineClock.adopt c c.source (h - 1) = c) := by
+  refine ⟨?_, ?_⟩
+  · simp [DeadlineClock.adopt, DeadlineClock.rollback, hk, hheld]
+  · intro hpos
+    have hlt : h - 1 < h := Nat.sub_lt hpos (by omega)
+    simp [DeadlineClock.adopt, DeadlineClock.rollback, hk, hheld, hlt]
+
+/-- On a monotonic clock, any same-source reading `t ≥ h` is held. -/
+theorem deadlineClock_adopt_monotonic_advance (c : DeadlineClock) (h t : Nat)
+    (hk : c.kind = .monotonic) (hheld : c.held = some h) (hle : h ≤ t) :
+    DeadlineClock.adopt c c.source t = { c with held := some t } := by
+  simp [DeadlineClock.adopt, DeadlineClock.rollback, DeadlineClock.hold, hk, hheld,
+    Nat.not_lt.mpr hle]
+
+/-- Before any reading is held, a monotonic clock adopts any same-source reading. -/
+theorem deadlineClock_adopt_monotonic_initial (c : DeadlineClock) (t : Nat)
+    (hk : c.kind = .monotonic) (hnone : c.held = none) :
+    DeadlineClock.adopt c c.source t = { c with held := some t } := by
+  simp [DeadlineClock.adopt, DeadlineClock.rollback, DeadlineClock.hold, hk, hnone]
+
+/-- A wall clock adopts every same-source reading regardless of prior held value. -/
+theorem deadlineClock_adopt_wall_any_reading (c : DeadlineClock) (t : Nat)
+    (hk : c.kind = .wall) :
+    DeadlineClock.adopt c c.source t = { c with held := some t } := by
+  simp [DeadlineClock.adopt, DeadlineClock.rollback, DeadlineClock.hold, hk]
+
+/-- `DeadlineClock.adopt` always preserves the clock's `source` and `kind`. -/
+theorem deadlineClock_adopt_preserves_identity (c : DeadlineClock) (src t : Nat) :
+    (DeadlineClock.adopt c src t).source = c.source ∧
+      (DeadlineClock.adopt c src t).kind = c.kind := by
+  unfold DeadlineClock.adopt
+  split <;> simp [DeadlineClock.hold]
 
 end UPProtocol.Safety

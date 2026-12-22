@@ -36,9 +36,84 @@ import UPProtocol.Spec.Safety.StrictMode
   `req~ssr-strict-report-routes-ending-paths~2`
 * safety/requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc
   `req~ssr-claim-unestablished-refused~1`, `req~ssr-detection-bound-refused~2`
+* safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc
+  `req~ssr-mode-entry-route-refused~1`, `req~ssr-mode-entry-refusal-names-route~1`,
+  `req~ssr-mode-entry-refusal-names-setting~1`
+* safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
+  `req~ssr-mode-init-failure-names-setter~1`
 -/
 
 namespace UPProtocol.Safety
+
+/-! ## Non-blank provenance and evidence names (`W0C2-SAF-01` hardening, `CL-4B`, `RT-13`) -/
+
+/-- The empty string names nothing. -/
+@[simp] theorem nonBlank_empty : nonBlank "" = false := rfl
+
+/-- A string names something exactly when it contains a non-whitespace character
+(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`). -/
+theorem nonBlank_iff (s : String) :
+    nonBlank s = true ↔ ∃ c ∈ s.toList, c.isWhitespace = false := by
+  simp [nonBlank]
+
+/-- Every string made only of whitespace characters (spaces, tabs, line breaks, ...) names
+nothing, for every length (`req~ssr-strict-rule-custom-platform~1`,
+`aou~seooc-custom-evidence-named~1`, `req~ssr-strict-rule-package-releaser-missing~1`). -/
+theorem whitespace_not_nonBlank (s : String) (ws : ∀ c ∈ s.toList, c.isWhitespace = true) :
+    nonBlank s = false := by
+  cases h : nonBlank s with
+  | false => rfl
+  | true =>
+    obtain ⟨c, mem, hc⟩ := (nonBlank_iff s).mp h
+    simp [ws c mem] at hc
+
+/-- An acknowledgement is complete only when reference, approver and date each name something;
+a blank or whitespace-only field never completes it (`req~ssr-strict-ack-revision~1`). -/
+theorem ack_complete_iff (a : Ack) :
+    a.complete = true ↔
+      nonBlank a.reference = true ∧ nonBlank a.approver = true ∧ nonBlank a.date = true := by
+  simp [Ack.complete, Bool.and_eq_true, and_assoc]
+
+/-- A whitespace-only reference, approver or date leaves the acknowledgement incomplete, so it
+can never discharge a deviation (`req~ssr-strict-ack-revision~1`,
+`req~ssr-strict-deviation-refused~2`). -/
+theorem blank_ack_never_current (i : Issue) (a : Ack)
+    (blank : (∀ c ∈ a.reference.toList, c.isWhitespace = true) ∨
+      (∀ c ∈ a.approver.toList, c.isWhitespace = true) ∨
+      (∀ c ∈ a.date.toList, c.isWhitespace = true)) :
+    a.complete = false ∧ current i a = false := by
+  have hc : a.complete = false := by
+    rcases blank with h | h | h <;> simp [Ack.complete, whitespace_not_nonBlank _ h]
+  exact ⟨hc, by simp [current, hc]⟩
+
+/-- An extension authority is a valid releaser exactly when its composer names something; empty
+and whitespace-only composers are rejected (`req~ssr-strict-rule-package-releaser-missing~1`). -/
+theorem authority_extension_valid_iff (composer : String) :
+    (Authority.extension composer).valid = nonBlank composer := rfl
+
+/-- Every whitespace-only composer is rejected as a releaser
+(`req~ssr-strict-rule-package-releaser-missing~1`). -/
+theorem blank_extension_invalid (composer : String)
+    (ws : ∀ c ∈ composer.toList, c.isWhitespace = true) :
+    (Authority.extension composer).valid = false :=
+  whitespace_not_nonBlank composer ws
+
+-- Boundary guards: empty, spaces, tabs/line breaks and mixed whitespace name nothing; a valid
+-- name, and a valid name with surrounding whitespace, name something.
+#guard !nonBlank "" && !nonBlank "   " && !nonBlank "\t\n" && !nonBlank " \t \r\n "
+#guard nonBlank "plat-contract-v1" && nonBlank "  plat-contract-v1\t"
+#guard !(Authority.extension "").valid && !(Authority.extension "   ").valid &&
+  !(Authority.extension "\t\n").valid && (Authority.extension "composer-a").valid &&
+  Authority.supported.valid && !Authority.gap.valid
+/-- Fully named acknowledgement for the whitespace boundary guards. -/
+private def namedAck : Ack :=
+  { source := .part 8 3, id := 42, revision := 2, reference := "DEC-7",
+    approver := "A. Approver", date := "2026-12-21" }
+
+#guard namedAck.complete && !Ack.complete { namedAck with reference := " " } &&
+  !Ack.complete { namedAck with approver := "\t" } &&
+  !Ack.complete { namedAck with date := "\n" } &&
+  !Ack.complete { namedAck with reference := "", approver := "", date := "" }
 
 /-- The build index rules out all weaker constructors. -/
 theorem locked_only (s : Selection true) : s.mode = .locked := by
@@ -1303,5 +1378,387 @@ theorem disagreements_comm (a b : Route) : disagreements a b = disagreements b a
 theorem omitted_matches_default (d : SharedDefaults) (q : QoS) :
     SharedDecl.resolve d {} q =
       SharedDecl.resolve d ⟨some d.reliable, some d.dropOldest, some d.history⟩ q := rfl
+
+/-! ## Named `QoS` capability mismatches across all seven `QoS` fields (`W0C2-SAF-02`,
+`Opus F-01`, `Opus F-03`) -/
+
+/-- `qosMismatches` is empty if and only if every one of the seven `QoS` fields agrees
+(`req~ssr-mode-entry-refusal-names-setting~1`). -/
+theorem qosMismatches_eq_nil_iff (a b : QoS) : qosMismatches a b = [] ↔ a = b := by
+  constructor
+  · cases a with
+    | mk d₁ p₁ r₁ h₁ o₁ t₁ e₁ =>
+      cases b with
+      | mk d₂ p₂ r₂ h₂ o₂ t₂ e₂ =>
+        intro h
+        simp only [qosMismatches, List.append_eq_nil_iff, ite_eq_right_iff,
+          List.cons_ne_self, imp_false, Decidable.not_not] at h
+        rcases h with ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+        rfl
+  · rintro rfl
+    simp [qosMismatches]
+
+/-- Every `QoSSetting` maps to a distinct configuration setter name
+(`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem qosSetting_setter_injective (a b : QoSSetting) (h : a.setter = b.setter) : a = b := by
+  cases a <;> cases b <;> simp [QoSSetting.setter] at h <;> rfl
+
+/-- Whenever `r.requested ≠ r.offered` is reached in `ordinary`, the refusal carries a nonempty
+list of differing `QoS` settings in `Cause.qosMismatch` (leaving `Cause.capability` untouched)
+and survives `buildRoute` in every strict-mode state (`req~ssr-mode-entry-route-refused~1`,
+`req~ssr-mode-entry-refusal-names-route~1`, `req~ssr-mode-entry-refusal-names-setting~1`). -/
+theorem ordinary_qos_mismatch_named (m : Mode) (r : Route) (e : Evidence)
+    (hDead : (r.requested.timing.bind deadlineError).isSome = false)
+    (hBoth : (r.requested.timing.isSome && r.requested.eventOnly) = false)
+    (hDepth : r.requested.depth ≠ 0) (hNe : r.requested ≠ r.offered) :
+    ordinary r e = some (.qosMismatch (qosMismatches r.requested r.offered)) ∧
+    qosMismatches r.requested r.offered ≠ [] ∧
+    (buildRoute m r e).error = some (.qosMismatch (qosMismatches r.requested r.offered)) := by
+  have hOrd : ordinary r e = some (.qosMismatch (qosMismatches r.requested r.offered)) := by
+    simp [ordinary, hDead, hBoth, hDepth, hNe]
+  have hNonEmpty : qosMismatches r.requested r.offered ≠ [] := fun hNil =>
+    hNe ((qosMismatches_eq_nil_iff r.requested r.offered).mp hNil)
+  exact ⟨hOrd, hNonEmpty, mandatory_refusal m r e _ hOrd⟩
+
+/-- Distinct single-field `QoSSetting` values yield distinct `Cause.qosMismatch` refusals, and
+every `Cause.qosMismatch` stays distinct from nullary `Cause.capability`
+(`req~ssr-mode-entry-refusal-names-setting~1`). -/
+theorem qos_mismatch_injective_and_distinct_from_capability (s₁ s₂ : QoSSetting) (hNe : s₁ ≠ s₂) :
+    Cause.qosMismatch [s₁] ≠ Cause.qosMismatch [s₂] ∧
+    Cause.qosMismatch [s₁] ≠ Cause.capability := by
+  refine ⟨?_, ?_⟩
+  · intro h; cases h; exact hNe rfl
+  · intro h; cases h
+
+/-! ## `SPW-4-SAFETY`: universal laws for `selectMode`, `Ack.revisions`, `Ack.singleRevision`,
+`Route.claimConfigurations`, `conflicts`, `UseSite.wrongBinding`, `earlyClock`,
+and `ClaimSupport.missing` -/
+
+/-- Exact unlocked `selectMode` table for every explicit `Mode`, pinning `.off`, `.report`,
+`.enforce` and refusing `.locked`. -/
+theorem selectMode_unlocked_all (m : Mode) :
+    selectMode false (some m) =
+      match m with
+      | .off => some .off
+      | .report => some .report
+      | .enforce => some .enforce
+      | .locked => none := by
+  cases m <;> rfl
+
+/-- Exact locked `selectMode` table for every explicit `Mode`, accepting only `.locked` and
+refusing `.off`, `.report`, `.enforce`. -/
+theorem selectMode_locked_all (m : Mode) :
+    selectMode true (some m) =
+      match m with
+      | .locked => some .locked
+      | .off | .report | .enforce => none := by
+  cases m <;> rfl
+
+/-- On an unlocked build, an omitted request selects `.off` uniquely. -/
+theorem selectMode_unlocked_none (s : Selection false) :
+    selectMode false none = some s ↔ s = .off := by
+  cases s <;> simp [selectMode]
+
+/-- On a locked build, an omitted request selects `.locked` uniquely. -/
+theorem selectMode_locked_none (s : Selection true) :
+    selectMode true none = some s ↔ s = .locked := by
+  cases s <;> simp [selectMode]
+
+/-- Whenever `selectMode` accepts an explicit `some m`, the resulting selection recovers `m`. -/
+theorem selectMode_some_mode_eq (locked : Bool) (m : Mode) (s : Selection locked)
+    (h : selectMode locked (some m) = some s) :
+    s.mode = m := by
+  cases locked <;> cases m <;> simp [selectMode] at h <;> subst h <;> rfl
+
+/-- Explicit `suppliedRevisions` are projected verbatim by `Ack.revisions`. -/
+theorem ack_revisions_supplied (a : Ack) (rs : List (Option Nat))
+    (h : a.suppliedRevisions = some rs) :
+    Ack.revisions a = rs := by
+  simp [Ack.revisions, h]
+
+/-- With omitted `suppliedIds` and `suppliedRevisions`, `Ack.revisions` is `[some a.revision]`. -/
+theorem ack_revisions_default_single (a : Ack)
+    (hids : a.suppliedIds = none) (hrevs : a.suppliedRevisions = none) :
+    Ack.revisions a = [some a.revision] := by
+  simp [Ack.revisions, Ack.ids, hids, hrevs]
+
+/-- With explicit `suppliedIds` and omitted `suppliedRevisions`, `Ack.revisions` pairs each id
+with `some a.revision`. -/
+theorem ack_revisions_default_suppliedIds (a : Ack) (ids : List (Option Source × Nat))
+    (hids : a.suppliedIds = some ids) (hrevs : a.suppliedRevisions = none) :
+    Ack.revisions a = ids.map (fun _ => some a.revision) := by
+  simp [Ack.revisions, Ack.ids, hids, hrevs]
+
+/-- When `suppliedRevisions = none`, `Ack.revisions` has the same length as `a.ids`. -/
+theorem ack_revisions_default_length (a : Ack) (hrevs : a.suppliedRevisions = none) :
+    (Ack.revisions a).length = a.ids.length := by
+  simp [Ack.revisions, hrevs]
+
+/-- Default single-deviation record yields `Ack.singleRevision a = some a.revision`. -/
+theorem ack_singleRevision_default (a : Ack)
+    (hids : a.suppliedIds = none) (hrevs : a.suppliedRevisions = none) :
+    Ack.singleRevision a = some a.revision := by
+  simp [Ack.singleRevision, Ack.revisions, Ack.ids, hids, hrevs]
+
+/-- Explicit single `some r` revision is returned by `Ack.singleRevision`. -/
+theorem ack_singleRevision_singleton_some (a : Ack) (r : Nat)
+    (h : a.suppliedRevisions = some [some r]) :
+    Ack.singleRevision a = some r := by
+  simp [Ack.singleRevision, Ack.revisions, h]
+
+/-- Explicit single missing revision `[none]` yields `Ack.singleRevision = none`. -/
+theorem ack_singleRevision_singleton_none (a : Ack)
+    (h : a.suppliedRevisions = some [none]) :
+    Ack.singleRevision a = none := by
+  simp [Ack.singleRevision, Ack.revisions, h]
+
+/-- Empty `suppliedRevisions = some []` yields `Ack.singleRevision = none`. -/
+theorem ack_singleRevision_empty (a : Ack) (h : a.suppliedRevisions = some []) :
+    Ack.singleRevision a = none := by
+  simp [Ack.singleRevision, Ack.revisions, h]
+
+/-- Bundled revisions (length `≥ 2`) always yield `Ack.singleRevision = none`. -/
+theorem ack_singleRevision_bundled (a : Ack) (x y : Option Nat) (xs : List (Option Nat))
+    (h : a.suppliedRevisions = some (x :: y :: xs)) :
+    Ack.singleRevision a = none := by
+  simp [Ack.singleRevision, Ack.revisions, h]
+
+/-- Exact characterization of `Ack.singleRevision a = some r`. -/
+theorem ack_singleRevision_eq_some_iff (a : Ack) (r : Nat) :
+    Ack.singleRevision a = some r ↔ Ack.revisions a = [some r] := by
+  unfold Ack.singleRevision
+  cases h : Ack.revisions a with
+  | nil => simp
+  | cons x xs =>
+    cases x with
+    | none => simp
+    | some v =>
+      cases xs with
+      | nil => simp
+      | cons y ys => simp
+
+/-- When neither `finite` nor `assurance` is requested, `Route.claimConfigurations` is empty. -/
+theorem route_claimConfigurations_none (r : Route)
+    (hf : r.finite = none) (ha : r.assurance = none) :
+    Route.claimConfigurations r = [] := by
+  simp [Route.claimConfigurations, hf, ha]
+
+/-- Active timing claim alone projects only `timingSupport.configuration`. -/
+theorem route_claimConfigurations_timing_only (r : Route) (c : Claim) (cfg : Source)
+    (hf : r.finite = some c) (ha : r.assurance = none)
+    (hc : r.timingSupport.configuration = .given cfg) :
+    Route.claimConfigurations r = [cfg] := by
+  simp [Route.claimConfigurations, hf, ha, hc, Field.toOption]
+
+/-- Active assurance claim alone projects only `assuranceSupport.configuration`. -/
+theorem route_claimConfigurations_assurance_only (r : Route) (lv : SafetyLevel) (cfg : Source)
+    (hf : r.finite = none) (ha : r.assurance = some lv)
+    (hc : r.assuranceSupport.configuration = .given cfg) :
+    Route.claimConfigurations r = [cfg] := by
+  simp [Route.claimConfigurations, hf, ha, hc, Field.toOption]
+
+/-- Both active timing and assurance claims project both configurations in order. -/
+theorem route_claimConfigurations_both_given (r : Route) (c : Claim) (lv : SafetyLevel)
+    (cfgT cfgA : Source) (hf : r.finite = some c) (ha : r.assurance = some lv)
+    (hct : r.timingSupport.configuration = .given cfgT)
+    (hca : r.assuranceSupport.configuration = .given cfgA) :
+    Route.claimConfigurations r = [cfgT, cfgA] := by
+  simp [Route.claimConfigurations, hf, ha, hct, hca, Field.toOption]
+
+/-- Absent timing and assurance configurations always yield an empty `Route.claimConfigurations`. -/
+theorem route_claimConfigurations_absent_empty (r : Route) (aT aA : Absence)
+    (hct : r.timingSupport.configuration = .absent aT)
+    (hca : r.assuranceSupport.configuration = .absent aA) :
+    Route.claimConfigurations r = [] := by
+  cases r.finite <;> cases r.assurance <;>
+    simp [Route.claimConfigurations, hct, hca, Field.toOption]
+
+/-- A single route has no pairwise `conflicts`. -/
+theorem conflicts_singleton (a : Route) : conflicts [a] = [] := by
+  simp [conflicts, List.eraseDups, List.eraseDupsBy, List.eraseDupsBy.loop]
+
+/-- Two routes with distinct `routeId`s produce no `conflicts`. -/
+theorem conflicts_pair_distinct_routeId (a b : Route) (hne : a.routeId ≠ b.routeId) :
+    conflicts [a, b] = [] := by
+  simp [conflicts, disagreements, hne, List.eraseDups, List.eraseDupsBy, List.eraseDupsBy.loop]
+
+/-- Two routes with identical requested `QoS` produce no `conflicts`. -/
+theorem conflicts_pair_same_qos (a b : Route) (hq : a.requested = b.requested) :
+    conflicts [a, b] = [] := by
+  by_cases hid : a.routeId = b.routeId
+  · simp [conflicts, disagreements, hid, hq, List.eraseDups, List.eraseDupsBy,
+      List.eraseDupsBy.loop]
+  · simp [conflicts, disagreements, hid, List.eraseDups, List.eraseDupsBy, List.eraseDupsBy.loop]
+
+/-- Every disagreement between two routes with the same `routeId` appears in `conflicts [a, b]`. -/
+theorem conflicts_pair_same_routeId_mem (a b : Route) (k : Shared)
+    (hk : k ∈ disagreements a b) :
+    (a.routeId, k) ∈ conflicts [a, b] := by
+  simp only [conflicts, List.mem_eraseDups, List.mem_append, List.mem_flatMap,
+    List.mem_cons, List.not_mem_nil, or_false, List.mem_map]
+  left
+  exact ⟨b, rfl, k, hk, rfl⟩
+
+/-- Prepending another route preserves every conflict already present in `conflicts rest`. -/
+theorem conflicts_cons_tail_mem (a : Route) (rest : List Route) (x : Nat × Shared)
+    (hx : x ∈ conflicts rest) :
+    x ∈ conflicts (a :: rest) := by
+  simp only [conflicts, List.mem_eraseDups, List.mem_append]
+  exact Or.inr hx
+
+/-- `UseSite.wrongBinding` is `true` whenever `u.role` is not in `u.permitted`. -/
+theorem useSite_wrongBinding_true_of_unpermitted (u : UseSite) (h : u.role ∉ u.permitted) :
+    UseSite.wrongBinding u = true := by
+  simp [UseSite.wrongBinding, h]
+
+/-- `UseSite.wrongBinding` is `true` whenever `declaredRole` names a role different from `role`. -/
+theorem useSite_wrongBinding_true_of_declared_mismatch (u : UseSite) (d : Nat)
+    (hd : u.declaredRole = some d) (hne : d ≠ u.role) :
+    UseSite.wrongBinding u = true := by
+  simp [UseSite.wrongBinding, hd, hne]
+
+/-- `UseSite.wrongBinding` is `false` when `u.role ∈ u.permitted` and `declaredRole = none`. -/
+theorem useSite_wrongBinding_false_of_permitted_none (u : UseSite)
+    (hp : u.role ∈ u.permitted) (hd : u.declaredRole = none) :
+    UseSite.wrongBinding u = false := by
+  simp [UseSite.wrongBinding, hp, hd]
+
+/-- `UseSite.wrongBinding` is `false` when `u.role ∈ u.permitted` and `declaredRole = some role`. -/
+theorem useSite_wrongBinding_false_of_permitted_matching (u : UseSite)
+    (hp : u.role ∈ u.permitted) (hd : u.declaredRole = some u.role) :
+    UseSite.wrongBinding u = false := by
+  simp [UseSite.wrongBinding, hp, hd]
+
+/-- Exact characterization of `UseSite.wrongBinding u = false`. -/
+theorem useSite_wrongBinding_eq_false_iff (u : UseSite) :
+    UseSite.wrongBinding u = false ↔
+      u.role ∈ u.permitted ∧ ∀ d, u.declaredRole = some d → d = u.role := by
+  cases hd : u.declaredRole with
+  | none => simp [UseSite.wrongBinding, hd]
+  | some d => simp [UseSite.wrongBinding, hd]
+
+/-- Unfolded form of `earlyClock` over `Option.any`. -/
+theorem earlyClock_eq_any (utcNs : Option Nat) (d : Nat) :
+    earlyClock utcNs d = utcNs.any (fun t => t < d * 86400000000000) := rfl
+
+/-- An absent wall clock never triggers `earlyClock`. -/
+theorem earlyClock_none (d : Nat) : earlyClock none d = false := rfl
+
+/-- Any UTC timestamp strictly before midnight of `releaseDay` triggers `earlyClock`. -/
+theorem earlyClock_some_lt_true (t d : Nat) (hlt : t < d * 86400000000000) :
+    earlyClock (some t) d = true := by
+  rw [earlyClock_eq_any, Option.any_some]
+  exact decide_eq_true hlt
+
+/-- Any UTC timestamp at or after midnight of `releaseDay` does not trigger `earlyClock`. -/
+theorem earlyClock_some_ge_false (t d : Nat) (hle : d * 86400000000000 ≤ t) :
+    earlyClock (some t) d = false := by
+  rw [earlyClock_eq_any, Option.any_some]
+  exact decide_eq_false (Nat.not_lt.mpr hle)
+
+/-- Exact midnight boundary for `earlyClock`: `d * 86400000000000 - 1` is early (`true`) while
+`d * 86400000000000` is not (`false`) for every `0 < d`. -/
+theorem earlyClock_exact_boundary (d : Nat) (hd : 0 < d) :
+    earlyClock (some (d * 86400000000000 - 1)) d = true ∧
+      earlyClock (some (d * 86400000000000)) d = false := by
+  have hpos : 0 < d * 86400000000000 := Nat.mul_pos hd (by omega)
+  have hlt : d * 86400000000000 - 1 < d * 86400000000000 := Nat.sub_lt hpos (by omega)
+  exact ⟨earlyClock_some_lt_true _ d hlt, earlyClock_some_ge_false _ d (Nat.le_refl _)⟩
+
+/-- For epoch day `0`, `earlyClock` is always `false`. -/
+theorem earlyClock_day_zero (utcNs : Option Nat) : earlyClock utcNs 0 = false := by
+  cases utcNs <;> simp [earlyClock]
+
+/-- Timing claim with absent `phases` pins `ClaimSupport.missing = some .phases`. -/
+theorem claimSupport_missing_phases (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (a : Absence) (hp : c.phases = .absent a) :
+    ClaimSupport.missing r .timing c e others = some .phases := by
+  simp [ClaimSupport.missing, hp, Field.toOption]
+
+/-- Timing claim with present `phases` and absent `reset` pins `some .reset`. -/
+theorem claimSupport_missing_reset (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (ps : List Nat) (a : Absence)
+    (hp : c.phases = .given ps) (hr : c.reset = .absent a) :
+    ClaimSupport.missing r .timing c e others = some .reset := by
+  simp [ClaimSupport.missing, hp, hr, Field.toOption]
+
+/-- Timing claim with present `phases`/`reset` and absent `faults` pins `some .faults`. -/
+theorem claimSupport_missing_faults (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (ps : List Nat) (dom : Domain) (a : Absence)
+    (hp : c.phases = .given ps) (hr : c.reset = .given dom) (hf : c.faults = .absent a) :
+    ClaimSupport.missing r .timing c e others = some .faults := by
+  simp [ClaimSupport.missing, hp, hr, hf, Field.toOption]
+
+/-- Assurance claim with absent `record` pins `some .record` directly. -/
+theorem claimSupport_missing_record_assurance (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (a : Absence) (hrec : c.record = .absent a) :
+    ClaimSupport.missing r .assurance c e others = some .record := by
+  simp [ClaimSupport.missing, hrec, Field.toOption]
+
+/-- Timing claim with present `phases`/`reset`/`faults` and absent `record` pins `some .record`. -/
+theorem claimSupport_missing_record_timing (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (ps fs : List Nat) (dom : Domain) (a : Absence)
+    (hp : c.phases = .given ps) (hr : c.reset = .given dom)
+    (hf : c.faults = .given fs) (hrec : c.record = .absent a) :
+    ClaimSupport.missing r .timing c e others = some .record := by
+  simp [ClaimSupport.missing, hp, hr, hf, hrec, Field.toOption]
+
+/-- Non-established record state pins `some (.state st)`. -/
+theorem claimSupport_missing_state (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (src : Source) (st : EvidenceState)
+    (hrec : c.record = .given (src, st)) (hst : st ≠ .established) :
+    ClaimSupport.missing r .assurance c e others = some (.state st) := by
+  simp [ClaimSupport.missing, hrec, hst, Field.toOption]
+
+/-- Established record whose source is not in `r.sources` pins `some (.stale src)`. -/
+theorem claimSupport_missing_stale (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (src : Source)
+    (hrec : c.record = .given (src, .established)) (hmem : src ∉ r.sources) :
+    ClaimSupport.missing r .assurance c e others = some (.stale src) := by
+  simp [ClaimSupport.missing, hrec, hmem, Field.toOption]
+
+/-- Established in-source record with absent `configuration` pins `some .configuration`. -/
+theorem claimSupport_missing_configuration (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (src : Source) (a : Absence)
+    (hrec : c.record = .given (src, .established)) (hmem : src ∈ r.sources)
+    (hcfg : c.configuration = .absent a) :
+    ClaimSupport.missing r .assurance c e others = some .configuration := by
+  simp [ClaimSupport.missing, hrec, hmem, hcfg, Field.toOption]
+
+/-- Configuration absent from `r.sources` pins `some (.uninstalled cfg)`. -/
+theorem claimSupport_missing_uninstalled (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (src cfg : Source)
+    (hrec : c.record = .given (src, .established)) (hsrc : src ∈ r.sources)
+    (hcfg : c.configuration = .given cfg) (hcfgMem : cfg ∉ r.sources) :
+    ClaimSupport.missing r .assurance c e others = some (.uninstalled cfg) := by
+  simp [ClaimSupport.missing, hrec, hsrc, hcfg, hcfgMem, Field.toOption]
+
+/-- Installed record and configuration failing `certified` pins `some .unsupported`. -/
+theorem claimSupport_missing_unsupported (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (src cfg : Source)
+    (hrec : c.record = .given (src, .established)) (hsrc : src ∈ r.sources)
+    (hcfg : c.configuration = .given cfg) (hcfgMem : cfg ∈ r.sources)
+    (hcert : certified r e .assurance c cfg src others = false) :
+    ClaimSupport.missing r .assurance c e others = some .unsupported := by
+  simp [ClaimSupport.missing, hrec, hsrc, hcfg, hcfgMem, hcert, Field.toOption]
+
+/-- Certified assurance support yields `ClaimSupport.missing = none`. -/
+theorem claimSupport_missing_none_assurance (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (src cfg : Source)
+    (hrec : c.record = .given (src, .established)) (hsrc : src ∈ r.sources)
+    (hcfg : c.configuration = .given cfg) (hcfgMem : cfg ∈ r.sources)
+    (hcert : certified r e .assurance c cfg src others = true) :
+    ClaimSupport.missing r .assurance c e others = none := by
+  simp [ClaimSupport.missing, hrec, hsrc, hcfg, hcfgMem, hcert, Field.toOption]
+
+/-- Certified timing support with present `phases`, `reset`, and `faults` yields `none`. -/
+theorem claimSupport_missing_none_timing (r : Route) (c : ClaimSupport) (e : Evidence)
+    (others : List Route) (ps fs : List Nat) (dom : Domain) (src cfg : Source)
+    (hp : c.phases = .given ps) (hr : c.reset = .given dom) (hf : c.faults = .given fs)
+    (hrec : c.record = .given (src, .established)) (hsrc : src ∈ r.sources)
+    (hcfg : c.configuration = .given cfg) (hcfgMem : cfg ∈ r.sources)
+    (hcert : certified r e .timing c cfg src others = true) :
+    ClaimSupport.missing r .timing c e others = none := by
+  simp [ClaimSupport.missing, hp, hr, hf, hrec, hsrc, hcfg, hcfgMem, hcert, Field.toOption]
 
 end UPProtocol.Safety

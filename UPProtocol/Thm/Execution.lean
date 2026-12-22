@@ -6,7 +6,9 @@ import UPProtocol.Thm.Execution.Rpc
 import UPProtocol.Thm.Execution.Service
 import UPProtocol.Thm.Execution.Streamer
 import UPProtocol.Thm.Execution.Subscription
+import UPProtocol.Thm.Execution.SubscriptionWire
 import UPProtocol.Thm.Execution.Twin
+import UPProtocol.Thm.Execution.Wire
 
 /-!
 # Execution theorems

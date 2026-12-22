@@ -323,4 +323,76 @@ theorem independent_ending_excludes_native (ctx : ExecContext) :
       ctx ≠ .nativeWork ∧ ctx ≠ .nativeCaused ∧ ctx ≠ .nativeShared := by
   cases ctx <;> simp [independentEnding]
 
+/-! ### `approvedWaits` universal characterization and branch theorems -/
+
+/-- Complete membership iff for `approvedWaits`: `(o, idx, dep)` is approved iff `g.paths`
+contains a `.release o` path at `index = idx` with `waitsFor = some dep` and `dep ∈ g.named`. -/
+theorem approvedWaits_mem_iff (g : Graph) (o : Owner) (idx dep : Nat) :
+    (o, idx, dep) ∈ approvedWaits g ↔
+      ∃ p ∈ g.paths, p.operation = .release o ∧ p.index = idx ∧
+        p.waitsFor = some dep ∧ dep ∈ g.named := by
+  unfold approvedWaits
+  rw [List.mem_filterMap]
+  constructor
+  · rintro ⟨p, hp, hMatch⟩
+    cases hOp : p.operation with
+    | release ow =>
+      cases hW : p.waitsFor with
+      | none => simp [hOp, hW] at hMatch
+      | some d =>
+        simp only [hOp, hW] at hMatch
+        split at hMatch
+        · cases hMatch
+          exact ⟨p, hp, hOp, rfl, hW, ‹_›⟩
+        · cases hMatch
+    | traffic | send | drop | handoff | expiry | peerFailure | capacity | arrival | deadline |
+      health =>
+      simp [hOp] at hMatch
+  · rintro ⟨p, hp, hOp, hIdx, hW, hNamed⟩
+    exact ⟨p, hp, by simp [hOp, hW, hNamed, hIdx]⟩
+
+/-- A dependency graph with no paths approves no waits. -/
+theorem approvedWaits_empty_paths (edges : List (Nat × Nat)) (named : List Nat) :
+    approvedWaits ⟨edges, [], named⟩ = [] := rfl
+
+/-- A dependency graph with no named wait targets approves no waits regardless of paths. -/
+theorem approvedWaits_empty_named (g : Graph) (hNamed : g.named = []) :
+    approvedWaits g = [] := by
+  unfold approvedWaits
+  rw [List.filterMap_eq_nil_iff]
+  intro p _
+  cases p.operation <;> cases p.waitsFor <;> simp [hNamed]
+
+/-- Prepending a non-release path contributes nothing to `approvedWaits`. -/
+theorem approvedWaits_cons_non_release (g : Graph) (p : Path)
+    (hNotRel : ∀ o, p.operation ≠ .release o) :
+    approvedWaits { g with paths := p :: g.paths } = approvedWaits g := by
+  unfold approvedWaits
+  simp only [List.filterMap_cons]
+  cases hOp : p.operation with
+  | release o => exact absurd hOp (hNotRel o)
+  | traffic | send | drop | handoff | expiry | peerFailure | capacity | arrival | deadline |
+    health => rfl
+
+/-- Prepending a path with `waitsFor = none` contributes nothing to `approvedWaits`. -/
+theorem approvedWaits_cons_waitsFor_none (g : Graph) (p : Path) (hNone : p.waitsFor = none) :
+    approvedWaits { g with paths := p :: g.paths } = approvedWaits g := by
+  unfold approvedWaits
+  simp only [List.filterMap_cons, hNone]
+  cases p.operation <;> rfl
+
+/-- Prepending a release path waiting on a named dependency `d ∈ g.named` prepends
+`(o, p.index, d)` to `approvedWaits`. -/
+theorem approvedWaits_cons_release_named (g : Graph) (p : Path) (o : Owner) (d : Nat)
+    (hOp : p.operation = .release o) (hWait : p.waitsFor = some d) (hNamed : d ∈ g.named) :
+    approvedWaits { g with paths := p :: g.paths } = (o, p.index, d) :: approvedWaits g := by
+  simp [approvedWaits, hOp, hWait, hNamed]
+
+/-- Prepending a release path waiting on an unnamed dependency `d ∉ g.named` contributes nothing
+to `approvedWaits`. -/
+theorem approvedWaits_cons_release_unnamed (g : Graph) (p : Path) (o : Owner) (d : Nat)
+    (hOp : p.operation = .release o) (hWait : p.waitsFor = some d) (hNotNamed : d ∉ g.named) :
+    approvedWaits { g with paths := p :: g.paths } = approvedWaits g := by
+  simp [approvedWaits, hOp, hWait, hNotNamed]
+
 end UPProtocol.Safety

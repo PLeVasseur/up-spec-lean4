@@ -626,4 +626,149 @@ private def badBoolFrame : Bytes := [0, 9, 0, 3, 1, 0, 0, 0, 2, 0, 0, 0]
 #guard decode evolEp okShortFrame == some [[1], [0x12, 0x34], [0]]
 #guard decode evolEp badBoolFrame == none
 
+-- ============================================================================
+-- SPW-3: Universal branch and boundary theorems for XCDR2 helpers
+-- ============================================================================
+
+-- 1. wellFormed
+
+/-- Empty schema matches empty value list. -/
+theorem wellFormed_nil_nil : wellFormed [] [] = true := rfl
+
+/-- Extra value bytes beyond an empty schema fail `wellFormed`. -/
+theorem wellFormed_nil_cons_false (b : Bytes) (bs : Value) :
+    wellFormed [] (b :: bs) = false := rfl
+
+/-- Missing value entries for a non-empty schema fail `wellFormed`. -/
+theorem wellFormed_cons_nil_false (f : Field) (fs : Schema) :
+    wellFormed (f :: fs) [] = false := rfl
+
+/-- Any field whose head bytes fail `validBits` makes `wellFormed` return `false`. -/
+theorem wellFormed_cons_bad_head_false (f : Field) (fs : Schema) (b : Bytes) (bs : Value)
+    (h : validBits f b = false) :
+    wellFormed (f :: fs) (b :: bs) = false := by
+  simp [wellFormed, h]
+
+/-- Valid head bits and well-formed tail satisfy `wellFormed`. -/
+theorem wellFormed_cons_true (f : Field) (fs : Schema) (b : Bytes) (bs : Value)
+    (hb : validBits f b = true) (ht : wellFormed fs bs = true) :
+    wellFormed (f :: fs) (b :: bs) = true := by
+  simp [wellFormed, hb, ht]
+
+-- 2. agrees
+
+/-- Every schema agrees with itself. -/
+theorem agrees_refl (s : Schema) : agrees s s = true := by
+  induction s with
+  | nil => rfl
+  | cons f fs ih => simp [agrees, ih]
+
+/-- A non-empty shorter schema never agrees with an empty longer schema. -/
+theorem agrees_cons_nil_false (f : Field) (fs : Schema) :
+    agrees (f :: fs) [] = false := rfl
+
+/-- An empty prefix rejects any suffix beginning with a mandatory field. -/
+theorem agrees_nil_mandatory_false (f : Field) (fs : Schema) (h : f.mandatory = true) :
+    agrees [] (f :: fs) = false := by
+  simp [agrees, h]
+
+/-- An empty prefix agrees with any suffix whose fields are all optional. -/
+theorem agrees_nil_optional_true (fs : Schema) (h : ∀ f ∈ fs, f.mandatory = false) :
+    agrees [] fs = true := by
+  simp only [agrees, List.all_eq_true, Bool.not_eq_true']
+  exact h
+
+/-- A mismatch in name, primitive kind, or dimensions at the head falsifies `agrees`. -/
+theorem agrees_cons_mismatch_false (f g : Field) (fs gs : Schema)
+    (h : f.name ≠ g.name ∨ f.kind ≠ g.kind ∨ f.dimensions ≠ g.dimensions) :
+    agrees (f :: fs) (g :: gs) = false := by
+  have hne : ¬(f.name = g.name ∧ f.kind = g.kind ∧ f.dimensions = g.dimensions) := by
+    rintro ⟨hn, hk, hd⟩
+    rcases h with h | h | h
+    · exact h hn
+    · exact h hk
+    · exact h hd
+  simp [agrees, hne]
+
+/-- Matching head signatures and agreeing tails satisfy `agrees`. -/
+theorem agrees_cons_true (f g : Field) (fs gs : Schema) (hn : f.name = g.name)
+    (hk : f.kind = g.kind) (hd : f.dimensions = g.dimensions) (ht : agrees fs gs = true) :
+    agrees (f :: fs) (g :: gs) = true := by
+  simp [agrees, hn, hk, hd, ht]
+
+-- 3. boolRun
+
+/-- Zero-length Boolean run succeeds on every byte list. -/
+theorem boolRun_zero_true (bs : Bytes) : boolRun 0 bs = true := rfl
+
+/-- Any positive Boolean run fails on an empty byte list. -/
+theorem boolRun_succ_nil_false (n : Nat) : boolRun (n + 1) [] = false := rfl
+
+/-- Any octet other than `0` or `1` at the head falsifies `boolRun (n + 1)`. -/
+theorem boolRun_cons_invalid_byte_false (n : Nat) (b : BitVec 8) (bs : Bytes)
+    (h0 : b ≠ 0) (h1 : b ≠ 1) :
+    boolRun (n + 1) (b :: bs) = false := by
+  simp only [boolRun, Bool.and_eq_false_iff, Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+  exact Or.inl ⟨h0, h1⟩
+
+/-- Leading octet `0` preserves a valid `boolRun` tail. -/
+theorem boolRun_cons_zero_true (n : Nat) (bs : Bytes) (h : boolRun n bs = true) :
+    boolRun (n + 1) (0 :: bs) = true := by
+  simp [boolRun, h]
+
+/-- Leading octet `1` preserves a valid `boolRun` tail. -/
+theorem boolRun_cons_one_true (n : Nat) (bs : Bytes) (h : boolRun n bs = true) :
+    boolRun (n + 1) (1 :: bs) = true := by
+  simp [boolRun, h]
+
+-- 4. ordinal
+
+/-- Scalar index has row-major ordinal `0`. -/
+theorem ordinal_scalar : ordinal Index.scalar = 0 := rfl
+
+/-- Exact recursive stride formula for `ordinal` along an outer axis. -/
+theorem ordinal_axis (n : Nat) (dims : List Nat) (i : Fin n) (tail : Index dims) :
+    ordinal (Index.axis i tail) = i.val * dims.prod + ordinal tail := rfl
+
+/-- Every multi-dimensional index has row-major ordinal strictly below `ds.prod`. -/
+theorem ordinal_lt_prod {ds : List Nat} (idx : Index ds) : ordinal idx < ds.prod := by
+  induction idx with
+  | scalar => simp [ordinal]
+  | @axis n dims i tail ih =>
+    simp only [ordinal, List.prod_cons]
+    have hstep : (i.val + 1) * dims.prod ≤ n * dims.prod :=
+      Nat.mul_le_mul_right dims.prod i.isLt
+    rw [Nat.add_mul, Nat.one_mul] at hstep
+    omega
+
+/-- At outer coordinate `0`, `ordinal` equals the inner tail's ordinal. -/
+theorem ordinal_axis_zero (n : Nat) (dims : List Nat) (hn : 0 < n) (tail : Index dims) :
+    ordinal (Index.axis ⟨0, hn⟩ tail) = ordinal tail := by
+  simp [ordinal]
+
+/-- For a 1-D array, `ordinal` is exactly the axis coordinate `i.val`. -/
+theorem ordinal_1d (n : Nat) (i : Fin n) :
+    ordinal (Index.axis i Index.scalar) = i.val := by
+  simp [ordinal]
+
+-- 5. flatten
+
+/-- Scalar `flatten` is exact little-endian serialization of the scalar's bits. -/
+theorem flatten_scalar {k : Primitive} (a : Index [] → Scalar k) :
+    flatten a = writeLE (width k) (a .scalar).bits.toNat := rfl
+
+/-- Any zero outer dimension flattens to the empty byte list. -/
+theorem flatten_zero_dim {k : Primitive} {rest : List Nat} (a : Index (0 :: rest) → Scalar k) :
+    flatten a = [] := rfl
+
+/-- A unit outer dimension `1 :: rest` flattens identically to its sole inner slice. -/
+theorem flatten_one_dim {k : Primitive} {rest : List Nat} (a : Index (1 :: rest) → Scalar k) :
+    flatten a = flatten (fun tail => a (.axis ⟨0, Nat.zero_lt_one⟩ tail)) := by
+  simp [flatten, List.finRange_succ]
+
+/-- Exact outer-axis expansion of `flatten` over `List.finRange n`. -/
+theorem flatten_cons {k : Primitive} {n : Nat} {rest : List Nat}
+    (a : Index (n :: rest) → Scalar k) :
+    flatten a = (List.finRange n).flatMap fun i => flatten (fun tail => a (.axis i tail)) := rfl
+
 end UPProtocol.Wires.XCDR2

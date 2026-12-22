@@ -5,7 +5,8 @@ import UPProtocol.Spec.Transport.Routes
 
 ## Main definitions
 
-`Port`, `plan`, `publish`, `Port.barrier`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`.
+`Port`, `plan`, `publish`, `Port.barrier`, `control`, `teardown`, `takeNext`, `drop`, `cleanup`,
+`methodSupported`, `takeNextChecked`, `controlChecked`.
 
 ## Main theorems
 
@@ -22,6 +23,9 @@ See `UPProtocol.Thm.Transport.Custody` for proofs of the following results.
   * `req~utransport-owned-teardown-repeat-noop~2`
   * `req~utransport-owned-push-activate-repeat-refused~1`
   * `req~utransport-owned-unknown-route-activate-not-found~1`
+  * `req~utransport-owned-unknown-route-detach-not-found~1`
+  * `req~utransport-owned-pull-activate-refused~1`
+  * `req~utransport-owned-pull-detach-refused~1`
 * `up-l1/utransport-zerocopy/overview-slots-and-send.adoc`
   * `req~utransport-zerocopy-send-multi-receiver-overflow~1`
 * `up-l1/utransport-zerocopy/receive-and-teardown.adoc`
@@ -247,5 +251,34 @@ def cleanup (s : Port) (t : Ticket) : Option Port :=
 
 /-- All outstanding charges, including deferred middleware work. -/
 def Port.tickets (s : Port) : List Ticket := s.queued ++ s.held ++ s.pending
+
+/-- Exact support of the requested delivery mode: push needs a non-pull method and pull needs
+`.pull`. Support is never computed as `push || pullSupported`. -/
+def methodSupported (h : Handle) (push : Bool) : Bool :=
+  if push then h.capability.methods.any (· != .pull) else h.capability.methods.contains .pull
+
+/-- Checked take over the held `takeNext`. When the binding implements the requested mode this
+is `takeNext` itself. Otherwise no state changes and the result is what `takeNext` gives an
+unsupported mode: `Unimplemented` first at the binding boundary, and at the Library boundary
+after route lookup (`NotFound`) and receiver validation (`InvalidArgument`). A push take on a
+pull-only binding therefore never starts a callback. -/
+def takeNextChecked (h : Handle) (s : Port) (receiver : Nat) (push : Bool)
+    (event := Signal.normal) (b := Boundary.library) : Except UCode (Option Ticket × Port) :=
+  if methodSupported h push then takeNext h s receiver push event b
+  else if b == .binding then .error .unimplemented
+  else if s.closed then .error .notFound
+  else if !h.route.receivers.contains receiver then .error .invalidArgument
+  else .error .unimplemented
+
+/-- Checked control over the held `control`. On a known route, `activate` and `detachSink` on a
+route served by pull keep their mandatory `FailedPrecondition`; on a route that is not served by
+pull, a binding without a push method answers `Unimplemented` with no state change, as
+`attachSink` does. Every other case, including a closed route, is the held `control`. -/
+def controlChecked (h : Handle) (s : Port) (b : Boundary) (cmd : Control)
+    (caller : Option Callback := none) : Option UCode × Port :=
+  if s.closed || !(cmd == .activate || cmd == .detach) then control h s b cmd caller
+  else if h.route.delivery == .pull then (some .failedPrecondition, s)
+  else if !methodSupported h true then (some .unimplemented, s)
+  else control h s b cmd caller
 
 end UPProtocol.Transport

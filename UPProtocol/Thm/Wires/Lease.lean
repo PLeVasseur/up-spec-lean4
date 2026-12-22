@@ -86,6 +86,30 @@ theorem still_pending_at_deadline (a b : Nat) :
     advance (.bounded ⟨a,some a⟩ (some ⟨b,some b⟩)) .wake = .pending := by
   simp [advance, Wait.live, timely, isWithinDeadline]
 
+/-- (`req~wire-native-deadline-acceptance-events~4`, R2-WIR-01 / Q064): a shutdown notice is a
+notification, not a terminating event, so a timely bounded wait stays pending. -/
+theorem advance_shutdown_keeps_pending (op : Bound .monotonic) (ttl : Option (Bound .wall))
+    (live : (Wait.bounded op ttl).live = true) :
+    advance (.bounded op ttl) .shutdown = .pending := by
+  simp [advance, live]
+
+/-- (`req~wire-native-idle-waits-wake-safe~1`): an idle wait still observes shutdown. -/
+theorem idle_shutdown_observed : advance .idle .shutdown = .cancelled := by
+  simp [advance, Wait.live]
+
+/-- A shutdown notice after the deadline (`t > D`) finds the operation expired. -/
+theorem late_shutdown_expires (a b : Nat) (ttl : Option (Bound .wall)) (late : a < b) :
+    advance (.bounded ⟨a,some b⟩ ttl) .shutdown = .expired := by
+  simp [advance,Wait.live,timely,isWithinDeadline,Nat.not_le.mpr late]
+
+/-- A shutdown notice does not fix the commitment point of a timely bounded wait: the next
+event is judged exactly as if the notice had not been recorded, so a later cancellation,
+terminal failure, acceptance or expiry still commits. -/
+theorem shutdown_then_next (op : Bound .monotonic) (ttl : Option (Bound .wall))
+    (live : (Wait.bounded op ttl).live = true) (w : Wait) (s : Signal) :
+    settle (settle .pending (.bounded op ttl) .shutdown) w s = advance w s := by
+  simp [settle, advance_shutdown_keeps_pending op ttl live]
+
 /-- The first terminating event stands: no later event, cancellation included,
 changes a committed outcome. -/
 theorem settle_preserves (p : Progress) (w : Wait) (s : Signal) (done : p ≠ .pending) :
@@ -217,7 +241,9 @@ theorem screened_header_no_writer (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreeme
     unfold verifyReplyWire
     simp only [Id.run, pure, reject]
     repeat' split
-    all_goals simp
+    all_goals first
+      | (simp; done)
+      | (rcases unboundFault c.plan (field f.packet.bytes 0 4) with _ | _ <;> simp)
   obtain ⟨⟨y,bs⟩, e, rfl⟩ := Option.map_eq_some_iff.mp ok
   have pre := (screened_image _ _ _ _ _ _ _ _ e).1
   have post : postcopy (.reply c t) a f y f.packet.bytes = .ok .headerOnly := by
@@ -560,7 +586,7 @@ theorem aged_reply_no_view_call_pending (c : Rpc.Client) (t : Rpc.Tenure) (a : A
         completion := none } := by
     simp [assessWithAge, hWall, timedReply, hCorr, hVerdict, screened_expired,
       hMem, reject, lateRefusal, callCause, Rpc.Failure.chargesFrame,
-      Rpc.step, Rpc.refuse, Rpc.claimed, token.pending, Except.toOption]
+      Rpc.step, Rpc.refuse, Rpc.claimed, token.pending, Except.toOption, hWithin]
   refine ⟨?_, ?_, ?_, ?_⟩
   · apply borrow_loan_none_of_error
     simp [hRep, reject, Except.toOption]
@@ -1186,19 +1212,19 @@ theorem unsupported_no_write (a : Agreement) (h : Nat) (p : Transport) (tx : Tx)
 
 /-- `reachable_forwarding_aligned` (ODD-B-B09,
 `req~wire-native-carrier-crossing-alignment-preserved~1`):
-every send of a prepared protected forwarding route consumes at most one copy and lands at an
-address aligned to both the transport alignment and the agreed native alignment `A`. -/
+every send of a prepared protected forwarding route consumes at most one copy and lands at a
+non-null address aligned to both the transport alignment and the agreed native alignment `A`. -/
 theorem reachable_forwarding_aligned (pr : PreparedRoute) (k addr align : Nat) (rf : Bool)
     (hT : pr.transport = .forwarding addr align rf) (hProt : pr.headerLen ≠ 0)
     (hr : PreparedTxReachable pr (.sent k)) :
-    k ≤ 1 ∧ rf = true ∧ 0 < align ∧ addr % align = 0 ∧
+    k ≤ 1 ∧ rf = true ∧ 0 < addr ∧ 0 < align ∧ addr % align = 0 ∧
       addr % pr.agreement.expected.alignment = 0 := by
   have hk := (prepared_reachable_sent_from_producer pr k hr).1
   have hf := pr.forwardOK
   rw [hT] at hf
   simp only [forwardingOK, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq,
     hProt, false_or] at hf
-  exact ⟨hk, hf.1.1, hf.1.2.1, hf.1.2.2, hf.2⟩
+  exact ⟨hk, hf.1.1, hf.1.2.1, hf.1.2.2.1, hf.1.2.2.2, hf.2⟩
 
 /-- A key is revoked when the store holds a lease there that is no longer live. -/
 def Revoked (store : LeaseStore) (k : Key) : Prop :=
@@ -1251,6 +1277,18 @@ theorem revoked_unreadable (store : LeaseStore) (v : View m a f) (k : Key)
 -- Stage 5 `req~wire-native-deadline-acceptance-events~4`: distinct nested waits vs enclosing op.
 private def liveEnclosing : Wait := .bounded ⟨50, some 10⟩ (some ⟨200, some 100⟩)
 private def expiredEnclosing : Wait := .bounded ⟨50, some 60⟩ (some ⟨200, some 100⟩)
+-- R2-WIR-01 (Q064): a timely shutdown notice leaves a bounded wait pending (equality
+-- included); cancel, terminal failure, peer loss and expiry still end it; idle observes it.
+#guard advance liveEnclosing .shutdown == .pending
+#guard advance (.bounded ⟨10, some 10⟩ none) .shutdown == .pending
+#guard advance expiredEnclosing .shutdown == .expired
+#guard advance (.bounded ⟨10, none⟩ none) .shutdown == .expired
+#guard advance .idle .shutdown == .cancelled
+#guard settle (settle .pending liveEnclosing .shutdown) liveEnclosing .cancel == .cancelled
+#guard settle (settle .pending liveEnclosing .shutdown) liveEnclosing .sendFailure == .failed
+#guard settle (settle .pending liveEnclosing .shutdown) liveEnclosing .peerLoss == .reportedLoss
+#guard settle (settle .pending liveEnclosing .shutdown) liveEnclosing .accepted == .success
+#guard settle (settle .pending liveEnclosing .shutdown) expiredEnclosing .wake == .expired
 #guard settleNested .pending liveEnclosing .expired == .failed
 #guard settleNested .pending liveEnclosing .cancelled == .cancelled
 #guard settleNested .pending liveEnclosing .success == .pending
@@ -1475,5 +1513,26 @@ private def badIdentifier (a : Agreement) (f : Frame) : Bool :=
   let acq := borrow liveReply copyResponse torn atDeadline
   acq.report.charge == some (Rpc.debit ageKey (.wire .corrupt)) && acq.copies == [50] &&
     acq.loan.isNone)
+
+
+/-! ## W0C-HAMMERFIX-A1 `H2-06a`: forwarding never lands at the null address -/
+
+/-- The null address `0` is never an eligible forwarding landing address, whatever the route. -/
+theorem forwarding_null_refused (a : Agreement) (h align : Nat) (rf : Bool) :
+    forwardingOK a h (.forwarding 0 align rf) = false := by
+  simp [forwardingOK]
+
+/-- Initialized storage is never transmitted to the null forwarding address. -/
+theorem transmit_null_refused (align : Nat) (rf : Bool) (bs : Bytes) (part : Partition) :
+    transmit (.initialized (.forwarding 0 align rf) bs part) = none := by
+  simp [transmit]
+
+/-- On a plain route (`h = 0`) eligibility does not read the native alignment `A`, which the
+sealed rule scopes to protected crossings only
+(`req~wire-native-carrier-crossing-alignment-preserved~1`). -/
+theorem forwarding_plain_scope (a : Agreement) (addr align : Nat) (rf : Bool) :
+    forwardingOK a 0 (.forwarding addr align rf) =
+      (rf && decide (addr > 0 ∧ align > 0 ∧ addr % align = 0)) := by
+  simp [forwardingOK]
 
 end UPProtocol.Wires.Native

@@ -779,8 +779,16 @@ def put (m : System) (i : Bool) (s : Slot) (transmit : Bool) : System :=
     slots := fun k => if k == i then some s else m.slots k,
     traffic := m.traffic ++ (if transmit then s.request.toList else []) }
 
-/-- Release and terminal retirement are both required for reuse. -/
-def available (s : Slot) : Bool := s.outcome.isSome && s.owned.isEmpty
+/-- The caller has given up its handle: it was not forgotten (a lost handle stays charged), and
+it was either dropped or the call was abandoned. -/
+def handleGivenUp (s : Slot) : Bool := !s.forgotten && (s.dropped || s.outcome == some .abandoned)
+
+/-- Release, terminal retirement and the caller giving up its handle are all required for reuse.
+Logical completion and owned-resource release alone never return the slot: a delivered call
+whose handle is still held (observed, cleaned up, but not dropped) or was forgotten keeps its
+slot. The handle is given up by dropping it (`dropped`) or by abandoning the call
+(`.abandoned`) (`req~sdk-owned-frame-async-kept-forgotten-slot-not-reused~1`). -/
+def available (s : Slot) : Bool := s.outcome.isSome && s.owned.isEmpty && handleGivenUp s
 
 /-- A capacity refusal is observable and does not overwrite admitted work. -/
 def refuse (m : System) (c : UCode) : System := { m with refusals := m.refusals ++ [c] }

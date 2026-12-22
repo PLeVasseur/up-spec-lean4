@@ -395,4 +395,47 @@ theorem strict_no_candidate (p : Policy) (r : Reference) (i : Nat) (pol : eligib
   · decide
   · omega
 
+-- ============================================================================
+-- SPW-3: Universal branch and boundary theorems for wireTrace
+-- ============================================================================
+
+/-- An ineligible policy always causes `wireTrace` to return `none`. -/
+theorem wireTrace_none_of_ineligible (p : Policy) (i : Nat) (s : State) (cs : List Nat)
+    (h : eligible p = false) :
+    wireTrace p i s cs = none := by
+  simp [wireTrace, h]
+
+/-- Exact incarnation overflow boundary (`i ≥ 2^80`): `wireTrace` returns `none`. -/
+theorem wireTrace_none_of_incarnation_ge_limit (p : Policy) (i : Nat) (s : State)
+    (cs : List Nat) (h : 2^80 ≤ i) :
+    wireTrace p i s cs = none := by
+  have hlt : ¬i < 2^80 := by omega
+  simp [wireTrace, hlt]
+
+/-- Exact counter overflow boundary (`c ≥ 2^48` for some `c ∈ cs`): `wireTrace` returns `none`. -/
+theorem wireTrace_none_of_counter_ge_limit (p : Policy) (i c : Nat) (s : State)
+    (cs : List Nat) (hmem : c ∈ cs) (hge : 2^48 ≤ c) :
+    wireTrace p i s cs = none := by
+  have hnot : ¬∀ x ∈ cs, x < 2^48 := fun hall => by
+    have := hall c hmem
+    omega
+  simp [wireTrace, hnot]
+
+/-- When policy, incarnation width (`< 2^80`), and all counters (`< 2^48`) hold, `wireTrace`
+returns `some (trace p i s cs)`. -/
+theorem wireTrace_some_of_valid (p : Policy) (i : Nat) (s : State) (cs : List Nat)
+    (hp : eligible p = true) (hi : i < 2^80) (hc : ∀ c ∈ cs, c < 2^48) :
+    wireTrace p i s cs = some (trace p i s cs) := by
+  rw [wireTrace, ite_eq_left ⟨hp, hi, hc⟩]
+
+/-- Exact upper representable boundary (`i = 2^80 - 1`, `c = 2^48 - 1`) is accepted by
+`wireTrace`. -/
+theorem wireTrace_max_representable_singleton (p : Policy) (s : State)
+    (hp : eligible p = true) :
+    wireTrace p (2^80 - 1) s [2^48 - 1] = some (trace p (2^80 - 1) s [2^48 - 1]) := by
+  apply wireTrace_some_of_valid p (2^80 - 1) s [2^48 - 1] hp (by omega)
+  intro c hc
+  simp only [List.mem_singleton] at hc
+  omega
+
 end UPProtocol.Wires.Replay

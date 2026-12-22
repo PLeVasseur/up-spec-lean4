@@ -697,6 +697,14 @@ def routeIds (st : Streamer) : List Nat := st.routes.map (·.1.id)
 def activate (routes : List Route) : Option Streamer :=
   if (routes.map Route.id).Nodup then some { routes := routes.map (·, {}) } else none
 
+/-- Checked activation over the held `activate`: besides unique route identities, every route
+must reserve a distinct exact source address. Two routes reserving one address make the
+deployment inconsistent, because `ingest` would admit and account each such frame on both, so
+activation refuses it before any generation (`req~up-streamer-config-exact-addresses~1`,
+`req~up-streamer-config-invalid-refused~1`). -/
+def activateChecked (routes : List Route) : Option Streamer :=
+  if (routes.map Route.source).Nodup then activate routes else none
+
 /-- One ingress message: find the reserving route first, then apply that route's transition;
 otherwise record the unreserved count, unsent RPC report, and explicit generation evidence. -/
 def ingest (st : Streamer) (f : Frame) (cap : Capacity) (wall : Option Nat) (who : CounterOwner)

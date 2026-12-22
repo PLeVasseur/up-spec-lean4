@@ -13,6 +13,22 @@ import UPProtocol.Spec.Basics.Hex
 basics/uri.adoc:429–431,614–622,711–715,995–1040, `dsn~uri-path-mapping~4`,
 `dsn~uri-host-only~3`, `dsn~uri-pattern-matching~4`,
 `req~uri-entity-type-id-registry-assignment~1`.
+basics/uri.adoc:441–448,921–923,939–941 (instance interval and text conversion),
+`dsn~uri-entity-instance-id~2`, `req~uri-serialization-to-uri~1`,
+`req~uri-serialization-from-uri~1`.
+basics/uri.adoc:542–544,551–553,560–562,569–571,578–580,587–589,596–605 (scheme, query,
+fragment and relative references), `dsn~uri-scheme~2`, `dsn~uri-scheme-reject~1`,
+`dsn~uri-no-query~1`, `dsn~uri-no-query-reject~1`, `dsn~uri-no-fragment~1`,
+`dsn~uri-no-fragment-reject~1`, `dsn~uri-relative-ref-accepted~1`.
+basics/uri.adoc:655–657,664–666,673–675,682–684 (authority), `dsn~uri-authority-mapping~2`,
+`dsn~uri-authority-mapping-from-uuri~1`, `dsn~uri-authority-empty~1`,
+`dsn~uri-authority-non-empty-from-uuri~1`.
+basics/uri.adoc:729–731,738–740,747–749,756–758,765–767,774–776,783–785,792–794,810–812
+(path segments), `dsn~uri-path-ue-type-id~1`, `dsn~uri-path-ue-type-id-base16~2`,
+`dsn~uri-path-ue-instance-id~1`, `dsn~uri-path-ue-instance-id-base16~2`,
+`dsn~uri-path-ue-version-major~1`, `dsn~uri-path-ue-version-major-base16~2`,
+`dsn~uri-path-resource-id~1`, `dsn~uri-path-resource-id-base16~2`,
+`dsn~uri-path-accept-lowercase~1`.
 basics/name_number_registry.adoc:42–75, basics/namespace.adoc:64–66,
 `dsn~namespace-name-hierarchical~1`, basics/versioning.adoc:49–66,182–200,
 `dsn~versioning-major-incompatible~2`, `dsn~versioning-successor-identity~1`,

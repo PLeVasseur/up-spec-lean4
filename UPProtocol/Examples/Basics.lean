@@ -1102,6 +1102,20 @@ private def forged : Ticket := { grant with scope := { scope with route := 10 } 
     (operateIn done h release none).2.2 == some .invalidTicket
 
 end Accounting
+
+/-! ### W0C-HAMMERFIX-A1 `H2-08`: a bare trailing `-` after later-version flags
+
+The default reading keeps the pinned W3C rule (flags end the value or are followed by `-`); the
+opt-in `nonEmptyExtensionPolicy` refuses the empty extension. Version `00` refuses it either way. -/
+#guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-"
+#guard !traceValueWithPolicy nonEmptyExtensionPolicy
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-"
+#guard traceValueWithPolicy nonEmptyExtensionPolicy
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x"
+#guard traceValueWithPolicy nonEmptyExtensionPolicy
+  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+#guard !traceValueKnownPrefix "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-"
+
 end UPProtocol.Basics.Examples
 
 /-! ## Additional Basics checks

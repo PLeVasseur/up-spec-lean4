@@ -71,17 +71,23 @@ structure ArbitratedResponse (α : Type) extends Response α where
   /-- Consume with `postTie` only, before the frame gates. -/
   tieDebit : Option TieRefusal
 
-/-- Serialized reply reception with frame-and-timeout arbitration. The
-clocks are judged separately through `profileTime` using the wall reading, call deadline,
-creation time, matched TTL and operation bound. Missing age evidence, an aged response or a
-missed operation bound is a frame-only refusal that leaves the call pending; call expiry and a
-failed clock read end it, and a failed call-clock read posts no frame debit. Membership is still
-checked before any clock, and a still-pending call is closed only strictly after `D`. -/
+/-- Serialized reply reception with frame-and-timeout arbitration. A due call (`callDue`:
+strictly after `D`, or a failed wall read) ends with expiry first, exactly as the execution
+layer closes every due call before an arrival acts. The frame then ties to no open tenure: it
+is the one execution debit `late`, with no membership check, no frame debit and no change to
+the cause the expiry names (`req~ssr-rpc-ttl-end-names-last-refusal~3`,
+`req~ssr-clock-failure-no-frame-refusal~1`). On a call that is not due the clocks are judged
+separately through `profileTime` using the wall reading, call deadline, creation time, matched
+TTL and operation bound. Missing age evidence, an aged response or a missed operation bound is a
+frame-only refusal that leaves the call pending. Membership is still checked before any frame
+clock, and a still-pending call is closed only strictly after `D`. -/
 def receiveReplyArbitrated {α : Type} (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (d : Composition α)
     (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks) (available : Bool) :
     ArbitratedResponse α :=
-  match decideTenure c tie with
+  if callDue c k.wall then
+    ⟨⟨UPProtocol.Wires.Rpc.step (α := Unit) c k.wall .timer, none, none, []⟩, some .late⟩
+  else match decideTenure c tie with
   | .error why => ⟨⟨{ call := c }, none, none, []⟩, some why⟩
   | .ok token =>
     let v := fun (_ : Unit) => profileTime c.deadline k

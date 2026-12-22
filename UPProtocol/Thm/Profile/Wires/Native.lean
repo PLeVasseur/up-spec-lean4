@@ -535,16 +535,38 @@ theorem assess_copy_is_assess_profile (ctx : ProfileContext) (m : ProfileMode) (
       assessProfile ctx m a f now op created ttl copy :=
   rfl
 
-/-- A failed tie reads no payload and leaves the call unchanged. -/
+/-- A failed tie on a call that is not due reads no payload and leaves the call unchanged. -/
 theorem failed_tie_zero_reads (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (a : Agreement) (f : Frame) (now : Option Nat)
     (op : Unit → Bool) (created ttl : Option Nat) (copy : CopyObservation)
-    (why : TieRefusal) (bad : decideTenure c tie = .error why) :
+    (why : TieRefusal) (timely : callDue c now = false)
+    (bad : decideTenure c tie = .error why) :
     let r := assessCopy ctx (.reply c tie) a f now op created ttl copy
     r.2 = [] ∧ r.1.outcome = .error .tie ∧ r.1.client = some {call := c} ∧
       r.1.charge = none ∧ r.1.tieDebit = some why ∧ r.1.gates = [] ∧
       r.1.completion = none ∧ r.1.probes.wireInvocations = 0 := by
-  simp [assessCopy, assessRoute, transition, bad]
+  simp [assessCopy, assessRoute, transition, timely, bad]
+
+/-- On a due call (strictly after `D`, or with a failed wall read) the call expires first and the
+arriving frame is the one execution debit `late`. No gate is entered, so membership is never
+consulted; nothing is read or copied, no frame debit is posted, and the expiry names the cause
+the call already had (`req~ssr-rpc-ttl-end-names-last-refusal~3`,
+`req~ssr-clock-failure-no-frame-refusal~1`). -/
+theorem due_reply_expires_first (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
+    (tie : ResponseTie) (a : Agreement) (f : Frame) (now : Option Nat)
+    (op : Unit → Bool) (created ttl : Option Nat) (copy : CopyObservation)
+    (due : callDue c now = true) :
+    let t := transition ctx (.reply c tie) a f now op created ttl copy
+    t.trace = [] ∧ t.image = none ∧ t.report.outcome = .error .tie ∧
+      t.report.tieDebit = some .late ∧ t.report.charge = none ∧ t.report.gates = [] ∧
+      t.report.completion = none ∧ t.report.probes.wireInvocations = 0 ∧
+      ∃ u, t.report.client = some u ∧ u.call.openCall = false ∧ u.call.last = c.last ∧
+        u.call.advisory = c.advisory ∧ u.timeout = some (UPProtocol.Wires.Rpc.timeoutName c) := by
+  have h := arbitrate_due_expires_first (α := Unit) c now .timer due
+  simp only [arbitrateStep, due, ↓reduceIte] at h
+  simp only [transition, due, ↓reduceIte]
+  exact ⟨trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial, _, rfl, h.2.1,
+    h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2⟩
 
 /-- The transition makes its copy pass, holds its image and reaches its verdict exactly as
 admission did, whenever it holds an image or made a pass: every common gate let the frame
@@ -566,13 +588,16 @@ theorem transition_from_admit (ctx : ProfileContext) (m : ProfileMode) (a : Agre
     by_cases hp : encodingExit a f.packet = .matched <;>
     simp_all [transition, UPProtocol.Wires.Rpc.screen, profileReject]
   | reply c tie =>
-    cases hc : decideTenure c tie with
-    | error why => simp [transition, hc] at h
-    | ok token =>
-      by_cases hm : member c.plan f.packet.sender = true <;>
-      cases hv : profileTime c.deadline ⟨now, created, ttl, op ()⟩ <;>
-      by_cases hp : encodingExit a f.packet = .matched <;>
-      simp_all [transition, UPProtocol.Wires.Rpc.screen, profileReject, lateReport]
+    cases hd : callDue c now with
+    | true => simp [transition, hd] at h
+    | false =>
+      cases hc : decideTenure c tie with
+      | error why => simp [transition, hd, hc] at h
+      | ok token =>
+        by_cases hm : member c.plan f.packet.sender = true <;>
+        cases hv : profileTime c.deadline ⟨now, created, ttl, op ()⟩ <;>
+        by_cases hp : encodingExit a f.packet = .matched <;>
+        simp_all [transition, UPProtocol.Wires.Rpc.screen, profileReject, lateReport]
 
 /-- A copy pass of the full transition happens only when every common gate let the frame
 through to admission: the reads and the verdict are then exactly admission's. -/
@@ -611,13 +636,20 @@ theorem acquire_of_none (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     have := (acquire_of_some ctx m a f now op created ttl copy t ht x h).1
     rw [hi] at this; cases this
 
-/-- A wrong tenure or a closed call is never acquired: no image of such a frame exists. -/
+/-- A wrong tenure, a closed call or a due call is never acquired: no image of such a frame
+exists. -/
 theorem failed_tie_not_acquired (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (a : Agreement) (f : Frame) (now : Option Nat)
     (op : Unit → Bool) (created ttl : Option Nat) (copy : CopyObservation)
-    (why : TieRefusal) (bad : decideTenure c tie = .error why) :
-    acquireCopy ctx (.reply c tie) a f now op created ttl copy = none :=
-  acquire_of_none _ _ _ _ _ _ _ _ _ _ _ (by simp [transition, bad])
+    (why : TieRefusal) (bad : callDue c now = true ∨ decideTenure c tie = .error why) :
+    acquireCopy ctx (.reply c tie) a f now op created ttl copy = none := by
+  refine acquire_of_none _ _ _ _ _ _ _ _ _ _ _ ?_
+  cases hd : callDue c now with
+  | true => simp [transition, hd]
+  | false =>
+    rcases bad with due | bad
+    · rw [hd] at due; cases due
+    · simp [transition, hd, bad]
 
 /-- `receiveCopy_trace_exact` (PRECHECK B07, ODD-B-B14): on the public transition, a frame
 refused by the pre-acquisition admission (including a definite Value whose writer identity is
@@ -706,14 +738,17 @@ theorem uncontained_no_exposure (store : LeaseStore) (ctx : ProfileContext) (m :
           simp [transition, UPProtocol.Wires.Rpc.screen, hm, ht, he, admitFrame, hp,
             profileReject, early]
       | reply c tie =>
-        cases hc : decideTenure c tie with
-        | error why => simp [transition, hc]
-        | ok token =>
-          cases hm : member c.plan f.packet.sender <;>
-          cases hv : profileTime c.deadline ⟨now, created, ttl, op ()⟩ <;>
-          cases he : encodingExit a f.packet <;>
-            simp [transition, hc, UPProtocol.Wires.Rpc.screen, hm, hv, he, admitFrame, hp,
-              lateReport, profileReject, early]
+        cases hd : callDue c now with
+        | true => simp [transition, hd]
+        | false =>
+          cases hc : decideTenure c tie with
+          | error why => simp [transition, hd, hc]
+          | ok token =>
+            cases hm : member c.plan f.packet.sender <;>
+            cases hv : profileTime c.deadline ⟨now, created, ttl, op ()⟩ <;>
+            cases he : encodingExit a f.packet <;>
+              simp [transition, hd, hc, UPProtocol.Wires.Rpc.screen, hm, hv, he, admitFrame,
+                hp, lateReport, profileReject, early]
 
 /-! ## Probes of one copy-route admission -/
 
@@ -1146,11 +1181,14 @@ theorem completion_from_verified (ctx : ProfileContext) (c : UPProtocol.Wires.Rp
     (h : (assessRoute ctx (.reply c tie) a f now op created ttl copy).1.completion = some o) :
     ∃ p shape, (assessRoute ctx (.reply c tie) a f now op created ttl copy).1.verified = some p ∧
       o = UPProtocol.Wires.Rpc.outcome p shape none := by
-  cases hc : decideTenure c tie with
-  | error why => simp [assessRoute, transition, hc] at h
-  | ok token =>
-    simp only [assessRoute, transition, hc] at h ⊢
-    exact response_decision_verified _ o h
+  cases hd : callDue c now with
+  | true => simp [assessRoute, transition, hd] at h
+  | false =>
+    cases hc : decideTenure c tie with
+    | error why => simp [assessRoute, transition, hd, hc] at h
+    | ok token =>
+      simp only [assessRoute, transition, hd, hc, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      exact response_decision_verified _ o h
 
 /-- If a Value shape lacks ANY required check (even at equal extents `P = E = 48`),
 `publishProfileValue` emits one `.nativeShape` refusal and NO view; a still-open call has its
@@ -1203,22 +1241,23 @@ theorem frame_only_keeps_call {c : UPProtocol.Wires.Rpc.Client}
   have late : ¬ c.deadline < t := Nat.not_lt.mpr timely
   generalize callCause why = cause at keeps ⊢
   cases cause <;> simp [UPProtocol.Wires.Rpc.Failure.endsCall] at keeps <;>
-    simp [arbitrateStep, UPProtocol.Wires.Rpc.step, UPProtocol.Wires.Rpc.refuse,
-      UPProtocol.Wires.Rpc.claimed, token.pending, late]
+    simp [arbitrateStep, callDue, UPProtocol.Wires.Rpc.step, UPProtocol.Wires.Rpc.refuse,
+      UPProtocol.Wires.Rpc.claimed, token.pending, late, timely]
 
-/-- A tied response from a nonmember stops at membership: the gate trace is membership only,
-and the transition is the same whatever the operation outcome and clocks would have been, so
-the time verdict is never consulted. -/
+/-- A response from a nonmember that ties to a call which is not due stops at membership: the
+gate trace is membership only, and the transition is the same whatever the operation outcome,
+response age and matched TTL would have been, so the frame's time verdict is never consulted.
+Only the call's own due state, which is settled before any tie, comes first. -/
 theorem reply_nonmember_skips_time (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (a : Agreement) (f : Frame) (now : Option Nat)
     (op op' : Unit → Bool) (created ttl created' ttl' : Option Nat) (copy : CopyObservation)
-    (token : UPProtocol.Wires.Rpc.Claim c)
+    (token : UPProtocol.Wires.Rpc.Claim c) (timely : callDue c now = false)
     (ok : decideTenure c tie = .ok token)
     (missing : member c.plan f.packet.sender = false) :
     let r := assessRoute ctx (.reply c tie) a f now op created ttl copy
     r.1.gates = [.membership] ∧ r.1.outcome = .error .membership ∧ r.2 = [] ∧
       r = assessRoute ctx (.reply c tie) a f now op' created' ttl' copy := by
-  simp [assessRoute, transition, ok, UPProtocol.Wires.Rpc.screen, missing,
+  simp [assessRoute, transition, timely, ok, UPProtocol.Wires.Rpc.screen, missing,
     UPProtocol.Wires.Rpc.Screen.trace, profileReject]
 
 /-! ## Custody and profile accounting -/
@@ -1401,10 +1440,12 @@ theorem receive_copy_installed (store : LeaseStore) (ctx : ProfileContext) (m : 
     refine ⟨l, rfl, ?_⟩
     simpa [installed, hs, and_assoc] using live
 
-/-- A missing age decision cannot advance to protection, payload access or completion. -/
+/-- On a call that is not due, a missing age decision cannot advance to protection, payload
+access or completion. -/
 theorem native_age_required (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation) (token : UPProtocol.Wires.Rpc.Claim c)
+    (timely : callDue c now = false)
     (ok : decideTenure c tie = .ok token) (mem : member c.plan f.packet.sender = true)
     (missing : UPProtocol.Wires.Rpc.Clocks.ageDecided ⟨now,created,ttl,op ()⟩ = false) :
     let t := transition ctx (.reply c tie) a f now op created ttl copy
@@ -1412,7 +1453,7 @@ theorem native_age_required (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Cli
       t.report.completion = none ∧ t.report.probes.wireInvocations = 0 := by
   have no : profileTime c.deadline ⟨now,created,ttl,op ()⟩ ≠ .onTime := by
     simp [profile_time_checked, missing]
-  simp only [transition, ok, UPProtocol.Wires.Rpc.screen, mem, Bool.not_false,
+  simp only [transition, timely, ok, UPProtocol.Wires.Rpc.screen, mem, Bool.not_false,
     beq_eq_false_iff_ne.mpr no,
     Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   unfold lateReport
@@ -1435,30 +1476,32 @@ theorem judge_inner_limit (ctx : ProfileContext) (m : ProfileMode) (a : Agreemen
 theorem refused_reply_no_exposure (store : LeaseStore) (ctx : ProfileContext)
     (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie) (a : Agreement) (f : Frame)
     (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat) (copy : CopyObservation)
-    (bad : (transition ctx (.reply c tie) a f now op created ttl copy).report.outcome.isOk =
-      false) :
+    (bad : ∀ shape,
+      (transition ctx (.reply c tie) a f now op created ttl copy).report.outcome ≠ .ok shape) :
     let r := receiveCopy store ctx (.reply c tie) a f now op created ttl copy
     r.1.completion = none ∧ r.2 = none := by
   constructor
   · change (assessRoute ctx (.reply c tie) a f now op created ttl copy).1.completion = none
-    cases hc : decideTenure c tie with
-    | error => simp [assessRoute, transition, hc]
-    | ok token =>
-      simp only [transition, assessRoute, hc] at bad ⊢
-      unfold responseDecision
-      split
-      · rfl
-      · rename_i _ _ accept _
-        rw [accept] at bad; contradiction
-      · rfl
+    cases hd : callDue c now with
+    | true => simp [assessRoute, transition, hd]
+    | false =>
+      cases hc : decideTenure c tie with
+      | error => simp [assessRoute, transition, hd, hc]
+      | ok token =>
+        simp only [transition, assessRoute, hd, hc, Bool.false_eq_true, ↓reduceIte] at bad ⊢
+        unfold responseDecision
+        split
+        · rfl
+        · rename_i _ _ accept _
+          exact absurd accept (bad _)
+        · rfl
   · cases hv : (receiveCopy store ctx (.reply c tie) a f now op created ttl copy).2 with
     | none => rfl
     | some v =>
       obtain ⟨_, x, hx, ok⟩ := receive_copy_view store ctx _ a f now op created ttl copy v hv
       have accepted := (validate_image_checked store ctx _ a x x.writer v ok).2.2.1
       have eq := (acquire_of_some ctx _ a f now op created ttl copy _ rfl x hx).2
-      rw [← eq, accepted] at bad
-      contradiction
+      exact absurd (eq.symm.trans accepted) (bad _)
 
 /-! ## Concrete witnesses -/
 

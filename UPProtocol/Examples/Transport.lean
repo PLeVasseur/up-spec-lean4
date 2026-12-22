@@ -116,21 +116,38 @@ private def selfEnded := (unregister (dispatch queued 1000).2 registration (some
 #guard serviceName "local" publication == some "up/device1/3BA/1/3/9876"
 #guard iceAdmitted [.inlineBytes 8] [.inlineBytes 8] true true true
 #guard !iceAdmitted [.inlineBytes 8] [.inlineBytes 8] true false true
--- The Zenoh vector supplies the codec pair. Only the outer framing is modeled.
+-- The sealed 41-byte Zenoh vector (up-l1/bindings/zenoh.adoc:141–155) supplies the codec pair,
+-- with the vendor-assigned source `up:/80AB/1/3/80CD`. Only the outer framing is modeled.
 private def zenohVector : Bytes :=
+  [0x01,0x0A,0x12,0x09,0xE6,0x71,0x00,0x00,0x00,0x00,0x93,0x01,0x11,0x10,
+   0xD4,0xC3,0xE6,0x17,0xEF,0x42,0x93,0x10,0x01,0x1A,0x0C,0x10,0xAB,0x81,
+   0x02,0x18,0x01,0x20,0x03,0x28,0xCD,0x81,0x02,0x28,0x02,0x60,0x07]
+private def zenohFields : Message :=
+  { id := ⟨0x01930000000071E6,0x9342EF17E6C3D410⟩, source := ⟨"",0x80AB,1,3,0x80CD⟩
+    kind := .publish, priority := .cs1, encoding := some 7 }
+private def zenohEmpty := { zenohFields with payload := some [] }
+-- Control only: type `0x10AB` frames and decodes, but lies in the reserved range that
+-- `req~uri-entity-type-id-registry-assignment~1` lets no author be assigned.
+private def zenohReservedVector : Bytes :=
   [0x01,0x0A,0x12,0x09,0xE6,0x71,0x00,0x00,0x00,0x00,0x93,0x01,0x11,0x10,
    0xD4,0xC3,0xE6,0x17,0xEF,0x42,0x93,0x10,0x01,0x1A,0x0B,0x10,0xAB,0x21,
    0x18,0x01,0x20,0x03,0x28,0xCD,0x81,0x02,0x28,0x02,0x60,0x07]
-private def zenohFields : Message :=
-  { id := ⟨0x01930000000071E6,0x9342EF17E6C3D410⟩, source := ⟨"",0x10AB,1,3,0x80CD⟩
-    kind := .publish, priority := .cs1, encoding := some 7 }
-private def zenohEmpty := { zenohFields with payload := some [] }
+private def zenohReservedFields := { zenohFields with source := ⟨"",0x10AB,1,3,0x80CD⟩ }
 
-#guard zenohVector.length == 40 && zenohAttributes (some zenohVector) == some zenohVector.tail
+#guard zenohVector.length == 41 && zenohAttributes (some zenohVector) == some zenohVector.tail
 #guard (zenoh (fun _ => zenohVector.tail) "local" zenohEmpty).map Resource.attachment ==
   some zenohVector
 #guard zenohReceive (some zenohVector) [] (fun bs => if bs == zenohVector.tail then
   some zenohFields else none) == some zenohEmpty
+#guard zenohFields.source.service == 0x80AB && Basics.UUri.eligible 0x80AB == some .vendor
+#guard (zenohVector.drop 24).take 5 == [0x0C,0x10,0xAB,0x81,0x02]
+#guard zenohReservedVector.length == 40 && zenohReservedVector != zenohVector &&
+  zenohReservedVector.take 24 == zenohVector.take 24 &&
+  zenohReservedVector.drop 28 == zenohVector.drop 29
+#guard zenohReceive (some zenohReservedVector) [] (fun bs =>
+  if bs == zenohReservedVector.tail then some zenohReservedFields else none) ==
+    some { zenohReservedFields with payload := some [] }
+#guard zenohReservedFields.source.service == 0x10AB && (Basics.UUri.eligible 0x10AB).isNone
 #guard zenohAttributes (some [1]) == none && zenohAttributes (some [2,7]) == none
 #guard zenohAttributes (some [1,7]) == some [7]
 #guard zenohReceive (some [1,7]) [] (fun _ => some publication) == some publication
@@ -702,6 +719,23 @@ private def optionalCfg : Setup := ⟨loan,optional,0,[8,16],by decide⟩
   checkEnvelope optional 0 sample == some (partsOf bytes []) &&
     (checkEnvelope limits 0 sample).isNone
 #guard (emit optionalCfg (some 3) [1]).isNone
+
+
+/-! ### W0C-HAMMERFIX-A1 `H2-06c`: checked inspection refuses a wildcard source hint
+
+Assembled at base 8: the held diagnostic round-trips the all-wildcard source hint, the checked
+diagnostic refuses it and keeps the concrete one, and the null base or alignment `3` is refused. -/
+#guard
+  let r : Limits := { metadata := 64, payload := 64, alignment := 8 }
+  let wild : Parts := { source := "//*/FFFF/FFFF/FF/FFFF".toUTF8.data.toList, sink := []
+                        metadata := [1], payload := [7] }
+  let good : Parts := { wild with
+    source := (⟨"ecua", 1, 1, 1, 0x8000⟩ : Uri).render.toUTF8.data.toList }
+  let bsW := assemble wild (header wild 8 8)
+  let bsG := assemble good (header good 8 8)
+  checkEnvelope r 8 bsW == some wild && checkEnvelopeChecked r 8 bsW == none &&
+  checkEnvelopeChecked r 8 bsG == some good && checkEnvelopeChecked r 0 bsG == none &&
+  checkEnvelopeChecked { r with alignment := 3 } 8 bsG == none
 
 end Envelope
 

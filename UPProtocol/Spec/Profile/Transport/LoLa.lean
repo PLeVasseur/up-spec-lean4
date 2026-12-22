@@ -14,14 +14,18 @@ work budgets, and actor-specific completion events above neutral
 
 `ProfileKind`, `LoLaBudget`, `ProfileSetup`, `rustSetup`, `Cause`, `handBack`,
 `CompletionRecord`, `Receiver`, `discard`, `release`, `forget`, `complete`, `Result`,
-`pull`, `revisit`.
+`pull`, `revisit`, `RegisteredCallable`, `RegisteredCallable.minimumElapsed`, `mayFree`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Profile.Transport.LoLa` for proofs of `fields_first`,
 `refusal_hides_payload`, `rust_length`, `discard_once`, `setup_enforces_return_covers_owners`,
 `pull_respects_owner_limit`, `pull_preserves_bounds`, `revisit_preserves_bounds`,
-`release_always_succeeds`, `complete_emits_observation_once`.
+`release_always_succeeds`, `complete_emits_observation_once`, `no_point_never_free`,
+`no_point_never_free_idle`, `mayFree_custody_independent`,
+`documented_point_kept_until_reached`, `documented_point_reached_frees`,
+`minimum_kept_until_elapsed`, `minimum_not_no_use_point`, `mayFree_iff`,
+`minimum_boundary`.
 
 ## up-spec References
 
@@ -30,6 +34,14 @@ See `UPProtocol.Thm.Profile.Transport.LoLa` for proofs of `fields_first`,
 * `safety/requirements/up-rust/up-l1/bindings/lola/sample-envelope-and-refusals.adoc`
   * `req~ssr-binding-lola-envelope-checks~1`
   * `req~ssr-binding-lola-pull-refused-sample-one-work-unit~1`
+* `safety/requirements/up-rust/up-l1/bindings/lola/sample-and-callback-lifetimes.adoc`
+  * `req~ssr-binding-lola-callback-documented-point~1`
+  * `req~ssr-binding-lola-callback-documented-point-uses~1`
+  * `req~ssr-binding-lola-callback-no-point~1`
+  * `req~ssr-binding-lola-callback-no-point-uses~1`
+  * `req~ssr-binding-lola-callback-minimum-kept~3`
+  * `req~ssr-binding-lola-callback-minimum-uses-kept~1`
+  * `req~ssr-binding-lola-callback-minimum-not-no-use-point~1`
 * `safety/requirements/up-rust/up-l1/bindings/lola/capacity-and-overflow.adoc`
 * `safety/requirements/up-rust/up-l1/runtime/transitive-cleanup-and-capacity.adoc`
 -/
@@ -263,5 +275,48 @@ def revisit (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
         counts := (route, why) :: a.counts }
       return pullLoop cfg parse false ok pending (cfg.budget.workLimit - 1) (Nat.sub_le _ _)
   else some (.denied (cfg.handle.receiveStatus .zeroCopy .pull), s)
+
+/-- A callable that the binding registered with LoLa, with the no-use point that LoLa's
+documentation names for it, if any, and the minimum validity that LoLa publishes for it, if
+any. The custody lists of `Receiver` say nothing about callable lifetime, so this record stands
+beside the receiver and changes none of its transitions. -/
+structure RegisteredCallable where
+  /-- Registration identity. -/
+  id : Nat
+  /-- The documented point after which LoLa uses neither the callable nor what it uses.
+  `none` when LoLa's documentation names no such point. -/
+  noUsePoint : Option Nat := none
+  /-- Published minimum validity, as time elapsed since registration: the callable and every
+  address and captured dependency given with it stay valid at least this long, even when the
+  documented no-use point comes earlier. `none` when LoLa publishes no minimum. A minimum is
+  never a no-use point (`req~ssr-binding-lola-callback-minimum-kept~3`,
+  `req~ssr-binding-lola-callback-minimum-uses-kept~1`,
+  `req~ssr-binding-lola-callback-minimum-not-no-use-point~1`). -/
+  minValidity : Option Nat := none
+  deriving DecidableEq, Repr
+
+/-- Whether the published minimum validity of `c` has run out once `elapsed` has passed since
+registration. With no published minimum nothing beyond the no-use point is required. -/
+def RegisteredCallable.minimumElapsed (c : RegisteredCallable) (elapsed : Nat) : Bool :=
+  c.minValidity.all (· ≤ elapsed)
+
+/-- Whether the binding may free a registered callable and what it uses, in receiver state
+`s`, once LoLa has passed the no-use points in `reached` and `elapsed` has passed since
+registration (`req~ssr-binding-lola-callback-documented-point~1`,
+`req~ssr-binding-lola-callback-documented-point-uses~1`,
+`req~ssr-binding-lola-callback-no-point~1`,
+`req~ssr-binding-lola-callback-no-point-uses~1`,
+`req~ssr-binding-lola-callback-minimum-kept~3`,
+`req~ssr-binding-lola-callback-minimum-uses-kept~1`).
+Only a documented point that has been passed permits the free, and only once any published
+minimum validity has also run out. Custody grants nothing: an empty pending list or an idle
+queue is not a no-use point. A published minimum alone is never a no-use point
+(`req~ssr-binding-lola-callback-minimum-not-no-use-point~1`). Without a documented point the
+callable stays valid until the process is gone, which no receiver state models. -/
+def mayFree {cfg : ProfileSetup} (_s : Receiver cfg) (reached : List Nat) (elapsed : Nat)
+    (c : RegisteredCallable) : Bool :=
+  match c.noUsePoint with
+  | none => false
+  | some p => reached.contains p && c.minimumElapsed elapsed
 
 end UPProtocol.Profile.Transport.LoLa

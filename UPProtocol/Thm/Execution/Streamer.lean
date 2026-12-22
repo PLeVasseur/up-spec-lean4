@@ -16,7 +16,8 @@ bind RPC error generation evidence to the journal and unreserved event log.
 `transfer_faithfulUnder`, `corrupt_conversion_rejected`, and
 `streamer_metadata_forwarding_regression`
 establish semantic metadata conversion preservation under route-bound `MetadataSemantics` across
-the full forwarding path (see also `reachable_forwarded_faithfulUnder` in `Conservation`). The small
+the full forwarding path (see also `reachable_forwarded_faithfulUnder` in `Conservation`).
+`default_semantics_clears_claim` shows that a route binding no semantics keeps no claim. The small
 traces below exercise `req~up-streamer-refusal-cause-precedence~2`, absent messages, and in-progress
 submissions.
 
@@ -109,10 +110,19 @@ theorem expiry_first (r : Route) (g : Bool) (w : Option Nat) (f : Frame)
     (known : expiry f w = some .expired) :
     refusal r g w f = some .expired := (refusal_precedence r g w f).1 known
 
+/-- An admitted frame also passes the held static decision `limitsUnder`. -/
+theorem limits_none_under (r : Route) (f : Frame) (ok : limits r f = none) :
+    limitsUnder r.semantics r f = none := by
+  unfold limits at ok
+  split at ok
+  · contradiction
+  · exact ok
+
 /-- No frame admitted for forwarding can bypass the common decoded shape checks. -/
 theorem admitted_shape (r : Route) (f : Frame) (ok : limits r f = none) :
     f.id.valid ∧ f.trace.all traceValid ∧ shape f := by
-  unfold limits limitsUnder at ok
+  have ok := limits_none_under r f ok
+  unfold limitsUnder at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   simp_all [envelope, and_assoc]
@@ -234,7 +244,7 @@ private theorem selected (sem : MetadataSemantics) (r : Route) (f : Frame)
 /-- Admitted bytes are witnessed on the actual branch, including declined eligible reuse. -/
 theorem admitted_witnessed (r : Route) (f : Frame) (ok : limits r f = none) :
     witnessed (transfer r f) = true ∧ witnessedUnder r.semantics r (transfer r f) = true := by
-  have h := selected r.semantics r f ok
+  have h := selected r.semantics r f (limits_none_under r f ok)
   refine ⟨?_, h⟩
   simp only [witnessedUnder, Bool.and_eq_true] at h
   exact h.1.1
@@ -344,10 +354,12 @@ theorem convert_required (route : Route) (input : Frame) (bytes : Bytes)
 /-- Lack of conversion is refused as `.metadata` after earlier checks. -/
 theorem metadata_refusal (route : Route) (input : Frame)
     (src : input.source = route.source) (checked : envelope input)
-    (fits : width input ≤ route.envelopeSlots)
+    (fits : headerWidth input ≤ route.envelopeSlots)
     (bad : input.metadata.reusable = false) (missing : input.metadata.conversion = none) :
     limits route input = some .metadata := by
-  simp [limits, limitsUnder, src, checked, Nat.not_lt.mpr fits, metadataOK, useRaw, bad, missing]
+  have w : width input ≤ route.envelopeSlots := Nat.le_trans (Nat.le_add_right _ _) fits
+  simp [limits, limitsUnder, src, checked, Nat.not_lt.mpr fits, Nat.not_lt.mpr w, metadataOK,
+    useRaw, bad, missing]
 
 /-- Corrupting the protected context violates carrier fidelity on every binding. -/
 theorem context_required (route : Route) (input : Frame) (out : Transfer)
@@ -565,6 +577,15 @@ theorem transfer_faithfulUnder (sem : MetadataSemantics) (route : Route) (input 
   · intro h
     simp [transferUnder] at h ⊢
     simp [h]
+
+/-- A route binding no metadata semantics of its own has no coverage evidence. The fail-closed
+`MetadataSemantics.default` reports every placement as a covered-input change, so no transfer
+on such a route keeps the protection claim, whether the bytes are reused, relocated or converted
+(`req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`). -/
+theorem default_semantics_clears_claim (route : Route) (input : Frame)
+    (unbound : route.semantics = MetadataSemantics.default) :
+    (transfer route input).claimed = false := by
+  simp [transfer, transferUnder, unbound, MetadataSemantics.default]
 
 /-- For ineligible metadata (`req~up-streamer-carrier-metadata-convert-or-refuse~1`),
 `req~up-streamer-carrier-metadata-conversion-meaning-preserved~1` and
@@ -1122,6 +1143,113 @@ theorem capacity_code (reason : UCode) :
   let rt := { r with semantics := sem }
   let msg := { f with metadata := { raw := [2], conversion := some [1] }, meaning := [1] }
   limits rt msg == none && (transfer rt msg).converted && (transfer rt msg).metadata == [1]
+
+
+/-! ## W0C-HAMMERFIX-A1 `H2-09`, `H3-07` -/
+
+/-- A reserved native frame that needs more envelope fields than the egress offers is refused as
+`.envelope` (`req~up-streamer-frame-checked-envelope~1`). -/
+theorem limits_native_envelope (r : Route) (f : Frame) (n e i st : Nat)
+    (hp : f.payload = .native n e i st) (hs : f.source = r.source)
+    (hw : width f + 1 > r.envelopeSlots) : limits r f = some .envelope := by
+  simp [limits, headerWidth, hp, hs, hw]
+
+/-- Within the envelope, `limits` is the held `limitsUnder` decision. -/
+theorem limits_eq_under (r : Route) (f : Frame) (hw : headerWidth f ≤ r.envelopeSlots) :
+    limits r f = limitsUnder r.semantics r f := by
+  simp [limits, Nat.not_lt.mpr hw]
+
+/-- Without a native payload the envelope width is the held `width`. -/
+theorem headerWidth_not_native (f : Frame) (hp : ∀ n e i st, f.payload ≠ .native n e i st) :
+    headerWidth f = width f := by
+  cases h : f.payload with
+  | native n e i st => exact absurd h (hp n e i st)
+  | _ => simp [headerWidth, h]
+
+/-- Checked activation refuses two routes reserving one source address. -/
+theorem activateChecked_dup (routes : List Route) (h : ¬ (routes.map Route.source).Nodup) :
+    activateChecked routes = none := by
+  simp [activateChecked, h]
+
+/-- Checked activation is the held `activate` on distinct source addresses. -/
+theorem activateChecked_spec (routes : List Route) (st : Streamer)
+    (ok : activateChecked routes = some st) :
+    (routes.map Route.source).Nodup ∧ activate routes = some st := by
+  unfold activateChecked at ok
+  split at ok
+  · exact ⟨by assumption, ok⟩
+  · cases ok
+
+private theorem filter_source_le_one (routes : List Route) (x : Uri)
+    (nd : (routes.map Route.source).Nodup) :
+    (routes.filter (fun r => x == r.source)).length ≤ 1 := by
+  induction routes with
+  | nil => simp
+  | cons r rs ih =>
+    simp only [List.map_cons, List.nodup_cons, List.mem_map] at nd
+    by_cases hx : (x == r.source) = true
+    · have none : rs.filter (fun r => x == r.source) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro y hy hyx
+        have : y.source = r.source := by
+          simp only [beq_iff_eq] at hx hyx; rw [← hyx, hx]
+        exact nd.1 ⟨y, hy, this⟩
+      simp [hx, none]
+    · simp only [List.filter_cons, hx]
+      simpa using ih nd.2
+
+/-- After checked activation at most one route reserves any frame, so `ingest` admits and
+accounts each frame on one route only (`req~up-streamer-config-invalid-refused~1`). -/
+theorem activateChecked_single_reserver (routes : List Route) (st : Streamer)
+    (ok : activateChecked routes = some st) (f : Frame) :
+    (st.routes.filter (fun x => reserves x.1 f)).length ≤ 1 := by
+  obtain ⟨nd, act⟩ := activateChecked_spec routes st ok
+  unfold activate at act
+  split at act
+  · cases act
+    rw [List.filter_map, List.length_map]
+    exact filter_source_le_one routes f.source nd
+  · cases act
+
+/-- `H3-07` prong A (no defect): with no retained room the post-failure decision never retains,
+whatever the overflow policy. The sealed text ends retry when the retained budget is full and
+counts it as a send failure answered `ResourceExhausted`; the overflow policy applies only to a
+frame that finds no egress capacity at admission (`req~up-streamer-overflow-policy~1`). -/
+theorem postFailure_full_never_retains (r : Route) (closed : Bool) (t : Ticket)
+    (w : Option Nat) (status : UCode) : postFailure r closed t w status false ≠ .retain := by
+  unfold postFailure failed
+  split
+  · simp
+  · split
+    · simp
+    · split
+      · split <;> simp_all
+      · simp
+
+namespace HammerFixA1
+
+private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
+private def ident : Id := ⟨0x0190000000007001, 0x8000000000000001⟩
+private def route1 : Route :=
+  { id := 1, source := src, ingress := .slot, egress := .slot, names := [7], envelopeSlots := 5 }
+private def route2 : Route := { route1 with id := 2 }
+private def serFrame : Frame :=
+  { id := ident, kind := .publish, source := src, payload := .serialized 0 [0x01] }
+private def natFrame : Frame :=
+  { id := ident, kind := .publish, source := src, payload := .native 7 4 4 0x1000 }
+
+/-- `H2-09` and `H3-07` prong B regression on the Hammer-2 fixture: the native frame needs as many
+envelope fields as the serialized one and is refused the same way, and duplicate source
+reservations are refused at checked activation. -/
+theorem h2_09_envelope_and_activation_regression :
+    headerWidth serFrame = 6 ∧ headerWidth natFrame = 6 ∧
+    limits route1 serFrame = some .envelope ∧ limits route1 natFrame = some .envelope ∧
+    limits { route1 with envelopeSlots := 6 } natFrame = none ∧
+    (activateChecked [route1, route2]).isNone = true ∧
+    (activateChecked [route1]).isSome = true := by
+  decide
+
+end HammerFixA1
 
 end UPProtocol.Execution.Streamer
 

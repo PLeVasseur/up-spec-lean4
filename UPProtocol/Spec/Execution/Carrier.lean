@@ -211,10 +211,13 @@ instance : Repr MetadataSemantics where
   reprPrec _ _ := "<MetadataSemantics>"
 
 /-- Default neutral metadata semantics for routes with empty meaning and zero protection
-context when no stricter wire-grammar decoder is configured. -/
+context when no stricter wire-grammar decoder is configured. It binds no coverage evidence, so
+it fails closed: every placement is reported as a covered-input change (changed or unknown)
+and no protection claim survives a route that binds no semantics of its own
+(`req~up-streamer-carrier-metadata-conversion-no-protection-claim-on-input-change~1`). -/
 def MetadataSemantics.default : MetadataSemantics :=
   { decodeEgress := fun _ _ => some ([], 0)
-    coveredInputChanged := fun _ _ _ _ => false }
+    coveredInputChanged := fun _ _ _ _ => true }
 
 /-- Locked deployment projection. -/
 structure Route where
@@ -354,10 +357,20 @@ def limitsUnder (sem : MetadataSemantics) (r : Route) (f : Frame) : Option Cause
     else if (f.token.getD []).length > r.maxToken then some .token
     else none
 
+/-- Envelope width including a named native representation. The held `width` counts a
+serialized payload's encoding identifier but not the native representation that a native
+frame's header names, so a native frame needs one more envelope field than `width` reports
+(`req~up-streamer-frame-checked-envelope~1`, `req~up-streamer-frame-checked-native-repr~1`). -/
+def headerWidth (f : Frame) : Nat :=
+  width f + (match f.payload with | .native .. => 1 | _ => 0)
+
 /-- Static checks cannot change while a request is parked. Uses the route's bound
-`r.semantics` to validate metadata reuse or conversion before payload checks. -/
+`r.semantics` to validate metadata reuse or conversion before payload checks. A reserved frame
+whose `headerWidth` exceeds the egress envelope is refused as `.envelope` at the envelope
+position of the held `limitsUnder` order (after the reservation check, before metadata). -/
 def limits (r : Route) (f : Frame) : Option Cause :=
-  limitsUnder r.semantics r f
+  if f.source == r.source && headerWidth f > r.envelopeSlots then some .envelope
+  else limitsUnder r.semantics r f
 
 /-- Wall time comes from the sampling event. Creation comes only from the identifier. -/
 def expiry (f : Frame) (wall : Option Nat) : Option Cause :=

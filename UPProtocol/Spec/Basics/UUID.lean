@@ -11,6 +11,7 @@ import UPProtocol.Spec.Basics.Hex
 
 ## up-spec References
 basics/uuid.adoc:29–31,163–165, `dsn~uuid-spec~2`, `req~uuid-hex-and-dash-read~1`.
+basics/uuid.adoc:154–156, `req~uuid-hex-and-dash-write~1`.
 basics/uattributes.adoc:302–307,342–350, `dsn~up-attributes-id~3`,
 `dsn~up-attributes-ttl-timeout~3`.
 -/

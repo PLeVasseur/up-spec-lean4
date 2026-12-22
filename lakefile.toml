@@ -10,3 +10,7 @@ linter.missingDocs = true
 
 [[lean_lib]]
 name = "UPProtocol"
+
+[[lean_lib]]
+name = "UPProtocolCI"
+leanOptions = { warningAsError = true }

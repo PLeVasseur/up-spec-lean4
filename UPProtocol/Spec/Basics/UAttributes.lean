@@ -20,6 +20,7 @@ basics/uattributes.adoc:377–381,741–745,980–1045,
 basics/upriority.adoc:26–58,
 up-core-api/uprotocol/v1/uattributes.proto:29–130, umessage.proto:27–35,
 up-l1/utransport.adoc:334–338, `dsn~utransport-send-refusal-order~1`.
+up-l1/utransport.adoc:243–245, `dsn~utransport-send-error-invalid-parameter~2`.
 -/
 
 namespace UPProtocol.Basics
@@ -144,6 +145,13 @@ abbrev TraceExtensionPolicy := List Char → Option String → Bool
 /-- Default known-prefix extension policy accepting any extension suffix once the
 version-independent visible-ASCII header character domain (`headerChars`) holds. -/
 def knownPrefixPolicy : TraceExtensionPolicy := fun _ _ => true
+
+/-- Opt-in stricter later-version policy that refuses a present but empty extension (`some ""`,
+a bare trailing `-`). The pinned W3C text only requires the flags to end the value or be
+followed by `-`, and leaves later fields unparsed, so `knownPrefixPolicy` keeps accepting a bare
+trailing `-` (`dsn~up-attributes-traceparent~3`). A deployment that wants to refuse it selects
+this policy through `traceValueWithPolicy`. -/
+def nonEmptyExtensionPolicy : TraceExtensionPolicy := fun _ ext => ext != some ""
 
 /-- `dsn~up-attributes-traceparent~3`: Canonical W3C Trace Context Level 3 validator
 (Editor's Draft of 29 June 2026, §3.2, commit `acab820be9db7b3433668baa5cdd43f57f4c4be0`).

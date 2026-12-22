@@ -194,4 +194,66 @@ theorem restart_immediate (p : Policy) (ref : Reference) (run : Option Run) (s :
       .synced ⟨s.incarnation, start s.counter, s.incarnation, some ref.incarnation⟩ := by
   simp [against, classify, inc, newer, show s.incarnation ≠ ref.incarnation by omega]
 
+/-! ## Systemic property wave SPW-1: exact window-age refusal boundary -/
+
+/-- A counter at or above the floor and at least 64 behind the high-water mark is refused as
+`outOfWindow`, leaving the window unchanged. -/
+theorem judge_outOfWindow (route : Route) (w : Window) (c : Nat) (inside : w.floor ≤ c)
+    (old : 64 ≤ w.high - c) :
+    judge route w c = {window := w, refusal := some .outOfWindow} := by
+  have behind : ¬ c > w.high := by omega
+  have above : ¬ c < w.floor := by omega
+  simp [judge, behind, above, old]
+
+/-- `outOfWindow` is reported for exactly a counter not ahead of the high-water mark, at or
+above the floor and at least 64 behind. -/
+theorem judge_outOfWindow_iff (route : Route) (w : Window) (c : Nat) :
+    (judge route w c).refusal = some .outOfWindow ↔
+      c ≤ w.high ∧ w.floor ≤ c ∧ 64 ≤ w.high - c := by
+  constructor
+  · intro h
+    unfold judge at h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    split at h
+    · exact ⟨by omega, by omega, by omega⟩
+    split at h
+    · cases h
+    · dsimp only at h
+      split at h <;> cases h
+  · rintro ⟨_, inside, old⟩
+    rw [judge_outOfWindow route w c inside old]
+
+/-- Age boundary: a counter exactly 63 behind the high-water mark is still inside the window
+and is never refused as `outOfWindow`. -/
+theorem judge_window_edge (route : Route) (w : Window) (c : Nat) (edge : w.high - c ≤ 63) :
+    (judge route w c).refusal ≠ some .outOfWindow := by
+  intro h
+  have := ((judge_outOfWindow_iff route w c).mp h).2.2
+  omega
+
+/-- Age boundary: a counter exactly 64 behind is refused, whether or not it was seen. -/
+theorem judge_window_limit (route : Route) (w : Window) (c : Nat) (inside : w.floor ≤ c)
+    (limit : w.high = c + 64) : (judge route w c).refusal = some .outOfWindow := by
+  rw [judge_outOfWindow route w c inside (by omega)]
+
+/-- The floor is tested before age: a counter below the floor is never `outOfWindow`. -/
+theorem judge_floor_before_age (route : Route) (w : Window) (c : Nat) (below : c < w.floor) :
+    (judge route w c).refusal ≠ some .outOfWindow := by
+  intro h
+  have := ((judge_outOfWindow_iff route w c).mp h).2.1
+  omega
+
+/-- The judgment vocabulary is closed: delivery or one of the four window causes. -/
+theorem judge_refusal_closed (route : Route) (w : Window) (c : Nat) :
+    (judge route w c).refusal = none ∨ (judge route w c).refusal = some .belowFloor ∨
+      (judge route w c).refusal = some .outOfWindow ∨
+      (judge route w c).refusal = some .duplicate ∨
+      (judge route w c).refusal = some .lateTopic := by
+  unfold judge
+  repeat' split
+  all_goals simp
+
 end UPProtocol.Wires.Replay

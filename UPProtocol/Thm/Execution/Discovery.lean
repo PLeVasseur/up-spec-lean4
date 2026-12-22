@@ -4417,4 +4417,684 @@ theorem expiry_without_successor (l : Link) (n recv : Nat) (b : Option Nat) (k :
   simp only [Link.transmit, work, keep]
   split <;> rfl
 
+-- ============================================================================
+-- SPW-3: Universal branch, boundary, and error-pinning theorems
+-- ============================================================================
+
+-- 1. Entry.outranks
+
+/-- Strict preference is irreflexive on every entry. -/
+theorem outranks_irrefl (a : Entry) : Entry.outranks a a = false := by
+  simp [Entry.outranks]
+
+/-- A strictly higher provenance rank always outranks a lower one. -/
+theorem outranks_of_strict_provenance (a b : Entry)
+    (h : a.provenance.rank < b.provenance.rank) : Entry.outranks a b = true := by
+  simp [Entry.outranks, h]
+
+/-- A strictly lower provenance rank never outranks a higher one. -/
+theorem outranks_false_of_lower_provenance (a b : Entry)
+    (h : b.provenance.rank < a.provenance.rank) : Entry.outranks a b = false := by
+  have hlt : ¬a.provenance.rank < b.provenance.rank := by omega
+  have hne : a.provenance.rank ≠ b.provenance.rank := by omega
+  simp [Entry.outranks, hlt, hne]
+
+/-- Within equal provenance and the same writer, a strictly higher `updateSeq` wins. -/
+theorem outranks_same_writer_updateSeq (a b : Entry)
+    (hp : a.provenance.rank = b.provenance.rank) (hw : a.writer = b.writer)
+    (hu : b.updateSeq < a.updateSeq) : Entry.outranks a b = true := by
+  simp [Entry.outranks, hp, hw, hu]
+
+/-- Within equal provenance, same writer, and equal `updateSeq`, `branchPriority` breaks ties. -/
+theorem outranks_same_writer_tie_branchPriority (a b : Entry)
+    (hp : a.provenance.rank = b.provenance.rank) (hw : a.writer = b.writer)
+    (hu : a.updateSeq = b.updateSeq) :
+    Entry.outranks a b = decide (a.branchPriority < b.branchPriority) := by
+  simp [Entry.outranks, hp, hw, hu]
+
+/-- Across distinct equal-rank writers, `Entry.outranks` ignores `updateSeq` and compares
+`branchPriority`, tie-broken by `writer`. -/
+theorem outranks_distinct_writers_ignores_updateSeq (a b : Entry)
+    (hp : a.provenance.rank = b.provenance.rank) (hw : a.writer ≠ b.writer) :
+    Entry.outranks a b = (decide (a.branchPriority < b.branchPriority) ||
+      (a.branchPriority == b.branchPriority && decide (a.writer < b.writer))) := by
+  simp [Entry.outranks, hp, hw]
+
+/-- `Entry.outranks` is strictly asymmetric on all entries. -/
+theorem outranks_asymm (a b : Entry) (h : Entry.outranks a b = true) :
+    Entry.outranks b a = false := by
+  unfold Entry.outranks at h ⊢
+  by_cases hpr : a.provenance.rank < b.provenance.rank
+  · have h1 : ¬b.provenance.rank < a.provenance.rank := by omega
+    have h2 : b.provenance.rank ≠ a.provenance.rank := by omega
+    simp [h1, h2]
+  · simp only [hpr, decide_false, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨hpeq, hrest⟩ := h
+    simp only [hpeq, Nat.lt_irrefl, decide_false, Bool.false_or, beq_self_eq_true, Bool.true_and,
+      beq_iff_eq]
+    by_cases hw : a.writer = b.writer
+    · rw [ite_eq_left hw] at hrest
+      rw [ite_eq_left hw.symm]
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hrest
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not,
+        beq_eq_false_iff_ne]
+      rcases hrest with hgt | ⟨heq, hbp⟩
+      · exact ⟨by omega, Or.inl (by omega)⟩
+      · exact ⟨by omega, Or.inr (by omega)⟩
+    · rw [ite_eq_right hw] at hrest
+      rw [ite_eq_right (Ne.symm hw)]
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hrest
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not,
+        beq_eq_false_iff_ne]
+      rcases hrest with hbp | ⟨heq, hwl⟩
+      · exact ⟨by omega, Or.inl (by omega)⟩
+      · exact ⟨by omega, Or.inr (by omega)⟩
+
+-- 2. stub
+
+/-- Any query failing `checked` is rejected at the stub with `.invalidArgument`. -/
+theorem stub_unchecked (q : Query) (h : checked q = false) :
+    stub q = some .invalidArgument := by
+  simp [stub, h]
+
+/-- Recursive `FindServices` that does not ascend is rejected with `.invalidArgument`. -/
+theorem stub_find_recursive_nonascending (q : Query) (hm : q.method = .find)
+    (hr : q.recursive = true) (ha : ascends q = false) :
+    stub q = some .invalidArgument := by
+  simp [stub, hm, hr, ha]
+
+/-- Any checked non-recursive query passes the stub. -/
+theorem stub_ok_nonrecursive (q : Query) (hc : checked q = true) (hr : q.recursive = false) :
+    stub q = none := by
+  simp [stub, hc, hr]
+
+/-- Any checked `GetServiceTopics` query passes the stub regardless of `recursive`. -/
+theorem stub_ok_topics (q : Query) (hc : checked q = true) (hm : q.method = .topics) :
+    stub q = none := by
+  simp [stub, hc, hm]
+
+/-- Any checked ascending query passes the stub. -/
+theorem stub_ok_ascending (q : Query) (hc : checked q = true) (ha : ascends q = true) :
+    stub q = none := by
+  simp [stub, hc, ha]
+
+/-- Exact characterization of stub acceptance. -/
+theorem stub_eq_none_iff (q : Query) :
+    stub q = none ↔
+      checked q = true ∧ (q.method ≠ .find ∨ q.recursive = false ∨ ascends q = true) := by
+  cases hc : checked q <;> cases hm : q.method <;> cases hr : q.recursive <;> cases ha : ascends q
+  all_goals simp [stub, hc, hm, hr, ha]
+
+-- 3. invoke
+
+/-- Pre-dispatch stub rejection propagates unchanged as `.error c` from `invoke`. -/
+theorem invoke_error_of_stub (q : Query) (id now : Nat) (source : Uri) (args : Bytes)
+    (loc : String) (c : UCode) (h : stub q = some c) :
+    invoke q id now source args loc = .error c := by
+  simp [invoke, h]
+
+/-- Unchecked queries fail `invoke` immediately with `.error .invalidArgument`. -/
+theorem invoke_error_invalidArgument_unchecked (q : Query) (id now : Nat) (source : Uri)
+    (args : Bytes) (loc : String) (h : checked q = false) :
+    invoke q id now source args loc = .error .invalidArgument := by
+  simp [invoke, stub_unchecked q h]
+
+/-- Accepted `FindServices` invocations target resource `1` with TTL scaled to microseconds. -/
+theorem invoke_ok_find (q : Query) (id now : Nat) (source : Uri) (args : Bytes) (loc : String)
+    (hs : stub q = none) (hm : q.method = .find) :
+    invoke q id now source args loc =
+      .ok (Rpc.drive (Rpc.beginCall 0 id now
+        { method := ⟨q.site.host.val, 1, 1, 3, 1⟩, source, micros := q.ttl.toNat * 1000,
+          payload := some args, localAuthority := loc }) 0 now (.submit .ok)) := by
+  simp [invoke, hs, hm]
+
+/-- Accepted `GetServiceTopics` invocations target resource `2` with TTL scaled to microseconds. -/
+theorem invoke_ok_topics (q : Query) (id now : Nat) (source : Uri) (args : Bytes) (loc : String)
+    (hs : stub q = none) (hm : q.method = .topics) :
+    invoke q id now source args loc =
+      .ok (Rpc.drive (Rpc.beginCall 0 id now
+        { method := ⟨q.site.host.val, 1, 1, 3, 2⟩, source, micros := q.ttl.toNat * 1000,
+          payload := some args, localAuthority := loc }) 0 now (.submit .ok)) := by
+  simp [invoke, hs, hm]
+
+-- 4. committed
+
+/-- A pre-dispatch `.error c` commits immediately as `Delivery.ofUCode c`. -/
+theorem committed_error (c : UCode) :
+    committed (.error c) = some (Rpc.Delivery.ofUCode c) := rfl
+
+/-- An `.ok` slot whose terminal outcome is `.delivered d` commits `some d`. -/
+theorem committed_ok_delivered (s : Rpc.Slot) (d : Rpc.Delivery)
+    (h : s.outcome = some (.delivered d)) :
+    committed (.ok s) = some d := by
+  simp [committed, h]
+
+/-- An `.ok` slot with outcome `.abandoned` commits `none`. -/
+theorem committed_ok_abandoned (s : Rpc.Slot) (h : s.outcome = some .abandoned) :
+    committed (.ok s) = none := by
+  simp [committed, h]
+
+/-- An `.ok` slot with no outcome yet commits `none`. -/
+theorem committed_ok_none (s : Rpc.Slot) (h : s.outcome = none) :
+    committed (.ok s) = none := by
+  simp [committed, h]
+
+/-- Complete characterization of when `committed` yields a delivery. -/
+theorem committed_eq_some_iff (call : Except UCode Rpc.Slot) (d : Rpc.Delivery) :
+    committed call = some d ↔
+      (∃ c, call = .error c ∧ d = Rpc.Delivery.ofUCode c) ∨
+      (∃ s, call = .ok s ∧ s.outcome = some (.delivered d)) := by
+  cases call with
+  | error c =>
+    simp [committed, eq_comm]
+  | ok s =>
+    cases ho : s.outcome with
+    | none => simp [committed, ho]
+    | some e =>
+      cases e with
+      | delivered d' => simp [committed, ho, eq_comm]
+      | abandoned => simp [committed, ho]
+
+-- 5. assessable
+
+/-- Every topic item is unconditionally assessable regardless of service policy. -/
+theorem assessable_topic_always_true (q : Query) (t : Topic) :
+    assessable q (.topic t) = true := rfl
+
+/-- A service whose policy evaluates to `.unavailable` is not assessable. -/
+theorem assessable_service_unavailable_false (q : Query) (u : Uri)
+    (h : q.policy (exportKey q.site.host u) = .unavailable) :
+    assessable q (.service u) = false := by
+  simp [assessable, h]
+
+/-- A service whose policy evaluates to `.visible` is assessable. -/
+theorem assessable_service_visible_true (q : Query) (u : Uri)
+    (h : q.policy (exportKey q.site.host u) = .visible) :
+    assessable q (.service u) = true := by
+  simp [assessable, h]
+
+/-- A service whose policy evaluates to `.restricted` is still assessable. -/
+theorem assessable_service_restricted_true (q : Query) (u : Uri)
+    (h : q.policy (exportKey q.site.host u) = .restricted) :
+    assessable q (.service u) = true := by
+  simp [assessable, h]
+
+-- 6. allowed
+
+/-- An unauthorized query (`q.permitted = false`) disallows every item. -/
+theorem allowed_false_of_not_permitted (q : Query) (x : Item) (h : q.permitted = false) :
+    allowed q x = false := by
+  simp [allowed, h]
+
+/-- A service item whose policy is not `.visible` is disallowed. -/
+theorem allowed_service_false_of_nonvisible (q : Query) (u : Uri)
+    (h : q.policy (exportKey q.site.host u) ≠ .visible) :
+    allowed q (.service u) = false := by
+  simp [allowed, h]
+
+/-- A topic whose qualified URI appears in `q.hidden` is disallowed. -/
+theorem allowed_topic_false_of_hidden (q : Query) (t : Topic)
+    (h : exportKey q.site.host t.uri ∈ q.hidden.map (exportKey q.site.host)) :
+    allowed q (.topic t) = false := by
+  simp [allowed, h]
+
+/-- A topic whose required permission strictly exceeds `q.level` is disallowed. -/
+theorem allowed_topic_false_of_low_level (q : Query) (t : Topic)
+    (h : q.level < t.permission.getD 0) :
+    allowed q (.topic t) = false := by
+  have hge : ¬(t.permission.getD 0 ≤ q.level) := by
+    intro hle
+    exact Nat.not_lt.mpr hle h
+  simp [allowed, hge]
+
+/-- Exact permission boundary: a permitted, unhidden topic with `q.level = permission` is
+allowed. -/
+theorem allowed_topic_true_at_exact_level (q : Query) (t : Topic) (hp : q.permitted = true)
+    (hh : exportKey q.site.host t.uri ∉ q.hidden.map (exportKey q.site.host))
+    (hl : q.level = t.permission.getD 0) :
+    allowed q (.topic t) = true := by
+  simp [allowed, hp, hh, hl]
+
+-- 7. grantsValid
+
+/-- An empty level path is grant-valid whenever the query does not ascend. -/
+theorem grantsValid_nil_of_nonascending (q : Query) (now deadline : Nat) (site : Site)
+    (h : ascends q = false) :
+    grantsValid q now deadline site [] = true := by
+  simp [grantsValid, h]
+
+/-- An empty level path is grant-valid at a root site (`site.parent = none`). -/
+theorem grantsValid_nil_of_root (q : Query) (now deadline : Nat) (site : Site)
+    (h : site.parent = none) :
+    grantsValid q now deadline site [] = true := by
+  simp [grantsValid, h]
+
+/-- An ascending query at a non-root site rejects an empty level path. -/
+theorem grantsValid_nil_false_of_ascending_nonroot (q : Query) (now deadline : Nat)
+    (site : Site) (p : Host) (ha : ascends q = true) (hp : site.parent = some p) :
+    grantsValid q now deadline site [] = false := by
+  simp [grantsValid, ha, hp]
+
+/-- A hop lacking `fullScope` authorization fails `grantsValid`. -/
+theorem grantsValid_cons_false_of_not_fullScope (q : Query) (now deadline : Nat)
+    (site : Site) (l : Level) (ls : List Level) (h : l.auth.fullScope = false) :
+    grantsValid q now deadline site (l :: ls) = false := by
+  simp [grantsValid, h]
+
+/-- A hop whose grant creation timestamp exceeds `now` fails `grantsValid`. -/
+theorem grantsValid_cons_false_of_created_gt_now (q : Query) (now deadline : Nat)
+    (site : Site) (l : Level) (ls : List Level) (h : now < l.auth.request.created) :
+    grantsValid q now deadline site (l :: ls) = false := by
+  have hle : ¬l.auth.request.created ≤ now := by omega
+  simp [grantsValid, hle]
+
+/-- A hop whose assurance, parent identity, creation boundary (`≤ now`), exact issued grant, and
+recursive tail all hold satisfies `grantsValid`. -/
+theorem grantsValid_cons_true (q : Query) (now deadline : Nat) (site : Site) (l : Level)
+    (ls : List Level) (hfs : l.auth.fullScope = true) (hpar : l.auth.request.parent = l.site.host)
+    (hcr : l.auth.request.created ≤ now)
+    (hiss : issue q site l.auth.request.created deadline = some l.auth.request)
+    (htail : grantsValid q now (l.auth.request.created + l.auth.request.granted) l.site ls = true) :
+    grantsValid q now deadline site (l :: ls) = true := by
+  simp [grantsValid, hfs, hpar, hcr, hiss, htail]
+
+-- 8. refreshEligible
+
+/-- Identical entries in the same slot are always refresh-eligible. -/
+theorem refreshEligible_refl (e : Entry) : refreshEligible e e = true := by
+  simp [refreshEligible]
+
+/-- Same-slot replacement succeeds at equal priority with strictly newer `updateSeq` and
+non-regressing `origin` (including exact equality `e.origin = f.origin`). -/
+theorem refreshEligible_same_slot_newer (e f : Entry) (hp : f.provenance = e.provenance)
+    (hw : f.writer = e.writer) (hb : f.branchPriority = e.branchPriority)
+    (hs : e.updateSeq < f.updateSeq) (ho : e.origin ≤ f.origin) :
+    refreshEligible e f = true := by
+  simp [refreshEligible, hp, hw, hb, hs, ho]
+
+/-- Priority drift within the same `(provenance, writer)` slot is rejected. -/
+theorem refreshEligible_same_slot_priority_drift_false (e f : Entry)
+    (hp : f.provenance = e.provenance) (hw : f.writer = e.writer)
+    (hb : f.branchPriority ≠ e.branchPriority) :
+    refreshEligible e f = false := by
+  simp [refreshEligible, hp, hw, hb]
+
+/-- A distinct same-slot entry whose `updateSeq` is not strictly greater (`≤`) is rejected. -/
+theorem refreshEligible_same_slot_seq_not_gt_false (e f : Entry)
+    (hp : f.provenance = e.provenance) (hw : f.writer = e.writer)
+    (hne : e ≠ f) (hs : f.updateSeq ≤ e.updateSeq) :
+    refreshEligible e f = false := by
+  have hlt : ¬e.updateSeq < f.updateSeq := by omega
+  simp [refreshEligible, hp, hw, hne, hlt]
+
+/-- A distinct same-slot entry whose `origin` regresses (`f.origin < e.origin`) is rejected. -/
+theorem refreshEligible_same_slot_origin_regressed_false (e f : Entry)
+    (hp : f.provenance = e.provenance) (hw : f.writer = e.writer)
+    (hne : e ≠ f) (ho : f.origin < e.origin) :
+    refreshEligible e f = false := by
+  have hle : ¬e.origin ≤ f.origin := by omega
+  simp [refreshEligible, hp, hw, hne, hle]
+
+/-- Across distinct `(provenance, writer)` slots, `refreshEligible` delegates to
+`writerOutranks`. -/
+theorem refreshEligible_diff_slot (e f : Entry)
+    (h : f.provenance ≠ e.provenance ∨ f.writer ≠ e.writer) :
+    refreshEligible e f = f.writerOutranks e := by
+  rcases h with hp | hw
+  · simp [refreshEligible, hp]
+  · simp [refreshEligible, hw]
+
+-- 9. renewalEntry
+
+/-- A branch renewal with in-branch provenance and valid local key yields its contextual entry. -/
+theorem renewalEntry_branch_some (q : Query) (now budget : Nat) (e : Entry)
+    (hb : e.provenance.inBranch = true) (hl : localKey e = true) :
+    renewalEntry q now budget (.branch e) = some (inContext q q.site e) := by
+  simp [renewalEntry, hb, hl]
+
+/-- A branch renewal with parent-derived provenance (`inBranch = false`) is rejected. -/
+theorem renewalEntry_branch_none_not_inBranch (q : Query) (now budget : Nat) (e : Entry)
+    (hb : e.provenance.inBranch = false) :
+    renewalEntry q now budget (.branch e) = none := by
+  simp [renewalEntry, hb]
+
+/-- A branch renewal failing `localKey` is rejected. -/
+theorem renewalEntry_branch_none_not_localKey (q : Query) (now budget : Nat) (e : Entry)
+    (hl : localKey e = false) :
+    renewalEntry q now budget (.branch e) = none := by
+  simp [renewalEntry, hl]
+
+/-- A fully assured, timely, qualified `.parentFresh` upstream renewal narrows `untilMs` to the
+earlier of its existing bound and `e.origin + auth.request.granted`. -/
+theorem renewalEntry_upstream_some (q : Query) (now budget : Nat) (auth : Assurance) (e : Entry)
+    (hfs : auth.fullScope = true) (hiss : issue q q.site now (now + budget) = some auth.request)
+    (hp : e.provenance = .parentFresh) (ho1 : auth.request.created ≤ e.origin)
+    (ho2 : e.origin ≤ e.received) (hr : e.received = now) (hk : e.key.host ≠ "") :
+    renewalEntry q now budget (.upstream auth e) =
+      some { e with untilMs := earlier e.untilMs (some (e.origin + auth.request.granted)) } := by
+  have ho2' : e.origin ≤ now := hr ▸ ho2
+  simp [renewalEntry, hfs, hiss, hp, ho1, ho2', hr, hk]
+
+/-- An upstream renewal without `fullScope` assurance is rejected. -/
+theorem renewalEntry_upstream_none_not_fullScope (q : Query) (now budget : Nat)
+    (auth : Assurance) (e : Entry) (hfs : auth.fullScope = false) :
+    renewalEntry q now budget (.upstream auth e) = none := by
+  simp [renewalEntry, hfs]
+
+/-- An upstream renewal whose provenance is not `.parentFresh` is rejected. -/
+theorem renewalEntry_upstream_none_wrong_provenance (q : Query) (now budget : Nat)
+    (auth : Assurance) (e : Entry) (hp : e.provenance ≠ .parentFresh) :
+    renewalEntry q now budget (.upstream auth e) = none := by
+  simp [renewalEntry, hp]
+
+/-- An upstream renewal with an unqualified empty host is rejected. -/
+theorem renewalEntry_upstream_none_empty_host (q : Query) (now budget : Nat)
+    (auth : Assurance) (e : Entry) (hk : e.key.host = "") :
+    renewalEntry q now budget (.upstream auth e) = none := by
+  simp [renewalEntry, hk]
+
+-- 10. source
+
+/-- An already emittable entry is returned directly by `source` without calling `refresh`. -/
+theorem source_keeps_when_emittable (refresh : Entry → Option Renewal) (q : Query)
+    (now budget : Nat) (pool : List Entry) (e : Entry) (i : Item) (h : emit now e = some i) :
+    source refresh q now budget pool e = e := by
+  simp [source, h]
+
+/-- At zero dispatch budget (`budget = 0`), `source` retains `e` without invoking `refresh`. -/
+theorem source_keeps_when_zero_budget (refresh : Entry → Option Renewal) (q : Query)
+    (now : Nat) (pool : List Entry) (e : Entry) :
+    source refresh q now 0 pool e = e := by
+  simp [source]
+
+/-- When `refresh e = none`, `source` retains the original entry `e`. -/
+theorem source_keeps_when_refresh_none (refresh : Entry → Option Renewal) (q : Query)
+    (now budget : Nat) (pool : List Entry) (e : Entry) (hr : refresh e = none) :
+    source refresh q now budget pool e = e := by
+  simp [source, hr]
+
+/-- When `e` is unemittable, `0 < budget`, and `refresh`/`replacement` produce `f`, `source`
+substitutes `f`. -/
+theorem source_replaces_when_valid (refresh : Entry → Option Renewal) (q : Query)
+    (now budget : Nat) (pool : List Entry) (e f : Entry) (r : Renewal)
+    (hne : emit now e = none) (hb : 0 < budget) (hr : refresh e = some r)
+    (hrep : replacement q now budget pool e r = some f) :
+    source refresh q now budget pool e = f := by
+  have hbz : budget ≠ 0 := by omega
+  simp [source, hne, hbz, hr, hrep]
+
+/-- When `replacement` rejects the supplied renewal, `source` retains `e`. -/
+theorem source_keeps_when_replacement_rejected (refresh : Entry → Option Renewal) (q : Query)
+    (now budget : Nat) (pool : List Entry) (e : Entry) (r : Renewal)
+    (hr : refresh e = some r) (hrep : replacement q now budget pool e r = none) :
+    source refresh q now budget pool e = e := by
+  simp [source, hr, hrep]
+
+-- 11. resolveWith (pins unpinned `.invalidArgument` + complete error precedence)
+
+/-- Stage 1 invalid queries always fail `resolveWith` with `.error .invalidArgument`. -/
+theorem resolveWith_invalid_error (refresh : Entry → Option Renewal) (q : Query) (now : Nat)
+    (es : List Entry) (budget : Nat) (path : List Level) (hv : valid q = false) :
+    resolveWith refresh q now es budget path = .error .invalidArgument := by
+  simp [resolveWith, hv]
+
+/-- Stage 2 unauthorized queries fail `resolveWith` with `.error .permissionDenied`. -/
+theorem resolveWith_not_permitted_error (refresh : Entry → Option Renewal) (q : Query) (now : Nat)
+    (es : List Entry) (budget : Nat) (path : List Level)
+    (hv : valid q = true) (hp : q.permitted = false) :
+    resolveWith refresh q now es budget path = .error .permissionDenied := by
+  simp [resolveWith, hv, hp]
+
+/-- An inconsistent local inventory at zero budget fails with `.error .deadlineExceeded`. -/
+theorem resolveWith_inconsistent_deadlineExceeded (refresh : Entry → Option Renewal) (q : Query)
+    (now : Nat) (es : List Entry) (path : List Level) (hv : valid q = true)
+    (hp : q.permitted = true) (hc : consistent (inventory q q.site now es) = false) :
+    resolveWith refresh q now es 0 path = .error .deadlineExceeded := by
+  simp [resolveWith, hv, hp, hc]
+
+/-- An inconsistent local inventory with positive budget fails with `.error .unavailable`. -/
+theorem resolveWith_inconsistent_unavailable (refresh : Entry → Option Renewal) (q : Query)
+    (now : Nat) (es : List Entry) (budget : Nat) (path : List Level) (hv : valid q = true)
+    (hp : q.permitted = true) (hb : 0 < budget)
+    (hc : consistent (inventory q q.site now es) = false) :
+    resolveWith refresh q now es budget path = .error .unavailable := by
+  have hbz : budget ≠ 0 := by omega
+  simp [resolveWith, hv, hp, hbz, hc]
+
+/-- A valid, permitted, path-valid, consistent query with no winners returns `.error .notFound`. -/
+theorem resolveWith_notFound (refresh : Entry → Option Renewal) (q : Query) (now : Nat)
+    (es : List Entry) (budget : Nat) (path : List Level) (hv : valid q = true)
+    (hp : q.permitted = true) (hpv : pathValid q now (now + budget) q.site path = true)
+    (hc : consistent (inventory q q.site now es) = true) (hw : select q now es path = []) :
+    resolveWith refresh q now es budget path = .error .notFound := by
+  simp [resolveWith, hv, hp, hpv, hc, hw]
+
+-- 12. reexport
+
+/-- Any non-current registry row yields `none` under `reexport`. -/
+theorem reexport_none_when_not_current (now : Nat) (r : Row) (h : current now r = false) :
+    reexport now r = none := by
+  simp [reexport, h]
+
+/-- An unlimited live row (`expires = none`, `ttl = 0`, `invoked ≤ now`) re-exports unchanged. -/
+theorem reexport_unlimited_some (now : Nat) (r : Row) (hinv : r.invoked ≤ now)
+    (hexp : r.expires = none) (httl : r.info.ttl = 0) :
+    reexport now r = some r.info := by
+  simp [reexport, current, limit, earlier, exportTopic, hinv, hexp, httl]
+
+/-- Exact outer-expiry boundary: at or past `r.expires = some stop`, `reexport` returns `none`. -/
+theorem reexport_none_at_outer_expiry (now stop : Nat) (r : Row)
+    (hexp : r.expires = some stop) (hge : stop ≤ now) :
+    reexport now r = none := by
+  have hlt : ¬now < stop := by omega
+  simp [reexport, current, hexp, hlt]
+
+/-- A finite row with less than one whole second remaining (`stop - now < 1000`) is withheld. -/
+theorem reexport_finite_subsecond_none (now stop : Nat) (r : Row)
+    (hb : earlier r.expires (limit r.invoked (r.info.ttl.toNat * 1000)) = some stop)
+    (hsub : stop - now < 1000) :
+    reexport now r = none := by
+  have hdiv : (stop - now) / 1000 = 0 := Nat.div_eq_of_lt hsub
+  cases hc : current now r with
+  | false => simp [reexport, hc]
+  | true =>
+    simp only [reexport, hc, ↓reduceIte, hb, exportTopic, hdiv]
+    split <;> simp
+
+/-- Every successful finite `reexport` requires `current now r = true`, positive re-exported TTL,
+and never extends past the combined expiry bound. -/
+theorem reexport_finite_some_bounds (now stop : Nat) (r : Row) (u : Topic)
+    (hb : earlier r.expires (limit r.invoked (r.info.ttl.toNat * 1000)) = some stop)
+    (h : reexport now r = some u) :
+    current now r = true ∧ 0 < u.ttl.toNat ∧ now + u.ttl.toNat * 1000 ≤ stop := by
+  cases hc : current now r with
+  | false => simp [reexport, hc] at h
+  | true =>
+    simp only [reexport, hc, ↓reduceIte, hb] at h
+    obtain ⟨hpos, hbound⟩ := reexport_bound now stop r.info u h
+    exact ⟨rfl, hpos, hbound⟩
+
+-- 13. Writer.kind
+
+/-- A direct child writer maps to `.childReplicated` provenance. -/
+theorem writer_kind_directChild (w : Writer) (h : w.directChild = true) :
+    Writer.kind w = .childReplicated := by
+  simp [Writer.kind, h]
+
+/-- A non-child writer maps to `.directGrantee` provenance. -/
+theorem writer_kind_grantee (w : Writer) (h : w.directChild = false) :
+    Writer.kind w = .directGrantee := by
+  simp [Writer.kind, h]
+
+/-- Every writer's provenance belongs to the local branch (`inBranch = true`). -/
+theorem writer_kind_inBranch (w : Writer) : (Writer.kind w).inBranch = true := by
+  cases h : w.directChild <;> simp [Writer.kind, h, Provenance.inBranch]
+
+/-- Neither remote writer role can ever produce `.localAuth` provenance. -/
+theorem writer_kind_ne_localAuth (w : Writer) : Writer.kind w ≠ .localAuth := by
+  cases h : w.directChild <;> simp [Writer.kind, h]
+
+-- 14. Entry.asRow
+
+/-- Service entries have no sendable topic row representation (`Entry.asRow = none`). -/
+theorem asRow_service_none (e : Entry) (u : Uri) (h : e.item = .service u) :
+    Entry.asRow e = none := by
+  simp [Entry.asRow, h]
+
+/-- Topic entries convert to rows carrying writer, topic, origin, `metadataUntil`, and
+provenance. -/
+theorem asRow_topic_some (e : Entry) (t : Topic) (h : e.item = .topic t) :
+    Entry.asRow e = some ⟨e.writer, t, e.origin, e.metadataUntil, e.provenance⟩ := by
+  simp [Entry.asRow, h]
+
+/-- `Entry.asRow` returns `none` if and only if the entry holds a `.service`. -/
+theorem asRow_eq_none_iff (e : Entry) :
+    Entry.asRow e = none ↔ ∃ u, e.item = .service u := by
+  cases hi : e.item with
+  | service u => simp [Entry.asRow, hi]
+  | topic t => simp [Entry.asRow, hi]
+
+/-- Every successful `Entry.asRow` preserves writer, origin, expiry horizon, and provenance. -/
+theorem asRow_preserves_fields (e : Entry) (r : Row) (h : Entry.asRow e = some r) :
+    r.child = e.writer ∧ r.invoked = e.origin ∧
+      r.expires = e.metadataUntil ∧ r.provenance = e.provenance := by
+  cases hi : e.item with
+  | service u => simp [Entry.asRow, hi] at h
+  | topic t =>
+    simp [Entry.asRow, hi] at h
+    subst r
+    exact ⟨rfl, rfl, rfl, rfl⟩
+
+-- 15. validateBatch (pins BOTH unpinned `.invalidArgument` and `.permissionDenied`)
+
+/-- An empty write batch fails validation with `some .invalidArgument`. -/
+theorem validateBatch_empty_invalidArgument (s : Registry) (w : Writer) (del : Bool) :
+    validateBatch s w del [] = some .invalidArgument := by
+  simp [validateBatch]
+
+/-- A batch containing any invalid write fails validation with `some .invalidArgument`. -/
+theorem validateBatch_bad_write_invalidArgument (s : Registry) (w : Writer) (del : Bool)
+    (xs : List Write) (h : xs.all (Write.valid w del) = false) :
+    validateBatch s w del xs = some .invalidArgument := by
+  simp [validateBatch, h]
+
+/-- A batch with duplicate canonical keys fails validation with `some .invalidArgument`. -/
+theorem validateBatch_dup_keys_invalidArgument (s : Registry) (w : Writer) (del : Bool)
+    (xs : List Write) (h : ¬(xs.map fun x => exportKey s.site.host x.key).Nodup) :
+    validateBatch s w del xs = some .invalidArgument := by
+  simp [validateBatch, h]
+
+/-- A syntactically valid batch from a writer with neither `directChild` nor `grant` fails with
+`some .permissionDenied`. -/
+theorem validateBatch_no_grant_permissionDenied (s : Registry) (w : Writer) (del : Bool)
+    (xs : List Write) (hne : xs ≠ []) (hv : xs.all (Write.valid w del) = true)
+    (hnd : (xs.map fun x => exportKey s.site.host x.key).Nodup)
+    (hdc : w.directChild = false) (hg : w.grant = false) :
+    validateBatch s w del xs = some .permissionDenied := by
+  have he : xs.isEmpty = false := by cases xs <;> simp_all
+  simp [validateBatch, he, hv, hnd, hdc, hg]
+
+/-- A syntactically valid batch targeting an unauthorized host fails with
+`some .permissionDenied`. -/
+theorem validateBatch_unauthorized_host_permissionDenied (s : Registry) (w : Writer) (del : Bool)
+    (xs : List Write) (hne : xs ≠ []) (hv : xs.all (Write.valid w del) = true)
+    (hnd : (xs.map fun x => exportKey s.site.host x.key).Nodup)
+    (hauth : ((xs.map fun x => exportKey s.site.host x.key).all fun k =>
+      w.authorities.contains k.host ||
+        (!w.directChild && k.host == s.site.host.val && w.authorities.contains "")) = false) :
+    validateBatch s w del xs = some .permissionDenied := by
+  have he : xs.isEmpty = false := by cases xs <;> simp_all
+  simp only [validateBatch, he, hv, hnd, hauth, Bool.not_true, Bool.not_false,
+    Bool.false_or, Bool.or_true, Bool.false_eq_true, decide_true, ↓reduceIte]
+
+/-- A non-empty, valid, duplicate-free batch from an authorized writer passes `validateBatch`. -/
+theorem validateBatch_ok (s : Registry) (w : Writer) (del : Bool) (xs : List Write)
+    (hne : xs ≠ []) (hv : xs.all (Write.valid w del) = true)
+    (hnd : (xs.map fun x => exportKey s.site.host x.key).Nodup)
+    (hrole : w.directChild = true ∨ w.grant = true)
+    (hauth : ∀ x ∈ xs, (exportKey s.site.host x.key).host ∈ w.authorities) :
+    validateBatch s w del xs = none := by
+  have he : xs.isEmpty = false := by cases xs <;> simp_all
+  have hroleB : (w.directChild || w.grant) = true := by
+    rcases hrole with h | h <;> simp [h]
+  have hall : ((xs.map fun x => exportKey s.site.host x.key).all fun k =>
+      w.authorities.contains k.host ||
+        (!w.directChild && k.host == s.site.host.val && w.authorities.contains "")) = true := by
+    rw [List.all_eq_true]
+    intro k hk
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hk
+    simp [hauth x hx]
+  simp only [validateBatch, he, hv, hnd, hroleB, hall, Bool.not_true, Bool.false_or,
+    Bool.false_eq_true, decide_true, ↓reduceIte]
+
+-- 16. propagateDelayed (pins unpinned `.permissionDenied` + complete dispatch)
+
+/-- A non-`directChild` writer is rejected by `propagateDelayed` with `.error .permissionDenied`
+and leaves the parent registry unchanged. -/
+theorem propagateDelayed_not_directChild_permissionDenied (w : Writer) (calcNow recv : Nat)
+    (bound : Option Nat) (parent : Registry) (d : Delta) (h : w.directChild = false) :
+    propagateDelayed w calcNow bound recv parent d = (.error .permissionDenied, parent) := by
+  simp [propagateDelayed, h]
+
+/-- When `delayedPayload` withholds a `.put` row, `propagateDelayed` returns
+`.error .deadlineExceeded` and leaves `parent` unchanged. -/
+theorem propagateDelayed_put_none_deadlineExceeded (w : Writer) (calcNow recv : Nat)
+    (bound : Option Nat) (parent : Registry) (row : Row)
+    (hdc : w.directChild = true) (hpay : delayedPayload calcNow bound recv row = none) :
+    propagateDelayed w calcNow bound recv parent (.put row) =
+      (.error .deadlineExceeded, parent) := by
+  simp [propagateDelayed, hdc, hpay]
+
+/-- For a direct child, `propagateDelayed` on `.remove k` delegates to atomic `replicate` with
+`ttl = some 0`. -/
+theorem propagateDelayed_remove_replicates (w : Writer) (calcNow recv : Nat)
+    (bound : Option Nat) (parent : Registry) (k : Uri) (hdc : w.directChild = true) :
+    propagateDelayed w calcNow bound recv parent (.remove k) =
+      replicate true w recv (some 0) [⟨k, none⟩] parent := by
+  simp [propagateDelayed, hdc]
+
+/-- For a direct child with an admissible delayed payload `t`, `propagateDelayed` replicates `t`
+with `none` batch TTL when `t.ttl = 0` and `some t.ttl` otherwise. -/
+theorem propagateDelayed_put_some_replicates (w : Writer) (calcNow recv : Nat)
+    (bound : Option Nat) (parent : Registry) (row : Row) (t : Topic)
+    (hdc : w.directChild = true) (hpay : delayedPayload calcNow bound recv row = some t) :
+    propagateDelayed w calcNow bound recv parent (.put row) =
+      replicate true w recv (if t.ttl == 0 then none else some t.ttl) [.put t] parent := by
+  simp [propagateDelayed, hdc, hpay]
+
+-- 17. resync
+
+/-- When unchanged, strictly before `s.next q.child`, and not in `s.refetch`, `resync` is a
+no-op. -/
+theorem resync_skipped_before_due (q : Sync) (now : Nat) (s : Registry) (r : Refresh)
+    (hdue : now < s.next q.child) (hno : (q.child, q.pattern) ∉ s.refetch) :
+    resync false q now s r = s := by
+  have hge : ¬s.next q.child ≤ now := by omega
+  simp [resync, hge, hno]
+
+/-- Exact due boundary (`now = s.next q.child`): `resync` runs `reconcile` and advances
+`next q.child` by `s.frequency`. -/
+theorem resync_runs_at_exact_due (changed : Bool) (q : Sync) (s : Registry) (r : Refresh) :
+    resync changed q (s.next q.child) s r =
+      reconcile q (s.next q.child)
+        { s with next := fun i =>
+            if i == q.child then s.next q.child + s.frequency else s.next i } r := by
+  simp [resync]
+
+/-- With `changed = true`, `resync` runs `reconcile` even before `s.next q.child`. -/
+theorem resync_runs_on_changed (q : Sync) (now : Nat) (s : Registry) (r : Refresh) :
+    resync true q now s r =
+      reconcile q now
+        { s with next := fun i => if i == q.child then now + s.frequency else s.next i } r := by
+  simp [resync]
+
+/-- When `(q.child, q.pattern)` is queued in `s.refetch`, `resync` runs `reconcile` even before
+`s.next q.child`. -/
+theorem resync_runs_on_refetch (changed : Bool) (q : Sync) (now : Nat) (s : Registry)
+    (r : Refresh) (href : (q.child, q.pattern) ∈ s.refetch) :
+    resync changed q now s r =
+      reconcile q now
+        { s with next := fun i => if i == q.child then now + s.frequency else s.next i } r := by
+  simp [resync, href]
+
 end UPProtocol.Execution.Discovery

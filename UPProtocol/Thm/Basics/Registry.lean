@@ -77,4 +77,81 @@ theorem resolved_levels (level : Nat) (claims : List (Option Nat)) :
   simp [installLevel, Option.all_eq_true]
   grind
 
+-- ============================================================================
+-- SPW-3: Universal branch and boundary theorems for nameValid and encodingClass
+-- ============================================================================
+
+/-- Any name without a valid category structure fails `nameValid` for every issuer. -/
+theorem nameValid_false_of_no_category (issuer : UUri.Assignment) (name : String)
+    (h : UUri.hasCategory name = false) :
+    nameValid issuer name = false := by
+  simp [nameValid, h]
+
+/-- Any name containing a disallowed character fails `nameValid` for every issuer. -/
+theorem nameValid_false_of_bad_char (issuer : UUri.Assignment) (name : String)
+    (h : name.toList.all (fun c => c.isAlphanum || "-._~".toList.contains c) = false) :
+    nameValid issuer name = false := by
+  simp only [nameValid, h, Bool.and_false, Bool.false_and]
+
+/-- Eclipse core issuers reject any name whose raw category segment is not exact `"core"`. -/
+theorem nameValid_core_false_of_noncore_prefix (name : String)
+    (h : name.toList.takeWhile (· != '.') ≠ "core".toList) :
+    nameValid .core name = false := by
+  simp only [nameValid, beq_eq_false_iff_ne.mpr h, Bool.and_false]
+
+/-- Any well-structured, legal-character name with exact `"core"` category is valid for `.core`. -/
+theorem nameValid_core_true_of_valid_parts (name : String)
+    (hcat : UUri.hasCategory name = true)
+    (hch : name.toList.all (fun c => c.isAlphanum || "-._~".toList.contains c) = true)
+    (hpre : name.toList.takeWhile (· != '.') = "core".toList) :
+    nameValid .core name = true := by
+  simp only [nameValid, hcat, hch, hpre, beq_self_eq_true, Bool.and_self]
+
+/-- Any well-structured, legal-character name whose folded category is not `"core"` is valid for
+every non-core issuer. -/
+theorem nameValid_noncore_true_of_valid_parts (issuer : UUri.Assignment) (name : String)
+    (hnc : issuer ≠ .core) (hcat : UUri.hasCategory name = true)
+    (hch : name.toList.all (fun c => c.isAlphanum || "-._~".toList.contains c) = true)
+    (hpre : (folded name).takeWhile (· != '.') ≠ "core".toList) :
+    nameValid issuer name = true := by
+  have hbne : ((folded name).takeWhile (· != '.') != "core".toList) = true :=
+    bne_iff_ne.mpr hpre
+  cases issuer with
+  | core => exact absurd rfl hnc
+  | covesa | vendor => simp only [nameValid, hcat, hch, hbne, Bool.and_self]
+
+/-- Exact contract encoding boundary: `n.val = 0` classifies as `.contract`. -/
+theorem encodingClass_zero (n : Id16) (h : n.val = 0) :
+    encodingClass n = .contract := by
+  simp [encodingClass, h]
+
+/-- Registry space `[1, 0xDFFF]` classifies as `.registry`. -/
+theorem encodingClass_registry (n : Id16) (hlo : 1 ≤ n.val) (hhi : n.val ≤ 0xDFFF) :
+    encodingClass n = .registry := by
+  have h0 : n.val ≠ 0 := by omega
+  have hlt : n.val < 0xE000 := by omega
+  simp [encodingClass, h0, hlt]
+
+/-- Reserved lower band `[0xE000, 0xEFFF]` classifies as `.reserved`. -/
+theorem encodingClass_reserved_band (n : Id16) (hlo : 0xE000 ≤ n.val) (hhi : n.val ≤ 0xEFFF) :
+    encodingClass n = .reserved := by
+  have h0 : n.val ≠ 0 := by omega
+  have hge : ¬n.val < 0xE000 := by omega
+  have hlt : n.val < 0xF000 := by omega
+  simp [encodingClass, h0, hge, hlt]
+
+/-- Exact maximum value `0xFFFF` classifies as `.reserved`. -/
+theorem encodingClass_reserved_max (n : Id16) (h : n.val = 0xFFFF) :
+    encodingClass n = .reserved := by
+  simp [encodingClass, h]
+
+/-- Private-use band `[0xF000, 0xFFFE]` classifies as `.privateUse`. -/
+theorem encodingClass_privateUse (n : Id16) (hlo : 0xF000 ≤ n.val) (hhi : n.val ≤ 0xFFFE) :
+    encodingClass n = .privateUse := by
+  have h0 : n.val ≠ 0 := by omega
+  have h1 : ¬n.val < 0xE000 := by omega
+  have h2 : ¬n.val < 0xF000 := by omega
+  have h3 : n.val ≠ 0xFFFF := by omega
+  simp [encodingClass, h0, h1, h2, h3]
+
 end UPProtocol.Basics.Registry

@@ -1755,4 +1755,580 @@ end DirectTeardown
 
 end Regression
 
+/-! ## Systemic property wave SPW-1: setup-only preparation and named transition refusals -/
+
+/-- A handle that already entered, or is no longer live, is stale; the fleet is unchanged. -/
+theorem prepareSetupOnly_stale (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) (gone : h.input ∈ f.entered ∨ h.input ∉ f.live) :
+    prepareSetupOnly f h process sites = (f, .stale) := by
+  unfold prepareSetupOnly
+  dsimp only
+  rw [ite_eq_left gone]
+
+/-- A live handle on a memory past its open phase is refused as sealed; the fleet is unchanged. -/
+theorem prepareSetupOnly_sealed (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) (fresh : h.input ∉ f.entered) (live : h.input ∈ f.live)
+    (closed : (f.memory h.input.memory).phase ≠ .openMemory) :
+    prepareSetupOnly f h process sites = (f, .sealed) := by
+  unfold prepareSetupOnly
+  dsimp only
+  rw [ite_eq_right (by simp [fresh, live]), ite_eq_left closed]
+
+/-- Setup-only preparation is exclusive with any earlier bare, route or setup-only preparation
+of the same setup: each is refused as a duplicate and the fleet is unchanged. -/
+theorem prepareSetupOnly_duplicate (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) (fresh : h.input ∉ f.entered) (live : h.input ∈ f.live)
+    (opened : (f.memory h.input.memory).phase = .openMemory)
+    (dup : (f.prepared.any (·.1 == h.input.setup) || f.routes.any (·.1 == h.input.setup) ||
+      f.preparations.any (·.owner == h.input)) = true) :
+    prepareSetupOnly f h process sites = (f, .duplicate) := by
+  unfold prepareSetupOnly
+  dsimp only
+  rw [ite_eq_right (by simp [fresh, live]), ite_eq_right (by simp [opened]), ite_eq_left dup]
+
+/-- Declarations that fail to account for the current intake are refused as `invalidSources`;
+the fleet is unchanged. -/
+theorem prepareSetupOnly_invalidSources (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) (fresh : h.input ∉ f.entered) (live : h.input ∈ f.live)
+    (opened : (f.memory h.input.memory).phase = .openMemory)
+    (first : (f.prepared.any (·.1 == h.input.setup) || f.routes.any (·.1 == h.input.setup) ||
+      f.preparations.any (·.owner == h.input)) = false)
+    (bad : sourcesMatch (f.memory h.input.memory) sites = false) :
+    prepareSetupOnly f h process sites = (f, .invalidSources) := by
+  unfold prepareSetupOnly
+  dsimp only
+  rw [ite_eq_right (by simp [fresh, live]), ite_eq_right (by simp [opened]),
+    ite_eq_right (by simp [first]), ite_eq_left (by simp [bad])]
+
+/-- The only recording branch adds exactly one route-free preparation owned by this handle, with
+the supplied process and declarations, and changes no other fleet field. -/
+theorem prepareSetupOnly_recorded (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) (fresh : h.input ∉ f.entered) (live : h.input ∈ f.live)
+    (opened : (f.memory h.input.memory).phase = .openMemory)
+    (first : (f.prepared.any (·.1 == h.input.setup) || f.routes.any (·.1 == h.input.setup) ||
+      f.preparations.any (·.owner == h.input)) = false)
+    (matched : sourcesMatch (f.memory h.input.memory) sites = true) :
+    (prepareSetupOnly f h process sites).2 = .recorded ∧
+    ∃ p : Preparation, p.owner = h.input ∧ p.route = none ∧ p.process = process ∧
+      p.sites = sites ∧
+      (prepareSetupOnly f h process sites).1 = { f with preparations := p :: f.preparations } := by
+  unfold prepareSetupOnly
+  dsimp only
+  rw [ite_eq_right (by simp [fresh, live]), ite_eq_right (by simp [opened]),
+    ite_eq_right (by simp [first]), ite_eq_right (by simp [matched])]
+  exact ⟨rfl, _, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Recording happens exactly when all four setup-only checks pass. -/
+theorem prepareSetupOnly_recorded_iff (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) :
+    (prepareSetupOnly f h process sites).2 = .recorded ↔
+      h.input ∉ f.entered ∧ h.input ∈ f.live ∧
+      (f.memory h.input.memory).phase = .openMemory ∧
+      (f.prepared.any (·.1 == h.input.setup) || f.routes.any (·.1 == h.input.setup) ||
+        f.preparations.any (·.owner == h.input)) = false ∧
+      sourcesMatch (f.memory h.input.memory) sites = true := by
+  by_cases fresh : h.input ∈ f.entered
+  · simp [prepareSetupOnly_stale f h process sites (Or.inl fresh), fresh]
+  by_cases dead : h.input ∉ f.live
+  · simp [prepareSetupOnly_stale f h process sites (Or.inr dead), dead]
+  have live : h.input ∈ f.live := Classical.not_not.mp dead
+  by_cases closed : (f.memory h.input.memory).phase ≠ .openMemory
+  · simp [prepareSetupOnly_sealed f h process sites fresh live closed, closed]
+  have opened : (f.memory h.input.memory).phase = .openMemory := Classical.not_not.mp closed
+  cases first : (f.prepared.any (·.1 == h.input.setup) ||
+      f.routes.any (·.1 == h.input.setup) || f.preparations.any (·.owner == h.input))
+  · cases matched : sourcesMatch (f.memory h.input.memory) sites
+    · simp [prepareSetupOnly_invalidSources f h process sites fresh live opened first matched]
+    · exact ⟨fun _ => ⟨fresh, live, opened, rfl, rfl⟩, fun _ =>
+        (prepareSetupOnly_recorded f h process sites fresh live opened first matched).1⟩
+  · simp [prepareSetupOnly_duplicate f h process sites fresh live opened first]
+
+/-- Every outcome other than `recorded` leaves the fleet exactly as it was. -/
+theorem prepareSetupOnly_refusal_unchanged (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) (refused : (prepareSetupOnly f h process sites).2 ≠ .recorded) :
+    (prepareSetupOnly f h process sites).1 = f := by
+  unfold prepareSetupOnly at refused ⊢
+  dsimp only at refused ⊢
+  repeat' split
+  all_goals first | rfl | simp_all
+
+/-- The outcome vocabulary is closed: setup-only preparation never reports a heap refusal. -/
+theorem prepareSetupOnly_closed (f : Fleet) (h : Handle .setup) (process : Nat)
+    (sites : List Heap.SetupSite) :
+    (prepareSetupOnly f h process sites).2 = .stale ∨
+    (prepareSetupOnly f h process sites).2 = .sealed ∨
+    (prepareSetupOnly f h process sites).2 = .duplicate ∨
+    (prepareSetupOnly f h process sites).2 = .invalidSources ∨
+    (prepareSetupOnly f h process sites).2 = .recorded := by
+  unfold prepareSetupOnly
+  dsimp only
+  repeat' split
+  all_goals simp
+
+/-- An isolated survival failure is named with the setup, route, process, claim and exposed
+operations. -/
+theorem transitionRefusal_survival (x : Input) (r : Heap.Route) (ref : Heap.Refusal)
+    (route : Nat) (part : Option Heap.Actor) (c : Heap.SurvivalClaim) (es : List Heap.Exposed)
+    (h : ref.issues = [⟨route, part, .survival c es⟩]) :
+    transitionRefusal x r ref = .survivalExposed x.setup r.id r.process c es := by
+  simp [transitionRefusal, h]
+
+/-- A refusal without issues keeps the full heap diagnostic. -/
+theorem transitionRefusal_no_issue (x : Input) (r : Heap.Route) (ref : Heap.Refusal)
+    (h : ref.issues = []) : transitionRefusal x r ref = .heapRefused x.setup ref := by
+  simp [transitionRefusal, h]
+
+/-- A mixed refusal of two or more issues keeps the full heap diagnostic, even when one of them
+is a survival failure. -/
+theorem transitionRefusal_mixed (x : Input) (r : Heap.Route) (ref : Heap.Refusal)
+    (i j : Heap.Issue) (rest : List Heap.Issue) (h : ref.issues = i :: j :: rest) :
+    transitionRefusal x r ref = .heapRefused x.setup ref := by
+  simp [transitionRefusal, h]
+
+/-- A single issue of any non-survival cause keeps the full heap diagnostic. -/
+theorem transitionRefusal_other_cause (x : Input) (r : Heap.Route) (ref : Heap.Refusal)
+    (i : Heap.Issue) (h : ref.issues = [i]) (other : ∀ c es, i.cause ≠ .survival c es) :
+    transitionRefusal x r ref = .heapRefused x.setup ref := by
+  obtain ⟨route, part, cause⟩ := i
+  unfold transitionRefusal
+  split
+  · rename_i c es hs
+    rw [h] at hs
+    cases hs
+    exact absurd rfl (other c es)
+  · rfl
+
+/-- The survival name is produced by exactly a one-issue survival refusal. -/
+theorem transitionRefusal_survival_iff (x : Input) (r : Heap.Route) (ref : Heap.Refusal)
+    (c : Heap.SurvivalClaim) (es : List Heap.Exposed) :
+    transitionRefusal x r ref = .survivalExposed x.setup r.id r.process c es ↔
+      ∃ route part, ref.issues = [⟨route, part, .survival c es⟩] := by
+  unfold transitionRefusal
+  split
+  · rename_i route part c' es' hs
+    constructor
+    · intro h
+      cases h
+      exact ⟨route, part, hs⟩
+    · rintro ⟨route', part', h'⟩
+      rw [hs] at h'
+      cases h'
+      rfl
+  · rename_i hne
+    constructor
+    · intro h
+      cases h
+    · rintro ⟨route, part, h⟩
+      exact absurd h (hne route part c es)
+
+/-- Route validation names only heap or survival refusals at this setup; in particular it never
+reports an invalid plan, a missing record, insufficient backing or an unprepared setup. -/
+theorem transitionRefusal_closed (x : Input) (r : Heap.Route) (ref : Heap.Refusal) :
+    transitionRefusal x r ref = .heapRefused x.setup ref ∨
+    ∃ c es, transitionRefusal x r ref = .survivalExposed x.setup r.id r.process c es := by
+  unfold transitionRefusal
+  split
+  · exact Or.inr ⟨_, _, rfl⟩
+  · exact Or.inl rfl
+
+private theorem checkSetupRoutes_error (x : Input) (comp : List (Input × Heap.Peer))
+    (rs : List Heap.Route) (err : TransitionError)
+    (h : checkSetupRoutes x comp rs = .error err) :
+    ∃ r ∈ rs, ∃ ref, Heap.prepareIn (peersFor comp x r) r = .error ref ∧
+      err = transitionRefusal x r ref := by
+  induction rs with
+  | nil => cases h
+  | cons r rest ih =>
+    unfold checkSetupRoutes at h
+    dsimp only at h
+    split at h
+    · rename_i ref href
+      cases h
+      exact ⟨r, List.mem_cons_self, ref, href, rfl⟩
+    · split at h
+      · rename_i e he
+        cases h
+        obtain ⟨r', mem, ref, href, eq⟩ := ih he
+        exact ⟨r', List.mem_cons_of_mem _ mem, ref, href, eq⟩
+      · cases h
+
+/-- Insufficient joint backing is reported first, naming the memory, the joint demand and the
+linked budget. -/
+theorem checkSetup_insufficientBacking (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input)
+    (short : sufficient (f.memory x.memory) (jointLoad f load pending x.memory) = false) :
+    checkSetup f load pending comp x =
+      .error (.insufficientBacking x.memory (jointLoad f load pending x.memory)
+        (f.memory x.memory).linked.budget) := by
+  simp [checkSetup, short]
+
+/-- With sufficient backing, the first prepared identifier lacking an admitted route record is
+named together with its setup. -/
+theorem checkSetup_missingRouteRecord (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input) (id : Nat)
+    (backed : sufficient (f.memory x.memory) (jointLoad f load pending x.memory) = true)
+    (missing : ((f.prepared.filter (·.1 == x.setup)).map (·.2)).find?
+      (fun id => !(setupRoutes f x.setup).any (·.id == id)) = some id) :
+    checkSetup f load pending comp x = .error (.missingRouteRecord x.setup id) := by
+  unfold checkSetup
+  dsimp only
+  rw [ite_eq_right (by simp [backed])]
+  split
+  · rename_i id' hid
+    rw [missing] at hid
+    cases hid
+    rfl
+  · rename_i hnone
+    rw [missing] at hnone
+    cases hnone
+
+/-- A route refusal is passed through unchanged, keeping its keyed diagnostic. -/
+theorem checkSetup_route_refusal (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input) (err : TransitionError)
+    (backed : sufficient (f.memory x.memory) (jointLoad f load pending x.memory) = true)
+    (complete : ((f.prepared.filter (·.1 == x.setup)).map (·.2)).find?
+      (fun id => !(setupRoutes f x.setup).any (·.id == id)) = none)
+    (refused : checkSetupRoutes x comp (setupRoutes f x.setup) = .error err) :
+    checkSetup f load pending comp x = .error err := by
+  unfold checkSetup
+  dsimp only
+  rw [ite_eq_right (by simp [backed])]
+  split
+  · rename_i id' hid
+    rw [complete] at hid
+    cases hid
+  · split
+    · rename_i e he
+      rw [refused] at he
+      cases he
+      rfl
+    · rename_i reps hreps
+      rw [refused] at hreps
+      cases hreps
+
+/-- An inventory mismatch after successful route checks is named `unprepared` for this setup. -/
+theorem checkSetup_unprepared (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input) (reps : List Heap.Report)
+    (backed : sufficient (f.memory x.memory) (jointLoad f load pending x.memory) = true)
+    (complete : ((f.prepared.filter (·.1 == x.setup)).map (·.2)).find?
+      (fun id => !(setupRoutes f x.setup).any (·.id == id)) = none)
+    (routes : checkSetupRoutes x comp (setupRoutes f x.setup) = .ok reps)
+    (inventory : inventoryMatches f x = false) :
+    checkSetup f load pending comp x = .error (.unprepared x.setup) := by
+  unfold checkSetup
+  dsimp only
+  rw [ite_eq_right (by simp [backed])]
+  split
+  · rename_i id' hid
+    rw [complete] at hid
+    cases hid
+  · split
+    · rename_i e he
+      rw [routes] at he
+      cases he
+    · rw [ite_eq_left (by simp [inventory])]
+
+/-- Unreconciled setup sources are reported last, through `sourceRefusal`. -/
+theorem checkSetup_unreconciled (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input) (reps : List Heap.Report)
+    (backed : sufficient (f.memory x.memory) (jointLoad f load pending x.memory) = true)
+    (complete : ((f.prepared.filter (·.1 == x.setup)).map (·.2)).find?
+      (fun id => !(setupRoutes f x.setup).any (·.id == id)) = none)
+    (routes : checkSetupRoutes x comp (setupRoutes f x.setup) = .ok reps)
+    (inventory : inventoryMatches f x = true)
+    (sources : sourcesMatch (f.memory x.memory) (setupSites f x) = false) :
+    checkSetup f load pending comp x = .error (sourceRefusal f x) := by
+  unfold checkSetup
+  dsimp only
+  rw [ite_eq_right (by simp [backed])]
+  split
+  · rename_i id' hid
+    rw [complete] at hid
+    cases hid
+  · split
+    · rename_i e he
+      rw [routes] at he
+      cases he
+    · rw [ite_eq_right (by simp [inventory]), ite_eq_left (by simp [sources])]
+
+/-- When all five checks pass, the report carries exactly the setup disclosures and the route
+reports in inventory order. -/
+theorem checkSetup_accepts (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input) (reps : List Heap.Report)
+    (backed : sufficient (f.memory x.memory) (jointLoad f load pending x.memory) = true)
+    (complete : ((f.prepared.filter (·.1 == x.setup)).map (·.2)).find?
+      (fun id => !(setupRoutes f x.setup).any (·.id == id)) = none)
+    (routes : checkSetupRoutes x comp (setupRoutes f x.setup) = .ok reps)
+    (inventory : inventoryMatches f x = true)
+    (sources : sourcesMatch (f.memory x.memory) (setupSites f x) = true) :
+    checkSetup f load pending comp x = .ok ⟨setupSites f x, reps⟩ := by
+  unfold checkSetup
+  dsimp only
+  rw [ite_eq_right (by simp [backed])]
+  split
+  · rename_i id' hid
+    rw [complete] at hid
+    cases hid
+  · split
+    · rename_i e he
+      rw [routes] at he
+      cases he
+    · rename_i reps' hreps
+      rw [routes] at hreps
+      cases hreps
+      rw [ite_eq_right (by simp [inventory]), ite_eq_right (by simp [sources])]
+
+/-- Closed refusal vocabulary of one setup check: every error is one of the five named causes,
+each tied to this setup. -/
+theorem checkSetup_error_closed (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (x : Input) (err : TransitionError)
+    (h : checkSetup f load pending comp x = .error err) :
+    err = .insufficientBacking x.memory (jointLoad f load pending x.memory)
+      (f.memory x.memory).linked.budget ∨
+    (∃ id, err = .missingRouteRecord x.setup id) ∨
+    (∃ r ref, err = transitionRefusal x r ref) ∨
+    err = .unprepared x.setup ∨ err = sourceRefusal f x := by
+  unfold checkSetup at h
+  dsimp only at h
+  split at h
+  · cases h
+    exact Or.inl rfl
+  split at h
+  · cases h
+    exact Or.inr (Or.inl ⟨_, rfl⟩)
+  split at h
+  · rename_i e he
+    cases h
+    obtain ⟨r, _, ref, _, eq⟩ := checkSetupRoutes_error x comp _ _ he
+    exact Or.inr (Or.inr (Or.inl ⟨r, ref, eq⟩))
+  split at h
+  · cases h
+    exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+  split at h
+  · cases h
+    exact Or.inr (Or.inr (Or.inr (Or.inr rfl)))
+  · cases h
+
+/-- No already-entered owner means nothing to recheck. -/
+theorem checkEnteredSurvival_nil (f : Fleet) (comp : List (Input × Heap.Peer)) :
+    checkEnteredSurvival f comp [] = .ok () := rfl
+
+/-- An entered owner whose inventory no longer matches is named `unprepared`, before any later
+owner is examined. -/
+theorem checkEnteredSurvival_unprepared (f : Fleet) (comp : List (Input × Heap.Peer))
+    (x : Input) (xs : List Input) (inventory : inventoryMatches f x = false) :
+    checkEnteredSurvival f comp (x :: xs) = .error (.unprepared x.setup) := by
+  simp [checkEnteredSurvival, inventory]
+
+/-- An entered owner whose sources no longer reconcile is reported through `sourceRefusal`. -/
+theorem checkEnteredSurvival_unreconciled (f : Fleet) (comp : List (Input × Heap.Peer))
+    (x : Input) (xs : List Input) (inventory : inventoryMatches f x = true)
+    (sources : sourcesMatch (f.memory x.memory) (setupSites f x) = false) :
+    checkEnteredSurvival f comp (x :: xs) = .error (sourceRefusal f x) := by
+  simp [checkEnteredSurvival, inventory, sources]
+
+/-- A route refusal of an entered owner is passed through unchanged. -/
+theorem checkEnteredSurvival_route_refusal (f : Fleet) (comp : List (Input × Heap.Peer))
+    (x : Input) (xs : List Input) (err : TransitionError)
+    (inventory : inventoryMatches f x = true)
+    (sources : sourcesMatch (f.memory x.memory) (setupSites f x) = true)
+    (refused : checkSetupRoutes x comp (setupRoutes f x.setup) = .error err) :
+    checkEnteredSurvival f comp (x :: xs) = .error err := by
+  simp [checkEnteredSurvival, inventory, sources, refused]
+
+/-- An entered owner passing all three checks defers to the remaining owners. -/
+theorem checkEnteredSurvival_cons (f : Fleet) (comp : List (Input × Heap.Peer))
+    (x : Input) (xs : List Input) (reps : List Heap.Report)
+    (inventory : inventoryMatches f x = true)
+    (sources : sourcesMatch (f.memory x.memory) (setupSites f x) = true)
+    (routes : checkSetupRoutes x comp (setupRoutes f x.setup) = .ok reps) :
+    checkEnteredSurvival f comp (x :: xs) = checkEnteredSurvival f comp xs := by
+  simp [checkEnteredSurvival, inventory, sources, routes]
+
+/-- The recheck succeeds exactly when every entered owner passes all three checks. -/
+theorem checkEnteredSurvival_ok_iff (f : Fleet) (comp : List (Input × Heap.Peer))
+    (xs : List Input) :
+    checkEnteredSurvival f comp xs = .ok () ↔
+      ∀ x ∈ xs, inventoryMatches f x = true ∧
+        sourcesMatch (f.memory x.memory) (setupSites f x) = true ∧
+        ∃ reps, checkSetupRoutes x comp (setupRoutes f x.setup) = .ok reps := by
+  induction xs with
+  | nil => simp [checkEnteredSurvival]
+  | cons x xs ih =>
+    rw [List.forall_mem_cons, ← ih]
+    cases inventory : inventoryMatches f x
+    · simp [checkEnteredSurvival_unprepared f comp x xs inventory]
+    cases sources : sourcesMatch (f.memory x.memory) (setupSites f x)
+    · simp [checkEnteredSurvival_unreconciled f comp x xs inventory sources]
+    cases routes : checkSetupRoutes x comp (setupRoutes f x.setup) with
+    | error err =>
+      simp [checkEnteredSurvival_route_refusal f comp x xs err inventory sources routes]
+    | ok reps => simp [checkEnteredSurvival_cons f comp x xs reps inventory sources routes]
+
+/-- Closed refusal vocabulary of the recheck: every error names an entered owner as unprepared,
+unreconciled or route-refused. -/
+theorem checkEnteredSurvival_error_closed (f : Fleet) (comp : List (Input × Heap.Peer))
+    (xs : List Input) (err : TransitionError) (h : checkEnteredSurvival f comp xs = .error err) :
+    ∃ x ∈ xs, err = .unprepared x.setup ∨ err = sourceRefusal f x ∨
+      ∃ r ref, err = transitionRefusal x r ref := by
+  induction xs with
+  | nil => cases h
+  | cons x xs ih =>
+    cases inventory : inventoryMatches f x
+    · rw [checkEnteredSurvival_unprepared f comp x xs inventory] at h
+      cases h
+      exact ⟨x, List.mem_cons_self, Or.inl rfl⟩
+    cases sources : sourcesMatch (f.memory x.memory) (setupSites f x)
+    · rw [checkEnteredSurvival_unreconciled f comp x xs inventory sources] at h
+      cases h
+      exact ⟨x, List.mem_cons_self, Or.inr (Or.inl rfl)⟩
+    cases routes : checkSetupRoutes x comp (setupRoutes f x.setup) with
+    | error e =>
+      rw [checkEnteredSurvival_route_refusal f comp x xs e inventory sources routes] at h
+      cases h
+      obtain ⟨r, _, ref, _, eq⟩ := checkSetupRoutes_error x comp _ _ routes
+      exact ⟨x, List.mem_cons_self, Or.inr (Or.inr ⟨r, ref, eq⟩)⟩
+    | ok reps =>
+      rw [checkEnteredSurvival_cons f comp x xs reps inventory sources routes] at h
+      obtain ⟨y, mem, hy⟩ := ih h
+      exact ⟨y, List.mem_cons_of_mem _ mem, hy⟩
+
+private theorem checkSetups_error (f : Fleet) (load : Nat → Load) (pending : List Input)
+    (comp : List (Input × Heap.Peer)) (xs : List Input) (err : TransitionError)
+    (h : checkSetups f load pending comp xs = .error err) :
+    ∃ x ∈ xs, checkSetup f load pending comp x = .error err := by
+  induction xs with
+  | nil => cases h
+  | cons x rest ih =>
+    unfold checkSetups at h
+    split at h
+    · rename_i e he
+      cases h
+      exact ⟨x, List.mem_cons_self, he⟩
+    · split at h
+      · rename_i e he
+        cases h
+        obtain ⟨y, mem, hy⟩ := ih he
+        exact ⟨y, List.mem_cons_of_mem _ mem, hy⟩
+      · cases h
+
+private theorem transitionRefusal_ne_invalidPlan (x : Input) (r : Heap.Route)
+    (ref : Heap.Refusal) : transitionRefusal x r ref ≠ .invalidPlan := by
+  rcases transitionRefusal_closed x r ref with h | ⟨c, es, h⟩ <;> rw [h] <;> simp
+
+private theorem checkPlan_ne_invalidPlan (f : Fleet) (load : Nat → Load) (p : Plan) :
+    checkPlan f load p ≠ .error .invalidPlan := by
+  intro h
+  unfold checkPlan at h
+  dsimp only at h
+  split at h
+  · rename_i e he
+    cases h
+    obtain ⟨x, _, hx⟩ := checkSetups_error _ _ _ _ _ _ he
+    rcases checkSetup_error_closed _ _ _ _ _ _ hx with h | ⟨_, h⟩ | ⟨r, ref, h⟩ | h | h
+    · cases h
+    · cases h
+    · exact transitionRefusal_ne_invalidPlan x r ref h.symm
+    · cases h
+    · simp [sourceRefusal] at h
+  · split at h
+    · rename_i e he
+      cases h
+      obtain ⟨x, _, h | h | ⟨r, ref, h⟩⟩ := checkEnteredSurvival_error_closed _ _ _ _ he
+      · cases h
+      · simp [sourceRefusal] at h
+      · exact transitionRefusal_ne_invalidPlan x r ref h.symm
+    · cases h
+
+/-- A plan failing schedule validation is refused as `invalidPlan`, before any admission
+check. -/
+theorem startAdmitted_invalidPlan (f : Fleet) (load : Nat → Load) (p : Plan)
+    (h : start? f p = none) : startAdmitted f load p = .error .invalidPlan := by
+  unfold startAdmitted
+  split
+  · rfl
+  · rename_i c hc
+    rw [h] at hc
+    cases hc
+
+/-- A scheduled plan refused by joint admission returns that named error unchanged. -/
+theorem startAdmitted_refused (f : Fleet) (load : Nat → Load) (p : Plan)
+    (err : TransitionError) (scheduled : (start? f p).isSome = true)
+    (h : checkPlan f load p = .error err) : startAdmitted f load p = .error err := by
+  unfold startAdmitted
+  split
+  · rename_i hnone
+    simp [hnone] at scheduled
+  · split
+    · rename_i e he
+      rw [h] at he
+      cases he
+      rfl
+    · rename_i reps hreps
+      rw [h] at hreps
+      cases hreps
+
+/-- `invalidPlan` is reported for exactly a plan failing schedule validation: no admission check
+can produce it. -/
+theorem startAdmitted_invalidPlan_iff (f : Fleet) (load : Nat → Load) (p : Plan) :
+    startAdmitted f load p = .error .invalidPlan ↔ start? f p = none := by
+  refine ⟨fun h => ?_, startAdmitted_invalidPlan f load p⟩
+  cases hs : start? f p with
+  | none => rfl
+  | some c =>
+    cases hc : checkPlan f load p with
+    | error err =>
+      rw [startAdmitted_refused f load p err (by simp [hs]) hc] at h
+      cases h
+      exact absurd hc (checkPlan_ne_invalidPlan f load p)
+    | ok reps =>
+      unfold startAdmitted at h
+      split at h
+      · rename_i hnone
+        rw [hs] at hnone
+        cases hnone
+      · split at h
+        · rename_i e he
+          rw [hc] at he
+          cases he
+        · cases h
+
+/-- A scheduled and admitted plan mints a call recording exactly this fleet, load, plan and
+report list, with the new load commitments and reports placed ahead of the persisted ones. -/
+theorem startAdmitted_admits (f : Fleet) (load : Nat → Load) (p : Plan)
+    (reps : List (Input × TransportReport)) (scheduled : (start? f p).isSome = true)
+    (h : checkPlan f load p = .ok reps) :
+    ∃ c, startAdmitted f load p = .ok c ∧ c.before = f ∧ c.load = load ∧ c.reports = reps ∧
+      c.call.plan = p ∧ c.call.required = targets f p ∧
+      c.call.fleet.admittedLoads = p.succeeded.map (fun x => (x, load x.setup)) ++ f.admittedLoads ∧
+      c.call.fleet.emittedReports = reps ++ f.emittedReports := by
+  unfold startAdmitted
+  split
+  · rename_i hnone
+    simp [hnone] at scheduled
+  · split
+    · rename_i e he
+      rw [h] at he
+      cases he
+    · rename_i reps' hreps
+      rw [h] at hreps
+      cases hreps
+      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Success requires both schedule validation and joint admission; nothing else mints a call. -/
+theorem startAdmitted_ok_iff (f : Fleet) (load : Nat → Load) (p : Plan) :
+    (∃ c, startAdmitted f load p = .ok c) ↔
+      (start? f p).isSome = true ∧ ∃ reps, checkPlan f load p = .ok reps := by
+  constructor
+  · rintro ⟨c, h⟩
+    cases hs : start? f p with
+    | none => rw [startAdmitted_invalidPlan f load p hs] at h; cases h
+    | some call =>
+      cases hc : checkPlan f load p with
+      | error err => rw [startAdmitted_refused f load p err (by simp [hs]) hc] at h; cases h
+      | ok reps => exact ⟨rfl, reps, rfl⟩
+  · rintro ⟨scheduled, reps, h⟩
+    obtain ⟨c, hc, _⟩ := startAdmitted_admits f load p reps scheduled h
+    exact ⟨c, hc⟩
+
 end UPProtocol.Basics.Transition

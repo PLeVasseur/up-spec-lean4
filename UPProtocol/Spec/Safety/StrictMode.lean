@@ -72,6 +72,16 @@ See `Thm.Safety.StrictMode` for refusal precedence and reachable subjects.
   `req~ssr-integrity-route-level~1`
 * safety/elements/up-rust/strict-mode/report-duties-and-warnings.adoc
   `req~ssr-strict-report-warnings~1`
+* safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc
+  `req~ssr-mode-entry-route-refused~1`,
+  `req~ssr-mode-entry-refusal-names-route~1`,
+  `req~ssr-mode-entry-refusal-names-setting~1`,
+  `req~ssr-mode-entry-clock-unreadable-refused~1`,
+  `req~ssr-mode-entry-clock-unreadable-error~1`,
+  `req~ssr-mode-entry-provider-failed-refused~1`,
+  `req~ssr-mode-entry-provider-failed-error~1`
+* safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
+  `req~ssr-mode-init-failure-names-setter~1`
 -/
 
 namespace UPProtocol.Safety
@@ -204,9 +214,17 @@ def Ack.single (a : Ack) : Option (Option Source × Nat) :=
   | [x] => some x
   | _ => none
 
-/-- Provenance values: reference, approver and date are all present. -/
+/-- A provenance or evidence name is present only when it contains at least one
+non-whitespace character: the empty string and whitespace-only strings (spaces, tabs, line
+breaks) name nothing (`req~ssr-strict-rule-custom-platform~1`,
+`aou~seooc-custom-evidence-named~1`, `req~ssr-strict-rule-package-releaser-missing~1`). -/
+def nonBlank (s : String) : Bool :=
+  s.toList.any fun c => !c.isWhitespace
+
+/-- Provenance values: reference, approver and date are all present, each naming at least one
+non-whitespace character (`nonBlank`). -/
 def Ack.complete (a : Ack) : Bool :=
-  !a.reference.isEmpty && !a.approver.isEmpty && !a.date.isEmpty
+  nonBlank a.reference && nonBlank a.approver && nonBlank a.date
 
 /-- A supplied `(source?, id)` entry names the issue: by identifier, never by type, and within
 the stated source when qualified (`req~ssr-strict-ack-names-identifier~1`). -/
@@ -508,11 +526,12 @@ structure PackageRow where
   deriving DecidableEq
 
 /-- A validated releaser identity: the element supplier, or an extension composer that is
-actually named. An unnamed composer (`extension ""`) or a gap names no releaser
-(`req~ssr-strict-rule-package-releaser-missing~1`). -/
+actually named. An unnamed composer (`extension ""`), a whitespace-only composer
+(`extension "   "`) or a gap names no releaser (`req~ssr-strict-rule-package-releaser-missing~1`).
+-/
 def Authority.valid : Authority → Bool
   | .supported => true
-  | .extension composer => !composer.isEmpty
+  | .extension composer => nonBlank composer
   | .gap => false
 
 /-- A revision-bound compatibility statement supplied by the package's releaser
@@ -1351,6 +1370,61 @@ inductive ChoiceSetting where
   | eventOnly
   deriving DecidableEq
 
+/-- Diagnosis carried by clock and time-provider startup refusals: either the provider-selection
+configuration setter or an explicit non-setter diagnosis for a transient or non-configuration
+failure (`req~ssr-mode-entry-clock-unreadable-error~1`,
+`req~ssr-mode-entry-provider-failed-error~1`, `req~ssr-mode-init-failure-names-setter~1`). -/
+inductive ClockDiagnosis where
+  /-- Time-provider selection configuration setter. -/
+  | providerSetter
+  /-- Explicit non-setter diagnosis (transient clock-read error or exhausted provider). -/
+  | nonSetter
+  deriving DecidableEq
+
+/-- Individual `QoS` capability setting named by a route-capability mismatch refusal, covering
+all seven fields of `QoS` (`req~ssr-mode-entry-route-refused~1`,
+`req~ssr-mode-entry-refusal-names-route~1`, `req~ssr-mode-entry-refusal-names-setting~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+inductive QoSSetting where
+  /-- Queue depth (`QoS.depth`). -/
+  | depth
+  /-- Message priority (`QoS.priority`). -/
+  | priority
+  /-- Reliability (`QoS.reliable`). -/
+  | reliable
+  /-- History depth (`QoS.history`). -/
+  | history
+  /-- Overflow policy (`QoS.dropOldest`). -/
+  | dropOldest
+  /-- Arrival deadline / timing monitor (`QoS.timing`). -/
+  | timing
+  /-- Explicit `event_only()` declaration (`QoS.eventOnly`). -/
+  | eventOnly
+  deriving DecidableEq
+
+/-- Canonical configuration setter name for each of the seven `QoS` fields
+(`req~ssr-mode-entry-refusal-names-setting~1`, `req~ssr-mode-init-failure-names-setter~1`). -/
+def QoSSetting.setter : QoSSetting → String
+  | .depth => "queue_depth"
+  | .priority => "priority"
+  | .reliable => "reliable"
+  | .history => "history"
+  | .dropOldest => "overflow"
+  | .timing => "deadline"
+  | .eventOnly => "event_only"
+
+/-- Exact list of `QoS` settings where `requested` differs from `offered` across all seven fields
+of `QoS`, in canonical field order (`req~ssr-mode-entry-refusal-names-setting~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+def qosMismatches (requested offered : QoS) : List QoSSetting :=
+  (if requested.depth ≠ offered.depth then [.depth] else []) ++
+  (if requested.priority ≠ offered.priority then [.priority] else []) ++
+  (if requested.reliable ≠ offered.reliable then [.reliable] else []) ++
+  (if requested.history ≠ offered.history then [.history] else []) ++
+  (if requested.dropOldest ≠ offered.dropOldest then [.dropOldest] else []) ++
+  (if requested.timing ≠ offered.timing then [.timing] else []) ++
+  (if requested.eventOnly ≠ offered.eventOnly then [.eventOnly] else [])
+
 /-- Ordinary failures identify the requested setting or claim and missing evidence. -/
 inductive Cause where
   /-- No independent path for owned values at the named route and endpoint. -/
@@ -1368,6 +1442,11 @@ inductive Cause where
   | deadlineAndEventOnly (route : Nat) (settings : List ChoiceSetting) (keys : List Nat)
   /-- Settings differ from offered capability. -/
   | capability
+  /-- Requested route `QoS` settings differ from offered binding capability, naming every
+  differing field across all seven `QoS` fields (`req~ssr-mode-entry-route-refused~1`,
+  `req~ssr-mode-entry-refusal-names-route~1`, `req~ssr-mode-entry-refusal-names-setting~1`,
+  `req~ssr-mode-init-failure-names-setter~1`). -/
+  | qosMismatch (settings : List QoSSetting)
   /-- No queue space declared. -/
   | depth
   /-- Missing or excessive bound. -/
@@ -1382,10 +1461,16 @@ inductive Cause where
   | conflict (setting : Shared)
   /-- Insufficient caller storage. -/
   | storage
-  /-- Clock unavailable. -/
-  | clocks
-  /-- Time provider failed its configuration check. -/
-  | providerFailed
+  /-- Wall clock could not be read, naming the failing time provider identity and either the
+  provider-selection setter or an explicit non-setter diagnosis
+  (`req~ssr-mode-entry-clock-unreadable-refused~1`,
+  `req~ssr-mode-entry-clock-unreadable-error~1`, `req~ssr-mode-init-failure-names-setter~1`). -/
+  | clocks (provider : Nat) (diagnosis : ClockDiagnosis)
+  /-- Time provider failed its configuration check, naming the failing time provider identity and
+  either the provider-selection setter or an explicit non-setter diagnosis
+  (`req~ssr-mode-entry-provider-failed-refused~1`,
+  `req~ssr-mode-entry-provider-failed-error~1`, `req~ssr-mode-init-failure-names-setter~1`). -/
+  | providerFailed (provider : Nat) (diagnosis : ClockDiagnosis)
   /-- The deferred profile has no finite recovery evidence. -/
   | recovery (ticks : Nat)
   /-- No minimum release rate is established. -/
@@ -1471,7 +1556,7 @@ def ordinary (r : Route) (e : Evidence) (others : List Route := []) : Option Cau
   else if r.requested.timing.isSome && r.requested.eventOnly then
     some (.deadlineAndEventOnly r.routeId [.deadline, .eventOnly] [r.key])
   else if r.requested.depth = 0 then some .depth
-  else if r.requested ≠ r.offered then some .capability
+  else if r.requested ≠ r.offered then some (.qosMismatch (qosMismatches r.requested r.offered))
   else if r.recovery.isSome then r.recovery.map Cause.recovery
   else if r.throughput.isSome then r.throughput.map Cause.throughput
   else

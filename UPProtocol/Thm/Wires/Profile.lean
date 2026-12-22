@@ -337,5 +337,181 @@ private def maxReply : Reply :=
 #guard sendErrOf (checkResponseFields 2 10 0) == some (.fieldOutOfRange .refusalKind)
 #guard sendErrOf (checkResponseFields 3 10 8) == some (.fieldOutOfRange .refusalKind)
 
+/-! ## Systemic property wave SPW-1: CRC bit step, sender construction and finish refusals -/
+
+/-- With a clear low bit the step is a plain right shift: no feedback is mixed in. -/
+theorem bitStep_even (r : BitVec 64) (h : r.getLsbD 0 = false) : bitStep r = r >>> 1 := by
+  unfold bitStep
+  rw [h]
+  simp
+
+/-- With a set low bit the step shifts and mixes in the reflected feedback polynomial. -/
+theorem bitStep_odd (r : BitVec 64) (h : r.getLsbD 0 = true) :
+    bitStep r = (r >>> 1) ^^^ 0xc96c5795d7870f42 := by
+  unfold bitStep
+  rw [h]
+  simp
+
+/-- The step is never anything but one of its two arms. -/
+theorem bitStep_cases (r : BitVec 64) :
+    bitStep r = r >>> 1 ∨ bitStep r = (r >>> 1) ^^^ 0xc96c5795d7870f42 := by
+  cases h : r.getLsbD 0
+  · exact Or.inl (bitStep_even r h)
+  · exact Or.inr (bitStep_odd r h)
+
+/-- The zero register is a fixed point, and it is the only register stepping to zero. -/
+theorem bitStep_eq_zero_iff (r : BitVec 64) : bitStep r = 0 ↔ r = 0 := by
+  have zero : bitStep 0 = 0 := rfl
+  exact ⟨fun h => bit_step_injective (h.trans zero.symm), fun h => h ▸ zero⟩
+
+/-- Distinct registers stay distinct after one step. -/
+theorem bitStep_ne (x y : BitVec 64) (h : x ≠ y) : bitStep x ≠ bitStep y :=
+  fun same => h (bit_step_injective same)
+
+/-- One iteration of `steps` is exactly one bit step. -/
+theorem steps_one (r : BitVec 64) : steps 1 r = bitStep r := rfl
+
+/-- A Data-ID of `2^32` or more is refused as `dataID`, before the other fields are read. -/
+theorem newSender_dataID (id start entropy : Nat) (h : 2^32 ≤ id) :
+    newSender id start entropy = .error .dataID := by
+  simp [newSender, h]
+
+/-- With a representable Data-ID, a start of `2^48` or more is refused as `start`. -/
+theorem newSender_start (id start entropy : Nat) (hid : id < 2^32) (h : 2^48 ≤ start) :
+    newSender id start entropy = .error .start := by
+  simp [newSender, Nat.not_le.mpr hid, h]
+
+/-- With representable Data-ID and start, entropy of `2^32` or more is refused as `entropy`. -/
+theorem newSender_entropy (id start entropy : Nat) (hid : id < 2^32) (hstart : start < 2^48)
+    (h : 2^32 ≤ entropy) : newSender id start entropy = .error .entropy := by
+  simp [newSender, Nat.not_le.mpr hid, Nat.not_le.mpr hstart, h]
+
+/-- Representable inputs construct an idle sender at counter zero with exactly these fields. -/
+theorem newSender_ok (id start entropy : Nat) (hid : id < 2^32) (hstart : start < 2^48)
+    (hent : entropy < 2^32) :
+    newSender id start entropy =
+      .ok ⟨.ofNat 32 id, .ofNat 48 start, .ofNat 32 entropy, 0, false⟩ := by
+  simp [newSender, Nat.not_le.mpr hid, Nat.not_le.mpr hstart, Nat.not_le.mpr hent]
+
+/-- Construction succeeds exactly inside the three field widths; the largest representable
+values pass and one more is refused. -/
+theorem newSender_ok_iff (id start entropy : Nat) :
+    (∃ s, newSender id start entropy = .ok s) ↔ id < 2^32 ∧ start < 2^48 ∧ entropy < 2^32 := by
+  constructor
+  · rintro ⟨s, h⟩
+    by_cases hid : 2^32 ≤ id
+    · rw [newSender_dataID id start entropy hid] at h
+      cases h
+    by_cases hstart : 2^48 ≤ start
+    · rw [newSender_start id start entropy (by omega) hstart] at h
+      cases h
+    by_cases hent : 2^32 ≤ entropy
+    · rw [newSender_entropy id start entropy (by omega) (by omega) hent] at h
+      cases h
+    exact ⟨by omega, by omega, by omega⟩
+  · rintro ⟨hid, hstart, hent⟩
+    exact ⟨_, newSender_ok id start entropy hid hstart hent⟩
+
+/-- A constructed sender stores its inputs without truncation. -/
+theorem newSender_lossless (id start entropy : Nat) (s : Sender)
+    (h : newSender id start entropy = .ok s) :
+    s.dataID.toNat = id ∧ s.start.toNat = start ∧ s.entropy.toNat = entropy ∧
+      s.next = 0 ∧ s.busy = false := by
+  obtain ⟨hid, hstart, hent⟩ := (newSender_ok_iff id start entropy).mp ⟨s, h⟩
+  rw [newSender_ok id start entropy hid hstart hent] at h
+  cases h
+  exact ⟨Nat.mod_eq_of_lt hid, Nat.mod_eq_of_lt hstart, Nat.mod_eq_of_lt hent, rfl, rfl⟩
+
+/-- The construction refusal vocabulary is closed and ordered: Data-ID, then start, then
+entropy. -/
+theorem newSender_error_closed (id start entropy : Nat) (e : SendError)
+    (h : newSender id start entropy = .error e) :
+    (e = .dataID ∧ 2^32 ≤ id) ∨ (e = .start ∧ id < 2^32 ∧ 2^48 ≤ start) ∨
+      (e = .entropy ∧ id < 2^32 ∧ start < 2^48 ∧ 2^32 ≤ entropy) := by
+  by_cases hid : 2^32 ≤ id
+  · rw [newSender_dataID id start entropy hid] at h
+    cases h
+    exact Or.inl ⟨rfl, hid⟩
+  by_cases hstart : 2^48 ≤ start
+  · rw [newSender_start id start entropy (by omega) hstart] at h
+    cases h
+    exact Or.inr (Or.inl ⟨rfl, by omega, hstart⟩)
+  by_cases hent : 2^32 ≤ entropy
+  · rw [newSender_entropy id start entropy (by omega) (by omega) hent] at h
+    cases h
+    exact Or.inr (Or.inr ⟨rfl, by omega, by omega, hent⟩)
+  · rw [newSender_ok id start entropy (by omega) (by omega) (by omega)] at h
+    cases h
+
+/-- Finishing always releases the slot and changes no other sender field. -/
+theorem finish_releases (s : Sender) (rpc : Bool) (body : Option Bytes) :
+    (finish s rpc body).1 = {s with busy := false} := rfl
+
+/-- Finishing without an active reservation fails as `idle`, whatever the body. -/
+theorem finish_idle (s : Sender) (rpc : Bool) (body : Option Bytes) (h : reserved s = none) :
+    (finish s rpc body).2 = .error .idle := by
+  simp [finish, h]
+  rfl
+
+/-- A reserved encode whose inner encoding produced no body fails as `encoding`. -/
+theorem finish_no_body (s : Sender) (rpc : Bool) (o : Origin) (h : reserved s = some o) :
+    (finish s rpc none).2 = .error .encoding := by
+  simp [finish, h]
+  rfl
+
+/-- Extent boundary: an outer length of `2^32` or more fails as `extent`. -/
+theorem finish_extent (s : Sender) (rpc : Bool) (o : Origin) (bytes : Bytes)
+    (h : reserved s = some o) (big : 2^32 ≤ (if rpc then 48 else 32) + bytes.length) :
+    (finish s rpc (some bytes)).2 = .error .extent := by
+  simp [finish, h, big]
+  rfl
+
+/-- Extent boundary: every outer length below `2^32` is emitted as the origin header, the CRC
+over header and body, and the body. -/
+theorem finish_emits (s : Sender) (rpc : Bool) (o : Origin) (bytes : Bytes)
+    (h : reserved s = some o) (fits : (if rpc then 48 else 32) + bytes.length < 2^32) :
+    (finish s rpc (some bytes)).2 =
+      .ok (originHeader o (.ofNat 32 ((if rpc then 48 else 32) + bytes.length)) rpc ++
+        writeBE 8 (crc (originHeader o (.ofNat 32 ((if rpc then 48 else 32) + bytes.length)) rpc
+          ++ bytes)).toNat ++ bytes) := by
+  simp [finish, h, Nat.not_le.mpr fits]
+  rfl
+
+/-- The finish refusal vocabulary is closed: `idle`, `encoding` or `extent`. -/
+theorem finish_error_closed (s : Sender) (rpc : Bool) (body : Option Bytes) (e : SendError)
+    (h : (finish s rpc body).2 = .error e) : e = .idle ∨ e = .encoding ∨ e = .extent := by
+  cases hr : reserved s with
+  | none =>
+    rw [finish_idle s rpc body hr] at h
+    cases h
+    exact Or.inl rfl
+  | some o =>
+    cases body with
+    | none =>
+      rw [finish_no_body s rpc o hr] at h
+      cases h
+      exact Or.inr (Or.inl rfl)
+    | some bytes =>
+      by_cases big : 2^32 ≤ (if rpc then 48 else 32) + bytes.length
+      · rw [finish_extent s rpc o bytes hr big] at h
+        cases h
+        exact Or.inr (Or.inr rfl)
+      · rw [finish_emits s rpc o bytes hr (by omega)] at h
+        cases h
+
+/-- `idle` is reported for exactly a finish without an active reservation. -/
+theorem finish_idle_iff (s : Sender) (rpc : Bool) (body : Option Bytes) :
+    (finish s rpc body).2 = .error .idle ↔ reserved s = none := by
+  refine ⟨fun h => ?_, finish_idle s rpc body⟩
+  cases hr : reserved s with
+  | none => rfl
+  | some o =>
+    cases body with
+    | none => rw [finish_no_body s rpc o hr] at h; cases h
+    | some bytes =>
+      by_cases big : 2^32 ≤ (if rpc then 48 else 32) + bytes.length
+      · rw [finish_extent s rpc o bytes hr big] at h; cases h
+      · rw [finish_emits s rpc o bytes hr (by omega)] at h; cases h
+
 end E2E
 end UPProtocol.Wires

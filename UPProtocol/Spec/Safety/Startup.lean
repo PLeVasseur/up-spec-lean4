@@ -22,7 +22,10 @@ See `Thm.Safety.Startup` for consumed handles, refusal reports and one-way trace
 * safety/elements/up-rust/strict-mode/how-checks-run.adoc
   `req~ssr-strict-reports-caller-storage~2`, `req~ssr-strict-report-capacity-preflight~2`,
   `req~ssr-strict-report-capacity-shortage-refused~1`,
-  `req~ssr-strict-init-only-transition~2`
+  `req~ssr-strict-init-only-transition~2`, `req~ssr-strict-lock~1`,
+  `req~ssr-strict-lock-deployment-data-refused~1`
+* safety/elements/up-rust/strict-mode/states.adoc
+  `req~ssr-strict-default-state-locked~1`
 * safety/elements/up-rust/strict-mode/report-guarantees.adoc
   `req~ssr-strict-report-resource-guarantees~1`, `req~ssr-strict-report-rg-covered-ops~1`,
   `req~ssr-strict-report-rg-transitive-closure~2`, `req~ssr-strict-report-rg-contexts~1`,
@@ -34,6 +37,8 @@ See `Thm.Safety.Startup` for consumed handles, refusal reports and one-way trace
 * safety/elements/up-rust/strict-mode/report-duties-and-warnings.adoc
   `req~ssr-strict-report-skipped-checks~1`, `req~ssr-strict-report-observation-limits~1`,
   `req~ssr-strict-report-duties-overflow-checks~1`,
+  `req~ssr-strict-report-duties-custom-platform~1`,
+  `req~ssr-strict-report-duties-custom-platform-contract-test~1`,
   `req~ssr-strict-report-ran-check-findings~1`,
   `req~ssr-strict-report-warning-early-clock~2`
 * basics/resources/resource-guarantees.adoc `def~sdk-guarantee-scope-status~3`,
@@ -50,12 +55,39 @@ See `Thm.Safety.Startup` for consumed handles, refusal reports and one-way trace
   `req~ssr-guarantee-when-established-context~1`, `req~ssr-guarantee-unevidenced-not-established~1`,
   `req~ssr-guarantee-evidence-transitive~1`
 * safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc
-  `req~ssr-strict-report-refused-request-admission~1`
+  `req~ssr-strict-report-refused-request-admission~1`,
+  `req~ssr-strict-report-named-refusals~1`
 * safety/elements/up-rust/strict-mode/report-routes-and-deployment.adoc
   `req~ssr-strict-report-routes-ending-paths~2`
-* safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`
+* safety/requirements/up-rust/up-l1/runtime/transitive-cleanup-and-capacity.adoc
+  `req~ssr-recovery-claim-refused~1`, `req~ssr-recovery-claim-refusal-named-element~1`,
+  `req~ssr-throughput-claim-refused-element~1`, `req~ssr-throughput-claim-refusal-named-element~1`
+* safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`,
+  `req~ssr-mode-entry-route-refused~1`,
+  `req~ssr-mode-entry-refusal-names-route~1`,
+  `req~ssr-mode-entry-refusal-names-setting~1`,
+  `req~ssr-mode-entry-clock-unreadable-refused~1`,
+  `req~ssr-mode-entry-clock-unreadable-error~1`,
+  `req~ssr-mode-entry-provider-failed-refused~1`,
+  `req~ssr-mode-entry-provider-failed-error~1`
 * safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
-  `req~ssr-mode-one-way~2`, `req~ssr-mode-fresh-checks-again~1`
+  `req~ssr-mode-one-way~2`, `req~ssr-mode-ends-with-process~1`,
+  `req~ssr-mode-fresh-checks-again~1`, `req~ssr-mode-fresh-places-again~1`,
+  `req~ssr-mode-fresh-no-reuse-runtime-value~1`, `req~ssr-mode-init-failure-consumes-value~1`,
+  `req~ssr-mode-init-failure-names-cause~1`, `req~ssr-mode-init-failure-names-route~1`,
+  `req~ssr-mode-init-failure-names-setter~1`
+* safety/requirements/up-rust/up-l1/runtime/setup-refusal-dispositions.adoc
+  `req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-first~1`,
+  `req~ssr-init-disposition-established-before-acquisition~1`,
+  `req~ssr-init-disposition-happens~1`, `req~ssr-init-destroyed-at-most-once~2`,
+  `req~ssr-init-destroyed-on-refusing-path~2`, `req~ssr-init-retain-startup-only~1`,
+  `req~ssr-init-no-release-service~1`, `req~ssr-init-no-pending-cleanup-queue~2`
+* safety/requirements/up-rust/up-l1/runtime/setup-refusal-and-restart.adoc
+  `req~ssr-init-refusal-returned-after-dispositions~1`,
+  `req~ssr-init-refusal-reachable-storage-kept~1`, `req~ssr-mode-restart~1`
+* safety/elements/up-rust/assumptions-of-use/supervision-and-isolation.adoc
+  `aou~seooc-supervisor-restart~1`, `aou~seooc-supervisor-restarts-or-safe-state~1`,
+  `aou~seooc-no-runtime-recovery~1`, `aou~seooc-whole-domain-restart~1`
 * safety/elements/up-rust/build/build-checks-and-classic-routes.adoc
   `req~ssr-asil-build-check-refuses-unwind~1`
 * safety/elements/up-rust/assumptions-of-use/build-configuration.adoc
@@ -64,7 +96,11 @@ See `Thm.Safety.Startup` for consumed handles, refusal reports and one-way trace
   `req~ssr-strict-rule-policy-conflict~2`,
   `req~ssr-strict-rule-policy-conflict-ambiguous-scope-guarantee~2`
 * safety/elements/up-rust/strict-mode/enforce-capability-and-selections.adoc
-  `req~ssr-strict-rule-setup-alive~3`
+  `req~ssr-strict-rule-custom-platform~1`, `req~ssr-strict-rule-setup-alive~3`
+* safety/elements/up-rust/strict-mode/enforce-authority-and-report-state.adoc
+  `req~ssr-strict-rules-report-state~1`, `req~ssr-strict-rules-report-no-refusal~1`
+* safety/elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc
+  `aou~seooc-custom-evidence-named~1`
 * safety/requirements/up-rust/basics/resources/resource-guarantees-composition.adoc
   `req~ssr-assured-helper-admission~1`,
   `req~ssr-assured-helper-refusal-named~1`,
@@ -273,6 +309,124 @@ structure ItemStatus where
   adoption : Option String
   deriving DecidableEq
 
+/-- The three stated failure dispositions chosen and established before acquiring or creating a
+setup resource or initialized value (`req~ssr-init-one-disposition~2`,
+`req~ssr-init-disposition-first~1`,
+`req~ssr-init-disposition-established-before-acquisition~1`). -/
+inductive FailureDisposition where
+  /-- Returned untouched to its caller/owner. -/
+  | returned
+  /-- Destroyed once synchronously on the refusing path within setup. -/
+  | destroyed
+  /-- Retained under the configuration's stated retention policy (startup storage only). -/
+  | retained
+  deriving DecidableEq
+
+/-- A resource or initialized value associated with a setup attempt together with its
+pre-acquisition established failure disposition and ownership flag
+(`req~ssr-init-one-disposition~2`,
+`req~ssr-init-disposition-established-before-acquisition~1`,
+`req~ssr-init-retain-startup-only~1`). -/
+structure SetupResource where
+  /-- Resource or initialized value identifier. -/
+  id : Nat
+  /-- Failure disposition chosen and established before acquisition. -/
+  disposition : FailureDisposition
+  /-- True when element setup acquired/created (or received via helper transfer) and still owns
+  this value at the refusal; false for unacquired or already transferred-out values. -/
+  ownedBySetup : Bool := true
+  /-- True when the resource is startup storage (`req~ssr-init-retain-startup-only~1`). -/
+  startupStorage : Bool := false
+  deriving DecidableEq
+
+/-- Retention is permitted only for startup storage (`req~ssr-init-retain-startup-only~1`). -/
+def SetupResource.lawfulDisposition (r : SetupResource) : Bool :=
+  r.disposition != .retained || r.startupStorage
+
+/-- Completed refusal-path disposition record executed synchronously on the refusing path before
+returning refusal, never via a runtime release service or pending-cleanup queue
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-happens~1`,
+`req~ssr-init-destroyed-at-most-once~2`, `req~ssr-init-destroyed-on-refusing-path~2`,
+`req~ssr-init-no-release-service~1`, `req~ssr-init-no-pending-cleanup-queue~2`,
+`req~ssr-init-refusal-returned-after-dispositions~1`). -/
+structure DispositionRecord where
+  /-- Identifier of the disposed resource or initialized value. -/
+  resourceId : Nat
+  /-- The pre-established failure disposition that actually happened. -/
+  executed : FailureDisposition
+  /-- Executed synchronously on the refusing path within setup. -/
+  onRefusingPath : Bool := true
+  /-- Handed to a runtime release service (always `false`). -/
+  usedReleaseService : Bool := false
+  /-- Submitted to a pending-cleanup queue (always `false`). -/
+  usedPendingCleanup : Bool := false
+  deriving DecidableEq
+
+/-- An owned statement is disposable exactly when every owned statement for the same identity is
+lawful (`SetupResource.lawfulDisposition`: retention only for startup storage) and states the same
+disposition: one stated, lawfully established disposition per still-owned identity
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-retain-startup-only~1`,
+`req~ssr-init-disposition-established-before-acquisition~1`). A non-startup value stated as
+`Retained`, or an identity stated with two different dispositions, has no lawfully established
+disposition; it is never executed (no unlawful retention, no substituted destruction of storage
+that may still be reachable, `req~ssr-init-refusal-reachable-storage-kept~1`) and is reported by
+`unaccountedOwned` instead. -/
+def SetupResource.disposable (rs : List SetupResource) (r : SetupResource) : Bool :=
+  r.ownedBySetup && (rs.filter fun x => x.ownedBySetup && x.id == r.id).all fun x =>
+    x.lawfulDisposition && x.disposition == r.disposition
+
+/-- Keep the first statement of every resource identity not yet in `seen`, preserving order. -/
+def firstById (seen : List Nat) : List SetupResource → List SetupResource
+  | [] => []
+  | r :: rest =>
+    if r.id ∈ seen then firstById seen rest else r :: firstById (r.id :: seen) rest
+
+/-- The validated refusal-path inventory: one entry per still-owned identity whose disposition is
+lawfully and consistently established, keyed by resource identity
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-destroyed-at-most-once~2`,
+`req~ssr-init-retain-startup-only~1`). -/
+def disposalInventory (rs : List SetupResource) : List SetupResource :=
+  firstById [] (rs.filter (SetupResource.disposable rs))
+
+/-- Execute the pre-established failure disposition exactly once per still-owned resource
+identity on the refusing path, keyed by identity so a duplicated inventory row can never destroy a
+value twice, executing only lawfully established dispositions (never retaining non-startup
+storage), leaving unowned/transferred-out values untouched and submitting nothing to any runtime
+release service or pending-cleanup queue (`req~ssr-init-one-disposition~2`,
+`req~ssr-init-disposition-happens~1`, `req~ssr-init-destroyed-at-most-once~2`,
+`req~ssr-init-destroyed-on-refusing-path~2`, `req~ssr-init-retain-startup-only~1`,
+`req~ssr-init-no-release-service~1`, `req~ssr-init-no-pending-cleanup-queue~2`,
+`req~ssr-init-refusal-returned-after-dispositions~1`,
+`req~ssr-init-refusal-reachable-storage-kept~1`). -/
+def disposeOwned (rs : List SetupResource) : List DispositionRecord :=
+  (disposalInventory rs).map fun r =>
+    { resourceId := r.id, executed := r.disposition,
+      onRefusingPath := true, usedReleaseService := false, usedPendingCleanup := false }
+
+/-- Number of completed disposition records targeting resource identifier `id`
+(`req~ssr-init-destroyed-at-most-once~2`, `req~ssr-init-refusal-reachable-storage-kept~1`). -/
+def dispositionCount (id : Nat) (ds : List DispositionRecord) : Nat :=
+  (ds.filter fun d => d.resourceId == id).length
+
+/-- Owned setup resources not accounted for by exactly one completed, synchronous refusal-path
+disposition record for their identity matching a lawful pre-established choice: an exact
+identity-keyed bijection between still-owned identities and completed records. A statement whose
+disposition is unlawful, an identity with zero or several records, or a record executing a
+different disposition leaves the resource unaccounted (`req~ssr-init-one-disposition~2`,
+`req~ssr-init-disposition-happens~1`, `req~ssr-init-destroyed-at-most-once~2`,
+`req~ssr-init-retain-startup-only~1`). -/
+def unaccountedOwned (rs : List SetupResource) (ds : List DispositionRecord) :
+    List SetupResource :=
+  (rs.filter SetupResource.ownedBySetup).filter fun r =>
+    !(r.lawfulDisposition && dispositionCount r.id ds == 1 && ds.any fun d =>
+      d.resourceId == r.id && d.executed == r.disposition &&
+      d.onRefusingPath && !d.usedReleaseService && !d.usedPendingCleanup)
+
+/-- The owned inventory states one lawful, consistent disposition per identity, so a refusal
+leaves nothing unaccounted (`dispose_owned_unaccounted_iff`). -/
+def inventoryValid (rs : List SetupResource) : Bool :=
+  (rs.filter SetupResource.ownedBySetup).all (SetupResource.disposable rs)
+
 /-- A single setup attempt. Capacity is measured in report rows. -/
 structure Setup where
   /-- Validated policy. -/
@@ -327,9 +481,48 @@ structure Setup where
   multicore : Bool := false
   /-- Custom initialization platform. -/
   customPlatform : Bool := false
+  /-- Named contract-test evidence for a custom initialization platform, independent of `ClockCheck`
+  (`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`). -/
+  customEvidence : Option String := none
+  /-- Deployment/fixture diagnosis for an unreadable wall-clock refusal: provider-selection setter
+  or explicit non-setter diagnosis (`req~ssr-mode-entry-clock-unreadable-error~1`,
+  `req~ssr-mode-init-failure-names-setter~1`); defaults to `.nonSetter` for `R2-SAF-06` parity.
+  -/
+  clockReadDiagnosis : ClockDiagnosis := .nonSetter
+  /-- Deployment/fixture diagnosis for a failed time-provider setup check: provider-selection
+  setter or explicit non-setter diagnosis (`req~ssr-mode-entry-provider-failed-error~1`,
+  `req~ssr-mode-init-failure-names-setter~1`); defaults to `.providerSetter` for `R2-SAF-06`
+  parity. -/
+  providerCheckDiagnosis : ClockDiagnosis := .providerSetter
   /-- Cited requirement identifiers adopted by the integrator. -/
   adopted : List String := []
+  /-- Build-time strict-build lock carried from the image into every setup entry point; defaults
+  to unlocked so unlocked inputs stay invariant (`req~ssr-strict-lock~1`,
+  `req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-default-state-locked~1`). -/
+  locked : Bool := false
+  /-- Resources and initialized values acquired or created during setup, each carrying its
+  pre-acquisition established failure disposition (`req~ssr-init-one-disposition~2`,
+  `req~ssr-init-disposition-established-before-acquisition~1`). -/
+  ownedResources : List SetupResource := []
   deriving DecidableEq
+
+/-- Bind a compile-time `Selection locked` into a `Setup` without ever weakening an existing
+strict-build lock: the result is locked when either the setup was already locked or the selection
+comes from a locked image. Re-selecting `.off`, `.report` or `.enforce` on an already locked setup
+therefore keeps `locked = true` and is refused by `strictLockConflict` instead of silently
+downgrading the image lock (`req~ssr-strict-lock~1`,
+`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-default-state-locked~1`). A setup
+for a genuinely different image is built with `Setup.forImage` from that image's evidence. -/
+def Setup.withSelection {locked : Bool} (s : Setup) (sel : Selection locked) : Setup :=
+  { s with locked := s.locked || locked, mode := sel.mode }
+
+/-- Bind a setup to the immutable strict-build lock of the image it runs in: the lock is taken
+from the image evidence alone and the operational state must be a `Selection` available in that
+image (`selectMode i.locked`), so a locked image admits only `Locked` and an unlocked image can
+never be given a lock it does not carry (`req~ssr-strict-lock~1`,
+`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-default-state-locked~1`). -/
+def Setup.forImage (s : Setup) (i : Image) (sel : Selection i.locked) : Setup :=
+  { s with locked := i.locked, mode := sel.mode }
 
 /-- Installation of an owned serialized receiver requires actual independent path evidence
 in all modes. Bind its transport declaration to the memory-side reader level. -/
@@ -487,7 +680,7 @@ inductive PackageClass where
 def PackageRow.classify (p : PackageRow) : PackageClass :=
   match p.authority with
   | some .supported => .supported
-  | some (.extension c) => if c.isEmpty then .unauthorized else .extension c
+  | some (.extension c) => if nonBlank c then .extension c else .unauthorized
   | some .gap => .gap
   | none => .unauthorized
 
@@ -637,7 +830,8 @@ def rows (r : Report) : Nat :=
     (r.acknowledgements.map fun a => 1 + a.routes.length).sum +
     (r.failures.map fun f => 1 + f.2.length).sum
 
-/-- Refusals retain their stage and subject. A capacity shortage leaves no builds or report. -/
+/-- Refusals retain their stage, subject, and completed refusal-path dispositions for owned
+resources. A capacity shortage leaves no builds or report (`req~ssr-init-one-disposition~2`). -/
 structure Attempt where
   /-- Per-route outcomes. -/
   builds : List RouteResult
@@ -647,6 +841,10 @@ structure Attempt where
   report : Option Report
   /-- Caller-owned sink contents after the attempt. -/
   stored : Option Report
+  /-- Completed refusal-path dispositions executed synchronously before returning refusal (empty
+  when `errors` is empty, `req~ssr-init-one-disposition~2`,
+  `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+  dispositions : List DispositionRecord := []
   deriving DecidableEq
 
 /-- A successful write means the caller has the report, including on setup refusal. -/
@@ -686,18 +884,45 @@ def unboundAdapter (s : Setup) : Option UseSite :=
   (s.evidence.uses ++ s.routes.flatMap Route.uses).find? fun u =>
     u.serialized && (s.routes.isEmpty || u.wrongBinding)
 
-/-- Route resolution names both the shared setting and the route when declarations clash. -/
+/-- Strict-build lock refusal finding when deployment data names any state other than `Locked`
+under the strict-build setting (`req~ssr-strict-lock-deployment-data-refused~1`,
+`req~ssr-strict-default-state-locked~1`). -/
+def strictLockFinding : Finding :=
+  { subject := .setup, severity := .forbidden,
+    rule := "req~ssr-strict-lock-deployment-data-refused~1",
+    fix := "Select the Locked strict-mode state or omit deployment strict-mode override" }
+
+/-- True when a strict-build locked setup requests a non-`Locked` deployment mode (`Off`,
+`Report`, or explicit `Enforce`), checked via `selectMode` (`req~ssr-strict-lock~1`,
+`req~ssr-strict-lock-deployment-data-refused~1`). Always `false` on unlocked builds. -/
+def strictLockConflict (s : Setup) : Bool :=
+  s.locked && (selectMode true (some s.mode)).isNone
+
+/-- Named setup refusal emitted before entry whenever a strict-build image receives deployment
+data selecting a state other than `Locked` (`req~ssr-strict-lock-deployment-data-refused~1`,
+`req~ssr-strict-default-state-locked~1`). Empty on unlocked builds. -/
+def strictLockErrors (s : Setup) : List (Subject × Cause) :=
+  if strictLockConflict s then [(.setup, .policy strictLockFinding)] else []
+
+/-- Route resolution names both the shared setting and the route when declarations clash.
+Strict-build lock conflicts are checked first so `Off`, `Report`, and explicit `Enforce` are
+refused across every entry point (`req~ssr-strict-lock-deployment-data-refused~1`). -/
 def coreErrors (s : Setup) : List (Subject × Cause) :=
+  strictLockErrors s ++
   (conflicts s.routes).map (fun x => (.route x.1, .conflict x.2)) ++
   (if normalized s.routes then [] else [(.setup, .duplicateKey)]) ++
-  (if !s.readable then [(.transport, .clocks)]
-   else if s.check ≠ ⟨s.provider, s.contract, true⟩ then [(.transport, .providerFailed)]
+  (if !s.readable then [(.transport, .clocks s.provider s.clockReadDiagnosis)] else []) ++
+  (if s.check ≠ ⟨s.provider, s.contract, true⟩ then
+     [(.transport, .providerFailed s.provider s.providerCheckDiagnosis)]
    else []) ++
   (if s.placed then [] else [(.transport, .storage)]) ++
   ((unboundAdapter s).map fun u => (Subject.setup, Cause.unboundAdapter u.part)).toList
 
-/-- Evaluate endpoints independently even if another endpoint already failed. -/
+/-- Evaluate endpoints independently even if another endpoint already failed. A strict-build
+lock conflict refuses the deployment-selected state before entry, so no route build executes
+under that refused state in any mode (`req~ssr-strict-lock-deployment-data-refused~1`). -/
 def buildsFor (s : Setup) : List RouteResult :=
+  if strictLockConflict s then [] else
   s.routes.map fun r =>
     { buildRoute s.mode (s.resolve r) s.evidence s.resolvedRoutes with route := r }
 
@@ -1207,13 +1432,41 @@ def compositionFindings (s : Setup) : List Finding :=
 def buildFindings (s : Setup) : List Finding :=
   ((buildsFor s).flatMap RouteResult.findings).eraseDups
 
-/-- The transition uses the identical wall reading tested by the core clock gate. -/
-def transitionFindings (s : Setup) : List Finding :=
-  transition s.mode (observedGraph s) s.utcNs s.releaseDay (s.routes.any Route.claimsAsil) ++
-    compositionFindings s
+/-- Setup-level forbidden finding emitted in active modes when a custom initialization platform
+names no contract-test evidence (`req~ssr-strict-rule-custom-platform~1`,
+`aou~seooc-custom-evidence-named~1`). -/
+def customPlatformFinding : Finding :=
+  { subject := .setup, severity := .forbidden,
+    rule := "req~ssr-strict-rule-custom-platform~1",
+    fix := "Name the custom platform's contract-test evidence" }
 
-/-- All findings in placement order, including those accompanying an ordinary refusal. -/
-def allFindings (s : Setup) : List Finding := buildFindings s ++ transitionFindings s
+/-- Custom-platform contract-test evidence check (`EC6`): emits `customPlatformFinding` in active
+modes when `s.customPlatform` is true and no evidence name containing a non-whitespace character
+is provided: absent, empty and whitespace-only names (`some "   "`, `some "\t\n"`) all name nothing
+(`nonBlank`; `req~ssr-strict-rule-custom-platform~1`, `req~ssr-strict-rules-report-state~1`,
+`req~ssr-strict-rules-report-no-refusal~1`, `aou~seooc-custom-evidence-named~1`). -/
+def customPlatformFindings (s : Setup) : List Finding :=
+  if s.mode != .off && s.customPlatform && !s.customEvidence.any nonBlank then
+    [customPlatformFinding]
+  else []
+
+/-- The transition uses the identical wall reading tested by the core clock gate and checks
+custom-platform contract-test evidence in active modes (`req~ssr-strict-rule-custom-platform~1`).
+-/
+def transitionFindings (s : Setup) : List Finding :=
+  (transition s.mode (observedGraph s) s.utcNs s.releaseDay (s.routes.any Route.claimsAsil) ++
+    customPlatformFindings s) ++ compositionFindings s
+
+/-- The strict-build lock finding recorded in the report whenever deployment data selects a
+state other than `Locked` on a strict-build image (`req~ssr-strict-lock-deployment-data-refused~1`).
+Empty on unlocked builds and on `Locked`. -/
+def strictLockFindings (s : Setup) : List Finding :=
+  if strictLockConflict s then [strictLockFinding] else []
+
+/-- All findings in placement order, including those accompanying an ordinary refusal and the
+strict-build lock finding (`req~ssr-strict-lock-deployment-data-refused~1`). -/
+def allFindings (s : Setup) : List Finding :=
+  buildFindings s ++ transitionFindings s ++ strictLockFindings s
 
 /-- When the mandatory path failure and its enforcing finding coincide, use the named
 finding once in the refusal list. The ordinary cause stays in the individual build. -/
@@ -1225,11 +1478,18 @@ def namedRefusal (s : Setup) (error : Subject × Cause) : Subject × Cause :=
     (same.map fun f => (error.1, Cause.policy f)).getD error
   | _ => error
 
-/-- Named build refusals include every enforcing policy failure alongside ordinary causes. -/
+/-- Named build refusals include every enforcing policy failure and every refused recovery or
+throughput claim alongside primary ordinary causes (`req~ssr-recovery-claim-refused~1`,
+`req~ssr-recovery-claim-refusal-named-element~1`, `req~ssr-throughput-claim-refused-element~1`,
+`req~ssr-throughput-claim-refusal-named-element~1`, `req~ssr-strict-report-named-refusals~1`). -/
 def buildErrors (s : Setup) : List (Subject × Cause) :=
   let primary := (buildsFor s).filterMap fun b =>
     b.error.map fun c => (Subject.route b.route.routeId, c)
-  (primary.map (namedRefusal s) ++ policyErrors s.mode (buildFindings s)).eraseDups
+  let claims := (buildsFor s).flatMap fun b =>
+    (b.route.recovery.map fun t => (Subject.route b.route.routeId, Cause.recovery t)).toList ++
+      (b.route.throughput.map fun k =>
+        (Subject.route b.route.routeId, Cause.throughput k)).toList
+  (primary.map (namedRefusal s) ++ claims ++ policyErrors s.mode (buildFindings s)).eraseDups
 
 /-- No first-error projection can suppress a named shared-route refusal. -/
 def setupErrors (s : Setup) : List (Subject × Cause) :=
@@ -1411,7 +1671,8 @@ def plannedKeys (s : Setup) : List CheckKey :=
        "req~ssr-strict-rule-unwinding~1"] else []) ++
     sites ++
     (if s.routes.isEmpty && s.evidence.uses.any UseSite.serialized then
-       ["req~ssr-strict-rule-ending-path~2"] else [])
+       ["req~ssr-strict-rule-ending-path~2"] else []) ++
+    (if s.customPlatform then ["req~ssr-strict-rule-custom-platform~1"] else [])
   let transport := ["req~ssr-strict-rule-capability-ceiling~1",
     "req~ssr-strict-report-warning-unclassified-transport~1",
     "req~ssr-strict-report-warning-no-restart-path~1",
@@ -1459,8 +1720,13 @@ def executed (s : Setup) (k : CheckKey) : Bool :=
   readyFor s.evidence k && (packageReady s k && (bindingReady k.1 &&
     (admissionPlan s).all fun task => task.1 != k || task.2.1 ()))
 
-/-- Each ready invocation is recorded even if a peer cannot run. -/
+/-- Each ready invocation is recorded even if a peer cannot run. Under a strict-build lock
+conflict the deployment-selected state is refused before entry, so no planned check executes and
+none can claim a pass; each stays named as unrun and only the lock finding's failed row is
+recorded (`req~ssr-strict-lock-deployment-data-refused~1`,
+`req~ssr-strict-report-skipped-checks~1`). -/
 def checkKeys (s : Setup) : List CheckKey :=
+  if strictLockConflict s then [] else
   ((plannedKeys s).filter (executed s)).eraseDups
 
 /-- Match the exact consumer scope used at trigger generation. -/
@@ -1511,11 +1777,49 @@ def statusAt (repository : String) (statuses : List ItemStatus) (sid : String) :
   | [row] => { row with adoption := some (row.adoption.getD "Draft") }
   | _ => ⟨repository, sid, revision, some "Draft"⟩
 
+/-- Reported adoption status word: a missing or blank record states no adoption and is reported
+as Draft (`req~ssr-strict-report-status-words-adoption~1`). -/
+def adoptionWord : Option String → String
+  | some w => if nonBlank w then w else "Draft"
+  | none => "Draft"
+
+/-- Strict revision of a cited item identifier: exactly three tilde-separated segments (kind,
+name, revision), both name segments non-blank and the revision a positive decimal number.
+Anything else is malformed. -/
+def sidRevision? (sid : String) : Option Nat :=
+  match sid.splitOn "~" with
+  | [kind, name, rev] =>
+    if nonBlank kind && nonBlank name then (rev.toNat?).filter fun n => decide (0 < n) else none
+  | _ => none
+
+/-- Report row wrapped around the governed `statusAt` (HOLD-POL-05, whose source stays
+byte-identical): the adoption word is never blank
+(`req~ssr-strict-report-status-words-adoption~1`). Revision lookup and contradictory-record
+handling are those of `statusAt`. -/
+def statusAtReported (repository : String) (statuses : List ItemStatus) (sid : String) :
+    ItemStatus :=
+  let row := statusAt repository statuses sid
+  { row with adoption := some (adoptionWord row.adoption) }
+
+/-- Named refusal of a status lookup. -/
+inductive StatusError where
+  /-- The cited identifier has no strict three-segment form with a positive revision. -/
+  | malformedSid (sid : String)
+  deriving DecidableEq
+
+/-- Checked status lookup: a malformed cited identifier is refused by name instead of being given
+revision `0`; otherwise the row is `statusAtReported`. -/
+def statusAtChecked (repository : String) (statuses : List ItemStatus) (sid : String) :
+    Except StatusError ItemStatus :=
+  match sidRevision? sid with
+  | none => .error (.malformedSid sid)
+  | some _ => .ok (statusAtReported repository statuses sid)
+
 /-- Every cited decision, served requirement and checklist item gets a status row. -/
 def itemRows (s : Setup) (fs : List Finding) : List ItemStatus :=
   ((checkKeys s ++ skippedKeys s).map Prod.snd ++ checklist s ++
     fs.flatMap (fun f => (findingKey s f).2 :: f.requirements)).eraseDups.map
-    (statusAt s.repository s.statuses)
+    (statusAtReported s.repository s.statuses)
 
 /-- Checks skipped for a missing prerequisite, stated from the setup inputs alone
 (`req~ssr-strict-report-skipped-checks~1`). -/
@@ -1539,7 +1843,7 @@ def CheckCoverage (s : Setup) (r : Report) : Prop :=
   (∀ f ∈ r.findings, ∃ c ∈ r.checks, c.key = findingKey s f ∧
     f ∈ c.findings ∧ c.outcome = .failed) ∧
   (s.mode ≠ .off → s.evidence.graph = none → (.setup, membershipRule) ∈ r.unrun) ∧
-  (s.mode ≠ .off → (observedGraph s).uses ≠ [] →
+  (s.mode ≠ .off → strictLockConflict s = false → (observedGraph s).uses ≠ [] →
     (CheckTarget.setup, useRule) ∈ r.checks.map CheckRow.key) ∧
   "req~ssr-strict-report-observation-limits~1" ∈ r.duties
 
@@ -1620,7 +1924,9 @@ def findingBound (s : Setup) : Nat :=
         3 * (citedPackages r).length + 5).sum +
     (transitionBound (observedGraph s) +
       (2 * (requiredChecks s).length + (3 * (helperRequests s).length +
-        (admissionPlan s).length + 1)))
+        (admissionPlan s).length + 1))) +
+    (if s.customPlatform && s.mode != .off then 1 else 0) +
+    if strictLockConflict s then 1 else 0
 
 /-- Capacity preflight: the complete-report capacity `C` required for this setup
 configuration, computed from setup data alone before any route-build or transition policy check
@@ -1635,17 +1941,39 @@ def requiredCapacity (s : Setup) : Nat :=
     2 * (2 * (plannedKeys s).length + (checklist s).length) +
     7 * findingBound s +
     (2 * issues + s.evidence.acks.length) * (1 + routes) + 7 * routes +
-    (3 * routes * routes + 4 + 3 * routes + findingBound s + 4 * gScopes +
-      (helperRequests s).length)
+    (3 * routes * routes + 4 + (if s.locked then 1 else 0) + 5 * routes + findingBound s +
+      4 * gScopes + (helperRequests s).length)
 
-/-- Off runs only core checks and emits no report. In active modes the capacity preflight runs
-first: a shortage fails setup immediately with a distinct storage failure, running zero checks
-and leaving no builds and no report. Otherwise the run writes the one complete report
-into caller storage, even when setup ends in a refusal. -/
+/-- Refusal-path dispositions completed when `errors` is non-empty, or empty on admission
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-happens~1`,
+`req~ssr-init-refusal-returned-after-dispositions~1`). -/
+def refusalDispositions (s : Setup) (errors : List (Subject × Cause)) :
+    List DispositionRecord :=
+  if errors.isEmpty then [] else disposeOwned s.ownedResources
+
+/-- Off runs only core checks (including strict-build lock refusal, with zero builds on a
+strict-lock conflict, as in every mode through `buildsFor`) and emits no report. In active modes
+the capacity preflight runs first: a shortage fails setup immediately with a distinct storage
+failure, running zero checks and leaving no builds and no report. Otherwise the run writes the
+one complete report into caller storage, even when setup ends in a refusal. On any refusal,
+every resource still owned by setup receives its pre-established failure disposition
+synchronously before returning (`req~ssr-strict-lock-deployment-data-refused~1`,
+`req~ssr-init-one-disposition~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
 def prepare (s : Setup) : Attempt :=
-  if s.mode = .off then ⟨buildsFor s, setupErrors s, none, none⟩
-  else if s.capacity < requiredCapacity s then ⟨[], [(.setup, .storage)], none, none⟩
-  else ⟨buildsFor s, setupErrors s, some (reportFor s), some (reportFor s)⟩
+  if s.mode = .off then
+    let errs := setupErrors s
+    { builds := if strictLockConflict s then [] else buildsFor s,
+      errors := errs, report := none, stored := none,
+      dispositions := refusalDispositions s errs }
+  else if s.capacity < requiredCapacity s then
+    let errs := [(.setup, .storage)]
+    { builds := [], errors := errs, report := none, stored := none,
+      dispositions := refusalDispositions s errs }
+  else
+    let errs := setupErrors s
+    { builds := buildsFor s, errors := errs,
+      report := some (reportFor s), stored := some (reportFor s),
+      dispositions := refusalDispositions s errs }
 
 /-- A consumed attempt leaves only its successor token or the immutable runtime routes. -/
 inductive Phase where
@@ -1666,19 +1994,156 @@ inductive Action where
   /-- Supervisor observation. -/
   | stop
 
-/-- Backstop errors preserve state. Every fresh attempt recomputes its decisions. -/
-def advance (phase : Phase) (action : Action) : Phase × Option Cause :=
+/-- Configuration setter to change when a startup refusal is caused by setup configuration
+(`req~ssr-mode-init-failure-names-setter~1`). -/
+inductive InitSetter where
+  /-- Caller-provided report storage capacity (`req~ssr-strict-report-capacity-shortage-refused~1`).
+  -/
+  | reportCapacity
+  /-- Clock provider selection and contract configuration. -/
+  | clockProvider
+  /-- Queue depth declaration on the named route. -/
+  | queueDepth
+  /-- Deadline, timing, or `event_only()` declaration on the named route. -/
+  | timing
+  /-- Shared route QoS setting (`reliability`, `overflow`, or `history`). -/
+  | sharedSetting (setting : Shared)
+  /-- Requested QoS capability settings on the named route. -/
+  | capability
+  /-- Specific differing `QoS` capability settings on the named route across all seven `QoS`
+  fields (`req~ssr-mode-entry-refusal-names-setting~1`,
+  `req~ssr-mode-init-failure-names-setter~1`). -/
+  | qosSettings (settings : List QoSSetting)
+  /-- Endpoint key uniqueness / normalization. -/
+  | endpointKey
+  /-- Independent serialized ending path declaration. -/
+  | endingPath
+  /-- Serialized adapter role or binding selection. -/
+  | adapterSelection
+  /-- Composition package selection for a helper. -/
+  | packageChoice
+  /-- Requested assurance scope or claim support evidence. -/
+  | claimSupport
+  /-- Required resource guarantee declaration or evidence. -/
+  | guarantee
+  /-- Strict-mode policy configuration identified by the finding's rule. -/
+  | policy (rule : String)
+  deriving DecidableEq
+
+/-- Explicit non-setter diagnosis for non-configuration and lifecycle startup refusals
+(`req~ssr-mode-init-failure-names-setter~1`). -/
+inductive NonSetterDiagnosis where
+  /-- Physical placement into transport storage failed after capacity preflight. -/
+  | placementFailed
+  /-- Time provider failed to supply a readable wall-clock observation. -/
+  | clockUnreadable
+  /-- Time provider unavailable or exhausted (explicit non-setter diagnosis). -/
+  | providerUnavailable
+  /-- Initialization handle was already consumed. -/
+  | handleConsumed
+  /-- Action is invalid for the current lifecycle phase. -/
+  | invalidPhase
+  /-- Instance has been stopped by supervisor observation. -/
+  | instanceStopped
+  deriving DecidableEq
+
+/-- Applicable configuration setter or explicit non-setter diagnosis for a startup refusal
+(`req~ssr-mode-init-failure-names-setter~1`). -/
+inductive InitDiagnosis where
+  /-- Configuration setter to adjust. -/
+  | setter (target : InitSetter)
+  /-- Explicit non-setter diagnosis for a placement, clock, or lifecycle condition. -/
+  | nonSetter (reason : NonSetterDiagnosis)
+  deriving DecidableEq
+
+/-- Diagnostic returned by `advance` on a refused transition or backstop error: preserves the
+failing subject (naming the route where there is one, and separating setup report-capacity
+shortage from transport physical placement), the exact refusal cause, the failing clock provider
+identity where applicable, the applicable setter or explicit non-setter diagnosis, and the
+completed refusal-path dispositions for every resource still owned by the refused setup
+(`req~ssr-mode-init-failure-names-cause~1`, `req~ssr-mode-init-failure-names-route~1`,
+`req~ssr-mode-init-failure-names-setter~1`, `req~ssr-strict-report-capacity-shortage-refused~1`,
+`req~ssr-init-one-disposition~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+structure AdvanceError where
+  /-- Failing subject (route, setup preflight/config, or transport). -/
+  subject : Subject
+  /-- Exact refusal cause. -/
+  cause : Cause
+  /-- Clock provider identity when the refusal concerns the setup's clock/time provider. -/
+  provider : Option Nat := none
+  /-- Applicable configuration setter or explicit non-setter diagnosis. -/
+  diagnosis : InitDiagnosis
+  /-- Completed synchronous refusal-path dispositions for resources owned by the refused setup
+  (empty on pre-transfer stale-handle or runtime/stopped backstop refusals). -/
+  dispositions : List DispositionRecord := []
+  deriving DecidableEq
+
+/-- Applicable configuration setter or explicit non-setter diagnosis for a `(subject, cause)`
+refusal (`req~ssr-mode-init-failure-names-setter~1`,
+`req~ssr-strict-report-capacity-shortage-refused~1`). -/
+def initDiagnosis (subject : Subject) (cause : Cause) : InitDiagnosis :=
+  match cause with
+  | .storage =>
+    match subject with
+    | .setup => .setter .reportCapacity
+    | .route _ | .transport => .nonSetter .placementFailed
+  | .clocks _ .nonSetter => .nonSetter .clockUnreadable
+  | .clocks _ .providerSetter => .setter .clockProvider
+  | .providerFailed _ .providerSetter => .setter .clockProvider
+  | .providerFailed _ .nonSetter => .nonSetter .providerUnavailable
+  | .depth => .setter .queueDepth
+  | .deadline _ | .deadlineAndEventOnly _ _ _ | .timing _ | .detectorDeadline _ _ =>
+    .setter .timing
+  | .conflict sh => .setter (.sharedSetting sh)
+  | .capability => .setter .capability
+  | .qosMismatch settings => .setter (.qosSettings settings)
+  | .duplicateKey => .setter .endpointKey
+  | .endingPath _ _ => .setter .endingPath
+  | .unboundAdapter _ => .setter .adapterSelection
+  | .packageChoice _ _ => .setter .packageChoice
+  | .scope _ | .recovery _ | .throughput _ | .unestablished _ _ => .setter .claimSupport
+  | .guarantee _ _ _ => .setter .guarantee
+  | .policy f => .setter (.policy f.rule)
+  | .consumed => .nonSetter .handleConsumed
+  | .runtime => .nonSetter .invalidPhase
+  | .stopped => .nonSetter .instanceStopped
+
+/-- Classify a startup refusal `(subject, cause)` with its provider identity (for clock and
+provider failures), applicable setter or explicit non-setter diagnosis, and completed
+refusal-path dispositions (`req~ssr-mode-init-failure-names-cause~1`,
+`req~ssr-mode-init-failure-names-route~1`, `req~ssr-mode-init-failure-names-setter~1`,
+`req~ssr-strict-report-capacity-shortage-refused~1`, `req~ssr-init-one-disposition~2`). -/
+def advanceError (provider : Option Nat) (subject : Subject) (cause : Cause)
+    (dispositions : List DispositionRecord := []) : AdvanceError :=
+  { subject, cause,
+    provider := match cause with
+      | .clocks p _ | .providerFailed p _ => some p
+      | _ => provider.bind fun _ => none,
+    diagnosis := initDiagnosis subject cause,
+    dispositions }
+
+/-- Backstop errors preserve state. Every fresh attempt recomputes its decisions, preserves
+the failing subject, cause, clock provider identity (when applicable), and setter or explicit
+non-setter diagnosis, and on a refused entry completes every pre-established disposition for
+setup-owned resources before returning (`req~ssr-mode-init-failure-consumes-value~1`,
+`req~ssr-mode-init-failure-names-cause~1`, `req~ssr-mode-init-failure-names-route~1`,
+`req~ssr-mode-init-failure-names-setter~1`, `req~ssr-strict-report-capacity-shortage-refused~1`,
+`req~ssr-init-one-disposition~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+def advance (phase : Phase) (action : Action) : Phase × Option AdvanceError :=
   match phase, action with
   | .init next, .enter token s =>
-    if token ≠ next then (phase, some .consumed)
-    else match (prepare s).errors with
+    if token ≠ next then (phase, some (advanceError none .setup .consumed))
+    else
+      let prep := prepare s
+      match prep.errors with
       | [] => (.running s.routes, none)
-      | (_, cause) :: _ => (.init (next + 1), some cause)
-  | .init _, _ => (phase, some .runtime)
-  | .running _, .enter .. => (phase, some .runtime)
+      | (sub, cause) :: _ =>
+        (.init (next + 1), some (advanceError (some s.provider) sub cause prep.dispositions))
+  | .init _, _ => (phase, some (advanceError none .transport .runtime))
+  | .running _, .enter .. => (phase, some (advanceError none .transport .runtime))
   | .running rs, .stop => (.safeStop rs, none)
   | .running _, .traffic => (phase, none)
-  | .safeStop _, _ => (phase, some .stopped)
+  | .safeStop _, _ => (phase, some (advanceError none .transport .stopped))
 
 /-- A live setup in the ordered group call. A failed attempt returns to initialization. -/
 structure GroupMember where
@@ -1769,7 +2234,7 @@ def requiredGroupCapacity (g : GroupCall) : Nat :=
 the group repository, even if no member was attempted. -/
 def GroupReportObligation (g : GroupCall) (r : GroupReport) : Prop :=
   r.duties = basicDuties ∧ r.observation = observationLimits ∧
-    r.items = groupCitations.map (statusAt g.repository g.statuses)
+    r.items = groupCitations.map (statusAtReported g.repository g.statuses)
 
 /-- Actual total in the same row units as single-setup preflight. -/
 def groupRows (r : GroupReport) : Nat :=
@@ -1811,7 +2276,7 @@ def finalizeGroup (g : GroupCall) (os : List GroupOutcome) : GroupResult :=
       live.map fun id => (id, Cause.policy survivorFinding)
     let status := if live.isEmpty then CheckOutcome.passed else .failed
     ⟨os, entered && refusals.isEmpty, none, some ⟨os, basicDuties,
-      groupCitations.map (statusAt g.repository g.statuses), observationLimits,
+      groupCitations.map (statusAtReported g.repository g.statuses), observationLimits,
       status, findings, refusals⟩⟩
 
 /-- Check total and member storage before running even the first build. Inconsistent mode
@@ -1825,9 +2290,141 @@ def enterGroup (g : GroupCall) : GroupResult :=
     ⟨[], false, some .capability, none⟩
   else finalizeGroup g (runMembers true g.members)
 
-/-- Instance end creates fresh setup values for the entire supervised group together. -/
-def restartGroup (group : List Phase) (freshToken : Nat) : List Phase :=
-  group.map fun _ => .init freshToken
+/-- Every member of a group call carries the same strict-build lock bit: the members run in one
+image, whose lock is immutable (`req~ssr-strict-lock~1`, `req~ssr-strict-default-state-locked~1`).
+-/
+def GroupCall.lockUniform (g : GroupCall) : Bool :=
+  match g.members with
+  | [] => true
+  | m :: ms => ms.all fun x => x.setup.locked == m.setup.locked
+
+/-- Some member's deployment-selected state conflicts with its strict-build lock
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
+def GroupCall.lockConflict (g : GroupCall) : Bool :=
+  g.members.any fun m => strictLockConflict m.setup
+
+/-- Strict-lock group preflight wrapped around the governed `enterGroup` (whose source stays
+byte-identical): a group whose members disagree on the image lock, or in which any member's
+deployment-selected state is refused by its strict-build lock, is refused before any member is
+attempted, so no member of such a group can reach `.running` ahead of a lock refusal of a peer
+(`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-rule-setup-alive~3`). Otherwise
+the result is exactly `enterGroup g`. -/
+def enterGroupLocked (g : GroupCall) : GroupResult :=
+  if !g.lockUniform then ⟨[], false, some .capability, none⟩
+  else if g.lockConflict then ⟨[], false, some (.policy strictLockFinding), none⟩
+  else enterGroup g
+
+/-- The completed refusal-path dispositions of one attempted member, exactly as its individual
+`prepare` executed them: none for a stale handle (no check starts and nothing transfers) or an
+admitted member, and every owned resource's disposition on a refused fresh entry
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+def memberDispositions (m : GroupMember) : List DispositionRecord :=
+  if m.token ≠ m.next then [] else (prepare m.setup).dispositions
+
+/-- Group-level disposition ledger, projected next to the governed `GroupOutcome` (which carries
+no disposition field and whose source stays byte-identical): one entry per attempted member, keyed
+by setup identity. Unattempted members and preflight refusals attempt no setup, consume no handle
+and run no check; their setups stay live and are returned untouched to the caller
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+def groupDispositions (g : GroupCall) (r : GroupResult) : List (Nat × List DispositionRecord) :=
+  r.outcomes.filterMap fun o =>
+    if o.attempted then
+      (g.members.find? fun m => m.id == o.id).map fun m => (o.id, memberDispositions m)
+    else none
+
+/-- Group entry with the strict-lock preflight and the per-member disposition ledger
+(`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-init-one-disposition~2`). -/
+def enterGroupDisposed (g : GroupCall) : GroupResult × List (Nat × List DispositionRecord) :=
+  let r := enterGroupLocked g
+  (r, groupDispositions g r)
+
+/-- A participant (process, partition, core, peer, or DMA engine) belonging to a supervised
+memory-sharing reset domain (`req~ssr-mode-ends-with-process~1`,
+`aou~seooc-whole-domain-restart~1`). -/
+structure DomainParticipant where
+  /-- Participant identity inside the reset domain. -/
+  id : Nat
+  /-- True when the external supervisor has terminated or reset this participant. -/
+  terminated : Bool
+  deriving DecidableEq
+
+/-- Complete memory-sharing reset domain observed by an external supervisor at instance end
+(`req~ssr-mode-one-way~2`, `req~ssr-mode-ends-with-process~1`,
+`aou~seooc-supervisor-restart~1`, `aou~seooc-whole-domain-restart~1`). -/
+structure ResetDomain where
+  /-- Supervised reset-domain identifier. -/
+  domainId : Nat
+  /-- Ended instance incarnation number. -/
+  endedIncarnation : Nat
+  /-- Complete transport phase snapshot of the whole reset domain at instance end. -/
+  members : List Phase
+  /-- All participants sharing the reset domain's memory. -/
+  participants : List DomainParticipant
+  /-- Every initialization handle the external supervisor recorded as issued in the ended
+  instance, both active (`.init`) and historical (consumed by members now running or stopped),
+  bounding every prior token independently of the current phase snapshot
+  (`req~ssr-mode-fresh-no-reuse-runtime-value~1`). -/
+  tokenHistory : List Nat
+  deriving DecidableEq
+
+/-- True exactly when every participant in the whole reset domain has terminated
+(`req~ssr-mode-ends-with-process~1`, `aou~seooc-whole-domain-restart~1`). -/
+def ResetDomain.wholeDomainEnded (d : ResetDomain) : Bool :=
+  d.participants.all DomainParticipant.terminated
+
+/-- External-supervisor premise witnessing that the entire memory-sharing reset domain
+`domain` (matching `group`) ended its process, partition, or bare-metal firmware instance
+with every domain participant terminated, a strictly fresh successor incarnation, and fresh
+instance-scoped handles (`req~ssr-mode-one-way~2`, `req~ssr-mode-ends-with-process~1`,
+`req~ssr-mode-fresh-no-reuse-runtime-value~1`, `req~ssr-mode-restart~1`,
+`aou~seooc-supervisor-restart~1`, `aou~seooc-whole-domain-restart~1`). This is strictly an
+external-supervisor environment premise, never an element API check or gated element recovery
+operation (`aou~seooc-no-runtime-recovery~1`). -/
+structure SupervisorDomainEnd (group : List Phase) where
+  /-- Complete reset domain ended by the external supervisor. -/
+  domain : ResetDomain
+  /-- The restarted group is the entire reset domain, not a subset. -/
+  coversWholeDomain : domain.members = group
+  /-- Participant identities in the reset-domain inventory are distinct, so a repeated
+  participant can never stand in for an omitted one (`aou~seooc-whole-domain-restart~1`). -/
+  participantsUnique : (domain.participants.map DomainParticipant.id).Nodup
+  /-- The inventory of distinct participants covers at least every transport in the restarted
+  group. -/
+  coversParticipants : group.length ≤ domain.participants.length
+  /-- Every participant in the whole reset domain terminated together. -/
+  domainEnded : domain.wholeDomainEnded = true
+  /-- Successor instance incarnation strictly advances past the ended instance. -/
+  nextIncarnation : Nat
+  /-- Strict incarnation monotonicity: old runtime values never cross the instance boundary. -/
+  freshIncarnation : domain.endedIncarnation < nextIncarnation
+  /-- Fresh instance-scoped starting token for the successor instance's setups. -/
+  freshToken : Nat
+  /-- The recorded token history contains every live initialization handle in the group. -/
+  historyCoversLive : ∀ n, Phase.init n ∈ group → n ∈ domain.tokenHistory
+  /-- Every member of the ended instance was issued at least one handle, so the history is never
+  empty for a non-empty domain, including one whose members are all running or stopped. -/
+  historyPerMember : group.length ≤ domain.tokenHistory.length
+  /-- Fresh token strictly exceeds every recorded prior initialization handle, active or
+  historical, so a saved `.enter` of the ended instance is refused as consumed after restart. -/
+  tokenFresh : ∀ n ∈ domain.tokenHistory, n < freshToken
+
+/-- Apply one element-level `Action` to member `idx` of a supervised group, leaving all other
+members unchanged (`req~ssr-mode-one-way~2`). -/
+def groupElementStep (group : List Phase) (idx : Nat) (action : Action) : List Phase :=
+  match group, idx with
+  | [], _ => []
+  | p :: ps, 0 => (advance p action).1 :: ps
+  | p :: ps, k + 1 => p :: groupElementStep ps k action
+
+/-- External-supervisor whole-domain restart: given external-supervisor evidence
+`SupervisorDomainEnd group` that the entire reset domain has terminated and a strictly fresh
+successor incarnation with fresh instance-scoped handles has begun, produces fresh
+initialization phases for the successor instance (`req~ssr-mode-one-way~2`,
+`req~ssr-mode-ends-with-process~1`, `req~ssr-mode-fresh-no-reuse-runtime-value~1`,
+`req~ssr-mode-restart~1`, `aou~seooc-whole-domain-restart~1`). Never a premise-free or
+element-callable recovery operation. -/
+def restartGroup (group : List Phase) (ended : SupervisorDomainEnd group) : List Phase :=
+  group.map fun _ => .init ended.freshToken
 
 /-- Fixed settings projection over both runtime and the supervisor's stop observation. -/
 def frozen : Phase → Option (List Route)

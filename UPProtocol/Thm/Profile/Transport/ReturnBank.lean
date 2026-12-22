@@ -21,8 +21,10 @@ The checked transitions and raw proposals have separate preservation results.
   `route_charges_partition` (eval-02 T10, eval-05 E05-08).
 * `retire_blocked_at_capacity`, `raw_retired_limit_preserved`, `raw_retired_limit_history`,
   `history_retired_bound` (eval-02 T04).
-* `pullCall_valid`, `pullCall_no_peek`, `pullCall_entry_exhaustion`, `pullCall_route_exhaustion`,
+* `pullCall_valid`, `pullCall_entry_exhaustion`, `pullCall_route_exhaustion`,
   `pullCall_refusal_advances`, `exhaustion_distinct` (eval-02 T11).
+* Not behavioural: `advance_repeat_zero` (formerly `pullCall_no_peek`), the `Nat.repeat`
+  identity at zero iterations. It mentions neither `pullCall` nor `pullTrace`.
 * `provision_completion_queue` (Stage 5 completion-queue items).
 
 ## Main theorems
@@ -2804,8 +2806,11 @@ theorem pullCall_empty (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame)
     | ok t =>
       exact .inl ⟨t, rfl, (pullCall_work_bound rx r fetch ok t entry).2 stop⟩
 
-/-- No examinations, selection, reclamation or credit checks at zero residual work. -/
-theorem pullCall_no_peek (t : PullTicket) (fetch : Nat → Frame) (b : Bank) :
+/-- The `Nat.repeat` identity at zero iterations, for any ticket, fetch and bank, plus the
+public result of `.workLimit`. Formerly `pullCall_no_peek`, it is not a statement about
+`pullCall` or `pullTrace`. It holds for every step function, and the zero-work call it
+evokes does not arise: `provisionPull` admits only bindings with positive work. -/
+theorem advance_repeat_zero (t : PullTicket) (fetch : Nat → Frame) (b : Bank) :
     Nat.repeat (advance t fetch) 0 ⟨.workLimit, b, 0⟩ = ⟨.workLimit, b, 0⟩ ∧
       PullOutcome.workLimit.publicResult = .ok none := ⟨rfl, rfl⟩
 

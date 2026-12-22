@@ -144,17 +144,23 @@ abbrev withinBudget (s : BudgetedArena) : Prop :=
     transportSlots s ≤ s.handle.core.route.slots ∧
     reservedSlots s ≤ s.handle.core.route.slots ∧ (middlewareIds s).Nodup
 
-/-- Reserve both partitions before the first transfer. -/
+/-- Reserve both partitions before the first transfer. The arena is bound to the admitted
+route at setup, so a receive-only profile (which never allocates a sender) still reads,
+releases and forgets on the same route binding that admitted its receive charge. -/
 def initBudgeted (h : ProfileHandle) (b : OwnedBudget) : Except BudgetError BudgetedArena :=
   if ok : budgetValid h b = true then
-    .ok { handle := h, budget := b, checked := ok }
+    .ok { handle := h, budget := b, checked := ok, arena := { bound := some h.core.route } }
   else if !backingFits h.core b then .error (.transportError .failedPrecondition)
   else .error .invalidBudget
 
-/-- Check the actual direction and canonical writing wire before reserving a sender. -/
+/-- Check the actual direction, then that the route is still known, then the budget and the
+canonical writing wire, before reserving a sender. A route that was torn down or is bound
+elsewhere is `NOT_FOUND`, exactly as `sendBudgeted` reports it and ahead of every budget or
+message refusal (`req~utransport-owned-unknown-route-send-not-found~1`). -/
 def allocateBudgeted (s : BudgetedArena) (m : Message) :
     Except BudgetError (Nat × BudgetedArena) :=
   if !s.handle.direction.hasSender then .error (.transportError .failedPrecondition)
+  else if !Owned.routeKnown s.handle.core s.arena then .error (.transportError .notFound)
   else if liveSenders s ≥ s.budget.senderLimit then .error .senderBudgetExhausted
   else if !s.handle.acceptsSend m then .error (.transportError .invalidArgument)
   else match Owned.allocate s.handle.core s.arena m with
@@ -177,9 +183,13 @@ def sendBudgeted (s : BudgetedArena) (id : Nat) (ev : Signal) : UCode × Budgete
         if withinBudget next then (result.1, next) else (.resourceExhausted, s)
     | _ => (.failedPrecondition, s)
 
-/-- Resolve storage, route and method before touching the queue. -/
+/-- Resolve storage, route and method before touching the queue. An arena that is not bound
+to this exact route is unknown: a receive charge is admitted only where `readHeld`,
+`releaseBudgeted` and `forgetOwner` can later find the same binding, so no charged receiver
+can be trapped unreadable and unreleasable. -/
 def receiveStatus (s : BudgetedArena) (push : Bool) : UCode :=
-  if !Owned.routeKnown s.handle.core s.arena then .notFound
+  if !Owned.routeKnown s.handle.core s.arena || s.arena.bound != some s.handle.core.route then
+    .notFound
   else if push && s.handle.core.route.delivery == .pull then .failedPrecondition
   else s.handle.receiveStatus .owned (if push then s.handle.core.route.delivery else .pull)
 
@@ -211,15 +221,34 @@ def releaseBudgeted (s : BudgetedArena) (id : Nat) : Except BudgetError Budgeted
     | some (t, a') =>
       .ok { s with arena := a', pendingReturns := (id, t) :: s.pendingReturns }
 
+/-- Abandon a live sender block that was never sent or whose send was refused, restoring its
+sender credit (`req~sdk-handoff-send-failure-frame-kept~1`). This is the budgeted form of the
+neutral `Owned.releaseSender`: single use, no copy, and no effect on the route port, so it also
+works after teardown. An arena bound to another route is `NOT_FOUND`; an identity that is not a
+live sender block is `FAILED_PRECONDITION`. -/
+def releaseSenderBudgeted (s : BudgetedArena) (id : Nat) : Except BudgetError BudgetedArena :=
+  if s.arena.bound != some s.handle.core.route then .error (.transportError .notFound)
+  else match Owned.releaseSender s.handle.core s.arena id with
+    | none => .error (.transportError .failedPrecondition)
+    | some a' => .ok { s with arena := a' }
+
 /-- Forget a live receiver owner: removes read access while keeping the owner permanently
-charged against `receiverLimit`. -/
+charged against `receiverLimit`. A frame that a running borrowed callback still holds cannot be
+forgotten, exactly as it cannot be dropped (`Transport.drop`): the binding ends that borrow when
+the callback returns, so forgetting it would leave a permanent charge for a frame that no longer
+exists (`req~sdk-owned-frame-receive-borrowed-not-kept~1`,
+`req~utransport-owned-push-borrowed-valid~1`). -/
 def forgetOwner (s : BudgetedArena) (id : Nat) : Except BudgetError BudgetedArena :=
   if s.arena.bound != some s.handle.core.route then .error (.transportError .notFound)
   else match s.arena.live.lookup id with
-    | some (.receiver _ _) =>
-      .ok { s with
-        arena := Owned.erase s.arena id
-        forgottenOwners := id :: s.forgottenOwners }
+    | some (.receiver _ t) =>
+      if s.handle.core.route.delivery == .borrowed &&
+          s.arena.port.running.any (·.ticket == t) then
+        .error (.transportError .failedPrecondition)
+      else
+        .ok { s with
+          arena := Owned.erase s.arena id
+          forgottenOwners := id :: s.forgottenOwners }
     | _ => .error (.transportError .failedPrecondition)
 
 /-- Complete physical cleanup for one pending deferred return, restoring its receiver credit

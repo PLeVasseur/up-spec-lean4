@@ -16,6 +16,13 @@ charged against `receiverLimit`.
   `receive_refused_at_receiver_limit`, `release_revokes_without_cleanup`,
   `forgotten_stays_charged`, `complete_return_records_observation`.
 * `send_reserves_copies`, `queued_pull_progress` and `fanout_controls`.
+* Owner identity distinctness `idsDistinct` beside `withinBudget`: `init_ids_distinct`,
+  `ids_distinct_allocate`, `ids_distinct_send`, `ids_distinct_receive`,
+  `ids_distinct_release`, `ids_distinct_forget`, `ids_distinct_complete`, and the
+  conservation theorems under it, `release_conserves_charge`, `forget_conserves_charge`,
+  `complete_frees_one_charge`.
+* RTFIX-A `CL-2B` route binding: `init_binds_route`, `receive_unbound_not_found`,
+  `receive_ok_bound`.
 -/
 
 namespace UPProtocol.Profile.Transport.Owned
@@ -72,6 +79,7 @@ theorem allocated_accepted (s s' : BudgetedArena) (m : Message) (id : Nat)
     (ok : allocateBudgeted s m = .ok (id, s')) :
     s.handle.acceptsSend m ∧ s'.handle = s.handle ∧ withinBudget s' := by
   unfold allocateBudgeted at ok
+  split at ok <;> try contradiction
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   split at ok <;> try contradiction
@@ -140,11 +148,12 @@ theorem budget_invariant_receive (s s' : BudgetedArena) (i : Nat) (push : Bool)
   cases ok
   exact ⟨by assumption, by simpa using status⟩
 
-/-- An admitted sender cannot exceed its allocation count. -/
+/-- An admitted sender on a known route cannot exceed its allocation count. -/
 theorem allocate_refused_at_sender_limit (s : BudgetedArena) (m : Message)
-    (sender : s.handle.direction.hasSender) (full : liveSenders s ≥ s.budget.senderLimit) :
+    (sender : s.handle.direction.hasSender) (known : Owned.routeKnown s.handle.core s.arena)
+    (full : liveSenders s ≥ s.budget.senderLimit) :
     allocateBudgeted s m = .error .senderBudgetExhausted := by
-  simp [allocateBudgeted, sender, full]
+  simp [allocateBudgeted, sender, known, full]
 
 /-- Entry failures take precedence over exhaustion of receiver credit. -/
 theorem receive_refused_at_receiver_limit (s : BudgetedArena) (i : Nat) (push : Bool)
@@ -241,7 +250,7 @@ theorem queued_pull_progress (s : BudgetedArena) (i : Nat) (t : Ticket) (m : Mes
   have take : takeNext s.handle.core s.arena.port i false .normal = .ok (some t, port) := by
     simp [takeNext, known.1, target, offered, selected, head, port]
   have recv : Owned.receive s.handle.core s.arena i false = .ok (some s.arena.next, collect a) := by
-    simp [Owned.receive, known.2, take, Bind.bind, Except.bind, block, Nat.not_le.mpr issued,
+    simp [Owned.receive, known.1.2, take, Bind.bind, Except.bind, block, Nat.not_le.mpr issued,
       route, valid, a, pure, Except.pure]
   refine ⟨next, ?_, rfl, ?_, fits⟩
   · simp only [receiveBudgeted, receiveStep, status, ne_eq, not_true_eq_false, ↓reduceIte,
@@ -382,7 +391,9 @@ theorem forgotten_stays_charged (s s' : BudgetedArena) (id : Nat)
     | sender _ => simp [hLook] at ok
     | middleware _ => simp [hLook] at ok
     | receiver m t =>
-      simp only [hLook, Except.ok.injEq] at ok
+      simp only [hLook] at ok
+      split at ok <;> try contradiction
+      simp only [Except.ok.injEq] at ok
       subst ok
       have hDec := filter_erase_receiver_dec s.arena.live id m t hLook
       obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique⟩ := inv
@@ -609,5 +620,773 @@ theorem fanout_controls :
       | _ => false) ∧
     pullOrder 0 1 1 ∧ pullOrder 1 0 1 ∧ pullOrder 0 1 2 ∧ pullOrder 1 0 2 := by
   decide +kernel
+
+/-! ### Owner identity distinctness -/
+
+/-- Owner identities that a budgeted arena tracks: live arena blocks, pending deferred
+returns and forgotten owners, in that order. -/
+def ownerIds (s : BudgetedArena) : List Nat :=
+  s.arena.live.map Prod.fst ++ (s.pendingReturns.map Prod.fst ++ s.forgottenOwners)
+
+/-- Identity invariant beside `withinBudget`, which only requires distinct middleware
+identities. No tracked identity occurs twice and every tracked identity was issued, so the
+next one is fresh. Under it, one release, forget or completion discharges exactly one
+charge. -/
+def idsDistinct (s : BudgetedArena) : Prop :=
+  (ownerIds s).Nodup ∧ ∀ x ∈ ownerIds s, x < s.arena.next
+
+/-- One neutral arena step keeps a sublist of the live identities, possibly after issuing
+the next one first. -/
+private def FreshStep (a a' : Arena) : Prop :=
+  a.next ≤ a'.next ∧
+    ((a'.live.map Prod.fst).Sublist (a.live.map Prod.fst) ∨
+      ((a'.live.map Prod.fst).Sublist (a.next :: a.live.map Prod.fst) ∧ a.next < a'.next))
+
+private theorem fresh_refl (a : Arena) : FreshStep a a :=
+  ⟨Nat.le_refl _, .inl (List.Sublist.refl _)⟩
+
+private theorem fresh_arena (s : BudgetedArena) (a' : Arena) (inv : idsDistinct s)
+    (step : FreshStep s.arena a') : idsDistinct { s with arena := a' } := by
+  obtain ⟨nd, lt⟩ := inv
+  obtain ⟨le, sub⟩ := step
+  unfold ownerIds at nd lt
+  unfold idsDistinct ownerIds
+  dsimp only
+  rcases sub with sub | ⟨sub, fresh⟩
+  · refine ⟨nd.sublist (sub.append (List.Sublist.refl _)), fun x mem => ?_⟩
+    exact Nat.lt_of_lt_of_le (lt x ((sub.append (List.Sublist.refl _)).subset mem)) le
+  · have notMem : s.arena.next ∉ s.arena.live.map Prod.fst ++
+        (s.pendingReturns.map Prod.fst ++ s.forgottenOwners) :=
+      fun mem => Nat.lt_irrefl _ (lt _ mem)
+    have big : (s.arena.next :: (s.arena.live.map Prod.fst ++
+        (s.pendingReturns.map Prod.fst ++ s.forgottenOwners))).Nodup :=
+      List.nodup_cons.mpr ⟨notMem, nd⟩
+    have sub' := sub.append (List.Sublist.refl
+      (s.pendingReturns.map Prod.fst ++ s.forgottenOwners))
+    refine ⟨big.sublist sub', fun x mem => ?_⟩
+    rcases List.mem_cons.mp (sub'.subset mem) with eq | old
+    · exact eq ▸ fresh
+    · exact Nat.lt_of_lt_of_le (lt x old) le
+
+private theorem collect_sub (a : Arena) :
+    ((collect a).live.map Prod.fst).Sublist (a.live.map Prod.fst) :=
+  (List.filter_sublist).map _
+
+private theorem erase_sub (a : Arena) (id : Nat) :
+    ((Owned.erase a id).live.map Prod.fst).Sublist (a.live.map Prod.fst) :=
+  (List.filter_sublist).map _
+
+private theorem allocate_fresh (h : Handle) (a a' : Arena) (m : Message) (id : Nat)
+    (ok : Owned.allocate h a m = some (id, a')) : FreshStep a a' := by
+  unfold Owned.allocate at ok
+  simp only [bind, Option.bind, guard, pure] at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  dsimp only at ok
+  split at ok <;> try contradiction
+  simp only [Option.some.injEq, Prod.mk.injEq] at ok
+  obtain ⟨-, rfl⟩ := ok
+  exact ⟨Nat.le_succ _, .inr ⟨by simp, Nat.lt_succ_self _⟩⟩
+
+private theorem send_fresh (h : Handle) (a : Arena) (id : Nat) (ev : Signal) :
+    FreshStep a (Owned.send h a id ev).2 := by
+  unfold Owned.send
+  split
+  · exact fresh_refl a
+  split
+  · split
+    · exact fresh_refl a
+    dsimp only
+    split
+    · exact fresh_refl a
+    dsimp only
+    split
+    · exact ⟨Nat.le_succ _, .inr ⟨(List.filter_sublist.trans List.filter_sublist).map Prod.fst,
+        Nat.lt_succ_self _⟩⟩
+    · exact ⟨Nat.le_succ _, .inr ⟨List.filter_sublist.map Prod.fst, Nat.lt_succ_self _⟩⟩
+  · exact fresh_refl a
+
+private theorem receive_fresh (h : Handle) (a a' : Arena) (i : Nat) (push : Bool) (ev : Signal)
+    (r : Option Nat) (ok : Owned.receive h a i push ev = .ok (r, a')) : FreshStep a a' := by
+  unfold Owned.receive at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  repeat' split at ok <;> try contradiction
+  · simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+    obtain ⟨-, rfl⟩ := ok
+    exact ⟨Nat.le_succ _, .inr ⟨List.filter_sublist.map Prod.fst, Nat.lt_succ_self _⟩⟩
+  · simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+    obtain ⟨-, rfl⟩ := ok
+    exact fresh_refl a
+
+private theorem revoke_live (h : Handle) (a a' : Arena) (id : Nat) (t : Ticket)
+    (ok : Owned.revoke h a id = some (t, a')) :
+    a'.live = a.live.filter (·.1 != id) ∧ a'.next = a.next ∧
+      ∃ m t', a.live.lookup id = some (.receiver m t') := by
+  unfold Owned.revoke at ok
+  simp only [bind, Option.bind, guard, pure] at ok
+  repeat' split at ok <;> try contradiction
+  rename_i m t' found _ _ _ _ _ _ _ _
+  simp only [Option.some.injEq, Prod.mk.injEq] at ok
+  obtain ⟨-, rfl⟩ := ok
+  exact ⟨rfl, rfl, m, t', found⟩
+
+private theorem completeDeferred_live (h : Handle) (a a' : Arena) (t : Ticket)
+    (ok : Owned.completeDeferred h a t = some a') :
+    a'.live = a.live ∧ a'.next = a.next := by
+  unfold Owned.completeDeferred at ok
+  simp only [bind, Option.bind, guard, pure] at ok
+  repeat' split at ok <;> try contradiction
+  simp only [Option.some.injEq] at ok
+  subst ok
+  exact ⟨rfl, rfl⟩
+
+private theorem mem_of_lookup {α : Type} (xs : List (Nat × α)) (id : Nat) (b : α)
+    (found : xs.lookup id = some b) : id ∈ xs.map Prod.fst := by
+  induction xs with
+  | nil => simp at found
+  | cons x xs ih =>
+    rcases x with ⟨k, v⟩
+    by_cases hk : id = k
+    · simp [hk]
+    · simp only [List.lookup_cons, beq_false_of_ne hk] at found
+      exact List.mem_cons_of_mem _ (ih found)
+
+private theorem filter_map_fst {α : Type} (xs : List (Nat × α)) (id : Nat) :
+    (xs.filter (·.1 != id)).map Prod.fst = (xs.map Prod.fst).filter (· != id) := by
+  rw [List.filter_map]
+  rfl
+
+private theorem perm_reinsert (L Q : List Nat) (id : Nat) (mem : id ∈ L) (nd : L.Nodup) :
+    (L.filter (· != id) ++ id :: Q).Perm (L ++ Q) := by
+  rw [← nd.erase_eq_filter]
+  exact List.perm_middle.trans ((List.perm_cons_erase mem).symm.append_right Q)
+
+private theorem distinct_of_perm (s s' : BudgetedArena) (inv : idsDistinct s)
+    (perm : (ownerIds s').Perm (ownerIds s)) (next : s'.arena.next = s.arena.next) :
+    idsDistinct s' :=
+  ⟨perm.nodup_iff.mpr inv.1, fun x mem => next ▸ inv.2 x (perm.mem_iff.mp mem)⟩
+
+/-- `initBudgeted` tracks no identity yet. -/
+theorem init_ids_distinct (h : ProfileHandle) (b : OwnedBudget) (s : BudgetedArena)
+    (ok : initBudgeted h b = .ok s) : idsDistinct s := by
+  unfold initBudgeted at ok
+  split at ok
+  · cases ok
+    simp [idsDistinct, ownerIds]
+  · split at ok <;> contradiction
+
+/-- A sender allocation issues the next identity, never a tracked one. -/
+theorem ids_distinct_allocate (s s' : BudgetedArena) (m : Message) (id : Nat)
+    (inv : idsDistinct s) (ok : allocateBudgeted s m = .ok (id, s')) : idsDistinct s' := by
+  unfold allocateBudgeted at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i a' alloc
+  dsimp only at ok
+  split at ok <;> try contradiction
+  cases ok
+  exact fresh_arena s _ inv (allocate_fresh _ _ _ _ _ alloc)
+
+/-- Every send outcome, accepted, refused or rolled back, keeps the invariant. -/
+theorem ids_distinct_send (s : BudgetedArena) (id : Nat) (ev : Signal) (inv : idsDistinct s) :
+    idsDistinct (sendBudgeted s id ev).2 := by
+  unfold sendBudgeted
+  split
+  · exact inv
+  split
+  · exact inv
+  split
+  · split
+    · exact inv
+    dsimp only
+    split
+    · exact fresh_arena s _ inv (send_fresh _ _ _ _)
+    · exact inv
+  · exact inv
+
+/-- A receive attempt gives the received copy the next identity. -/
+theorem ids_distinct_receive (s s' : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal)
+    (r : Option Nat) (inv : idsDistinct s) (ok : (receiveStep s i push ev).2 = .ok (r, s')) :
+    idsDistinct s' := by
+  unfold receiveStep at ok
+  dsimp only at ok
+  split at ok
+  · simp at ok
+  split at ok
+  · simp at ok
+  dsimp only at ok
+  split at ok
+  · simp at ok
+  rename_i r0 a' recv
+  split at ok
+  · cases ok
+    exact fresh_arena s _ inv (receive_fresh _ _ _ _ _ _ _ recv)
+  · simp at ok
+
+/-- A release moves the one live identity to the pending list. -/
+theorem ids_distinct_release (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : releaseBudgeted s id = .ok s') :
+    idsDistinct s' ∧ (ownerIds s').Perm (ownerIds s) := by
+  unfold releaseBudgeted at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i t a' rev
+  cases ok
+  obtain ⟨live, next, m, t', found⟩ := revoke_live _ _ _ _ _ rev
+  have ndL : (s.arena.live.map Prod.fst).Nodup := inv.1.sublist (List.sublist_append_left _ _)
+  refine (fun perm => ⟨distinct_of_perm s _ inv perm next, perm⟩) ?_
+  unfold ownerIds
+  dsimp only
+  rw [live, filter_map_fst]
+  exact perm_reinsert _ _ id (mem_of_lookup _ _ _ found) ndL
+
+/-- Forgetting moves the one live identity to the forgotten list. -/
+theorem ids_distinct_forget (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : forgetOwner s id = .ok s') :
+    idsDistinct s' ∧ (ownerIds s').Perm (ownerIds s) := by
+  unfold forgetOwner at ok
+  split at ok
+  · contradiction
+  split at ok <;> try contradiction
+  rename_i m t found
+  split at ok <;> try contradiction
+  cases ok
+  have ndL : (s.arena.live.map Prod.fst).Nodup := inv.1.sublist (List.sublist_append_left _ _)
+  refine (fun perm => ⟨distinct_of_perm s _ inv perm rfl, perm⟩) ?_
+  unfold ownerIds Owned.erase
+  dsimp only
+  rw [filter_map_fst]
+  exact (List.perm_middle.append_left _).trans
+    (perm_reinsert _ _ id (mem_of_lookup _ _ _ found) ndL)
+
+/-- Completing a return drops one pending identity and touches no live block. -/
+theorem ids_distinct_complete (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : completeReturn s id = .ok s') : idsDistinct s' := by
+  unfold completeReturn at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i a' done
+  cases ok
+  obtain ⟨live, next⟩ := completeDeferred_live _ _ _ _ done
+  refine (fun sub => ⟨inv.1.sublist sub, fun x mem => next ▸ inv.2 x (sub.subset mem)⟩) ?_
+  unfold ownerIds
+  dsimp only
+  rw [live]
+  exact ((List.filter_sublist.map Prod.fst).append_right _).append_left _
+
+private theorem filter_ne_length {α : Type} (xs : List (Nat × α)) (id : Nat)
+    (nd : (xs.map Prod.fst).Nodup) (mem : id ∈ xs.map Prod.fst) :
+    (xs.filter (·.1 != id)).length + 1 = xs.length := by
+  induction xs with
+  | nil => simp at mem
+  | cons x xs ih =>
+    rcases x with ⟨k, v⟩
+    simp only [List.map_cons, List.nodup_cons] at nd
+    by_cases hk : k = id
+    · subst hk
+      have keep : xs.filter (·.1 != k) = xs := List.filter_eq_self.mpr fun e me => by
+        have : e.1 ≠ k := fun eq => nd.1 (eq ▸ List.mem_map_of_mem me)
+        simpa using this
+      simp [keep]
+    · have tail : id ∈ xs.map Prod.fst := by
+        rcases List.mem_cons.mp mem with eq | old
+        · exact absurd eq.symm hk
+        · exact old
+      have hkeep : (k != id) = true := bne_iff_ne.mpr hk
+      simp only [List.filter_cons, hkeep, ↓reduceIte, List.length_cons]
+      have := ih nd.2 tail
+      omega
+
+private theorem filter_erase_receiver_eq (xs : List (Nat × Block)) (id : Nat) (m : Message)
+    (t : Ticket) (nd : (xs.map Prod.fst).Nodup) (hLook : xs.lookup id = some (.receiver m t)) :
+    let isRec := fun e : Nat × Block => match e.2 with | .receiver _ _ => true | _ => false
+    ((xs.filter (·.1 != id)).filter isRec).length + 1 = (xs.filter isRec).length := by
+  dsimp only
+  induction xs with
+  | nil => simp at hLook
+  | cons x xs ih =>
+    rcases x with ⟨k, blk⟩
+    simp only [List.map_cons, List.nodup_cons] at nd
+    by_cases hk : id = k
+    · subst hk
+      simp only [List.lookup_cons_self, Option.some.injEq] at hLook
+      subst hLook
+      have keep : xs.filter (·.1 != id) = xs := List.filter_eq_self.mpr fun e me => by
+        have : e.1 ≠ id := fun eq => nd.1 (eq ▸ List.mem_map_of_mem me)
+        simpa using this
+      simp [keep]
+    · simp only [List.lookup_cons, beq_false_of_ne hk] at hLook
+      have hkeep : (k != id) = true := bne_iff_ne.mpr (Ne.symm hk)
+      have hih := ih nd.2 hLook
+      cases blk with
+      | sender _ =>
+        simp only [List.filter_cons, hkeep, ↓reduceIte, Bool.false_eq_true] at hih ⊢
+        omega
+      | middleware _ =>
+        simp only [List.filter_cons, hkeep, ↓reduceIte, Bool.false_eq_true] at hih ⊢
+        omega
+      | receiver _ _ =>
+        simp only [List.filter_cons, hkeep, ↓reduceIte, List.length_cons] at hih ⊢
+        omega
+
+/-- Under distinct identities a release moves exactly one charge from a live receiver to the
+pending returns. The receiver charge total is conserved. -/
+theorem release_conserves_charge (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : releaseBudgeted s id = .ok s') :
+    liveReceivers s' + 1 = liveReceivers s ∧
+      s'.pendingReturns.length = s.pendingReturns.length + 1 ∧
+      s'.forgottenOwners = s.forgottenOwners ∧ chargedReceivers s' = chargedReceivers s := by
+  unfold releaseBudgeted at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i t a' rev
+  have shape : s'.arena = a' ∧ s'.pendingReturns = (id, t) :: s.pendingReturns ∧
+      s'.forgottenOwners = s.forgottenOwners := by
+    cases ok
+    exact ⟨rfl, rfl, rfl⟩
+  obtain ⟨ha, hp, hf⟩ := shape
+  obtain ⟨live, -, m, t', found⟩ := revoke_live _ _ _ _ _ rev
+  have ndL : (s.arena.live.map Prod.fst).Nodup := inv.1.sublist (List.sublist_append_left _ _)
+  have g1 : liveReceivers s' + 1 = liveReceivers s := by
+    unfold liveReceivers
+    rw [ha, live]
+    exact filter_erase_receiver_eq _ id m t' ndL found
+  refine ⟨g1, by rw [hp, List.length_cons], hf, ?_⟩
+  unfold chargedReceivers
+  rw [hp, hf, List.length_cons]
+  omega
+
+/-- Under distinct identities forgetting moves exactly one charge from a live receiver to the
+forgotten owners. The receiver charge total is conserved. -/
+theorem forget_conserves_charge (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : forgetOwner s id = .ok s') :
+    liveReceivers s' + 1 = liveReceivers s ∧ s'.pendingReturns = s.pendingReturns ∧
+      s'.forgottenOwners.length = s.forgottenOwners.length + 1 ∧
+      chargedReceivers s' = chargedReceivers s := by
+  unfold forgetOwner at ok
+  split at ok
+  · contradiction
+  split at ok <;> try contradiction
+  rename_i m t found
+  split at ok <;> try contradiction
+  have shape : s'.arena = Owned.erase s.arena id ∧ s'.pendingReturns = s.pendingReturns ∧
+      s'.forgottenOwners = id :: s.forgottenOwners := by
+    cases ok
+    exact ⟨rfl, rfl, rfl⟩
+  obtain ⟨ha, hp, hf⟩ := shape
+  have ndL : (s.arena.live.map Prod.fst).Nodup := inv.1.sublist (List.sublist_append_left _ _)
+  have g1 : liveReceivers s' + 1 = liveReceivers s := by
+    unfold liveReceivers
+    rw [ha]
+    exact filter_erase_receiver_eq _ id m t ndL found
+  refine ⟨g1, hp, by rw [hf, List.length_cons], ?_⟩
+  unfold chargedReceivers
+  rw [hp, hf, List.length_cons]
+  omega
+
+/-- Under distinct identities a completed return frees exactly one pending charge and leaves
+every live block and forgotten owner charged. -/
+theorem complete_frees_one_charge (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : completeReturn s id = .ok s') :
+    liveReceivers s' = liveReceivers s ∧ s'.pendingReturns.length + 1 = s.pendingReturns.length ∧
+      s'.forgottenOwners = s.forgottenOwners ∧ chargedReceivers s' + 1 = chargedReceivers s := by
+  unfold completeReturn at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i t found
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i a' done
+  have shape : s'.arena = a' ∧ s'.pendingReturns = s.pendingReturns.filter (·.1 != id) ∧
+      s'.forgottenOwners = s.forgottenOwners := by
+    cases ok
+    exact ⟨rfl, rfl, rfl⟩
+  obtain ⟨ha, hp, hf⟩ := shape
+  obtain ⟨live, -⟩ := completeDeferred_live _ _ _ _ done
+  have ndP : (s.pendingReturns.map Prod.fst).Nodup :=
+    (inv.1.sublist (List.sublist_append_right _ _)).sublist (List.sublist_append_left _ _)
+  have one := filter_ne_length _ id ndP (mem_of_lookup _ _ _ found)
+  have g1 : liveReceivers s' = liveReceivers s := by
+    unfold liveReceivers
+    rw [ha, live]
+  refine ⟨g1, by rw [hp]; exact one, hf, ?_⟩
+  unfold chargedReceivers
+  rw [hp, hf, g1]
+  omega
+
+/-! ### RTFIX-A `CL-2B`: a receive charge only lands on a route-bound arena -/
+
+/-- Setup binds the arena to the admitted route, receive-only profiles included. -/
+theorem init_binds_route (h : ProfileHandle) (b : OwnedBudget) (s : BudgetedArena)
+    (ok : initBudgeted h b = .ok s) : s.arena.bound = some h.core.route := by
+  unfold initBudgeted at ok
+  split at ok
+  · cases ok
+    rfl
+  · split at ok <;> contradiction
+
+/-- An arena that is not bound to this exact route is unknown, before any credit test and
+without any charge. -/
+theorem receive_unbound_not_found (s : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal)
+    (unbound : s.arena.bound ≠ some s.handle.core.route) :
+    receiveStatus s push = .notFound ∧
+      receiveStep s i push ev = (0, .error (.transportError .notFound)) ∧
+      receiveBudgeted s i push ev = .error (.transportError .notFound) := by
+  have hs : receiveStatus s push = .notFound := by
+    simp [receiveStatus, unbound]
+  refine ⟨hs, ?_, ?_⟩
+  · simp [receiveStep, hs]
+  · simp [receiveBudgeted, receiveStep, hs]
+
+/-- Every admitted receive started on an arena bound to this exact route. -/
+theorem receive_ok_bound (s s' : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal)
+    (id : Option Nat) (ok : receiveBudgeted s i push ev = .ok (id, s')) :
+    s.arena.bound = some s.handle.core.route := by
+  have st := (budget_invariant_receive s s' i push ev id ok).2
+  by_cases hb : s.arena.bound = some s.handle.core.route
+  · exact hb
+  · rw [(receive_unbound_not_found s i push ev hb).1] at st
+    cases st
+
+/-! ### Unknown routes, running borrowed callbacks and sender abandonment -/
+
+/-- On an unknown route (bound elsewhere, or torn down) both sender entries answer `NOT_FOUND`:
+the allocation names it ahead of the sender budget and the message check, exactly as the send
+does (`req~utransport-owned-unknown-route-send-not-found~1`). -/
+theorem allocate_unknown_route_not_found (s : BudgetedArena) (m : Message) (id : Nat)
+    (ev : Signal) (sender : s.handle.direction.hasSender = true)
+    (unknown : Owned.routeKnown s.handle.core s.arena = false) :
+    allocateBudgeted s m = .error (.transportError .notFound) ∧
+    (sendBudgeted s id ev).1 = .notFound := by
+  simp [allocateBudgeted, sendBudgeted, sender, unknown]
+
+/-- The direction preflight is the one refusal ahead of the unknown route, on both sender
+entries and whatever the route's state is. -/
+theorem receive_only_sender_entries (s : BudgetedArena) (m : Message) (id : Nat) (ev : Signal)
+    (receiveOnly : s.handle.direction.hasSender = false) :
+    allocateBudgeted s m = .error (.transportError .failedPrecondition) ∧
+    (sendBudgeted s id ev).1 = .failedPrecondition := by
+  simp [allocateBudgeted, sendBudgeted, receiveOnly]
+
+/-- Every sender allocation was made by a sender-capable handle on a known route. -/
+theorem allocated_route_known (s s' : BudgetedArena) (m : Message) (id : Nat)
+    (ok : allocateBudgeted s m = .ok (id, s')) :
+    s.handle.direction.hasSender = true ∧ Owned.routeKnown s.handle.core s.arena = true := by
+  unfold allocateBudgeted at ok
+  split at ok <;> try contradiction
+  rename_i sender
+  split at ok <;> try contradiction
+  rename_i known
+  exact ⟨by simpa using sender, by simpa using known⟩
+
+/-- A frame that a running borrowed callback holds cannot be forgotten. The refusal is the
+neutral drop barrier's `FAILED_PRECONDITION`, and the neutral `drop` refuses the same ticket
+(`req~sdk-owned-frame-receive-borrowed-not-kept~1`). -/
+theorem forget_running_borrowed_refused (s : BudgetedArena) (id : Nat) (m : Message)
+    (t : Ticket) (bound : s.arena.bound = some s.handle.core.route)
+    (found : s.arena.live.lookup id = some (.receiver m t))
+    (borrowed : s.handle.core.route.delivery = .borrowed)
+    (running : s.arena.port.running.any (·.ticket == t) = true) :
+    forgetOwner s id = .error (.transportError .failedPrecondition) ∧
+    Transport.drop s.handle.core s.arena.port t = none := by
+  constructor
+  · simp [forgetOwner, bound, found, borrowed, running]
+  · simp [Transport.drop, borrowed, running]
+
+/-- A forgotten owner was a live receiver block that no running borrowed callback held. -/
+theorem forgotten_not_running_borrowed (s s' : BudgetedArena) (id : Nat)
+    (ok : forgetOwner s id = .ok s') :
+    ∃ m t, s.arena.live.lookup id = some (.receiver m t) ∧
+      (s.handle.core.route.delivery == .borrowed &&
+        s.arena.port.running.any (·.ticket == t)) = false ∧
+      s'.arena = Owned.erase s.arena id ∧ s'.handle = s.handle := by
+  unfold forgetOwner at ok
+  split at ok
+  · contradiction
+  split at ok <;> try contradiction
+  rename_i m t found
+  split at ok <;> try contradiction
+  rename_i idle
+  cases ok
+  exact ⟨m, t, found, by simpa using idle, rfl, rfl⟩
+
+/-- The permanent charge of a forgotten owner stays backed by a held ticket when the running
+callback returns: the callback's return ends only its own borrowed frame, which `forgetOwner`
+refused. The physical ledger and the budget therefore cannot drift apart
+(`req~utransport-owned-push-borrowed-valid~1`). -/
+theorem forgotten_charge_survives_return (s s' : BudgetedArena) (id : Nat)
+    (ok : forgetOwner s id = .ok s') :
+    ∃ m t, s.arena.live.lookup id = some (.receiver m t) ∧
+      (t ∈ s.arena.port.held → t ∈ (Owned.returned s'.handle.core s'.arena).port.held) := by
+  obtain ⟨m, t, found, idle, arena, handle⟩ := forgotten_not_running_borrowed s s' id ok
+  refine ⟨m, t, found, fun held => ?_⟩
+  rw [arena, handle]
+  unfold Owned.returned
+  split
+  · exact held
+  · cases run : s.arena.port.running with
+    | none =>
+      simp only [Owned.erase, run]
+      exact held
+    | some c =>
+      simp only [Owned.erase, run]
+      cases mode : (s.handle.core.route.delivery == Delivery.borrowed) with
+      | false =>
+        simp only [finishCall, run, mode, Bool.false_eq_true, ↓reduceIte]
+        exact held
+      | true =>
+        have other : c.ticket ≠ t := by
+          intro same
+          simp [mode, run, same] at idle
+        have kept : t ∈ s.arena.port.held.erase c.ticket :=
+          (List.mem_erase_of_ne (Ne.symm other)).mpr held
+        simp only [finishCall, run, mode, ↓reduceIte, cleanup]
+        split <;> exact kept
+
+private theorem filter_erase_sender_dec (xs : List (Nat × Block)) (id : Nat)
+    (hLook : ∃ b, xs.lookup id = some (.sender b)) :
+    let isSend := fun e : Nat × Block => match e.2 with | .sender _ => true | _ => false
+    ((xs.filter (·.1 != id)).filter isSend).length + 1 ≤ (xs.filter isSend).length := by
+  dsimp only
+  obtain ⟨b, hLook⟩ := hLook
+  induction xs with
+  | nil => simp at hLook
+  | cons x xs ih =>
+    cases x with
+    | mk k blk =>
+      by_cases hk : id = k
+      · subst hk
+        simp only [List.lookup_cons_self, Option.some.injEq] at hLook
+        subst hLook
+        simp only [List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+          List.length_cons]
+        have := filter_sublist_len_le xs (·.1 != id)
+          (fun e : Nat × Block => match e.2 with | .sender _ => true | _ => false)
+        omega
+      · have hne : (id == k) = false := beq_false_of_ne hk
+        simp only [List.lookup_cons, hne] at hLook
+        have hkeep : (k != id) = true := bne_iff_ne.mpr (Ne.symm hk)
+        have hih := ih hLook
+        cases blk with
+        | sender _ =>
+          simp only [List.filter_cons, hkeep, ↓reduceIte, List.length_cons] at hih ⊢
+          omega
+        | middleware _ =>
+          simp only [List.filter_cons, hkeep, ↓reduceIte, Bool.false_eq_true] at hih ⊢
+          omega
+        | receiver _ _ =>
+          simp only [List.filter_cons, hkeep, ↓reduceIte, Bool.false_eq_true] at hih ⊢
+          omega
+
+/-- Sender abandonment on an arena bound to another route is `NOT_FOUND`. -/
+theorem release_sender_unbound_not_found (s : BudgetedArena) (id : Nat)
+    (unbound : s.arena.bound ≠ some s.handle.core.route) :
+    releaseSenderBudgeted s id = .error (.transportError .notFound) := by
+  simp [releaseSenderBudgeted, unbound]
+
+/-- Only a live sender block can be abandoned: every other identity, including a receiver
+block, a middleware copy and an already released sender, is `FAILED_PRECONDITION`. -/
+theorem release_sender_requires_sender (s : BudgetedArena) (id : Nat)
+    (bound : s.arena.bound = some s.handle.core.route)
+    (other : ∀ b, s.arena.live.lookup id ≠ some (.sender b)) :
+    releaseSenderBudgeted s id = .error (.transportError .failedPrecondition) := by
+  have gone : Owned.releaseSender s.handle.core s.arena id = none := by
+    unfold Owned.releaseSender
+    cases found : s.arena.live.lookup id with
+    | none => rfl
+    | some blk =>
+      cases blk with
+      | sender b => exact absurd found (other b)
+      | middleware _ => rfl
+      | receiver _ _ => rfl
+  simp [releaseSenderBudgeted, bound, gone]
+
+/-- Abandoning a live sender block erases exactly that identity, leaves the route port and
+both receiver ledgers untouched, lowers the live sender count and keeps the budget invariant.
+The released identity cannot be released twice. -/
+theorem release_sender_restores_credit (s s' : BudgetedArena) (id : Nat)
+    (inv : withinBudget s) (ok : releaseSenderBudgeted s id = .ok s') :
+    (∃ b, s.arena.live.lookup id = some (.sender b)) ∧
+    s'.arena = Owned.erase s.arena id ∧ s'.arena.port = s.arena.port ∧
+    s'.pendingReturns = s.pendingReturns ∧ s'.forgottenOwners = s.forgottenOwners ∧
+    liveSenders s' + 1 ≤ liveSenders s ∧ liveSenders s' < s'.budget.senderLimit ∧
+    withinBudget s' ∧
+    releaseSenderBudgeted s' id = .error (.transportError .failedPrecondition) := by
+  unfold releaseSenderBudgeted at ok
+  split at ok
+  · contradiction
+  rename_i isBound
+  have bound : s.arena.bound = some s.handle.core.route := by simpa using isBound
+  cases found : s.arena.live.lookup id with
+  | none => simp [Owned.releaseSender, found] at ok
+  | some blk =>
+    cases blk with
+    | middleware _ => simp [Owned.releaseSender, found] at ok
+    | receiver _ _ => simp [Owned.releaseSender, found] at ok
+    | sender b =>
+      have erased : Owned.releaseSender s.handle.core s.arena id =
+          some (Owned.erase s.arena id) := by
+        simp [Owned.releaseSender, found, bound, guard, pure]
+      simp only [erased, Except.ok.injEq] at ok
+      subst ok
+      have hDec := filter_erase_sender_dec s.arena.live id ⟨b, found⟩
+      obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique⟩ := inv
+      have fewer : liveSenders { s with arena := Owned.erase s.arena id } + 1 ≤
+          liveSenders s := hDec
+      have recv : liveReceivers { s with arena := Owned.erase s.arena id } ≤
+          liveReceivers s := filter_sublist_len_le s.arena.live _ _
+      have mids : (middlewareIds { s with arena := Owned.erase s.arena id }).length ≤
+          (middlewareIds s).length := by
+        simp only [middlewareIds, List.length_map, Owned.erase]
+        exact filter_sublist_len_le s.arena.live _ _
+      have charged : chargedReceivers { s with arena := Owned.erase s.arena id } ≤
+          chargedReceivers s :=
+        Nat.add_le_add_right (Nat.add_le_add_right recv _) _
+      refine ⟨⟨b, rfl⟩, rfl, rfl, rfl, rfl, fewer, Nat.lt_of_lt_of_le fewer hSend,
+        ⟨Nat.le_trans (Nat.le_of_succ_le fewer) hSend, Nat.le_trans charged hRec, hRet,
+          Nat.le_trans (Nat.add_le_add mids charged) hSlots,
+          Nat.le_trans (Nat.add_le_add_left charged _) hReserved,
+          ((List.filter_sublist.filter _).map Prod.fst).nodup unique⟩, ?_⟩
+      apply release_sender_requires_sender
+      · exact bound
+      · intro other again
+        have gone := lookup_erase_self s.arena.live id
+        simp only [Owned.erase] at again
+        rw [gone] at again
+        cases again
+
+/-- Sender abandonment keeps every tracked identity distinct and issued. -/
+theorem ids_distinct_release_sender (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
+    (ok : releaseSenderBudgeted s id = .ok s') : idsDistinct s' := by
+  unfold releaseSenderBudgeted at ok
+  split at ok
+  · contradiction
+  split at ok <;> try contradiction
+  rename_i a' released
+  cases ok
+  refine fresh_arena s _ inv ?_
+  simp only [Owned.releaseSender, Bind.bind, Option.bind, guard, pure] at released
+  split at released <;> try contradiction
+  split at released <;> try contradiction
+  cases released
+  exact ⟨Nat.le_refl _, .inl (erase_sub _ _)⟩
+
+/-- A bidirectional push-borrowed Owned route with two slots and depth one. -/
+private def borrowedHandle : ProfileHandle :=
+  { direction := .bidirectional
+    declared :=
+      { number := 61, source := ⟨"ecu1", 0x100, 1, 1, 0x8001⟩, storage := .owned,
+        delivery := .borrowed, wire := .serialized, encoding := 1, maxBytes := 32,
+        alignment := 8, depth := 1, slots := 2, receivers := [0] }
+    core :=
+      ⟨{ number := 61, source := ⟨"ecu1", 0x100, 1, 1, 0x8001⟩, storage := .owned,
+          delivery := .borrowed, wire := .serialized, encoding := 1, maxBytes := 32,
+          alignment := 8, depth := 1, slots := 2, receivers := [0] },
+        { storage := .owned, methods := [.pull, .borrowed, .retained],
+          policies := [.refuse, .evict], maxBytes := 64, alignment := 16, backingBytes := 4096 },
+        by decide⟩
+    routeEq := rfl
+    admitted := by decide }
+
+/-- One sender, one receiver, one pending return. -/
+private def tightBudget : OwnedBudget :=
+  { senderLimit := 1, receiverLimit := 1, returnLimit := 1, workLimit := 1,
+    senderBackingBytes := 64 }
+
+private def borrowedMsg : Message :=
+  { id := ⟨0x03E87000, 0x8000000000000001⟩, source := ⟨"ecu1", 0x100, 1, 1, 0x8001⟩,
+    kind := .publish, encoding := some 1, payload := some [5, 6] }
+
+/-- The exact transport refusal code of a budgeted result. -/
+private def refusedWith {α : Type} (code : UCode) : Except BudgetError α → Bool
+  | .error (.transportError c) => c == code
+  | _ => false
+
+private def borrowedForgetChecks : Bool :=
+  let h := borrowedHandle.core
+  (initBudgeted borrowedHandle tightBudget).toOption.any fun s0 =>
+    let attached := (Owned.manage h s0.arena (.attach 0)).2
+    let ready : BudgetedArena := { s0 with arena := (Owned.manage h attached .activate).2 }
+    (allocateBudgeted ready borrowedMsg).toOption.any fun (sid, s1) =>
+      let sent := sendBudgeted s1 sid .normal
+      (receiveBudgeted sent.2 0 true .normal).toOption.any fun (got, s3) =>
+        got.any fun rid =>
+          let done : BudgetedArena := { s3 with arena := Owned.returned h s3.arena }
+          let next := (receiveBudgeted done 0 true .normal).toOption.any fun (again, _) =>
+            again == none
+          sent.1 == .ok && s3.arena.port.running.isSome && chargedReceivers s3 == 1 &&
+            refusedWith .failedPrecondition (forgetOwner s3 rid) &&
+            refusedWith .failedPrecondition (releaseBudgeted s3 rid) &&
+            done.arena.port.running.isNone && done.arena.port.held.isEmpty &&
+            done.arena.port.pending.isEmpty && done.arena.live.isEmpty &&
+            done.forgottenOwners.isEmpty && chargedReceivers done == 0 && next
+
+/-- H1-08 regression, running borrowed callback: while the push callback runs, the frame it
+borrows can be neither released nor forgotten (`FAILED_PRECONDITION` on both). When the callback
+returns, the binding frees the frame, no charge is left behind and the single receiver credit is
+available again. -/
+theorem borrowed_forget_controls : borrowedForgetChecks = true := by decide +kernel
+
+private def senderAbandonChecks : Bool :=
+  let h := borrowedHandle.core
+  (initBudgeted borrowedHandle tightBudget).toOption.any fun s0 =>
+    (allocateBudgeted s0 borrowedMsg).toOption.any fun (sid, s1) =>
+      let failed := sendBudgeted s1 sid .linkDown
+      let s2 := failed.2
+      let full := match allocateBudgeted s2 borrowedMsg with
+        | .error .senderBudgetExhausted => true
+        | _ => false
+      let closed : BudgetedArena := { s2 with arena := (Owned.manage h s2.arena .close).2 }
+      failed.1 == .unavailable && liveSenders s2 == 1 && full &&
+        refusedWith .failedPrecondition (releaseBudgeted s2 sid) &&
+        refusedWith .failedPrecondition (forgetOwner s2 sid) &&
+        refusedWith .failedPrecondition (releaseSenderBudgeted s2 (sid + 1)) &&
+        (releaseSenderBudgeted closed sid).toOption.any (fun s => liveSenders s == 0) &&
+        (releaseSenderBudgeted s2 sid).toOption.any fun s3 =>
+          liveSenders s3 == 0 && s3.arena.port == s2.arena.port &&
+            chargedReceivers s3 == chargedReceivers s2 &&
+            refusedWith .failedPrecondition (releaseSenderBudgeted s3 sid) &&
+            (allocateBudgeted s3 borrowedMsg).toOption.any fun (again, s4) =>
+              again != sid && liveSenders s4 == 1
+
+/-- H1-08 regression, failed send: the refused sender block stays live and holds the single
+sender credit, and neither receiver path takes it. `releaseSenderBudgeted` abandons it once,
+restores the credit without touching the port or the receiver ledgers, and a new allocation
+then succeeds under a fresh identity. Abandonment also works after the route is closed. -/
+theorem sender_abandon_controls : senderAbandonChecks = true := by decide +kernel
+
+private def closedRouteChecks : Bool :=
+  let h := borrowedHandle.core
+  (initBudgeted borrowedHandle tightBudget).toOption.any fun s0 =>
+    let closed : BudgetedArena := { s0 with arena := (Owned.manage h s0.arena .close).2 }
+    let foreign : BudgetedArena := { s0 with arena := {} }
+    refusedWith .notFound (allocateBudgeted closed borrowedMsg) &&
+      (sendBudgeted closed 0 .normal).1 == .notFound && receiveStatus closed true == .notFound &&
+      refusedWith .notFound (releaseSenderBudgeted foreign 0) &&
+      refusedWith .notFound (forgetOwner foreign 0) &&
+      (allocateBudgeted s0 borrowedMsg).toOption.any fun (_, s) => liveSenders s == 1
+
+/-- H1-08 regression, closed route: allocation, send and receive status all answer `NOT_FOUND`
+on a torn-down route, and an arena that is not bound to the route answers `NOT_FOUND` to sender
+abandonment and to forgetting. The open route still allocates. -/
+theorem closed_route_controls : closedRouteChecks = true := by decide +kernel
 
 end UPProtocol.Profile.Transport.Owned

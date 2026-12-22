@@ -23,7 +23,8 @@ codec round-trip, full `L`-byte region retention, lossless atomic pool writer su
 `linked`, `wipeUnsent`, `MappedPool.step`, `MappedPool.advance`,
 `tokenBytesValid`, `MetadataEncodingWitness`, `SubmitPreflightError`, `SubmitOutcome`,
 `grantTransmit`, `writeTransmit`, `writeTransmitWithWitness`, `publishTransmit`,
-`returnUnsent`, `e03CheckedHandle`, `e03PrefixedDecoder`, `e03PrefixedWitness`.
+`returnUnsent`, `e03CheckedHandle`, `e03PrefixedDecoder`, `e03PrefixedWitness`,
+`ReleaseEvidence`, `nonBlank`, `ReleaseEvidence.recorded`, `profileClaim`.
 
 ## Main theorems
 
@@ -35,7 +36,9 @@ See `UPProtocol.Thm.Profile.Transport.Iceoryx2` for proofs of `uninitialized_can
 `writeTransmit_rejects_bad_codec_roundtrip`, `e03_r03_direction_floor_and_codec_regressions`,
 `receive_rejects_mismatched_alignment`, `grant_fixes_layout_in_write`,
 `unsent_return_wipes_region`, `tokens_indistinguishable_after_return`, `original_token_erased`,
-`grant_excludes_occupied`, `write_reserves`, `publish_reserves` and `step_reserves`.
+`grant_excludes_occupied`, `write_reserves`, `publish_reserves`, `step_reserves`,
+`profileClaim_requires_64bit`, `no_32bit_profile_claim`, `no_label_only_profile_claim` and
+`limits_pass_not_profile_claim`.
 
 ## up-spec References
 
@@ -43,6 +46,13 @@ See `UPProtocol.Thm.Profile.Transport.Iceoryx2` for proofs of `uninitialized_can
   * `req~ssr-binding-iceoryx2-frame-checks~1`
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/setup-envelope.adoc`
   * `req~ssr-binding-iceoryx2-checked-arithmetic~1`
+* `safety/requirements/up-rust/up-l1/bindings/iceoryx2/profile-pinning-and-exclusions.adoc`
+  * `req~ssr-binding-iceoryx2-release-64-bit-abi~1`
+  * `req~ssr-binding-iceoryx2-lockfile-recorded~1`
+  * `req~ssr-binding-iceoryx2-patch-order-recorded~1`
+  * `req~ssr-binding-iceoryx2-target-abi-recorded~1`
+  * `req~ssr-binding-iceoryx2-no-32bit-claim~1`
+  * `req~ssr-binding-iceoryx2-no-stock-label-claim~1`
 * `safety/requirements/up-rust/up-l1/bindings/iceoryx2/sample-layout-slots.adoc`
   * `req~ssr-binding-iceoryx2-metadata-record-exact~1`
   * `req~ssr-binding-iceoryx2-metadata-record-token-inside~1`
@@ -69,6 +79,13 @@ See `UPProtocol.Thm.Profile.Transport.Iceoryx2` for proofs of `uninitialized_can
 * `up-l1/utransport-zerocopy/overview-slots-and-send.adoc`
   * `req~utransport-zerocopy-send-failure-slot-back~2`
   * `req~utransport-zerocopy-send-failure-no-early-regrant~1`
+  * `req~utransport-zerocopy-loan-too-large~2`
+  * `req~utransport-zerocopy-loan-no-free-slot~2`
+* `up-l1/utransport-zerocopy/receive-and-teardown.adoc`
+  * `req~utransport-zerocopy-unknown-route-grant-not-found~1`
+  * `req~utransport-zerocopy-not-found-unknown-only~1`
+* `up-l1/utransport-zerocopy/wire-formats-and-library-duties.adoc`
+  * `req~sdk-lending-unknown-route-loan~1`
 -/
 
 namespace UPProtocol.Profile.Transport.Iceoryx2
@@ -109,7 +126,10 @@ def mapped (r : Limits) (headerBase base len : Nat) : Bool :=
 
 /-- Shared setup pairing check tying iceoryx2 physical limits to an admitted route handle:
 alignment must match `h.route.alignment` (and be a valid power of two `< 2^64`), payload
-bound must match `h.route.maxBytes`, and metadata limit must be positive. -/
+bound must match `h.route.maxBytes`, and metadata limit must be positive. Limits whose object
+or alignment ceiling exceeds what their width allows (`Limits.coherent`, for example a width
+narrowed by structure update) are refused with `.width` before representability, so no bound
+channel can run `checkLayout` above the signed single-object cap. -/
 def checkLimitsForHandle (r : Limits) (h : Handle) :
     Option UPProtocol.Transport.Iceoryx2.Failure :=
   if r.alignment != h.route.alignment || !alignmentOk r.alignment || r.alignment ≥ 2^64 then
@@ -117,7 +137,7 @@ def checkLimitsForHandle (r : Limits) (h : Handle) :
   else if r.payload != h.route.maxBytes || r.metadata == 0 then
     some .extent
   else if h.route.storage != .zeroCopy then some .extent
-  else if !representable r then some .width
+  else if !r.coherent || !representable r then some .width
   -- Placing the header at zero and the region at 40 minimizes the final address.
   else if 39 + (r.metadata + r.payload + r.alignment - 1) > r.addressMax then some .extent
   else none
@@ -458,7 +478,9 @@ structure MetadataEncodingWitness (r : Route) (decode : MetadataDecoder) where
 inductive SubmitPreflightError where
   /-- Transmit state has not reached `.initialized` with both initialization facts. -/
   | notInitialized
-  /-- Metadata, bound codec round-trip, send policy, or `L`-byte frame invalid. -/
+  /-- Metadata, bound codec round-trip, send policy, or `L`-byte frame invalid, or the frame
+  can no longer be linked to a live route because the pool was closed locally before hand-off
+  (`linked`). -/
   | frameInvalid
   /-- Handle route, direction, or pool binding does not match this transmit grant. -/
   | routeMismatch
@@ -480,15 +502,25 @@ structure SubmitOutcome (ph : ProfileHandle) (decode : MetadataDecoder) where
   state : TransmitState ph decode
 
 /-- Acquire a linked iceoryx2 transmit grant bound to an admitted R02 `ProfileHandle` and
-selected `decode`. Rejects any non-sender route (`!ph.direction.hasSender`) with
-`.failedPrecondition` before touching the pool, and fixes metadata length, payload offset,
-initial physical extent, alignment, and the initial 40-byte header at grant time. -/
+selected `decode`. The route is resolved first: a closed, unbound or non-Zero-Copy pool
+fails with `.notFound` before every other check, whatever `requested` is
+(`req~utransport-zerocopy-unknown-route-grant-not-found~1`,
+`req~utransport-zerocopy-loan-too-large~2`, `req~sdk-lending-unknown-route-loan~1`).
+Then rejects any non-sender route (`!ph.direction.hasSender`) with `.failedPrecondition`
+before touching the pool, and fixes metadata length, payload offset, initial physical
+extent, alignment, and the initial 40-byte header at grant time. A receive-only handle holds
+no transmit authority, so its request never reaches the binding's slot contract: on a known
+route it is this direction preflight whatever `requested` is, and only a sender-capable handle
+meets the size rule (`INVALID_ARGUMENT` above the slot maximum), exactly as the neutral
+`ZeroCopy.grant` does. -/
 def grantTransmit (ph : ProfileHandle) (decode : MetadataDecoder) (p : MappedPool)
     (r : Limits) (headerBase base metaLen requested : Nat) (attrs : Message) :
     Except UCode (TransmitState ph decode) :=
   let h := ph.core
   let pr := profileLimits r
-  if !ph.direction.hasSender then
+  if !ZeroCopy.routeKnown h p.toPool then
+    .error .notFound
+  else if !ph.direction.hasSender then
     .error .failedPrecondition
   else if (checkLimitsForHandle pr h).isSome then
     .error .invalidArgument
@@ -737,10 +769,13 @@ def layoutAgreement {ph : ProfileHandle} {decode : MetadataDecoder}
     ((st.region.drop st.metaLen).take gap).all (· == 0) &&
     (st.region.drop (st.payloadOffset + n)).all (· == 0)
 
-/-- Executable preflight for arbitrary public states. The physical transfer, actual
-writer, recorded length, and sender validation all refer to the same bytes. -/
+/-- Executable preflight for arbitrary public states. The route is still live: a pool closed
+locally before hand-off links nothing, because the binding would return the slot unwiped
+(`req~ssr-binding-iceoryx2-frame-wipe~1`). The physical transfer, actual writer, recorded
+length, and sender validation all refer to the same bytes. -/
 abbrev linked {ph : ProfileHandle} {decode : MetadataDecoder}
     (st : TransmitState ph decode) (d : Metadata.Decoded) (f : Frame) : Prop :=
+  st.pool.toPool.port.closed = false ∧
   checkLimitsForHandle st.limits ph.core = none ∧
   layoutAgreement st f = true ∧
   (physical st.limits f).toOption = some ⟨st.region.take st.metaLen, st.recorded.getD 0⟩ ∧
@@ -760,7 +795,10 @@ codec round-trip on `st.region.take st.metaLen`, `Metadata.checkDecodedFor` with
 pool writer slot and preserves `code`, `exposed` pinning state, full `L`-byte `frame`
 (never wiped after submission per `req~ssr-binding-iceoryx2-sent-untouched~1`), and
 successor `pool` across `.ok`, `.unavailable` (`linkDown`), `.unknown` (`ackLost`), and
-any other `UCode`. -/
+any other `UCode`. A locally closed pool fails `linked` and is the preflight refusal
+`.frameInvalid`: the neutral `ZeroCopy.submit` would give the slot back without any wipe, so it
+is never invoked there and the still-held writer leaves only through the wiping `returnUnsent`
+(`req~ssr-binding-iceoryx2-frame-wipe~1`). -/
 def publishTransmit {ph : ProfileHandle} {decode : MetadataDecoder}
     (st : TransmitState ph decode) (event := Signal.normal) :
     Except SubmitPreflightError (SubmitOutcome ph decode) :=
@@ -804,14 +842,37 @@ def BoundChannel.publishTransmit (ch : BoundChannel)
   if st.limits = profileLimits ch.limits then Iceoryx2.publishTransmit st event
   else .error .routeMismatch
 
+/-- Custody check for a state that was already wiped and still holds its slot. The wipe cleared
+initialization and the token span from the public claim, so every other layout field is compared
+with the binding's private record, the public region must already be the zeroed original backing,
+and the writer facts are those `grantMatches` requires. The record's own token range stays inside
+its metadata extent. -/
+def wipedMatches {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st : TransmitState ph decode) (a : Tenure) (w : ZeroCopy.Slot) : Bool :=
+  ZeroCopy.consistent ph.core st.pool.toPool && st.pool.covered && st.pool.separated &&
+    { st.claim with initialized := a.initialized, tokenSpan := a.tokenSpan } == a &&
+    st.alignment == st.limits.alignment && a.metaLen ≤ a.regionLen &&
+    a.tokenSpan.all (fun s => s.1 + s.2 ≤ a.metaLen) &&
+    st.region == List.replicate a.regionLen 0 && st.tokenSpan.isNone &&
+    st.grantAttrs.token.isNone &&
+    mapped st.limits st.headerBase st.base st.regionLen &&
+    st.requested == w.requested && st.initialPayloadLen == ph.core.route.maxBytes &&
+    st.currentPayloadLen == w.extent && ZeroCopy.exactSize ph.core.route w &&
+    (!ph.core.route.fixed || st.currentPayloadLen == st.initialPayloadLen) &&
+    w.sample.consumed.isEmpty && w.sample.owned == some w.extent
+
 /-- Clear the entire original backing under exclusive custody. This intermediate
-state still owns the slot and cannot be used to write or submit. -/
+state still owns the slot and cannot be used to write or submit. The wipe is idempotent: a
+`.wiped` state whose slot is still held passes `wipedMatches` and is wiped again from the
+binding's own record, so `returnUnsent` always has a way out of `.wiped` and a wiped slot is
+never stranded (`req~ssr-binding-iceoryx2-frame-wipe~1`,
+`req~sdk-lending-encode-failure-loan-released~1`). -/
 def wipeUnsent {ph : ProfileHandle} {decode : MetadataDecoder}
     (st : TransmitState ph decode) : Option (TransmitState ph decode) :=
-  if !(st.phase == .granted || st.phase == .initialized) then none
+  if !(st.phase == .granted || st.phase == .initialized || st.phase == .wiped) then none
   else match st.pool.record st.grantKey, ZeroCopy.lookup ph.core st.pool.toPool st.grantKey with
     | some a, some (.writer w) =>
-      if !grantMatches st w then none
+      if !(if st.phase == .wiped then wipedMatches st a w else grantMatches st w) then none
       else some { st with
         base := a.base
         grantAttrs := { st.grantAttrs with token := none }
@@ -826,7 +887,8 @@ def wipeUnsent {ph : ProfileHandle} {decode : MetadataDecoder}
     | _, _ => none
 
 /-- Only a successful full wipe can feed the physical return. No submitted state
-can take this path, including a failed send or lost acknowledgement. -/
+can take this path, including a failed send or lost acknowledgement. A state that was already
+wiped is wiped again and returned, so the public `wipeUnsent` leaves no unreturnable slot. -/
 def returnUnsent {ph : ProfileHandle} {decode : MetadataDecoder}
     (st : TransmitState ph decode) : Option (TransmitState ph decode) :=
   match wipeUnsent st with
@@ -924,11 +986,55 @@ def e03CheckedChannel : BoundChannel :=
     decode := e03PrefixedDecoder
     limitsMatched := rfl }
 
-/-- Transfer the exact neutral receiver transition. Profile writers use the checked
-transmit operations, so a raw writer event cannot bypass a wipe or admission. -/
+/-- Qualification-record facts that an iceoryx2 profile claim is judged against. This is a
+local premise: BP1 `W1C-01` (`TargetLayout`) re-homes the target ABI width, after which
+`abiBits` is read from there. -/
+structure ReleaseEvidence where
+  /-- Pointer width in bits of the target ABI on which every iceoryx2 crate is built
+  (`req~ssr-binding-iceoryx2-target-abi-recorded~1`). -/
+  abiBits : Nat
+  /-- Release label the build carries, such as `0.9.3`. A label is never evidence by
+  itself. -/
+  label : String
+  /-- Exact lockfile recorded in the qualification record, if any
+  (`req~ssr-binding-iceoryx2-lockfile-recorded~1`). -/
+  lockfile : Option String := none
+  /-- Exact patch application order recorded in the qualification record, if any. An
+  unpatched build records `some []` (`req~ssr-binding-iceoryx2-patch-order-recorded~1`). -/
+  patchOrder : Option (List String) := none
+  deriving DecidableEq, Repr
+
+/-- A recorded identifier names something: it has at least one non-whitespace character.
+Stated over the character list so that the kernel can evaluate it. -/
+def nonBlank (s : String) : Bool := s.toList.any (fun c => !c.isWhitespace)
+
+/-- The qualification record names its build: a non-blank release label, a recorded non-blank
+lockfile identity (`req~ssr-binding-iceoryx2-lockfile-recorded~1`), and a recorded patch order
+whose every entry is a non-blank patch name (`req~ssr-binding-iceoryx2-patch-order-recorded~1`).
+An unpatched build records the empty order `some []`. -/
+def ReleaseEvidence.recorded (e : ReleaseEvidence) : Bool :=
+  nonBlank e.label && e.lockfile.any nonBlank && e.patchOrder.any (·.all nonBlank)
+
+/-- The iceoryx2 profile can be claimed for a build only on a 64-bit target ABI, with its
+exact lockfile and patch order recorded under non-blank names (`ReleaseEvidence.recorded`), and
+with physical limits whose address ceiling is that ABI's, whose pointer arithmetic is signed
+(the Rust `isize::MAX = 2^63 - 1` single-object cap), whose ceilings are coherent with that
+width, and which pass `checkLimitsForHandle` (`req~ssr-binding-iceoryx2-release-64-bit-abi~1`,
+`req~ssr-binding-iceoryx2-no-32bit-claim~1`,
+`req~ssr-binding-iceoryx2-no-stock-label-claim~1`). The pairing check stays pure
+arithmetic: a layout that passes it at any address width does not by itself stand for the
+claim. -/
+def profileClaim (e : ReleaseEvidence) (r : Limits) (h : Handle) : Bool :=
+  e.abiBits == 64 && e.recorded && r.addressMax == 2^64 - 1 && r.signedDisplacements &&
+    r.coherent && (checkLimitsForHandle r h).isNone
+
+/-- Transfer the exact neutral receiver transition on a covered pool. Profile writers use the
+checked transmit operations, so a raw writer event (`grant`, `edit`, `send`, `giveBack`) is inert
+here and cannot bypass a wipe or admission (`req~ssr-binding-iceoryx2-frame-wipe~1`). An empty
+placement ledger gets no shortcut: it obeys the same coverage gate and the same event allowlist
+as a populated one, so a pool with an occupied cell and no reservation fails closed. -/
 def MappedPool.step (h : Handle) (p : MappedPool) (e : ZeroCopy.Event) : MappedPool :=
-  if p.live.isEmpty then ⟨ZeroCopy.step h p.toPool e, ⟨[]⟩⟩
-  else if !p.covered then p
+  if !p.covered then p
   else match e with
     | .receive .. | .drop .. | .complete .. | .control .. | .returned =>
       p.retain (ZeroCopy.step h p.toPool e)

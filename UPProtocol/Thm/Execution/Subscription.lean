@@ -6,7 +6,10 @@ import UPProtocol.Spec.Execution.Subscription
 ## Main theorems
 `run_executes` checks the retry rule for supplied events. It does not schedule timers,
 queues or retries. Conditional progress under an explicit schedule is proved in Service.
-The concrete traces below check selected boundary cases.
+The concrete traces below check selected boundary cases. RTFIX-A `CL-3B`: the v4 expiry stop
+waits for the last tracked client of either kind (`expiryStopDue_iff`,
+`advance_survivor_no_stop`, `advance_last_expiry_stop`, `alive_boundary`,
+`mixed_peer_expiry_last_releases`, `cl3b_mixed_expiry_regression`).
 
 ## up-spec References
 * up-l3/usubscription/v3/README.adoc:239-379,446-774,831-895,1065-1106
@@ -23,6 +26,9 @@ The concrete traces below check selected boundary cases.
 * req~usubscription-v4-caller-identity-source~2
 * req~usubscription-v4-subscribe~3
 * req~usubscription-v4-unsubscribe~3
+* req~usubscription-v4-unsubscribe-last-remote~2
+* req~usubscription-v4-unsubscribe-subscribe-pending~2
+* req~usubscription-v4-unsubscribe-no-remote-while-tracked~1
 * req~usubscription-v4-subscribe-remote~3
 * req~usubscription-v4-subscribe-remote-no-duplicate-send~2
 * req~usubscription-v4-remote-last-expiry-release~1
@@ -101,6 +107,45 @@ theorem remaining_prevents_stop (p : Policy) (r : Relation) (member : Bool)
 /-- A refused relationship does not require a stop in the established-only reading. -/
 theorem refusal_no_stop (p : Policy) (m last : Bool) : stopDue p .off m last = false := by
   simp [stopDue]
+
+/-- A member holding an unrefused relation and leaving nobody behind owes the stop of every
+remote topic, in both versions. -/
+theorem last_member_stops (p : Policy) (r : Relation) (held : r ≠ .off) :
+    stopDue p r true true = p.remote := by
+  cases r <;> simp_all [stopDue]
+
+/-- Emptiness of every remaining tracked row decides as the peer-only test did for v3, for
+an empty remainder and for a remainder keeping a peer user. The two differ only for a v4
+remainder made solely of directly served clients, where
+`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1` forbids the stop. -/
+theorem tracked_rows_agree (p : Policy) (r : Relation) (member : Bool) (rows : List Holder)
+    (same : p.version = .v3 ∨ rows = [] ∨ rows.any (fun h => p.usesPeer h.uri) = true) :
+    stopDue p r member rows.isEmpty =
+      stopDue p r member (!rows.any (fun h => p.usesPeer h.uri)) := by
+  rcases same with v3 | empty | peer
+  · cases remote : p.remote
+    · simp [stopDue, remote]
+    · have uses (u : Uri) : p.usesPeer u = true := by
+        show ((p.version == .v3 || p.remoteForwarding u) && p.remote) = true
+        simp [v3, remote]
+      cases rows <;> simp [uses]
+  · simp [empty]
+  · cases rows
+    · simp at peer
+    · simp only [peer, List.isEmpty_cons, Bool.not_true]
+
+/-- The one case where the two tests part: a v4 remainder made solely of directly served
+clients. The peer-only test read it as empty and owed the stop of a remote topic. Emptiness of
+the tracked rows withholds it. -/
+theorem direct_remainder_withholds (p : Policy) (r : Relation) (rows : List Holder)
+    (v4 : p.version = .v4) (held : r ≠ .off) (tracked : rows ≠ [])
+    (direct : rows.any (fun h => p.usesPeer h.uri) = false) :
+    stopDue p r true rows.isEmpty = false ∧
+      stopDue p r true (!rows.any (fun h => p.usesPeer h.uri)) = p.remote := by
+  refine ⟨?_, by rw [direct]; exact last_member_stops p r held⟩
+  cases rows
+  · exact absurd rfl tracked
+  · exact remaining_prevents_stop p r true v4
 
 /-- Every matched peer holder (including its aliases) receives the reply. A caller
 served locally retains its own status, even on a topic with active remote demand. -/
@@ -321,6 +366,25 @@ private theorem accepted_map {α : Type} (f : Holder → α)
 private theorem retire_rows (p : Policy) (s : State) : (retire p s).holders = s.holders := by
   unfold retire; split <;> rfl
 
+/-- Under v4 any other tracked client, served directly or through the peer, keeps a departure
+from issuing a remote command. It consumes no wire number and queues no packet
+(`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). -/
+theorem tracked_survivor_no_send (p : Policy) (s : State) (k : Uri) (v4 : p.version = .v4)
+    (other : s.holders.any (·.uri != k) = true) :
+    (leaveKey p s (some k)).next = s.next ∧ (leaveKey p s (some k)).transit = s.transit := by
+  have kept : (s.holders.filter (·.uri != k)).isEmpty = false := by
+    obtain ⟨h, mem, ne⟩ := List.any_eq_true.mp other
+    have row : h ∈ s.holders.filter (·.uri != k) := List.mem_filter.mpr ⟨mem, ne⟩
+    cases rows : s.holders.filter (·.uri != k) with
+    | nil => rw [rows] at row; cases row
+    | cons => rfl
+  simp only [leaveKey, kept, remaining_prevents_stop p _ _ v4, Bool.and_false]
+  split
+  · exact ⟨rfl, rfl⟩
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    unfold retire
+    split <;> exact ⟨rfl, rfl⟩
+
 private theorem distinct_clients (rows : List Holder) (x y : Holder)
     (unique : (rows.map Holder.client).Nodup) (hx : x ∈ rows) (hy : y ∈ rows)
     (same : x.client = y.client) : x = y := by
@@ -437,7 +501,7 @@ private theorem keys_step (p : Policy) (s : State) (e : Event)
   | restart => simpa [step, Function.comp_def] using unique
   | reset caller => simp only [step]; split; exact List.nodup_nil; exact unique
   | _ =>
-    simp only [step, leave, leaveUri, leaveKey, advance, applyPeer, register, retry]
+    simp only [step, leave, leaveUri, leaveKey, advance, ageAll, applyPeer, register, retry]
     repeat' first | exact unique | exact subset _ | rw [issue_keys] | rw [retire_rows] | split
 
 /-- Every reachable directory has at most one row per canonical subscriber, through
@@ -1864,7 +1928,10 @@ theorem local_no_peer :
     (run p [.joinUri 7 publisherKey {}]).read 7 = .pending := by decide
 
 /-- A local holder neither widens the relay options nor joins a pending attempt.
-Peer replies, failures, optional recovery and last remote removal leave it active. -/
+Peer replies, failures, optional recovery and last remote removal leave it active. While it
+stays tracked that removal sends no stop
+(`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). Its own later removal uses no
+peer and sends none either. -/
 theorem mixed_peer_rows :
     let a := run bounded4 [.joinUri 7 publisherKey {}, .join 1 faster]
     let b := run bounded4 [.join 1 faster, .joinUri 7 publisherKey {}]
@@ -1875,24 +1942,137 @@ theorem mixed_peer_rows :
     a.read 7 = .active ∧ b.read 7 = .active ∧ a.read 1 = .pending ∧ b.read 1 = .pending ∧
     a.calls.map Call.options = [faster] ∧ b.calls.map Call.options = [faster] ∧
     c.read 7 = .active ∧ c.read 1 = .off ∧ d.read 7 = .active ∧
-    sends d = [(.start, 0), (.stop, 1)] ∧ (step bounded4 d (.leave 7)).next = 2 ∧
-    (step bounded4 e .recover).next = 2 ∧ f.read 1 = .pending ∧ f.next = 1 := by decide
+    sends d = [(.start, 0)] ∧ (step bounded4 d (.leave 7)).next = 1 ∧
+    (step bounded4 e .recover).next = 1 ∧ f.read 1 = .pending ∧ f.next = 1 := by decide
 
-/-- Only remote demand keeps an episode alive. Local renewal cannot supersede an
-owed stop or trigger a stale stop repair, and local expiry cannot release remote demand. -/
+/-- A tracked direct client blocks the call-caused v4 stop of a pending and of a confirmed
+peer client, as a peer survivor does. The same departures leaving nobody behind still send
+one stop. A nonmember sends none and v3 keeps its pending stop with a survivor
+(`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`,
+`req~usubscription-v4-unsubscribe-subscribe-pending~2`,
+`req~usubscription-v4-unsubscribe-last-remote~2`,
+`req~usubscription-v3-pending-cancel-stop-required-with-survivor~1`). -/
+theorem direct_survivor_blocks_stop :
+    let direct := Event.joinUri 7 publisherKey {}
+    let grant := [Event.peer 0, .reply 0 (Reply.ok bounded4 .active)]
+    let pendingMixed := run bounded4 [direct, .join 1 faster]
+    let activeMixed := run bounded4 ([direct, .join 1 faster] ++ grant)
+    let activeAlone := run bounded4 (.join 1 faster :: grant)
+    let left := step bounded4 pendingMixed (.leave 1)
+    pendingMixed.read 1 = .pending ∧ pendingMixed.read 7 = .active ∧
+    !bounded4.usesPeer publisherKey ∧ pendingMixed.demand bounded4 ≠ [] ∧
+    sends left = [(.start, 0)] ∧ left.next = 1 ∧ left.transit.map Call.kind = [.start] ∧
+    left.read 1 = .off ∧ left.read 7 = .active ∧ left.demand bounded4 = [] ∧
+    sends (run bounded4 [.join 1 faster, .leave 1]) = [(.start, 0), (.stop, 1)] ∧
+    activeMixed.read 1 = .active ∧ activeAlone.read 1 = .active ∧
+    sends (step bounded4 activeMixed (.leave 1)) = [(.start, 0)] ∧
+    sends (step bounded4 activeAlone (.leave 1)) = [(.start, 0), (.stop, 1)] ∧
+    sends (run bounded4 [.join 1 faster, .join 2 faster, .leave 1]) = [(.start, 0)] ∧
+    sends (step bounded4 pendingMixed (.leave 9)) = [(.start, 0)] ∧
+    sends (run bounded3 [.join 2 faster, .join 1 faster, .leave 1]) =
+      [(.start, 0), (.stop, 1)] := by decide
+
+-- An empty remainder owes the stop. A remainder of one direct client does not.
+#guard sends (run bounded4 [.join 1 faster, .leave 1]) == [(.start, 0), (.stop, 1)] &&
+  sends (run bounded4 [.joinUri 7 publisherKey {}, .join 1 faster, .leave 1]) == [(.start, 0)]
+
+/-- Only the last tracked client's expiry releases remote demand: a peer client's expiry while
+a direct client is still tracked sends nothing (RTFIX-A `CL-3B`,
+`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). Once both have expired the one
+stop is owed, local renewal cannot supersede it or trigger a stale stop repair, and local expiry
+alone cannot release remote demand. -/
 theorem mixed_peer_expiry :
-    let a := run unordered [.joinUri 7 publisherKey {}, .join 1 shortLease, .tick 6]
+    let m := run unordered [.joinUri 7 publisherKey {}, .join 1 shortLease, .tick 6]
+    let a := run unordered [.joinUri 7 publisherKey shortLease, .join 1 shortLease, .tick 6]
     let b := step unordered a (.joinUri 7 publisherKey {})
     let c := step unordered b (.reply 1 .confirmed)
     let d := run unordered [.join 1 {}, .joinUri 7 publisherKey shortLease, .tick 6]
     let e := run unordered [.joinUri 7 publisherKey {}, .join 1 {}, .tick 300000,
       .timer 0, .queue 0, .retry 0]
-    a.read 7 = .active ∧ a.read 1 = .off ∧ a.demand unordered = [] ∧
+    m.read 7 = .active ∧ m.read 1 = .off ∧ m.demand unordered = [] ∧
+    sends m = [(.start, 0)] ∧
+    a.read 7 = .off ∧ a.read 1 = .off ∧ a.holders = [] ∧
     sends a = [(.start, 0), (.stop, 1)] ∧ b.calls.map Call.kind = [.stop] ∧
     c.next = 2 ∧ c.lastStopConfirmed ∧ c.read 7 = .active ∧
     d.next = 1 ∧ d.read 1 = .pending ∧ d.read 7 = .off ∧
     e.next = 2 ∧ e.read 7 = .active ∧ e.read 1 = .pending := by decide
 
+/-- RTFIX-A `CL-3B`: whichever kind of client expires last releases the residual peer
+interest exactly once, and never while another client survives
+(`req~usubscription-v4-remote-last-expiry-release~1`). The direct client outliving the peer
+client sends the stop at its own expiry, so the upstream lease is not orphaned. -/
+theorem mixed_peer_expiry_last_releases :
+    let m := run unordered [.joinUri 7 publisherKey { expiry := some 9 }, .join 1 shortLease,
+      .tick 6]
+    let n := step unordered m (.tick 10)
+    m.holders.map Holder.uri = [publisherKey] ∧ sends m = [(.start, 0)] ∧
+    n.holders = [] ∧ sends n = [(.start, 0), (.stop, 1)] ∧
+    sends (step unordered n (.tick 11)) = [(.start, 0), (.stop, 1)] := by decide
+
 #guard (run dflt [.joinUri 7 publisherKey {}, .leave 7]).next == 0
+
+/-! ### RTFIX-A `CL-3B`: the v4 expiry stop waits for the last tracked client -/
+
+/-- Exact v4 expiry-stop decision: v4, remote, some tracked client, no tracked client of
+either kind surviving `now`, some residual lease alive, and no required stop outstanding
+(`req~usubscription-v4-remote-last-expiry-release~1`). -/
+theorem expiryStopDue_iff (p : Policy) (s : State) (now : Nat) :
+    expiryStopDue p s now = true ↔
+      p.version = .v4 ∧ p.remote = true ∧ s.holders ≠ [] ∧
+      (∀ h ∈ s.holders, alive now h.options = false) ∧
+      (∃ l ∈ s.leases, alive now l.options = true) ∧
+      (∀ c ∈ s.calls, c.kind = .stop → c.phase = .superseded) := by
+  simp [expiryStopDue, List.isEmpty_iff, List.filter_eq_nil_iff, and_assoc]
+
+/-- A surviving tracked client of either kind (peer or direct) blocks the expiry stop, so
+`advance` only ages (`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). -/
+theorem advance_survivor_no_stop (p : Policy) (s : State) (now : Nat) (h : Holder)
+    (mem : h ∈ s.holders) (survives : alive now h.options = true) :
+    expiryStopDue p s now = false ∧ advance p s now = ageAll p s now := by
+  have due : expiryStopDue p s now = false := by
+    cases hd : expiryStopDue p s now with
+    | false => rfl
+    | true =>
+      have := ((expiryStopDue_iff p s now).mp hd).2.2.2.1 h mem
+      rw [survives] at this
+      cases this
+  exact ⟨due, by simp [advance, due]⟩
+
+/-- When the decision holds, `advance` issues exactly one stop on the aged state. -/
+theorem advance_last_expiry_stop (p : Policy) (s : State) (now : Nat)
+    (due : expiryStopDue p s now = true) :
+    advance p s now = issue p (ageAll p s now) .stop {} := by
+  simp [advance, due]
+
+/-- Boundary pair: a lease expiring at `t` still counts as residual interest at `now = t` and
+no longer at `now = t + 1`. -/
+theorem alive_boundary (t : Nat) :
+    alive t { expiry := some t } = true ∧ alive (t + 1) { expiry := some t } = false := by
+  simp [alive]
+
+/-- Remote v4 topic on `"b"` seen from host `"a"` (red-team `CL-3B` policy). -/
+private def rtMixed : Policy :=
+  { version := .v4, host := "a", topic := ⟨"b", 1, 1, 1, 32768⟩,
+    sameNetwork := true, sameImplementation := true }
+
+/-- Active peer client (expires at 10) and direct client (expires at 100) sharing one lease. -/
+private def rtMixedState : State :=
+  { holders :=
+      [⟨10, ⟨"a", 10, 1, 1, 0⟩, .active, { expiry := some 10 }, none⟩,
+       ⟨20, ⟨"b", 20, 1, 1, 0⟩, .active, { expiry := some 100 }, none⟩]
+    leases := [⟨1, {}, none⟩]
+    established := some {}
+    remoteStatus := .active }
+
+/-- RTFIX-A `CL-3B` flipped on the red-team state: the peer client's expiry at 11 leaves the
+direct client tracked and sends no stop; the direct client's expiry at 101 sends exactly one. -/
+theorem cl3b_mixed_expiry_regression :
+    let s1 := advance rtMixed rtMixedState 11
+    let s2 := advance rtMixed s1 101
+    rtMixed.usesPeer ⟨"a", 10, 1, 1, 0⟩ = true ∧ rtMixed.usesPeer ⟨"b", 20, 1, 1, 0⟩ = false ∧
+    s1.holders.map Holder.uri = [⟨"b", 20, 1, 1, 0⟩] ∧
+    s1.calls.any (fun c => c.kind == .stop) = false ∧
+    s2.holders = [] ∧ (s2.calls.filter (fun c => c.kind == .stop)).length = 1 := by
+  decide
 
 end UPProtocol.Execution.Subscription

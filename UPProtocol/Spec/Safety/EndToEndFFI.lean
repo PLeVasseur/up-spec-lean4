@@ -341,6 +341,22 @@ def install (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
   if p = actual ∧ b.fresh p.memory.readerRegion serial ∧ boundaryChecks p b ∧
       qualified p s ∧ (prepare s).errors = [] then some { instanceId := serial } else none
 
+/-- Image-bound qualification wrapped around the governed `qualified` (whose source stays
+byte-identical): the setup's strict-build lock must equal the package image's immutable lock, so a
+setup can never be qualified against an image whose lock it does not carry
+(`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`). -/
+def qualifiedLocked (p : Package) (s : Setup) : Bool :=
+  s.locked == p.image.locked && qualified p s
+
+/-- Image-bound checked installation wrapped around the governed `installChecked` (whose source
+stays byte-identical): the setup's strict-build lock is taken from the package image before
+installation runs, so a non-`Locked` deployment state on a locked image is refused by `prepare`
+with the named strict-lock refusal (`.setupRefused`), never masked as `.notQualified`
+(`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`). -/
+def installImageBound (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
+    Except InstallError (Receiver p) :=
+  installChecked b p actual { s with locked := p.image.locked } serial
+
 /-- Typed checked reinstallation preserving non-quiescent recovery causes. -/
 def reinstallChecked (b : Boundaries) (p actual : Package) (s : Setup) (prior : Receiver p) :
     Except InstallError (Receiver p) :=
@@ -698,6 +714,65 @@ def step (p : Package) (s : Receiver p) (e : Input) : Step p :=
 /-- Mixed traffic, timing and physical ownership on a single installation. -/
 def run (p : Package) (s : Receiver p) (xs : List Input) : Receiver p :=
   xs.foldl (fun state e => (step p state e).next) s
+
+/-! ### Timely pull-report wrappers around the governed report path (OQ-84)
+
+`reportOK`, `freshCredit`, `planStep`, `track` and `updateReports` stay byte-identical. The
+governed `reportOK` orders a pull report against the monitor's latest linearization time and the
+latest queue boundary, although the binding stamps reports independently. An interleaved service
+point or a later offer therefore made every timely report of an earlier occurrence unacceptable
+and blocked quiescence (`monitor.serial = binding.acquired`) forever. The wrappers below
+additionally accept a fresh report whose stamps are ordered against the last recorded emission
+(the monitor origin), record it at its own emission tick and keep the monitor clock monotone
+(`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). -/
+
+/-- Fresh pull report acceptance: everything the governed `reportOK` accepts, plus a fresh
+report whose emission is not before the last recorded emission (`s.monitor.origin`) and not
+before its own queue tick, independently of interleaved service points and later boundaries. -/
+def reportAccepted (p : Package) (s : Receiver p) (a : QueueReport) : Bool :=
+  reportOK p s a ||
+    (freshCredit s a && decide (s.monitor.origin ≤ a.recorded ∧ a.actual ≤ a.recorded))
+
+/-- `planStep` with the report decision taken by `reportAccepted`. Every other input is planned
+by the governed `planStep` unchanged. -/
+def planStepTimely (p : Package) (s : Receiver p) (input : Input) : Plan :=
+  match input with
+  | .report a =>
+    let ok := reportAccepted p s a
+    { history := s.history, report := if ok then some a else none,
+      error := if ok then none
+               else some (if freshCredit s a then .arrivalReport else .staleReport) }
+  | x => planStep p s x
+
+/-- `track` with a validated pull report recorded by `recordDelayedReport`. Every other plan is
+tracked by the governed `track` unchanged. -/
+def trackTimely (p : Package) (s : Receiver p) (d : Plan) : Monitor × Nat :=
+  match d.movement.boundary, d.report with
+  | none, some a => (recordDelayedReport p.timing ceiling s.monitor a.toArrival false, a.actual)
+  | _, _ => track p s d
+
+/-- `commit` with the monitor update taken by `trackTimely`. -/
+def commitTimely (p : Package) (s : Receiver p) (d : Plan) : Step p :=
+  let (cells, status) := applyUpdate p s d.update
+  let loss := lossEvent s.binding d.movement d.error
+  let observed := trackTimely p s d
+  let next : Receiver p :=
+    { s with
+      binding := move s.binding d.movement, history := d.history, cells,
+      pendingReport := updateReports p s d,
+      lastBoundary := d.movement.boundary.getD s.lastBoundary,
+      losses := book s.losses loss, monitor := observed.1, lastActual := observed.2,
+      blockedPolls := saturating s.blockedPolls (decide (d.error = some .pressure)).toNat }
+  ⟨next, d.value, status, d.error, loss, charge p.costs d.work,
+    reportStatus p s d, d.admissionStages⟩
+
+/-- One dispatch with timely pull reports never blocked by interleaved service or offers. -/
+def stepTimely (p : Package) (s : Receiver p) (e : Input) : Step p :=
+  commitTimely p s (planStepTimely p s e)
+
+/-- `run` over `stepTimely`. -/
+def runTimely (p : Package) (s : Receiver p) (xs : List Input) : Receiver p :=
+  xs.foldl (fun state e => (stepTimely p state e).next) s
 
 /-- A scheduled check, publication, read and reaction, with arbitrary competing probes. -/
 def scheduledInputs (xs : List Probe) (serial : Nat) (path : Service) : List Input :=

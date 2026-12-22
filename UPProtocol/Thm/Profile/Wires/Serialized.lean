@@ -78,25 +78,40 @@ theorem receive_value_bounded_rejects_over_route_bound {α : Type} (d : Composit
 theorem profile_declared_max_length {α : Type} (d : Composition α) :
     profileDeclaredMaxLength d = d.inner.maximum.map (fun m => headerSize d.kind + m) := rfl
 
-/-- On a tied serialized reply with membership failure strictly after `D`, membership
-short-circuits the frame checks AND arbitration closes the due call. -/
+/-- On a due call (strictly after `D`, or with a failed wall read) the call expires first and the
+arriving frame is the one execution debit `late`. No gate is entered, so membership is never
+consulted, no frame debit is posted and nothing is read from the packet; the expiry names the
+cause the call already had (`req~ssr-rpc-ttl-end-names-last-refusal~3`,
+`req~ssr-clock-failure-no-frame-refusal~1`). -/
+theorem receive_reply_arbitrated_due_expires_first {α : Type}
+    (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
+    (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
+    (avail : Bool) (due : callDue c k.wall = true) :
+    let resp := receiveReplyArbitrated c tie d pkt k avail
+    resp.tieDebit = some .late ∧ resp.gates = [] ∧ resp.charge = none ∧ resp.result = none ∧
+    resp.update.call.openCall = false ∧ resp.update.call.last = c.last ∧
+    resp.update.call.advisory = c.advisory ∧
+    resp.update.timeout = some (UPProtocol.Wires.Rpc.timeoutName c) := by
+  have h := arbitrate_due_expires_first (α := Unit) c k.wall .timer due
+  simp only [arbitrateStep, due, ↓reduceIte] at h
+  simp only [receiveReplyArbitrated, due, ↓reduceIte]
+  exact ⟨trivial, trivial, trivial, trivial, h.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2⟩
+
+/-- A nonmember frame that arrives strictly after `D` posts no membership debit and cannot
+rename the expiry: the due call closes with the cause it had at `D`, even though the frame
+would have tied to the still-open tenure. -/
 theorem receive_reply_arbitrated_membership_closes_at_due {α : Type}
     (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
     (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
     (now : Nat) (avail : Bool) (token : UPProtocol.Wires.Rpc.Claim c)
-    (hCorr : decideTenure c tie = .ok token)
-    (hMiss : member c.plan pkt.sender = false) (hWall : k.wall = some now)
-    (hDue : c.deadline < now) :
+    (hWall : k.wall = some now) (hDue : c.deadline < now) :
     let resp := receiveReplyArbitrated c tie d pkt k avail
-    resp.gates = [.membership] ∧
-    resp.charge = some (UPProtocol.Wires.Rpc.debit c.plan.key .membership) ∧
-    resp.update.call.openCall = false ∧
-    resp.update.timeout = some (UPProtocol.Wires.Rpc.timeoutName
-      (UPProtocol.Wires.Rpc.refuse token .membership)) := by
-  have h := arbitrate_membership_after_deadline_closes (α := α) token now hDue
-  simp only at h
-  simp [receiveReplyArbitrated, hCorr, UPProtocol.Wires.Rpc.screen, hMiss,
-    UPProtocol.Wires.Rpc.Screen.trace, hWall, UPProtocol.Wires.Rpc.Failure.chargesFrame, h]
+    resp.gates = [] ∧ resp.charge = none ∧ resp.tieDebit = some .late ∧
+    resp.update.call.openCall = false ∧ resp.update.call.last = c.last ∧
+    resp.update.timeout = some (UPProtocol.Wires.Rpc.timeoutName c) := by
+  have due : callDue c k.wall = true := by simp [callDue, hWall, token.pending, hDue]
+  have h := receive_reply_arbitrated_due_expires_first c tie d pkt k avail due
+  exact ⟨h.2.1, h.2.2.1, h.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2.2⟩
 
 /-- An aged response (or any frame-only time refusal) on the arbitrated path is
 refused under its own name and leaves the call pending for a later reply. -/
@@ -111,25 +126,23 @@ theorem receive_reply_arbitrated_aged_pending {α : Type}
     let resp := receiveReplyArbitrated c tie d pkt k avail
     resp.update.call.openCall = true ∧ resp.update.call.last = some .responseAge ∧
       resp.update.timeout = none := by
-  simp [receiveReplyArbitrated, hCorr, UPProtocol.Wires.Rpc.screen, hMem, hAged, hWall,
+  have timely : callDue c (some now) = false := by simp [callDue, Nat.not_lt.mpr hTimely]
+  simp [receiveReplyArbitrated, hCorr, UPProtocol.Wires.Rpc.screen, hMem, hAged, hWall, timely,
     UPProtocol.Wires.Rpc.Verdict.failure, arbitrateStep, UPProtocol.Wires.Rpc.step,
-    UPProtocol.Wires.Rpc.refuse, UPProtocol.Wires.Rpc.claimed, token.pending,
-    Nat.not_lt.mpr hTimely]
+    UPProtocol.Wires.Rpc.refuse, UPProtocol.Wires.Rpc.claimed, token.pending, hTimely]
 
-/-- A failed call-clock read ends the call but posts no frame debit. -/
+/-- A failed call-clock read ends the call but posts no frame debit, for a member and a
+nonmember alike: the frame is only the execution debit `late`. -/
 theorem receive_reply_arbitrated_clock_no_charge {α : Type}
     (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
     (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
-    (avail : Bool) (token : UPProtocol.Wires.Rpc.Claim c)
-    (hCorr : decideTenure c tie = .ok token)
-    (hMem : member c.plan pkt.sender = true) (hWall : k.wall = none) :
+    (avail : Bool) (token : UPProtocol.Wires.Rpc.Claim c) (hWall : k.wall = none) :
     let resp := receiveReplyArbitrated c tie d pkt k avail
-    resp.charge = none ∧ resp.update.call.openCall = false := by
-  have v : profileTime c.deadline k = .clockFailed := by
-    simp [profileTime, UPProtocol.Wires.Rpc.timeVerdict, hWall]
-  simp [receiveReplyArbitrated, hCorr, UPProtocol.Wires.Rpc.screen, hMem, v, hWall,
-    UPProtocol.Wires.Rpc.Verdict.failure, UPProtocol.Wires.Rpc.Failure.chargesFrame,
-    arbitrateStep, UPProtocol.Wires.Rpc.step]
+    resp.charge = none ∧ resp.update.call.openCall = false ∧ resp.tieDebit = some .late ∧
+    resp.update.call.last = c.last := by
+  have due : callDue c k.wall = true := by simp [callDue, hWall, token.pending]
+  have h := receive_reply_arbitrated_due_expires_first c tie d pkt k avail due
+  exact ⟨h.2.2.1, h.2.2.2.2.1, h.1, h.2.2.2.2.2.1⟩
 
 /-- Within `checkEcho`, Stage 4a failures (`misaddressed`, `stale`, `wrongCall`) strictly precede
 Stage 4b
@@ -172,7 +185,7 @@ theorem first_reply_refusal {α : Type} (c : UPProtocol.Wires.Rpc.Client) (d : C
     checkReply c d p avail = .error why := by
   split at first
   · rename_i bad; cases first
-    exact integrity_precedes c d p avail n hs hk hb fits (by simpa using bad)
+    exact integrity_precedes c d p avail hs hk (member_of_bound hb) fits (by simpa using bad)
   rename_i good
   simp only [Bool.not_eq_true', Bool.not_eq_false] at good
   split at first
@@ -186,23 +199,26 @@ theorem first_reply_refusal {α : Type} (c : UPProtocol.Wires.Rpc.Client) (d : C
   exact echo_precedes_grammar c d p avail n _ hs hk hb fits good
     (by simp [classifyID, hd, same]) first
 
-/-- A failed tie yields exactly one disposition. There is no frame debit or call update. -/
+/-- A failed tie on a call that is not due yields exactly one disposition. There is no frame
+debit or call update. -/
 theorem serialized_failed_tie {α : Type} (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
     (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
-    (avail : Bool) (why : TieRefusal) (bad : decideTenure c tie = .error why) :
+    (avail : Bool) (why : TieRefusal) (timely : callDue c k.wall = false)
+    (bad : decideTenure c tie = .error why) :
     let r := receiveReplyArbitrated c tie d pkt k avail
     r.tieDebit = some why ∧ r.charge = none ∧ r.gates = [] ∧ r.result = none ∧
       r.update = {call := c} := by
-  simp [receiveReplyArbitrated, bad]
+  simp [receiveReplyArbitrated, timely, bad]
 
-/-- Incomplete evidence cannot invoke the wire, even when the call itself remains timely. -/
+/-- Incomplete evidence cannot invoke the wire while the call itself remains timely. -/
 theorem serialized_age_required {α : Type} (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
     (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
     (avail : Bool) (token : UPProtocol.Wires.Rpc.Claim c) (ok : decideTenure c tie = .ok token)
+    (timely : callDue c k.wall = false)
     (memberOK : member c.plan pkt.sender = true) (missing : k.ageDecided = false) :
     (receiveReplyArbitrated c tie d pkt k avail).gates = [.membership, .time] := by
   have h : profileTime c.deadline k ≠ .onTime := by simp [profile_time_checked, missing]
-  simp [receiveReplyArbitrated, ok, UPProtocol.Wires.Rpc.screen, memberOK, h,
+  simp [receiveReplyArbitrated, timely, ok, UPProtocol.Wires.Rpc.screen, memberOK, h,
     UPProtocol.Wires.Rpc.Screen.trace]
 
 /-- Every updated saturating per-sender counter of a profile slot under `rustCeiling` is bounded

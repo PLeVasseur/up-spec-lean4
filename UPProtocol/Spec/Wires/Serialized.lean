@@ -7,6 +7,9 @@ import UPProtocol.Spec.Wires.Xcdr
 
 ## Main definitions
 send and read use fixed formats. receiveValue commits replay before inner decode.
+receiveValueChecked also refuses input beyond the inner input bound, as checkReply does,
+before the inner decoder is entered (receiveValueCheckedWith).
+setupCheckBounded applies the target extent arithmetic to the whole composition ceiling.
 
 ## Main theorems
 read_counted and committed_on_failure separate complete input from storage and replay.
@@ -469,11 +472,24 @@ def setupCheck (d : Composition α) (extentLimit : Option Nat := none) :
 def setup (d : Composition α) : Bool := (setupCheck d).isOk
 
 /-- Validate composition setup against a given deployment extent policy fixing `P_max` per
-outer ID: the policy check first, then the structural checks. -/
+outer ID, in the one canonical order shared with `setupCheck`: the structural checks first, then
+the policy check. On a route's own policy it is `setupCheck` itself, so the two entry points can
+never name different refusals for the same dual fault. -/
 def setupUnderPolicy (pol : DeploymentPolicy) (d : Composition α)
     (extentLimit : Option Nat := none) : Except SetupError Unit := do
-  policyCheck pol d
   structuralCheck d extentLimit
+  policyCheck pol d
+
+/-- Checked setup with the target's extent arithmetic applied to the whole composition ceiling.
+The held `structuralCheck` compares `extentLimit` only with a bounded inner `M + H`, so an
+unbounded inner wire whose input bound or ceiling `P_max` exceeds the target's arithmetic passes
+it. After `setupCheck`, every admitted extent (bounded `M + H`, input bound, minimum) is at most
+`d.maxExtent`, so requiring `d.maxExtent ≤ extentLimit` bounds them all. -/
+def setupCheckBounded (d : Composition α) (extentLimit : Option Nat := none) :
+    Except SetupError Unit := do
+  setupCheck d extentLimit
+  if extentLimit.any (fun lim => decide (d.maxExtent > lim)) then
+    throw .extentArithmeticOverflow
 
 /-- Conservative outer extent reserved for sending: the writer output bound over every body
 branch the route can send, each clamped to the composition ceiling, header `Length` capacity and
@@ -526,10 +542,15 @@ def emitReply (d : Composition α) (r : Reply) (input : Body α) (available : Bo
 def Composition.rowInputMax (d : Composition α) (row : Nat) : Nat :=
   if row = 0 then d.branchMax d.inner.effectiveMaxInput else d.detailInputMax (details d row)
 
-/-- Refusal order on one tied reply. The complete extent first meets the physical ceiling
-`min(2^32 - 1, P_max, B)` (`.encoding`). Integrity and the excluded row and body combinations
-come next: a forbidden body is corrupt at every length
-(`req~wire-e2e-common-corrupt-excluded-combinations~1`, `req~wire-e2e-corrupt-first~1`). Then
+/-- Refusal order on one tied reply. A sender outside the declared-sender membership is
+refused first, with no later encoding or payload check
+(`req~wire-e2e-data-id-undeclared-source-no-later-encoding-check~1`). The complete extent then
+meets the physical ceiling `min(2^32 - 1, P_max, B)` (`.encoding`). Integrity and the excluded
+row and body combinations come next: a forbidden body is corrupt at every length and whatever
+data ID its declared sender names
+(`req~wire-e2e-common-corrupt-excluded-combinations~1`, `req~wire-e2e-corrupt-first~1`). Only
+an intact frame binds its source: an unbindable source with an undeclared Data-ID is refused as
+undeclared before the identity mismatch (`req~wire-e2e-undeclared-before-mismatch~1`). Then
 numerical identity, echo and status. Only then is the selected grammar validated: a body beyond
 its branch bound, or not a complete encoding, is malformed input (`.invalidInput`). The RPC
 header is the 48-byte method header (`req~wire-e2e-header-format-method~1`) and `Length`
@@ -537,13 +558,15 @@ carries the complete extent (`req~wire-e2e-common-length-value~1`). -/
 def checkReply (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet) (available : Bool) :
     Except Rpc.Failure (Rpc.Outcome α) := do
   if !setup d || d.kind != .response then throw .setup
-  let .bound n := bindSource c.plan p.sender | throw .invalidMetadata
+  if !member c.plan p.sender then throw .invalidMetadata
   if p.bytes.length > d.outerCeiling then throw .encoding
   let body := p.bytes.drop 48
   let row := field p.bytes 29 1
   let detail := details d row
   let allowed := row == 0 || detail.isSome || body.isEmpty
   if !integrity .response p.bytes body allowed then throw (.wire .corrupt)
+  let .bound n := bindSource c.plan p.sender |
+    throw ((unboundFault c.plan (field p.bytes 0 4)).elim .invalidMetadata .wire)
   if let some why := classifyID n (field p.bytes 0 4) then throw (.wire why)
   if let some why := Rpc.checkEcho ⟨c.clientID,c.sent,p.outer⟩ p.bytes then throw why
   if p.bytes.length > d.rowInputMax row then throw .invalidInput
@@ -608,6 +631,38 @@ def receiveValue (d : Composition α) (t : Replay.Table) (a : Replay.Arrival)
     | some (.error why) => some why
     | _ => stopped r.stage
   ⟨r,readback,cause.map (Rpc.debit t.plan.key),q.trace⟩
+
+/-- Checked serialized receive core over an explicit inner decoder `dec`. It runs `ingress` and
+`receiptOf` exactly as `receiveValue` does. Only in the committed, refusal-free branch does it
+test the inner input bound (`d.branchMax d.inner.effectiveMaxInput`), as `checkReply` does, and
+only a frame within that bound reaches `dec`. A frame beyond it is refused as `.invalidInput`
+and charged once to the element without entering the decoder, so no decoder reserves storage on
+the strength of input beyond the admitted bound and a relabeled decoder cannot widen it
+(`req~wire-serialized-invalid-input-refused~1`,
+`req~wire-serialized-decode-reservation-bounded~1`). -/
+def receiveValueCheckedWith (dec : Bytes → Except Rpc.Failure α) (d : Composition α)
+    (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool) : Delivery α :=
+  let q := ingress d t a outer present
+  let r := receiptOf t q
+  let readback := match r.stage with
+    | .committed j =>
+      if j.refusal.isSome then none
+      else if a.payload.length > d.branchMax d.inner.effectiveMaxInput then
+        some (.error .invalidInput)
+      else some (dec (a.payload.drop (headerSize d.kind)))
+    | _ => none
+  let cause := match readback with
+    | some (.error why) => some why
+    | _ => stopped r.stage
+  ⟨r,readback,cause.map (Rpc.debit t.plan.key),q.trace⟩
+
+/-- Checked serialized receive: `receiveValueCheckedWith` over the inner contract's
+`decodeBody`. The receipt, its replay commit, the gates and every outcome within the inner input
+bound are those of `receiveValue`; a committed, refusal-free frame beyond the bound is refused
+as `.invalidInput` before `decodeBody` is entered. -/
+def receiveValueChecked (d : Composition α) (t : Replay.Table) (a : Replay.Arrival)
+    (outer : Nat) (present available : Bool) : Delivery α :=
+  receiveValueCheckedWith (fun bs => decodeBody d.inner bs available) d t a outer present
 
 /-- Invalid setup cannot reserve. Any later failure consumes the reserved counter. -/
 def sendProtected (d : Composition α) (s : Sender) (v : α) (available : Bool) :

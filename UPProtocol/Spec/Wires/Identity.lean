@@ -472,4 +472,11 @@ def bindSource (p : Plan) (s : RawSource) : Admission :=
     | _, none => .invalidMetadata
     | some ids, some n => .bound ⟨n,ids⟩
 
+/-- Wire refusal for a frame whose source admission bound no numbers, judged only after the
+frame was found intact. A Data-ID outside every ID declared for the route's senders is an
+undeclared data ID, never an identity mismatch (`req~wire-e2e-undeclared-before-mismatch~1`).
+`none` leaves the caller's identity-mismatch refusal in place. -/
+def unboundFault (p : Plan) (dataID : Nat) : Option Fault :=
+  if (configureRoute p).any (fun ids => dataID ∉ ids) then some .undeclaredID else none
+
 end UPProtocol.Wires.E2E

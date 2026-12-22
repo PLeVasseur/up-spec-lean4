@@ -661,4 +661,304 @@ theorem configured_intake_and_separation :
 
 end OriginRegressions
 
+/-! ## Systemic property wave SPW-1: region and placement checks, request intake and step arms -/
+
+/-- One-step characterization of the region check: the head is admitted, it has a fresh identity
+and a disjoint extent against every later region, and the tail is valid. -/
+theorem regionsValid_cons (r : Region) (rs : List Region) :
+    regionsValid (r :: rs) = true ↔
+      admitted r ∧
+      (∀ t ∈ rs, r.id ≠ t.id ∧ (r.base + r.size ≤ t.base ∨ t.base + t.size ≤ r.base)) ∧
+      regionsValid rs = true := by
+  simp [regionsValid, and_assoc]
+
+/-- A valid region list is exactly an all-admitted list that is pairwise distinct and disjoint. -/
+theorem regionsValid_iff (rs : List Region) :
+    regionsValid rs = true ↔
+      (∀ r ∈ rs, admitted r) ∧
+      rs.Pairwise (fun r t => r.id ≠ t.id ∧
+        (r.base + r.size ≤ t.base ∨ t.base + t.size ≤ r.base)) := by
+  induction rs with
+  | nil => simp [regionsValid]
+  | cons r rs ih =>
+    rw [regionsValid_cons, ih, List.pairwise_cons, List.forall_mem_cons]
+    constructor
+    · rintro ⟨a, b, c, d⟩
+      exact ⟨⟨a, c⟩, b, d⟩
+    · rintro ⟨⟨a, c⟩, b, d⟩
+      exact ⟨a, b, c, d⟩
+
+/-- A head region failing intake invalidates the list, whatever follows. -/
+theorem regionsValid_unadmitted (r : Region) (rs : List Region) (bad : ¬ admitted r) :
+    regionsValid (r :: rs) = false := by
+  simp [regionsValid, bad]
+
+/-- A reused region identity invalidates the list even when the extents are disjoint. -/
+theorem regionsValid_duplicate_id (r t : Region) (rs : List Region) (mem : t ∈ rs)
+    (dup : r.id = t.id) : regionsValid (r :: rs) = false := by
+  rw [Bool.eq_false_iff]
+  intro h
+  exact ((regionsValid_cons r rs).mp h).2.1 t mem |>.1 dup
+
+/-- Two regions sharing any address invalidate the list even with distinct identities. -/
+theorem regionsValid_overlap (r t : Region) (rs : List Region) (mem : t ∈ rs)
+    (lo : t.base < r.base + r.size) (hi : r.base < t.base + t.size) :
+    regionsValid (r :: rs) = false := by
+  rw [Bool.eq_false_iff]
+  intro h
+  have := ((regionsValid_cons r rs).mp h).2.1 t mem |>.2
+  omega
+
+/-- An invalid tail is never repaired by a later-linked head. -/
+theorem regionsValid_tail (r : Region) (rs : List Region) (bad : regionsValid rs = false) :
+    regionsValid (r :: rs) = false := by
+  simp [regionsValid, bad]
+
+/-- Half-open boundary: a region ending exactly where the next begins is accepted. -/
+theorem regionsValid_abutting (r t : Region) (hr : admitted r) (ht : admitted t)
+    (ids : r.id ≠ t.id) (touch : r.base + r.size = t.base) : regionsValid [r, t] = true := by
+  rw [regionsValid_iff]
+  refine ⟨fun x hx => ?_, ?_⟩
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl <;> assumption
+  simp only [List.pairwise_cons, List.mem_singleton, forall_eq, List.not_mem_nil,
+    false_imp_iff, implies_true, List.Pairwise.nil, and_true]
+  exact ⟨ids, Or.inl (by omega)⟩
+
+/-- Half-open boundary: one shared byte past the abutting position is refused. -/
+theorem regionsValid_one_byte_overlap (r t : Region) (hr : admitted r) (ht : admitted t)
+    (lap : r.base + r.size = t.base + 1) : regionsValid [r, t] = false := by
+  obtain ⟨_, hrs, _⟩ := hr
+  obtain ⟨_, hts, _⟩ := ht
+  exact regionsValid_overlap r t [t] (by simp) (by omega) (by omega)
+
+/-- One-step characterization of the placement check: the head is separate from every later
+placement and the tail is pairwise separate. -/
+theorem pairwiseSeparate_cons (o : Object) (os : List Object) :
+    pairwiseSeparate (o :: os) = true ↔
+      (∀ p ∈ os, separate o p) ∧ pairwiseSeparate os = true := by
+  simp [pairwiseSeparate]
+
+/-- The executable placement check decides exactly pairwise separation. -/
+theorem pairwiseSeparate_iff (os : List Object) :
+    pairwiseSeparate os = true ↔ os.Pairwise separate := by
+  induction os with
+  | nil => simp [pairwiseSeparate]
+  | cons o os ih => rw [pairwiseSeparate_cons, ih, List.pairwise_cons]
+
+/-- The executable check agrees with the `Disjoint` trace invariant on linked figures. -/
+theorem pairwiseSeparate_disjoint (f : Figures) :
+    pairwiseSeparate f.objects = true ↔ Disjoint f :=
+  pairwiseSeparate_iff f.objects
+
+/-- A reused placement identity is refused even when the extents are disjoint. -/
+theorem pairwiseSeparate_shared_id (o p : Object) (os : List Object) (mem : p ∈ os)
+    (dup : o.id = p.id) : pairwiseSeparate (o :: os) = false := by
+  rw [Bool.eq_false_iff]
+  intro h
+  exact ((pairwiseSeparate_cons o os).mp h).1 p mem |>.1 dup
+
+/-- Two placements sharing any byte are refused even with distinct identities. -/
+theorem pairwiseSeparate_overlap (o p : Object) (os : List Object) (mem : p ∈ os)
+    (lo : p.start < o.start + o.size) (hi : o.start < p.start + p.size) :
+    pairwiseSeparate (o :: os) = false := by
+  rw [Bool.eq_false_iff]
+  intro h
+  have := ((pairwiseSeparate_cons o os).mp h).1 p mem |>.2
+  omega
+
+/-- An overlapping tail is never repaired by a new head placement. -/
+theorem pairwiseSeparate_tail (o : Object) (os : List Object)
+    (bad : pairwiseSeparate os = false) : pairwiseSeparate (o :: os) = false := by
+  simp [pairwiseSeparate, bad]
+
+/-- Half-open boundary: a placement ending exactly where the next starts is accepted. -/
+theorem pairwiseSeparate_abutting (o p : Object) (ids : o.id ≠ p.id)
+    (touch : o.start + o.size = p.start) : pairwiseSeparate [o, p] = true := by
+  rw [pairwiseSeparate_iff]
+  simp only [List.pairwise_cons, List.mem_singleton, forall_eq, List.not_mem_nil,
+    false_imp_iff, implies_true, List.Pairwise.nil, and_true]
+  exact ⟨ids, Or.inl (by omega)⟩
+
+/-- Half-open boundary: one shared byte past the abutting position is refused. -/
+theorem pairwiseSeparate_one_byte_overlap (o p : Object) (wide : 0 < o.size) (live : 0 < p.size)
+    (lap : o.start + o.size = p.start + 1) : pairwiseSeparate [o, p] = false :=
+  pairwiseSeparate_overlap o p [p] (by simp) (by omega) (by omega)
+
+/-- Exact admitted intake: an open memory, an active placement, a fresh request identity and a
+uniquely selected configured source record one outstanding request and a `waiting` stage. -/
+theorem admitRequest_admits (s : Memory) (p id source : Nat) (src : BackingSource)
+    (opened : s.phase = .openMemory) (active : s.stage p = some .active)
+    (fresh : s.pending.lookup id = none) (unhandled : id ∉ s.handled)
+    (found : s.sources.find? (fun x => x.id == source) = some src)
+    (selected : s.selects source src.origin src = true) :
+    admitRequest s p id source =
+      { mark s p (.waiting id) with
+        pending := (id, ⟨p, source, .outstanding, src.origin, some src⟩) :: s.pending } := by
+  simp [admitRequest, opened, active, fresh, unhandled, found, selected]
+
+/-- A placement in any stage other than `active` cannot request backing. -/
+theorem admitRequest_inactive (s : Memory) (p id source : Nat)
+    (h : s.stage p ≠ some .active) : admitRequest s p id source = s := by
+  simp [admitRequest, h]
+
+/-- A request identity that is still pending cannot be admitted again. -/
+theorem admitRequest_pending_id (s : Memory) (p id source : Nat)
+    (h : s.pending.lookup id ≠ none) : admitRequest s p id source = s := by
+  simp [admitRequest, h]
+
+/-- A handled request identity is never reissued. -/
+theorem admitRequest_handled_id (s : Memory) (p id source : Nat) (h : id ∈ s.handled) :
+    admitRequest s p id source = s := by
+  simp [admitRequest, h]
+
+/-- A source absent from the configuration admits nothing. -/
+theorem admitRequest_unknown_source (s : Memory) (p id source : Nat)
+    (h : s.sources.find? (fun src => src.id == source) = none) :
+    admitRequest s p id source = s := by
+  simp only [admitRequest, h]
+  split <;> rfl
+
+/-- A configured source that the memory does not select admits nothing. -/
+theorem admitRequest_unselected (s : Memory) (p id source : Nat) (src : BackingSource)
+    (found : s.sources.find? (fun x => x.id == source) = some src)
+    (h : s.selects source src.origin src = false) : admitRequest s p id source = s := by
+  simp only [admitRequest, found, h]
+  split <;> simp
+
+/-- An admitted request moves exactly its placement from `active` to `waiting` on that request. -/
+theorem admitRequest_stage (s : Memory) (p id source : Nat) (h : admitRequest s p id source ≠ s) :
+    s.stage p = some .active ∧ (admitRequest s p id source).stage p = some (.waiting id) := by
+  unfold admitRequest at h ⊢
+  split at h
+  · rename_i c
+    split at h
+    · split at h
+      · rename_i src found sel
+        simp [c.2.1, sel, c, mark]
+      · exact absurd rfl h
+    · exact absurd rfl h
+  · exact absurd rfl h
+
+/-- Starting a seal closes an open memory and reports no placement stage. -/
+theorem step_startSeal_open (s : Memory) (h : s.phase = .openMemory) :
+    step s .startSeal = ({ s with phase := .sealing }, none) := by
+  simp [step, h]
+
+/-- A repeated or late seal start changes nothing. -/
+theorem step_startSeal_closed (s : Memory) (h : s.phase ≠ .openMemory) :
+    step s .startSeal = (s, none) := by
+  simp [step, h]
+
+/-- Completion freezes a sealing memory and reports no placement stage. -/
+theorem step_complete_sealing (s : Memory) (h : s.phase = .sealing) :
+    step s .complete = ({ s with phase := .frozen }, none) := by
+  simp [step, h]
+
+/-- Completion without a started seal, or after freezing, changes nothing. -/
+theorem step_complete_other (s : Memory) (h : s.phase ≠ .sealing) :
+    step s .complete = (s, none) := by
+  simp [step, h]
+
+/-- An ordered begin on an open memory records a fresh placement as `active`. -/
+theorem step_beginOp_fresh (s : Memory) (p : Nat) (h : s.phase = .openMemory)
+    (fresh : s.stage p = none) : step s (.beginOp p) = (mark s p .active, some .active) := by
+  simp [step, beginResult, beginPlacement, h, fresh]
+
+/-- A begin that reuses a placement identity is refused with `noSpace` and writes nothing. -/
+theorem step_beginOp_reused (s : Memory) (p : Nat) (h : s.phase = .openMemory)
+    (used : (s.stage p).isSome = true) : step s (.beginOp p) = (s, some .noSpace) := by
+  simp [step, beginResult, beginPlacement, h, used]
+
+/-- A sealing observation on an open memory records nothing. -/
+theorem step_observe_open (s : Memory) (p : Nat) (h : s.phase = .openMemory) :
+    step s (.observe p) = (s, none) := by
+  simp [step, h]
+
+/-- After the seal starts, an observation is appended to the per-call history only. -/
+theorem step_observe_closed (s : Memory) (p : Nat) (h : s.phase ≠ .openMemory) :
+    step s (.observe p) = ({ s with seen := p :: s.seen }, none) := by
+  simp [step, h]
+
+/-- A request step is intake followed by the requesting placement's recorded stage. -/
+theorem step_request (s : Memory) (p id source : Nat) :
+    step s (.request p id source) =
+      (admitRequest s p id source, (admitRequest s p id source).stage p) := rfl
+
+/-- A returned result is recorded without reporting a placement stage. -/
+theorem step_returned (s : Memory) (id source : Nat) (a : Arrival) :
+    step s (.returned id source a) = (arrive s id source a, none) := rfl
+
+/-- Finishing a request that is not pending changes nothing and reports no stage. -/
+theorem step_finish_unknown (s : Memory) (id : Nat) (abort : Bool)
+    (h : s.pending.lookup id = none) : step s (.finish id abort) = (s, none) := by
+  simp [step, handle, h]
+
+/-- Finishing a pending request reports the owner's stage after handling. -/
+theorem step_finish_pending (s : Memory) (id : Nat) (abort : Bool) (q : Request)
+    (h : s.pending.lookup id = some q) :
+    step s (.finish id abort) = (handle s id abort, (handle s id abort).stage q.owner) := by
+  simp [step, h]
+
+/-- A placement step is the placement decision followed by that object's recorded stage. -/
+theorem step_place (s : Memory) (o : Object) :
+    step s (.place o) = (decidePlacement s o, (decidePlacement s o).stage o.id) := rfl
+
+/-- Initialization exposes exactly a `reserved` placement as `ready`. -/
+theorem step_initialize_reserved (s : Memory) (p : Nat) (h : s.stage p = some .reserved) :
+    step s (.initialize p) = (mark s p .ready, some .ready) := by
+  simp [step, outcome, h, mark]
+
+/-- Initialization of a placement in any other stage changes nothing and exposes nothing. -/
+theorem step_initialize_unreserved (s : Memory) (p : Nat) (h : s.stage p ≠ some .reserved) :
+    step s (.initialize p) = (s, s.stage p) := by
+  simp [step, outcome, h]
+
+/-- Interrupting an `active` placement records `abnormal` without exposing it. -/
+theorem step_interrupt_active (s : Memory) (p : Nat) (h : s.stage p = some .active) :
+    step s (.interrupt p) = (mark s p .abnormal, some .abnormal) := by
+  simp [step, outcome, h, mark]
+
+/-- Interrupting a `reserved` placement records `abnormal` without exposing it. -/
+theorem step_interrupt_reserved (s : Memory) (p : Nat) (h : s.stage p = some .reserved) :
+    step s (.interrupt p) = (mark s p .abnormal, some .abnormal) := by
+  simp [step, outcome, h, mark]
+
+/-- An interrupt reaches no other stage: waiting, ready and terminal placements are unchanged. -/
+theorem step_interrupt_other (s : Memory) (p : Nat) (active : s.stage p ≠ some .active)
+    (reserved : s.stage p ≠ some .reserved) : step s (.interrupt p) = (s, s.stage p) := by
+  simp [step, outcome, active, reserved]
+
+/-- Only the two sealing events report no placement stage and leave placements untouched. -/
+theorem step_stage_preserved (s : Memory) (e : Event) (p : Nat)
+    (h : e = .startSeal ∨ e = .complete) :
+    (step s e).1.stage p = s.stage p ∧ (step s e).2 = none := by
+  rcases h with h | h <;> subst h <;> simp only [step] <;> split <;> simp
+
+/-! ## Observable startup memory (`recorded`) -/
+
+/-- Marking a placement's control stage leaves the observable startup memory unchanged. -/
+theorem recorded_mark (s : Memory) (p : Nat) (status : Stage) :
+    recorded (mark s p status) = recorded s := rfl
+
+/-- Beginning a placement, admitted or refused, never changes the observable startup memory. -/
+theorem recorded_beginPlacement (s : Memory) (p : Nat) (unordered : Bool) :
+    recorded (beginPlacement s p unordered).1 = recorded s := by
+  unfold beginPlacement
+  split
+  · rfl
+  · split <;> rfl
+
+/-- Per-call observations lie outside the observable startup memory. -/
+theorem recorded_seen (s : Memory) (seen : List Nat) :
+    recorded { s with seen } = recorded s := rfl
+
+/-- Two memories record the same observable state exactly when their phase, storage, pending
+requests, handled IDs, retained backing and handled history agree. -/
+theorem recorded_eq_iff (s t : Memory) :
+    recorded s = recorded t ↔ s.phase = t.phase ∧ s.linked = t.linked ∧
+      s.pending = t.pending ∧ s.handled = t.handled ∧ s.retained = t.retained ∧
+      s.history = t.history := by
+  simp [recorded]
+
 end UPProtocol.Basics.Startup

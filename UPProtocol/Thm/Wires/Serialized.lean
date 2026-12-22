@@ -19,6 +19,10 @@ read_counted and committed_on_failure separate complete input from storage and r
   (req~wire-serialized-decode-input-only~1)
 * up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc
   (req~wire-e2e-common-corrupt-excluded-combinations~1): `forbidden_body_corrupt`
+* up-l1/wires/e2e/frame-checks-and-refusals.adoc (req~wire-e2e-corrupt-first~1,
+  req~wire-e2e-undeclared-before-mismatch~1): `integrity_precedes`, `ceiling_precedes_source`,
+  `membership_precedes_wire`,
+  `unbound_undeclared_precedes_mismatch`, `unbound_declared_mismatch`
 * up-l1/wires/native/bounded-execution-and-deadlines.adoc
   (req~wire-native-clock-failure-fail-closed~1): `receive_reply_clock_failure_uncharged`
 -/
@@ -246,15 +250,30 @@ theorem protected_consumes (d : Composition α) (s t : Sender) (v : α) (availab
   · exact ⟨advanced,rfl⟩
   split <;> exact ⟨advanced,rfl⟩
 
-/-- The response path uses the actual raw check, ahead of time, length and CRC. -/
+/-- The response path uses the actual raw check, ahead of time, length and CRC. At a timely
+reading the call stays pending with the refusal recorded. -/
 theorem reply_stops (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
     (p : Rpc.Packet) (now : Nat) (avail : Bool) (token : Rpc.Claim c)
-    (tied : Rpc.correlate c tie = some token) (missing : member c.plan p.sender = false) :
+    (tied : Rpc.correlate c tie = some token) (missing : member c.plan p.sender = false)
+    (timely : now ≤ c.deadline) :
     let r := receiveReply c tie d p now avail
     r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
       r.update.call = Rpc.refuse token .membership := by
   simp [receiveReply,receiveReplyClocked,tied,Rpc.screen,missing,Rpc.Screen.trace,Rpc.step,
-    Rpc.Failure.chargesFrame]
+    Rpc.Failure.chargesFrame,timely]
+
+/-- RTFIX-A `RT-09`: the same membership refusal read after `D` keeps its gate and charge,
+records the refusal and expires the call at that instant instead of leaving it open. -/
+theorem reply_stops_late (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (p : Rpc.Packet) (now : Nat) (avail : Bool) (token : Rpc.Claim c)
+    (tied : Rpc.correlate c tie = some token) (missing : member c.plan p.sender = false)
+    (late : c.deadline < now) :
+    let r := receiveReply c tie d p now avail
+    r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
+      r.update.call = {Rpc.refuse token .membership with openCall := false} ∧
+      r.update.timeout = some (Rpc.timeoutName (Rpc.refuse token .membership)) := by
+  simp [receiveReply,receiveReplyClocked,tied,Rpc.screen,missing,Rpc.Screen.trace,Rpc.step,
+    Rpc.Failure.chargesFrame,Nat.not_le.mpr late]
 
 /-- Missing raw membership precludes time, format, payload, slot and codec checks. -/
 theorem ingress_stops (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
@@ -647,11 +666,13 @@ theorem check_reply_ok_bounded (c : Rpc.Client) (d : Composition α) (p : Rpc.Pa
   simp at valid
   refine ⟨valid.1, valid.2, ?_⟩
   split at ok
+  · cases ok
+  split at ok
+  · cases ok
+  split at ok
+  · cases ok
+  split at ok
   next =>
-    split at ok
-    · cases ok
-    split at ok
-    · cases ok
     split at ok
     · cases ok
     split at ok
@@ -678,30 +699,40 @@ theorem reply_extent_fits_admitted (c : Rpc.Client) (d : Composition α) (p : Rp
     · exact hcov.2.1
     · exact hcov.2.2
 
+/-- A bound source is a declared member. -/
+theorem member_of_bound {p : Plan} {s : RawSource} {n : Numbers}
+    (hb : bindSource p s = .bound n) : member p s = true := by
+  unfold bindSource at hb
+  cases h : member p s
+  · simp [h] at hb
+  · rfl
+
 /-- `req~wire-e2e-common-corrupt-excluded-combinations~1`, `req~wire-e2e-corrupt-first~1`:
 within the physical ceiling, a non-empty body on a row whose grammar is header only is corrupt
-at every length, before identity, echo, status or any grammar-derived size check. -/
+at every length and whatever data ID its declared sender names (bound or not), before source
+binding, identity, echo, status or any grammar-derived size check. -/
 theorem forbidden_body_corrupt (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet)
-    (avail : Bool) (n : Numbers) (hs : setup d = true) (hk : d.kind = .response)
-    (hb : bindSource c.plan p.sender = .bound n) (fits : p.bytes.length ≤ d.outerCeiling)
+    (avail : Bool) (hs : setup d = true) (hk : d.kind = .response)
+    (known : member c.plan p.sender = true) (fits : p.bytes.length ≤ d.outerCeiling)
     (row : field p.bytes 29 1 ≠ 0) (none : details d (field p.bytes 29 1) = none)
     (body : p.bytes.drop 48 ≠ []) :
     checkReply c d p avail = .error (.wire .corrupt) := by
   have hc : ¬ d.outerCeiling < p.bytes.length := by omega
-  simp [checkReply, hs, hk, hb, hc, none, row, body, integrity, bind, Except.bind, throw,
+  simp [checkReply, hs, hk, known, hc, none, row, body, integrity, bind, Except.bind, throw,
     throwThe, MonadExceptOf.throw]
 
 /-- Refusal precedence at the screened reply boundary (CA-07:B04): within the physical ceiling,
-a failed integrity check is reported as corruption whatever the identity, echo or status. -/
+a failed integrity check from a declared sender is reported as corruption whether or not that
+sender binds, whatever the identity, echo or status (`req~wire-e2e-corrupt-first~1`). -/
 theorem integrity_precedes (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet) (avail : Bool)
-    (n : Numbers) (hs : setup d = true) (hk : d.kind = .response)
-    (hb : bindSource c.plan p.sender = .bound n) (fits : p.bytes.length ≤ d.outerCeiling)
+    (hs : setup d = true) (hk : d.kind = .response) (known : member c.plan p.sender = true)
+    (fits : p.bytes.length ≤ d.outerCeiling)
     (bad : integrity .response p.bytes (p.bytes.drop 48)
       (field p.bytes 29 1 == 0 || (details d (field p.bytes 29 1)).isSome ||
         (p.bytes.drop 48).isEmpty) = false) :
     checkReply c d p avail = .error (.wire .corrupt) := by
   have hc : ¬ d.outerCeiling < p.bytes.length := by omega
-  simp only [checkReply, hs, hk, hb, hc, bad, bind, Except.bind, throw, throwThe,
+  simp only [checkReply, hs, hk, known, hc, bad, bind, Except.bind, throw, throwThe,
     MonadExceptOf.throw]
   simp
 
@@ -715,8 +746,8 @@ theorem identity_precedes_echo (c : Rpc.Client) (d : Composition α) (p : Rpc.Pa
     (id : classifyID n (field p.bytes 0 4) = some why) :
     checkReply c d p avail = .error (.wire why) := by
   have hc : ¬ d.outerCeiling < p.bytes.length := by omega
-  simp only [checkReply, hs, hk, hb, hc, good, id, bind, Except.bind, throw, throwThe,
-    MonadExceptOf.throw]
+  simp only [checkReply, hs, hk, member_of_bound hb, hb, hc, good, id, bind, Except.bind, throw,
+    throwThe, MonadExceptOf.throw]
   simp
 
 /-- After integrity and identity, the echo and status check precedes selected-grammar
@@ -732,9 +763,73 @@ theorem echo_precedes_grammar (c : Rpc.Client) (d : Composition α) (p : Rpc.Pac
     (echo : Rpc.checkEcho ⟨c.clientID,c.sent,p.outer⟩ p.bytes = some why) :
     checkReply c d p avail = .error why := by
   have hc : ¬ d.outerCeiling < p.bytes.length := by omega
-  simp only [checkReply, hs, hk, hb, hc, good, id, echo, bind, Except.bind, throw, throwThe,
-    MonadExceptOf.throw]
+  simp only [checkReply, hs, hk, member_of_bound hb, hb, hc, good, id, echo, bind, Except.bind,
+    throw, throwThe, MonadExceptOf.throw]
   simp
+
+/-! ### RTFIX-A `CL-3A`: corrupt first, undeclared before mismatch, whatever the sender -/
+
+/-- The physical ceiling precedes source binding: on a response route a reply from a declared
+sender longer than `outerCeiling` is `.encoding` whether or not that sender binds. -/
+theorem ceiling_precedes_source (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet)
+    (avail : Bool) (hs : setup d = true) (hk : d.kind = .response)
+    (known : member c.plan p.sender = true) (over : d.outerCeiling < p.bytes.length) :
+    checkReply c d p avail = .error .encoding := by
+  simp [checkReply, hs, hk, known, over, bind, Except.bind, throw, throwThe,
+    MonadExceptOf.throw]
+
+/-- Declared-sender membership comes first: a non-member is `.invalidMetadata` with no later
+encoding, integrity or payload check, whatever the frame
+(`req~wire-e2e-data-id-undeclared-source-no-later-encoding-check~1`). -/
+theorem membership_precedes_wire (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet)
+    (avail : Bool) (hs : setup d = true) (hk : d.kind = .response)
+    (missing : member c.plan p.sender = false) :
+    checkReply c d p avail = .error .invalidMetadata := by
+  simp [checkReply, hs, hk, missing, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+/-- `req~wire-e2e-undeclared-before-mismatch~1`: an intact reply whose source binds no
+numbers, naming a Data-ID outside every ID declared for the route's senders, is refused as an
+undeclared data ID, never as an identity mismatch. -/
+theorem unbound_undeclared_precedes_mismatch (c : Rpc.Client) (d : Composition α)
+    (p : Rpc.Packet) (avail : Bool) (ids : List Nat) (hs : setup d = true)
+    (hk : d.kind = .response) (known : member c.plan p.sender = true)
+    (fits : p.bytes.length ≤ d.outerCeiling)
+    (good : integrity .response p.bytes (p.bytes.drop 48)
+      (field p.bytes 29 1 == 0 || (details d (field p.bytes 29 1)).isSome ||
+        (p.bytes.drop 48).isEmpty) = true)
+    (unbound : ∀ n, bindSource c.plan p.sender ≠ .bound n)
+    (route : configureRoute c.plan = some ids) (outside : field p.bytes 0 4 ∉ ids) :
+    checkReply c d p avail = .error (.wire .undeclaredID) := by
+  have hc : ¬ d.outerCeiling < p.bytes.length := by omega
+  have hf : unboundFault c.plan (field p.bytes 0 4) = some .undeclaredID := by
+    simp [unboundFault, route, outside]
+  simp only [checkReply, hs, hk, known, hc, good, bind, Except.bind, throw, throwThe,
+    MonadExceptOf.throw]
+  cases hb : bindSource c.plan p.sender
+  case bound n => exact absurd hb (unbound n)
+  all_goals simp [hf]
+
+/-- Control: an intact reply whose unbindable source names a declared Data-ID (or whose plan
+declares nothing) keeps the identity-mismatch refusal `.invalidMetadata`. -/
+theorem unbound_declared_mismatch (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet)
+    (avail : Bool) (hs : setup d = true) (hk : d.kind = .response)
+    (known : member c.plan p.sender = true) (fits : p.bytes.length ≤ d.outerCeiling)
+    (good : integrity .response p.bytes (p.bytes.drop 48)
+      (field p.bytes 29 1 == 0 || (details d (field p.bytes 29 1)).isSome ||
+        (p.bytes.drop 48).isEmpty) = true)
+    (unbound : ∀ n, bindSource c.plan p.sender ≠ .bound n)
+    (inside : ∀ ids, configureRoute c.plan = some ids → field p.bytes 0 4 ∈ ids) :
+    checkReply c d p avail = .error .invalidMetadata := by
+  have hc : ¬ d.outerCeiling < p.bytes.length := by omega
+  have hf : unboundFault c.plan (field p.bytes 0 4) = none := by
+    cases hr : configureRoute c.plan with
+    | none => simp [unboundFault, hr]
+    | some ids => simp [unboundFault, hr, inside ids hr]
+  simp only [checkReply, hs, hk, known, hc, good, bind, Except.bind, throw, throwThe,
+    MonadExceptOf.throw]
+  cases hb : bindSource c.plan p.sender
+  case bound n => exact absurd hb (unbound n)
+  all_goals simp [hf]
 
 /-- `req~wire-native-clock-failure-fail-closed~1`: a tied, admitted reply that meets a failed
 wall read ends the call with no frame debit, while a readable wall after `D` is the charged
@@ -1103,5 +1198,254 @@ private def evolvedAt (bound : Nat) (p : Rpc.Packet) :=
 #guard evolvedPacket.bytes.length == 64
 #guard (evolvedAt 61 evolvedPacket).result.bind errOf == some .encoding
 #guard (evolvedAt 64 evolvedPacket).result.bind Except.toOption == some (.value [[5]])
+
+
+/-! ## W0C-HAMMERFIX-A1 `H2-07`: one input bound and one setup order -/
+
+/-- On a route's own policy, `setupUnderPolicy` is `setupCheck`: both entry points name the same
+refusal for every dual fault. -/
+theorem setupUnderPolicy_own {α : Type} (d : Composition α) (lim : Option Nat) :
+    setupUnderPolicy d.policy d lim = setupCheck d lim := rfl
+
+/-- A bounded setup passes the held setup and keeps the whole ceiling `P_max` within the target's
+extent arithmetic. -/
+theorem setupCheckBounded_extent {α : Type} (d : Composition α) (lim : Nat)
+    (ok : setupCheckBounded d (some lim) = .ok ()) :
+    setupCheck d (some lim) = .ok () ∧ d.maxExtent ≤ lim := by
+  unfold setupCheckBounded at ok
+  cases h : setupCheck d (some lim) with
+  | error e => simp [h, bind, Except.bind] at ok
+  | ok u =>
+    by_cases hm : d.maxExtent > lim
+    · simp [h, hm, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at ok
+    · exact ⟨rfl, Nat.le_of_not_lt hm⟩
+
+/-- A ceiling beyond the target's extent arithmetic is refused as
+`.extentArithmeticOverflow`, even when the held setup passes. -/
+theorem setupCheckBounded_over {α : Type} (d : Composition α) (lim : Nat)
+    (ok : setupCheck d (some lim) = .ok ()) (over : d.maxExtent > lim) :
+    setupCheckBounded d (some lim) = .error .extentArithmeticOverflow := by
+  unfold setupCheckBounded
+  simp [ok, over, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+/-- The checked receive is `receiveValueCheckedWith` over the inner contract's `decodeBody`. -/
+theorem receiveValueChecked_eq_with {α : Type} (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present available : Bool) :
+    receiveValueChecked d t a outer present available =
+      receiveValueCheckedWith (fun bs => decodeBody d.inner bs available) d t a outer present :=
+  rfl
+
+/-- Whatever the decoder, the checked receipt is the ingress receipt of `receiveValue`. -/
+theorem receiveValueCheckedWith_receipt {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool) :
+    (receiveValueCheckedWith dec d t a outer present).receipt =
+      receiptOf t (ingress d t a outer present) := rfl
+
+/-- Whatever the decoder, the checked gates are the ingress trace of `receiveValue`. -/
+theorem receiveValueCheckedWith_gates {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool) :
+    (receiveValueCheckedWith dec d t a outer present).gates = (ingress d t a outer present).trace :=
+  rfl
+
+/-- A committed replay receipt implies the frame passed the composition ceiling at ingress. -/
+theorem ingress_committed_le_ceiling {α : Type} (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present : Bool) (j : Replay.Result)
+    (hc : (receiptOf t (ingress d t a outer present)).stage = .committed j) :
+    a.payload.length ≤ d.outerCeiling := by
+  apply Nat.le_of_not_lt
+  intro hover
+  simp only [ingress, Rpc.screen] at hc
+  repeat' (split at hc)
+  all_goals simp only [receiptOf] at hc
+  all_goals first | (simp at hc; done) | omega
+
+/-- Over the inner input bound, the committed refusal-free branch never enters the decoder: the
+result is the `.invalidInput` refusal with the ingress receipt and trace and one element debit,
+a closed form in which the decoder does not occur. -/
+theorem receiveValueCheckedWith_over {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool)
+    (j : Replay.Result) (hc : (receiptOf t (ingress d t a outer present)).stage = .committed j)
+    (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    receiveValueCheckedWith dec d t a outer present =
+      ⟨receiptOf t (ingress d t a outer present), some (.error .invalidInput),
+        some (Rpc.debit t.plan.key .invalidInput), (ingress d t a outer present).trace⟩ := by
+  simp [receiveValueCheckedWith, hc, hr, hb]
+
+/-- Over the inner input bound, any two decoders give the same checked result: the decode branch
+is not entered. -/
+theorem receiveValueCheckedWith_over_decoder_independent {α : Type}
+    (dec₁ dec₂ : Bytes → Except Rpc.Failure α) (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present : Bool) (j : Replay.Result)
+    (hc : (receiptOf t (ingress d t a outer present)).stage = .committed j)
+    (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    receiveValueCheckedWith dec₁ d t a outer present =
+      receiveValueCheckedWith dec₂ d t a outer present := by
+  rw [receiveValueCheckedWith_over dec₁ d t a outer present j hc hr hb,
+    receiveValueCheckedWith_over dec₂ d t a outer present j hc hr hb]
+
+/-- Within the inner input bound, the committed refusal-free branch hands the decoder exactly the
+body after the header. -/
+theorem receiveValueCheckedWith_within_decodes {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool)
+    (j : Replay.Result) (hc : (receiptOf t (ingress d t a outer present)).stage = .committed j)
+    (hr : j.refusal = none) (hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput) :
+    (receiveValueCheckedWith dec d t a outer present).readback =
+      some (dec (a.payload.drop (headerSize d.kind))) := by
+  simp [receiveValueCheckedWith, hc, hr, Nat.not_lt.mpr hb]
+
+/-- Without a committed refusal-free receipt there is no readback, for every decoder. -/
+theorem receiveValueCheckedWith_uncommitted {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool)
+    (h : ∀ j, (receiptOf t (ingress d t a outer present)).stage = .committed j →
+      j.refusal.isSome = true) :
+    (receiveValueCheckedWith dec d t a outer present).readback = none := by
+  simp only [receiveValueCheckedWith]
+  split
+  · next j hj => simp [h j hj]
+  · rfl
+
+/-- A committed frame beyond the inner input bound is refused as `.invalidInput` and charged to
+the element before any decode, with the receipt of `receiveValue`. -/
+theorem receiveValueChecked_over {α : Type} (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present available : Bool) (j : Replay.Result)
+    (hc : (receiveValue d t a outer present available).receipt.stage = .committed j)
+    (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    let v := receiveValueChecked d t a outer present available
+    v.receipt = (receiveValue d t a outer present available).receipt ∧
+      v.readback = some (.error .invalidInput) ∧
+      v.charge = some (Rpc.debit t.plan.key .invalidInput) := by
+  rw [committed_on_failure] at hc
+  simp [receiveValueChecked, receiveValueCheckedWith_over _ d t a outer present j hc hr hb,
+    committed_on_failure]
+
+/-- Over the inner input bound the checked receive equals the decoder-parametric core at every
+decoder `dec`, so `decodeBody` cannot affect the over-limit result. -/
+theorem receiveValueChecked_over_decoder_free {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat)
+    (present available : Bool) (j : Replay.Result)
+    (hc : (receiveValue d t a outer present available).receipt.stage = .committed j)
+    (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    receiveValueChecked d t a outer present available =
+      receiveValueCheckedWith dec d t a outer present := by
+  rw [committed_on_failure] at hc
+  exact receiveValueCheckedWith_over_decoder_independent _ dec d t a outer present j hc hr hb
+
+/-- Stated on the header and the inner limit: a committed refusal-free frame longer than
+`headerSize d.kind + lim` is refused as `.invalidInput` with one element debit, for every
+decoder. -/
+theorem receiveValueChecked_over_header {α : Type} (dec : Bytes → Except Rpc.Failure α)
+    (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat)
+    (present available : Bool) (j : Replay.Result) (lim : Nat)
+    (hc : (receiveValue d t a outer present available).receipt.stage = .committed j)
+    (hr : j.refusal = none) (hl : d.inner.effectiveMaxInput = some lim)
+    (hb : a.payload.length > headerSize d.kind + lim) :
+    receiveValueChecked d t a outer present available =
+        receiveValueCheckedWith dec d t a outer present ∧
+      (receiveValueChecked d t a outer present available).readback =
+        some (.error .invalidInput) ∧
+      (receiveValueChecked d t a outer present available).charge =
+        some (Rpc.debit t.plan.key .invalidInput) := by
+  have hb' : a.payload.length > d.branchMax d.inner.effectiveMaxInput := by
+    rw [hl, Composition.branchMax]
+    exact Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hb
+  obtain ⟨_, hrb, hch⟩ := receiveValueChecked_over d t a outer present available j hc hr hb'
+  exact ⟨receiveValueChecked_over_decoder_free dec d t a outer present available j hc hr hb',
+    hrb, hch⟩
+
+/-- The pre-decode refactor is extensionally the earlier checked receive: `receiveValue`
+everywhere except the committed refusal-free over-bound case, which overrides only the readback
+and charge. -/
+theorem receiveValueChecked_spec {α : Type} (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present available : Bool) :
+    receiveValueChecked d t a outer present available =
+      match (receiveValue d t a outer present available).receipt.stage with
+      | .committed j =>
+        if j.refusal.isNone && decide (a.payload.length > d.branchMax d.inner.effectiveMaxInput)
+        then { receiveValue d t a outer present available with
+               readback := some (.error .invalidInput)
+               charge := some (Rpc.debit t.plan.key .invalidInput) }
+        else receiveValue d t a outer present available
+      | _ => receiveValue d t a outer present available := by
+  simp only [receiveValueChecked, receiveValueCheckedWith, receiveValue]
+  cases hs : (receiptOf t (ingress d t a outer present)).stage with
+  | committed j =>
+    cases hr : j.refusal <;>
+      by_cases hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput <;> simp [hr, hb]
+  | _ => rfl
+
+/-- Within the inner input bound, the checked receive is `receiveValue` itself. -/
+theorem receiveValueChecked_within {α : Type} (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present available : Bool)
+    (hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput) :
+    receiveValueChecked d t a outer present available =
+      receiveValue d t a outer present available := by
+  rw [receiveValueChecked_spec]
+  split <;> simp [Nat.not_lt.mpr hb]
+
+namespace HammerFixA1
+
+private def inner : Contract Bytes :=
+  { valid := true, encoding := 0xF001, grammar := Codec.raw.grammar, version := 1, minimum := 0
+    maximum := none, maxInput := some 4, grammarMax := none, allocateWrite := false
+    allocateRead := false, encode := fun bs => some bs, decode := fun bs => some bs
+    binding := ⟨0xF001, Codec.raw.grammar, 1⟩ }
+private def dep : Rpc.Deployment :=
+  { native := none, serialized := [(0xF010, ⟨0xF001, Codec.raw.grammar, 1, none, none⟩)] }
+private def pol : DeploymentPolicy := { deployment := dep, ceilings := [(0xF010, 100)] }
+private def comp : Composition Bytes :=
+  { inner, deployment := dep, outer := 0xF010, kind := .topic, maxExtent := 100
+    routeBound := 100, policy := pol }
+private def dualFault : Composition Bytes :=
+  { comp with outer := 0xF001, policy := { deployment := dep, ceilings := [(0xF010, 80)] } }
+
+/-- `H2-07b/c` regression on the Hammer-2 fixture: both setup entry points name
+`.unassignedOuter` for the dual fault, and the bounded setup refuses `P_max = 100` against a
+10-octet extent arithmetic. -/
+theorem h2_07bc_setup_regression :
+    setupCheck dualFault = .error .unassignedOuter ∧
+    setupUnderPolicy dualFault.policy dualFault = .error .unassignedOuter ∧
+    setupCheckBounded comp (some 10) = .error .extentArithmeticOverflow ∧
+    setupCheckBounded comp (some 100) = .ok () :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- `H2-07a` pre-decode boundary on the Hammer-2 fixture: the 32-octet topic header plus
+`maxInput = 4` admits 36 octets. A committed refusal-free 37-octet frame is refused as
+`.invalidInput` with one element debit and the same result for every decoder, so the decode
+branch is not entered; a 36-octet frame hands the decoder its 4-octet body. -/
+theorem h2_07a_predecode_boundary_regression :
+    comp.branchMax comp.inner.effectiveMaxInput = 36 ∧
+    (∀ (dec₁ dec₂ : Bytes → Except Rpc.Failure Bytes) (t : Replay.Table) (a : Replay.Arrival)
+        (outer : Nat) (present available : Bool) (j : Replay.Result),
+      (receiptOf t (ingress comp t a outer present)).stage = .committed j →
+      j.refusal = none → a.payload.length = 37 →
+      receiveValueCheckedWith dec₁ comp t a outer present =
+          receiveValueCheckedWith dec₂ comp t a outer present ∧
+        receiveValueChecked comp t a outer present available =
+          receiveValueCheckedWith dec₁ comp t a outer present ∧
+        (receiveValueCheckedWith dec₁ comp t a outer present).readback =
+          some (.error .invalidInput) ∧
+        (receiveValueCheckedWith dec₁ comp t a outer present).charge =
+          some (Rpc.debit t.plan.key .invalidInput)) ∧
+    (∀ (dec : Bytes → Except Rpc.Failure Bytes) (t : Replay.Table) (a : Replay.Arrival)
+        (outer : Nat) (present : Bool) (j : Replay.Result),
+      (receiptOf t (ingress comp t a outer present)).stage = .committed j →
+      j.refusal = none → a.payload.length = 36 →
+      (receiveValueCheckedWith dec comp t a outer present).readback =
+        some (dec (a.payload.drop 32))) := by
+  have hmax : comp.branchMax comp.inner.effectiveMaxInput = 36 := by decide
+  refine ⟨hmax, ?_, ?_⟩
+  · intro dec₁ dec₂ t a outer present available j hc hr hl
+    have hb : a.payload.length > comp.branchMax comp.inner.effectiveMaxInput := by omega
+    have hc' : (receiveValue comp t a outer present available).receipt.stage = .committed j := hc
+    refine ⟨receiveValueCheckedWith_over_decoder_independent dec₁ dec₂ comp t a outer present j
+        hc hr hb,
+      receiveValueChecked_over_decoder_free dec₁ comp t a outer present available j hc' hr hb,
+      ?_, ?_⟩ <;>
+      simp [receiveValueCheckedWith_over dec₁ comp t a outer present j hc hr hb]
+  · intro dec t a outer present j hc hr hl
+    have hb : a.payload.length ≤ comp.branchMax comp.inner.effectiveMaxInput := by omega
+    exact receiveValueCheckedWith_within_decodes dec comp t a outer present j hc hr hb
+
+end HammerFixA1
 
 end UPProtocol.Wires.Serialized

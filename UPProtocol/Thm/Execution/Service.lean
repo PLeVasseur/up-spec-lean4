@@ -39,6 +39,12 @@ private theorem keep (s : State) (n : Nat) (h : ∀ x ∈ s.holders, x.options.e
   intro x mem
   simp [alive, h x mem]
 
+private theorem no_expiry_stop (p : Policy) (s : State) (n : Nat)
+    (h : ∀ x ∈ s.holders, x.options.expiry = none) : expiryStopDue p s n = false := by
+  unfold expiryStopDue
+  rw [keep s n h]
+  cases s.holders.isEmpty <;> simp
+
 private theorem timeless (p : Policy) (rows : List Holder)
     (h : ∀ x ∈ rows, x.options.expiry = none) :
     (aggregate p rows).validFor .start := by
@@ -78,7 +84,8 @@ theorem next_attempt (p : Policy) (ok : p.endpointsValid) (s : State) (due : con
   · have hne : (s.demand p).isEmpty = false := by simp [need]
     have valid := timeless p (s.demand p) (fun x hx => lease x (List.mem_filter.mp hx).1)
     unfold State.demand at hne
-    simp [roundEvents, head, step, advance, keep s _ lease, hne, retire, persist, live, k,
+    simp [roundEvents, head, step, advance, no_expiry_stop p s _ lease, ageAll,
+      keep s _ lease, hne, retire, persist, live, k,
       timeout, atTime, retry, required, ep, State.demand]
     exact issue_again p ok _ .start _ lease valid need
   · have finish (u : State) (same : u.holders = s.holders) :
@@ -89,7 +96,8 @@ theorem next_attempt (p : Policy) (ok : p.endpointsValid) (s : State) (due : con
       · simp [Options.validFor]
       · simpa [State.demand, same] using stop
     cases he : (s.demand p).isEmpty <;> unfold State.demand at he <;>
-      simp [roundEvents, head, step, advance, keep s _ lease, he, retire, persist, live, k,
+      simp [roundEvents, head, step, advance, no_expiry_stop p s _ lease, ageAll,
+      keep s _ lease, he, retire, persist, live, k,
         timeout, atTime, retry, required, ep, State.demand] <;>
       exact finish _ rfl
 
@@ -107,7 +115,8 @@ private theorem stop_survives (p : Policy) (ok : p.endpointsValid) (s : State)
     simp only [newCall] at hr
     simp [issue, hr, newCall]
   cases he : (s.demand p).isEmpty <;> unfold State.demand at he <;>
-    simp [roundEvents, head, step, advance, keep s _ lease, he, retire, persist, live, k,
+    simp [roundEvents, head, step, advance, no_expiry_stop p s _ lease, ageAll,
+      keep s _ lease, he, retire, persist, live, k,
       timeout, atTime, retry, required, State.demand, -Option.map_eq_some_iff] <;>
     exact keepStop _
 

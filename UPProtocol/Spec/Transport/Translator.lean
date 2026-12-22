@@ -6,7 +6,8 @@ import UPProtocol.Spec.Transport.Correlation
 ## Main definitions
 
 `judge`, `reverseClaim`, `sendRequest`, `deliver`, `unregisterPush`, `dispatchPush`,
-`returnedPush`, `sendEvent`, `ingest`, `tick`.
+`returnedPush`, `sendEvent`, `ingest`, `tick`, `deliverChecked`, `startUnregisterPushDraining`,
+`resumeUnregisterPushDraining`.
 
 ## Main theorems
 
@@ -29,6 +30,7 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
   * `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`
 * `up-l1/bindings/someip/service-translation-delivery.adoc`
   * `req~up-transport-someip-delivery-acceptance~3`
+  * `req~up-transport-someip-unregistered-listener-not-invoked~1`
   * `req~up-transport-someip-push-commit-all-or-none~1`
 * `up-l1/bindings/someip/uuids.adoc`
   * `dsn~up-transport-someip-event-session~1`
@@ -144,8 +146,48 @@ def resumeUnregisterPush (s : Service) (p : Classic.PendingUnregister) :
                             generations := a.generations.filter (·.1 != p.key) }
     (.done .ok,{ s with classic := cleaned })
 
+/-- Checked delivery over the held `deliver`. A registration whose current generation is
+draining (`startUnregisterPushDraining`) is hidden from push matching, as is every registration
+for a message from or to a denied authority, so push acceptance owes no new invocation to an
+ending generation. A message that only such registrations match is refused, never accepted.
+Pull retention and external legs are those of `deliver`. -/
+def deliverChecked (s : Service) (m : Message) (now : Nat) : Transfer × Service :=
+  let a := s.classic
+  let shown := if Classic.messageDenied a.config m then []
+    else a.listeners.filter fun k => !a.drainingKey k
+  let (t, u) := deliver { s with classic := { a with listeners := shown } } m now
+  (t, { u with classic := { u.classic with listeners := a.listeners } })
+
+/-- Begin a resumable push removal as `startUnregisterPush` does and, while it waits, mark the
+ending generation as draining, so `deliverChecked` commits nothing new to it. The barrier then
+waits only for invocations owed or running at the start, which all start or expire, so
+continuous traffic cannot hold completion off (`req~up-transport-someip-delivery-acceptance~3`,
+`req~up-transport-someip-unregistered-listener-not-invoked~1`). -/
+def startUnregisterPushDraining (s : Service) (k : Classic.Registration) (caller : Option Nat) :
+    Classic.UnregisterResult × Service :=
+  match startUnregisterPush s k caller with
+  | (.waiting p, t) =>
+    (.waiting p, { t with classic := { t.classic with
+      draining := (p.key, p.generation) :: t.classic.draining.filter (·.1 != p.key) } })
+  | (.done code, t) =>
+    (.done code, { t with classic := { t.classic with
+      draining := t.classic.draining.filter (·.1 != k) } })
+
+/-- Resume as `resumeUnregisterPush` does, clearing the token's own draining mark
+`(p.key, p.generation)` once the call completes. A stale token completing with `NotFound` keeps
+a replacement generation's live mark, so `deliverChecked` still owes nothing new to it. -/
+def resumeUnregisterPushDraining (s : Service) (p : Classic.PendingUnregister) :
+    Classic.UnregisterResult × Service :=
+  match resumeUnregisterPush s p with
+  | (.waiting q, t) => (.waiting q, t)
+  | (.done code, t) =>
+    (.done code, { t with classic := { t.classic with
+      draining := t.classic.draining.filter (· != (p.key, p.generation)) } })
+
 /-- Scheduled re-offer timestamps after `firstAt` while `t ≤ deadline`, followed by `deadline + 1`
-so FW10 terminates any unaccepted claim once the original deadline passes. -/
+so FW10 terminates any unaccepted claim once the original deadline passes. A replay of a retained
+answer passes the service's own documented schedule (`Service.offerSchedule`), the interval
+`offer` uses for the stored next due timestamp. -/
 def scheduledTimes (sched : OfferSchedule) (firstAt deadline : Nat) : List Nat :=
   let step := max 1 sched.interval
   let count := if firstAt < deadline then (deadline - firstAt) / step else 0
@@ -208,15 +250,19 @@ def receiveAnswer (c : Contract) (s : Service) (r : Runtime) (w : Wire) : Servic
   | none => { s with cache := claimed }
 
 /-- End-to-end forward answer handling: FW5 claim with immediate first offer, followed by
-scheduled FW8 re-offers under `sched` until FW7, FW9 or FW10 terminates the entry. -/
-def driveForwardAnswer (c : Contract) (sched : OfferSchedule) (s : Service) (r : Runtime)
+scheduled FW8 re-offers until FW7, FW9 or FW10 terminates the entry
+(`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). The re-offer times come from the
+service's documented schedule `s.offerSchedule`, the same interval `offer` and `tick` use for the
+stored next due timestamp, so a replay cannot run ahead of the service's own eligibility decision.
+The original deadline and the retained answer are unchanged. -/
+def driveForwardAnswer (c : Contract) (s : Service) (r : Runtime)
     (w : Wire) (env : Nat → Service → Service := fun _ s => s) : Service × List Nat :=
   match claimedByForward c s.cache r w with
   | none => ({ s with cache := forward c s.cache r w }, [])
   | some e' =>
     let afterFirst := offer c { s with cache := forward c s.cache r w } e'.draft.tenure r.now
     let (final, reoffers) := runOfferSchedule c afterFirst e'.draft.tenure
-      (scheduledTimes sched r.now e'.deadline) env
+      (scheduledTimes s.offerSchedule r.now e'.deadline) env
     (final, r.now :: reoffers)
 
 /-- Input barrier: IN5 may count a refusal, generate a reply, or privately reserve a request. -/

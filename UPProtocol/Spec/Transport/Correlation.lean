@@ -606,9 +606,17 @@ def dropPrivate (s : Cache) (n : Nat) : Cache :=
 
 /-- A synchronous or reentrant outcome settles the correct tenure in either direction. A late
 accepted settlement may expire immediately. The generated RV10 offer then has its own,
-separately supplied outcome `generated`, never assumed accepted. -/
+separately supplied outcome `generated`, never assumed accepted. A still-private draft whose
+scope a restart has quarantined (`quarantined`, from `lostBounds`) never activates while the
+quarantine lasts: the scope sends no new request then, so the draft is dropped as refused, its
+cursor is kept, and the call reports `Unavailable`
+(`dsn~up-transport-someip-restart-bound-d-resume-coverage~2`,
+`dsn~up-transport-someip-restart-exclusion~1`). -/
 def settle (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
     UCode × Cache :=
+  if (s.pending.find? (·.tenure == n)).any (fun d => quarantined s d.key now) then
+    (.unavailable, settleCursor (dropPrivate s n) n .refused)
+  else
   let prepared := if result == .refused then dropPrivate s n else activate s n
   let a := settleCursor prepared n result
   let next := match byTenure a n with
@@ -686,9 +694,13 @@ def forward (c : Contract) (s : Cache) (r : Runtime) (w : Wire) : Cache :=
 
 /-- FW7–10 and RV7–10. A failed, still-retryable forward offer retains the exact answer. A
 refused reverse offer past its deadline reopens and expires immediately; the generated RV10
-offer then records its own outcome `generated` exactly once. -/
+offer then records its own outcome `generated` exactly once. A forward offer that ends past its
+deadline takes the FW10 expiry and counts `answerNotDelivered`, so its code is
+`DeadlineExceeded`, never the offer outcome's `Ok`. -/
 def endOffer (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
     UCode × Cache :=
+  let late := (byTenure s n).any fun e =>
+    (match e.phase with | .forwardOffer _ => true | _ => false) && decide (now > e.deadline)
   let next := match byTenure s n with
     | none => s
     | some e => match e.phase with
@@ -703,6 +715,6 @@ def endOffer (c : Contract) (s : Cache) (n now : Nat) (result generated : Transf
           expire c (store s { e with phase := .reopened }) n now generated
         else release s n now
       | _ => s
-  (result.code,next)
+  (if late then .deadlineExceeded else result.code,next)
 
 end UPProtocol.Transport.SomeIp

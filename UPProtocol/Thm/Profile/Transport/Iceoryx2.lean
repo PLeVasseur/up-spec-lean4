@@ -10,6 +10,8 @@ Proves:
   wipe across every executed `publishTransmit` outcome — `.ok`, `.unavailable` (`linkDown`),
   and `.unknown` (`ackLost`) (`published_consumes_writer`,
   `publish_linkDown_returns_slot_without_wipe`, `publish_ackLost_withholds_until_drained`).
+* Unknown-route precedence (`grantTransmit_unknown_route_not_found`,
+  `grantTransmit_gate_matches_grant`, `closed_oversize_not_found`).
 * Direction, sender-minimum, fixed metadata format, and bound codec round-trip checking
   (`grantTransmit_rejects_non_sender`, `writeTransmit_rejects_wrong_format`,
   `writeTransmit_rejects_short_payload_under_floor`,
@@ -23,9 +25,17 @@ Proves:
 * Grant-fixed layout geometry and unsent wipe-before-return with physical observation
   separation (`grant_fixes_layout_in_write`, `unsent_return_wipes_region`,
   `tokens_indistinguishable_after_return`).
+* RTFIX-A `RT-22`: receive-only slot requests stop at the direction preflight whatever their
+  size (`receive_only_direction_precedence`, `receive_only_grant_size_independent`).
+* RTFIX-A `CL-2C`: a locally closed pool fails `linked`, a `.frameInvalid` preflight that never
+  submits, so the slot leaves only through the wiping `returnUnsent`
+  (`publish_closed_never_submits`, `publish_closed_frame_invalid`,
+  `publish_closed_uninitialized`).
 
 ## Main theorems
 
+* `grantTransmit_unknown_route_not_found`, `grantTransmit_gate_matches_grant`,
+  `closed_oversize_not_found`.
 * `uninitialized_cannot_publish`, `published_consumes_writer`,
   `publish_linkDown_returns_slot_without_wipe`, `publish_ackLost_withholds_until_drained`,
   `grantTransmit_rejects_non_sender`, `writeTransmit_rejects_wrong_format`,
@@ -42,6 +52,8 @@ Proves:
 * `grant_excludes_occupied`, `cross_cell_disjoint`, `write_reserves`, `shorten_reserves`,
   `publish_reserves`, `step_reserves`, `original_token_erased`, `tenure_controls` and
   `provenance_controls`.
+* Profile claim premise (`profileClaim_requires_64bit`, `no_32bit_profile_claim`,
+  `no_label_only_profile_claim`, `limits_pass_not_profile_claim`).
 -/
 
 namespace UPProtocol.Profile.Transport.Iceoryx2
@@ -60,14 +72,55 @@ theorem uninitialized_cannot_publish {ph : ProfileHandle} {decode : MetadataDeco
   have hbf : (st.phase == .initialized) = false := beq_false_of_ne hne
   simp [publishTransmit, hbf]
 
-/-- A non-sender profile handle (`!ph.direction.hasSender`, e.g. `.receive`) is rejected at
-`grantTransmit` with `.failedPrecondition` before acquiring any pool slot. -/
+/-- On a known route, a non-sender profile handle (`!ph.direction.hasSender`, e.g.
+`.receive`) is rejected at `grantTransmit` with `.failedPrecondition` before acquiring any
+pool slot. An unknown or torn-down route answers `.notFound` first
+(`grantTransmit_unknown_route_not_found`). -/
 theorem grantTransmit_rejects_non_sender (ph : ProfileHandle) (decode : MetadataDecoder)
     (p : MappedPool) (r : Limits) (headerBase base metaLen requested : Nat)
-    (attrs : Message) (hNoSend : ph.direction.hasSender = false) :
+    (attrs : Message) (live : ZeroCopy.routeKnown ph.core p.toPool = true)
+    (hNoSend : ph.direction.hasSender = false) :
     grantTransmit ph decode p r headerBase base metaLen requested attrs =
       .error .failedPrecondition := by
-  simp [grantTransmit, hNoSend]
+  simp [grantTransmit, live, hNoSend]
+
+/-- An unknown or torn-down route (closed pool, foreign binding or non-Zero-Copy storage)
+fails with `.notFound` before every other check: whatever the direction, limits, placement,
+metadata length or `requested` size
+(`req~utransport-zerocopy-unknown-route-grant-not-found~1`,
+`req~utransport-zerocopy-loan-too-large~2`, `req~sdk-lending-unknown-route-loan~1`). -/
+theorem grantTransmit_unknown_route_not_found (ph : ProfileHandle) (decode : MetadataDecoder)
+    (p : MappedPool) (r : Limits) (headerBase base metaLen requested : Nat)
+    (attrs : Message) (unknown : ZeroCopy.routeKnown ph.core p.toPool = false) :
+    grantTransmit ph decode p r headerBase base metaLen requested attrs = .error .notFound := by
+  simp [grantTransmit, unknown]
+
+/-- The profile gate is exactly the neutral pool lookup: on an unknown route neutral `grant`
+returns the same `.notFound` (`req~utransport-zerocopy-not-found-unknown-only~1`). -/
+theorem grantTransmit_gate_matches_grant (h : Handle) (p : ZeroCopy.Pool) (requested : Nat)
+    (attrs : Message) (unknown : ZeroCopy.routeKnown h p = false) :
+    ZeroCopy.grant h p requested attrs = .error .notFound := by
+  simp only [ZeroCopy.routeKnown, Bool.and_eq_false_iff, Bool.not_eq_false',
+    beq_eq_false_iff_ne, ne_eq] at unknown
+  unfold ZeroCopy.grant
+  have gate : (p.port.closed || h.route.storage != .zeroCopy ||
+      p.bound != (h.route, h.capability)) = true := by
+    rcases unknown with (closed | storage) | bound
+    · simp [closed]
+    · simp [storage]
+    · simp [bound]
+  simp only [gate, ↓reduceIte]
+  rfl
+
+/-- Every successful grant was made on a known route. -/
+private theorem grantTransmit_live {ph : ProfileHandle} {decode : MetadataDecoder}
+    {p : MappedPool} {r : Limits} {hb base m n : Nat} {attrs : Message}
+    {st : TransmitState ph decode} (ok : grantTransmit ph decode p r hb base m n attrs = .ok st) :
+    ZeroCopy.routeKnown ph.core p.toPool = true := by
+  cases known : ZeroCopy.routeKnown ph.core p.toPool
+  · rw [grantTransmit_unknown_route_not_found ph decode p r hb base m n attrs known] at ok
+    cases ok
+  · rfl
 
 private theorem ucode_beq_false_of_ne {a b : UCode} (hne : a ≠ b) : (a == b) = false := by
   cases a <;> cases b <;> first | exact absurd rfl hne | rfl
@@ -681,6 +734,56 @@ theorem published_link {ph : ProfileHandle} {decode : MetadataDecoder}
   cases ok
   exact ⟨d, hm, hf, by simpa using agrees, Decidable.of_not_not link⟩
 
+/-! ### RTFIX-A `CL-2C`: a closed pool is a preflight refusal, never an unwiped return -/
+
+/-- `req~ssr-binding-iceoryx2-frame-wipe~1`: once the pool is closed locally, publication
+never executes `ZeroCopy.submit`, whose closed-pool path would hand the slot back unwiped. -/
+theorem publish_closed_never_submits {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st : TransmitState ph decode) (ev : Signal) (out : SubmitOutcome ph decode)
+    (closed : st.pool.toPool.port.closed = true) :
+    publishTransmit st ev ≠ .ok out := by
+  intro ok
+  obtain ⟨_, _, _, _, live, _⟩ := published_link st ev out ok
+  rw [closed] at live
+  cases live
+
+/-- The closed-pool refusal is exactly the preflight `.frameInvalid` once the initialization,
+direction and route checks pass: no frame links to a closed route. The state is untouched, so
+the writer keeps its authority for the wiping `returnUnsent`. -/
+theorem publish_closed_frame_invalid {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st : TransmitState ph decode) (ev : Signal)
+    (init : (st.phase == .initialized && st.elementInitialized &&
+      st.complementInitialized) = true)
+    (sender : ph.direction.hasSender = true)
+    (route : (st.grantKey.route == ph.core.route.number &&
+      st.pool.bound == (ph.core.route, ph.core.capability)) = true)
+    (closed : st.pool.toPool.port.closed = true) :
+    publishTransmit st ev = .error .frameInvalid := by
+  have nl : ∀ d f, ¬ linked st d f := by
+    intro d f h
+    have live := h.1
+    rw [closed] at live
+    cases live
+  unfold publishTransmit
+  simp only [init, sender, route, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  split
+  · split
+    · rfl
+    · split
+      · rfl
+      · rename_i d f _ _ _ _
+        simp [nl d f]
+  · rfl
+
+/-- Precedence control: an uninitialized state on a closed pool still reports
+`.notInitialized` first. -/
+theorem publish_closed_uninitialized {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st : TransmitState ph decode) (ev : Signal)
+    (init : (st.phase == .initialized && st.elementInitialized &&
+      st.complementInitialized) = false) :
+    publishTransmit st ev = .error .notInitialized := by
+  simp [publishTransmit, init]
+
 /-- Every submitted frame self-admits under the exact physical limits and decoder used
 for publication. This covers public state edits and shortening as well as direct writes.
 The recovered message is the one materialized by the live pool writer. -/
@@ -690,7 +793,7 @@ theorem published_frame_self_admits {ph : ProfileHandle} {decode : MetadataDecod
     ∃ w, Transport.ZeroCopy.lookup ph.core st.pool.toPool st.grantKey = some (.writer w) ∧
       selfAdmission st.limits ph.core decode out.frame = .ok (ZeroCopy.materialize w) ∧
       ph.acceptsSend (ZeroCopy.materialize w) = true := by
-  obtain ⟨d, _, _, agrees, limits, _, phys, off, _, _, sent, accepted, writer⟩ :=
+  obtain ⟨d, _, _, agrees, _, limits, _, phys, off, _, _, sent, accepted, writer⟩ :=
     published_link st ev out ok
   have region := (published_consumes_writer st ev out ok).2.2.1
   have recv := receive_metadata_of_write _ _ _ _ .receive rfl sent
@@ -925,7 +1028,8 @@ theorem written_bytes_self_admit {ph : ProfileHandle} {decode : MetadataDecoder}
       .ok { d.attributes with payload := d.attributes.encoding.map fun _ => bytes } := by
   obtain ⟨lim, md, region, len, ml, off, _, _, _, _, _, _, rawLen, _⟩ :=
     grant_fixes_layout_in_write g st d raw bytes tok write
-  obtain ⟨dec, decEq, _, _, _, lay, _, _, _, _, _, _, writer⟩ := published_link st ev out sent
+  obtain ⟨dec, decEq, _, _, _, _, lay, _, _, _, _, _, _, writer⟩ :=
+    published_link st ev out sent
   rw [md] at decEq
   cases decEq
   have gap : g.metaLen ≤ g.payloadOffset := by
@@ -953,24 +1057,73 @@ private theorem record_agrees {ph : ProfileHandle} {decode : MetadataDecoder}
   intro off n tok
   simpa [tok] using ok.2
 
-private theorem wipe_facts {ph : ProfileHandle} {decode : MetadataDecoder}
+private theorem wiped_facts {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st : TransmitState ph decode) (a : Tenure) (w : ZeroCopy.Slot) (ok : wipedMatches st a w) :
+    a.base = st.base ∧ a.regionLen = st.regionLen ∧ a.metaLen ≤ a.regionLen ∧
+    ∀ off n, a.tokenSpan = some (off, n) → off + n ≤ a.metaLen := by
+  simp only [wipedMatches, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, claim⟩, _⟩, len⟩, span⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩,
+    _⟩, _⟩, _⟩ := ok
+  refine ⟨(congrArg Tenure.base claim).symm, (congrArg Tenure.regionLen claim).symm, len, ?_⟩
+  intro off n tok
+  simpa [tok] using span
+
+private theorem wipe_cases {ph : ProfileHandle} {decode : MetadataDecoder}
     (st clean : TransmitState ph decode) (ok : wipeUnsent st = some clean) :
-    authorized st ∧ clean.pool = st.pool ∧ clean.grantKey = st.grantKey ∧
-    (∃ w, ZeroCopy.lookup ph.core clean.pool.toPool clean.grantKey = some (.writer w)) ∧
-    clean.base = st.base ∧ clean.phase = .wiped ∧
-    clean.metadata = none ∧ clean.tokenSpan = none ∧ clean.grantAttrs.token = none ∧
-    clean.region = List.replicate st.regionLen 0 := by
+    ∃ a w, st.pool.record st.grantKey = some a ∧
+      ZeroCopy.lookup ph.core st.pool.toPool st.grantKey = some (.writer w) ∧
+      (st.phase = .wiped ∧ wipedMatches st a w = true ∨
+        st.phase ≠ .wiped ∧ grantMatches st w = true) ∧
+      clean = { st with
+        base := a.base
+        grantAttrs := { st.grantAttrs with token := none }
+        metadata := none
+        tokenSpan := none
+        elementInitialized := false
+        complementInitialized := false
+        region := List.replicate a.regionLen 0
+        frame := none
+        phase := .wiped
+        codecVerified := fun hc => nomatch hc } := by
   unfold wipeUnsent at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   rename_i a w recd found
-  split at ok <;> try contradiction
-  rename_i matchesGrant
-  have auth := checked_tenure st w (by simpa using matchesGrant)
-  rw [(record_agrees st auth).1] at recd
-  cases recd
-  cases ok
-  exact ⟨auth, rfl, rfl, ⟨w, found⟩, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  by_cases wiped : st.phase = .wiped
+  · simp only [wiped, beq_self_eq_true, ↓reduceIte] at ok
+    split at ok <;> try contradiction
+    rename_i good
+    cases ok
+    exact ⟨a, w, recd, found, .inl ⟨wiped, by simpa using good⟩, rfl⟩
+  · have other : (st.phase == TransmitPhase.wiped) = false := by simpa using wiped
+    simp only [other, Bool.false_eq_true, ↓reduceIte] at ok
+    split at ok <;> try contradiction
+    rename_i good
+    cases ok
+    exact ⟨a, w, recd, found, .inr ⟨wiped, by simpa using good⟩, rfl⟩
+
+private theorem wipe_facts {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st clean : TransmitState ph decode) (ok : wipeUnsent st = some clean) :
+    (∃ a, st.pool.record st.grantKey = some a ∧ a.base = st.base ∧
+      a.regionLen = st.regionLen ∧ a.metaLen ≤ a.regionLen ∧
+      ∀ off n, a.tokenSpan = some (off, n) → off + n ≤ a.metaLen) ∧
+    clean.pool = st.pool ∧ clean.grantKey = st.grantKey ∧
+    (∃ w, ZeroCopy.lookup ph.core clean.pool.toPool clean.grantKey = some (.writer w)) ∧
+    clean.base = st.base ∧ clean.phase = .wiped ∧
+    clean.metadata = none ∧ clean.tokenSpan = none ∧ clean.grantAttrs.token = none ∧
+    clean.region = List.replicate st.regionLen 0 := by
+  obtain ⟨a, w, recd, found, how, shape⟩ := wipe_cases st clean ok
+  have facts : a.base = st.base ∧ a.regionLen = st.regionLen ∧ a.metaLen ≤ a.regionLen ∧
+      ∀ off n, a.tokenSpan = some (off, n) → off + n ≤ a.metaLen := by
+    rcases how with ⟨_, good⟩ | ⟨_, good⟩
+    · exact wiped_facts st a w good
+    · obtain ⟨agreed, len, span⟩ := record_agrees st (checked_tenure st w good)
+      rw [agreed] at recd
+      cases recd
+      exact ⟨rfl, rfl, len, span⟩
+  subst shape
+  exact ⟨⟨a, recd, facts⟩, rfl, rfl, ⟨w, found⟩, facts.1, rfl, rfl, rfl, rfl,
+    congrArg (List.replicate · 0) facts.2.1⟩
 
 private theorem return_stages {ph : ProfileHandle} {decode : MetadataDecoder}
     (st done : TransmitState ph decode) (ok : returnUnsent st = some done) :
@@ -1000,14 +1153,14 @@ theorem token_zero_before_vacancy {ph : ProfileHandle} {decode : MetadataDecoder
         a.base + (off + i) < a.base + a.regionLen ∧ clean.region[off + i]? = some 0) ∧
       ZeroCopy.giveBack ph.core clean.pool.toPool clean.grantKey = some done.pool.toPool := by
   obtain ⟨clean, wiped, back, _, _, _, _, same, base⟩ := return_stages st done ok
-  obtain ⟨auth, pool, key, writer, addr, _, _, _, _, bytes⟩ := wipe_facts st clean wiped
-  obtain ⟨recd, len, span⟩ := record_agrees st auth
-  refine ⟨st.claim, clean, recd, wiped, pool, key, writer, addr, base.trans addr,
-    bytes, same, ?_, back⟩
+  obtain ⟨⟨a, recd, origin, len, inMeta, span⟩, pool, key, writer, addr, _, _, _, _, bytes⟩ :=
+    wipe_facts st clean wiped
+  refine ⟨a, clean, recd, wiped, pool, key, writer, addr.trans origin.symm,
+    (base.trans addr).trans origin.symm, by rw [len]; exact bytes, same, ?_, back⟩
   intro off n tok i lt
   have endBound := span off n tok
   have inside : off + i < st.regionLen := by omega
-  exact ⟨Nat.add_lt_add_left inside _, by simp [bytes, inside]⟩
+  exact ⟨Nat.add_lt_add_left (len ▸ inside) _, by simp [bytes, inside]⟩
 
 /-- Every unsent return clears metadata, token span, and proof-only grant token, and wipes
 every byte in the accessible physical region to zero before returning the grant. -/
@@ -1033,6 +1186,70 @@ theorem tokens_indistinguishable_after_return {ph : ProfileHandle} {decode : Met
   have w2 := unsent_return_wipes_region st2 st2' ok2
   refine ⟨by rw [w1.2.2.2.2.1, w2.2.2.2.2.1, sameLen], w1.2.2.1, w2.2.2.1, ?_⟩
   rw [w1.2.2.2.2.2.2, w2.2.2.2.2.2.2, sameLen]
+
+/-- The wipe is idempotent. The state it produced still holds its slot, is accepted again and
+is wiped to itself, so `.wiped` is never a terminal phase. -/
+theorem wipe_idempotent {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st clean : TransmitState ph decode) (ok : wipeUnsent st = some clean) :
+    wipeUnsent clean = some clean := by
+  obtain ⟨a, w, recd, found, how, shape⟩ := wipe_cases st clean ok
+  have again : wipedMatches clean a w = true := by
+    subst shape
+    rcases how with ⟨wiped, good⟩ | ⟨_, good⟩
+    · have origin := (wiped_facts st a w good).1
+      simp only [wipedMatches, TransmitState.claim, Bool.and_eq_true] at good ⊢
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩, _⟩, _⟩, _⟩, c11⟩, c12⟩, c13⟩, c14⟩,
+        c15⟩, c16⟩, c17⟩, c18⟩ := good
+      rw [origin]
+      exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩, beq_self_eq_true _⟩, rfl⟩, rfl⟩,
+        c11⟩, c12⟩, c13⟩, c14⟩, c15⟩, c16⟩, c17⟩, c18⟩
+    · obtain ⟨agreed, _, _⟩ := record_agrees st (checked_tenure st w good)
+      rw [agreed] at recd
+      cases recd
+      simp only [grantMatches, authorized, Bool.and_eq_true] at good
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨c1, ⟨⟨⟨⟨⟨⟨a1, a2⟩, _⟩, a4⟩, _⟩, a6⟩, a7⟩⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩, c8⟩,
+        c9⟩, c10⟩ := good
+      simp only [wipedMatches, Bool.and_eq_true]
+      exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨c1, a1⟩, a2⟩, beq_self_eq_true st.claim⟩, a4⟩, a6⟩, a7⟩,
+        beq_self_eq_true _⟩, rfl⟩, rfl⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩, c8⟩, c9⟩, c10⟩
+  subst shape
+  unfold wipeUnsent
+  simp only [recd, found, again]
+  rfl
+
+/-- A wiped state returns exactly as the state it was wiped from: the public `wipeUnsent` never
+strands the slot it wiped (`req~sdk-lending-encode-failure-loan-released~1`). -/
+theorem wiped_returns {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st clean : TransmitState ph decode) (ok : wipeUnsent st = some clean) :
+    returnUnsent clean = returnUnsent st := by
+  unfold returnUnsent
+  rw [wipe_idempotent st clean ok, ok]
+
+/-- Every state that `wipeUnsent` produced can be returned. The return frees its cell at the
+same generation and counts one neutral return, and the returned state is zero over the whole
+original backing with no token left (`req~ssr-binding-iceoryx2-frame-wipe~1`). -/
+theorem wiped_never_stranded {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st clean : TransmitState ph decode) (ok : wipeUnsent st = some clean) :
+    ∃ done, returnUnsent clean = some done ∧ returnUnsent st = some done ∧
+      done.phase = .returnedWiped ∧ done.region = List.replicate st.regionLen 0 ∧
+      done.tokenSpan = none ∧ done.grantAttrs.token = none ∧
+      done.pool.returns = st.pool.returns + 1 ∧
+      done.pool.cells[st.grantKey.index]? = some ⟨st.grantKey.generation, .free⟩ := by
+  obtain ⟨_, pool, key, ⟨w, found⟩, _, _, _, span, token, bytes⟩ := wipe_facts st clean ok
+  have lt := lookup_cell_lt _ _ _ _ found
+  have back : ZeroCopy.giveBack ph.core clean.pool.toPool clean.grantKey =
+      some { clean.pool.toPool with
+        cells := clean.pool.toPool.cells.set clean.grantKey.index ⟨clean.grantKey.generation, .free⟩
+        returns := clean.pool.toPool.returns + 1 } := by
+    simp only [ZeroCopy.giveBack, found, pure]
+  have same := wiped_returns st clean ok
+  unfold returnUnsent at same ⊢
+  rw [wipe_idempotent st clean ok] at same ⊢
+  simp only [back] at same ⊢
+  refine ⟨_, rfl, same.symm, rfl, bytes, span, token, ?_, ?_⟩
+  · rw [← pool]; rfl
+  · rw [← key]
+    exact List.getElem?_set_self lt
 
 /-- A failed call is independent of the frame and decoder. -/
 theorem denied_before_frame (ch : BoundChannel) (f : Frame)
@@ -1080,7 +1297,9 @@ theorem grant_extent (ph : ProfileHandle) (decode : MetadataDecoder)
       st.limits = profileLimits r ∧ st.requested = requested ∧
       st.initialPayloadLen = w.extent ∧ st.currentPayloadLen = w.extent ∧
       st.recorded = none ∧ mapped st.limits hb base st.regionLen = true := by
+  have live := grantTransmit_live ok
   dsimp only [grantTransmit] at ok
+  rw [ite_eq_right_of_eq_false _ _ (by simp [live])] at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   split at ok <;> try contradiction
@@ -1174,6 +1393,13 @@ misaligned mapped address. -/
 private def setupOk (r : Limits) : Bool :=
   (BoundChannel.bind e03SendHandle r e03PrefixedDecoder).isOk
 
+/-- E03 limits rebuilt at width `w` under declared unsigned displacements: coherent, with the
+object ceiling at `w` and the alignment ceiling at `(w + 1) / 2`. The address-interval controls
+use these so that a narrow width tests address arithmetic, not an incoherent signed cap
+(RTFIX-A `RT-07`). -/
+private def unsignedAt (w : Nat) : Limits :=
+  ({ e03Limits with signedDisplacements := false } : Limits).withAddressMax w
+
 /- The native type declares alignment eight even on backing aligned to sixteen. -/
 #guard
   let rt := { e03Route with wire := .native 7 32 8 }
@@ -1205,7 +1431,7 @@ private def grantOk (r : Limits) (headerBase base : Nat) : Bool :=
 /-- Exercise input, intermediate sums, object width, alignment and both address intervals.
 The region spans addresses 128 through 182 even for a two-byte payload. -/
 theorem geometry_controls :
-    let wide := { e03Limits with objectMax := 2^64 - 1 }
+    let wide := { e03Limits with signedDisplacements := false, objectMax := 2^64 - 1 }
     setupOk { e03Limits with metadata := 2^64 } = false ∧
     setupOk { wide with metadata := 2^64 - 32 } = false ∧
     setupOk { wide with metadata := 2^64 - 40 } = false ∧
@@ -1218,11 +1444,13 @@ theorem geometry_controls :
     setupOk { wide with metadata := 2^64 - 79 } = true ∧
     setupOk { e03Limits with alignmentMax := 4 } = false ∧
     setupOk { e03Limits with objectMax := 54 } = false ∧
-    grantOk { e03Limits with objectMax := 55, addressMax := 182 } 64 128 = true ∧
-    grantOk { e03Limits with addressMax := 159 } 64 128 = false ∧
-    grantOk { e03Limits with addressMax := 181 } 64 128 = false ∧
-    grantOk { e03Limits with addressMax := 198 } 160 64 = false ∧
-    grantOk { e03Limits with addressMax := 199 } 160 64 = true := by
+    grantOk { unsignedAt 182 with objectMax := 55 } 64 128 = true ∧
+    grantOk (unsignedAt 159) 64 128 = false ∧
+    grantOk (unsignedAt 181) 64 128 = false ∧
+    grantOk (unsignedAt 198) 160 64 = false ∧
+    grantOk (unsignedAt 199) 160 64 = true ∧
+    setupOk { e03Limits with objectMax := 2^64 - 1 } = false ∧
+    grantOk { e03Limits with addressMax := 199 } 160 64 = false := by
   decide +kernel
 
 private def tamperChecks (ch : BoundChannel) (st : TransmitState ch.profile ch.decode) :
@@ -1417,7 +1645,7 @@ theorem published_exclusive {ph : ProfileHandle} {decode : MetadataDecoder}
       (∀ t ∈ st.pool.port.tickets, t.key.index ≠ st.grantKey.index) ∧
       out.state.pool.toPool =
         (ZeroCopy.submit ph.core st.pool.toPool st.grantKey ph.core.route.number ev).2 := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, writer⟩ := published_link st ev out ok
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, writer⟩ := published_link st ev out ok
   obtain ⟨w, found, _⟩ := published_frame_self_admits st ev out ok
   simp only [writerAgreement, found, grantMatches, Bool.and_eq_true] at writer
   have cons : Transport.ZeroCopy.consistent ph.core st.pool.toPool := by
@@ -1459,7 +1687,9 @@ theorem grant_skips_interest (ph : ProfileHandle) (decode : MetadataDecoder)
     (ok : grantTransmit ph decode input r hb base mLen requested attrs = .ok st)
     (t : Ticket) (mem : t ∈ input.port.tickets) :
     st.grantKey.index ≠ t.key.index := by
+  have live := grantTransmit_live ok
   dsimp only [grantTransmit] at ok
+  rw [ite_eq_right_of_eq_false _ _ (by simp [live])] at ok
   iterate 7 split at ok <;> try contradiction
   rename_i check
   split at ok <;> try contradiction
@@ -1515,7 +1745,7 @@ theorem published_disjoint {ph : ProfileHandle} {decode : MetadataDecoder}
     (ok : publishTransmit st ev = .ok out) :
     out.frame.headerBase + 40 ≤ out.frame.base ∨
       out.frame.base + out.frame.region.length ≤ out.frame.headerBase := by
-  obtain ⟨_, _, _, _, _, _, phys, _⟩ := published_link st ev out ok
+  obtain ⟨_, _, _, _, _, _, _, phys, _⟩ := published_link st ev out ok
   cases hp : physical st.limits out.frame with
   | error _ => simp [hp, Except.toOption] at phys
   | ok transfer => exact physical_disjoint _ _ _ hp
@@ -1557,7 +1787,9 @@ theorem grant_reserves (ph : ProfileHandle) (decode : MetadataDecoder)
     st.headerBase = hb ∧ st.base = base ∧ st.metaLen = m ∧
     st.regionLen = r.metadata + r.payload + r.alignment - 1 ∧
     ∀ a ∈ p.live, a.key.index ≠ st.grantKey.index := by
+  have live := grantTransmit_live ok
   dsimp only [grantTransmit] at ok
+  rw [ite_eq_right_of_eq_false _ _ (by simp [live])] at ok
   iterate 8 split at ok <;> try contradiction
   rename_i cover
   have valid : p.covered := by simpa using cover
@@ -1602,7 +1834,7 @@ theorem publish_reserves {ph : ProfileHandle} {decode : MetadataDecoder}
     (ok : publishTransmit st ev = .ok out) :
     authorized st ∧ ∀ a ∈ st.pool.live, a.occupied out.state.pool.toPool →
       a ∈ out.state.pool.live := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, writer⟩ := published_link st ev out ok
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, writer⟩ := published_link st ev out ok
   unfold writerAgreement at writer
   split at writer <;> try contradiction
   simp only [Bool.and_eq_true] at writer
@@ -1614,27 +1846,59 @@ theorem publish_reserves {ph : ProfileHandle} {decode : MetadataDecoder}
     intro a old busy
     exact List.mem_filter.mpr ⟨old, busy⟩
 
-/-- The scoped receiver operations reduce to the original neutral behavior for
-unmapped inputs. They neither fabricate nor discard any neutral event. -/
-theorem neutral_events (h : Handle) (p : ZeroCopy.Pool) (e : ZeroCopy.Event) :
-    (MappedPool.step h p e).toPool = Transport.ZeroCopy.step h p e ∧
-    (MappedPool.advance h p e).toPool = Transport.ZeroCopy.advance h p e := by
-  refine ⟨rfl, ?_⟩
-  change (if ZeroCopy.consistent h (Transport.ZeroCopy.step h p e) &&
-      ZeroCopy.evolves p (Transport.ZeroCopy.step h p e) then
-        (↑(Transport.ZeroCopy.step h p e) : MappedPool) else ↑p).toPool = _
-  unfold Transport.ZeroCopy.advance
-  dsimp only
-  split <;> rfl
+/-- A raw writer event is inert in the profile step, whatever the placement ledger holds. An
+empty ledger has no shortcut: `grant`, `edit`, `send` and `giveBack` leave the whole mapped pool
+unchanged, so none of them can reach the neutral ledger past `grantTransmit`, the wipe or
+`returnUnsent` (`req~ssr-binding-iceoryx2-frame-wipe~1`). -/
+theorem writer_events_inert (h : Handle) (p : MappedPool) (n : Nat) (m : Message) (k : Key)
+    (op : ZeroCopy.Edit) (r : Nat) (ev : Signal) :
+    MappedPool.step h p (.grant n m) = p ∧ MappedPool.step h p (.edit k op) = p ∧
+    MappedPool.step h p (.send k r ev) = p ∧ MappedPool.step h p (.giveBack k) = p := by
+  unfold MappedPool.step
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> split <;> rfl
+
+/-- The committed form is inert on the same four writer events. -/
+theorem writer_events_never_commit (h : Handle) (p : MappedPool) (n : Nat) (m : Message)
+    (k : Key) (op : ZeroCopy.Edit) (r : Nat) (ev : Signal) :
+    MappedPool.advance h p (.grant n m) = p ∧ MappedPool.advance h p (.edit k op) = p ∧
+    MappedPool.advance h p (.send k r ev) = p ∧ MappedPool.advance h p (.giveBack k) = p := by
+  obtain ⟨g, e, s, b⟩ := writer_events_inert h p n m k op r ev
+  unfold MappedPool.advance
+  simp only [g, e, s, b, ite_self, and_self]
+
+/-- A pool that is not covered is frozen for every event, with or without reservations. An
+occupied cell that no reservation names therefore cannot be stepped, drained or returned. -/
+theorem uncovered_frozen (h : Handle) (p : MappedPool) (e : ZeroCopy.Event)
+    (open_ : p.covered = false) :
+    MappedPool.step h p e = p ∧ MappedPool.advance h p e = p := by
+  have same : MappedPool.step h p e = p := by
+    unfold MappedPool.step
+    simp only [open_, Bool.not_false, ↓reduceIte]
+  refine ⟨same, ?_⟩
+  unfold MappedPool.advance
+  simp only [same, ite_self]
+
+/-- An empty placement ledger stays empty under every event. No step can mint a reservation,
+and no event reaches the neutral ledger except through the receiver allowlist of a covered pool.
+-/
+theorem empty_ledger_stays_empty (h : Handle) (p : MappedPool) (e : ZeroCopy.Event)
+    (empty : p.live = []) :
+    (MappedPool.step h p e).live = [] ∧
+      ((MappedPool.step h p e).toPool = p.toPool ∨
+        (MappedPool.step h p e).toPool = Transport.ZeroCopy.step h p.toPool e) := by
+  unfold MappedPool.step
+  split
+  · exact ⟨empty, .inl rfl⟩
+  · cases e <;> first
+      | exact ⟨empty, .inl rfl⟩
+      | exact ⟨by change List.filter _ p.live = []; rw [empty]; rfl, .inr rfl⟩
 
 /-- Any surviving tenure stays reserved across receipt, drop and physical completion.
 This also covers a return that frees a different cell. -/
 theorem step_reserves (h : Handle) (p : MappedPool) (e : ZeroCopy.Event)
     (a : Tenure) (old : a ∈ p.live) (busy : a.occupied (MappedPool.step h p e).toPool) :
     a ∈ (MappedPool.step h p e).live := by
-  have nonempty := List.ne_nil_of_mem old
   unfold MappedPool.step at busy ⊢
-  simp only [List.isEmpty_iff, nonempty, ↓reduceIte] at busy ⊢
   split at busy <;> rename_i cond
   · simpa [cond] using old
   · simp only [cond]
@@ -1671,7 +1935,7 @@ theorem receiver_projection (h : Handle) (p : MappedPool) (ok : p.covered)
     (p.step h (.complete t)).toPool = Transport.ZeroCopy.step h p.toPool (.complete t) := by
   unfold MappedPool.step
   simp only [ok, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-  split <;> exact ⟨rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl⟩
 
 /-- The actual token supplied to a successful write is erased at the original
 mapped addresses in the still-owned intermediate state. Physical vacancy follows. -/
@@ -1768,9 +2032,10 @@ private def aliasDenied (hb base : Nat) : Bool :=
 /-- E03 needs 40 + 55 addresses. Identical bases and one shared byte on either side
 fail at grant, public preflight and ingress. Both adjacent orders still round-trip. -/
 theorem disjoint_controls :
-    setupOk { e03Limits with addressMax := 63 } = false ∧
-    setupOk { e03Limits with addressMax := 93 } = false ∧
-    grantOk { e03Limits with addressMax := 94 } 0 40 ∧
+    setupOk (unsignedAt 63) = false ∧
+    setupOk (unsignedAt 93) = false ∧
+    grantOk (unsignedAt 94) 0 40 ∧
+    setupOk { e03Limits with addressMax := 94 } = false ∧
     aliasDenied 128 128 ∧ aliasDenied 128 167 ∧ aliasDenied 128 74 ∧
     adjacentRoundTrip 128 168 ∧ adjacentRoundTrip 128 73 := by
   decide +kernel
@@ -1839,5 +2104,304 @@ private def provenanceChecks : Bool :=
 /-- Public header, base, metadata, order, token and wipe-length edits cannot
 redirect the writer or let a truncated wipe free it. -/
 theorem provenance_controls : provenanceChecks = true := by decide +kernel
+
+/-! ### Raw writer events and the wiped phase on the E03 pool -/
+
+/-- The E03 send route with two slots. -/
+private def twoSlot : ProfileHandle :=
+  { direction := .sendOnly
+    declared := { e03Route with slots := 2 }
+    core := ⟨{ e03Route with slots := 2 }, e03Cap, by decide⟩
+    routeEq := rfl
+    admitted := by decide }
+
+/-- The E03 send route with a single slot, and its checked channel. -/
+private def oneSlot : BoundChannel :=
+  { profile :=
+      { direction := .sendOnly
+        declared := { e03Route with slots := 1 }
+        core := ⟨{ e03Route with slots := 1 }, e03Cap, by decide⟩
+        routeEq := rfl
+        admitted := by decide }
+    limits := e03Limits
+    decode := e03PrefixedDecoder
+    limitsMatched := rfl }
+
+private def rawWriterChecks : Bool :=
+  let h := twoSlot.core
+  (ZeroCopy.initial h).any fun fresh =>
+    let p0 : MappedPool := fresh
+    let k : Key := ⟨h.route.number, 0, 1⟩
+    let p1 := MappedPool.advance h p0 (.grant 2 e03RequestMsg)
+    let p2 := MappedPool.advance h p1 (.edit k (.write [9, 8]))
+    let p3 := MappedPool.advance h p2 (.giveBack k)
+    let raw := MappedPool.step h p0 (.grant 2 e03RequestMsg)
+    let free := fun (p : MappedPool) => p.cells.all (·.owner == .free)
+    p0.live.isEmpty && p0.covered && free p0 &&
+      raw.live.isEmpty && raw.covered && free raw && raw.returns == 0 &&
+      [p1, p2, p3].all (fun p => p.live.isEmpty && p.covered && free p && p.returns == 0) &&
+      (ZeroCopy.lookup h p1.toPool k).isNone &&
+      (grantTransmit twoSlot e03PrefixedDecoder p3 e03Limits 64 128 4 2
+        e03RequestMsg).toOption.any fun g => g.phase == .granted && g.grantKey.index == 0
+
+/-- H1-01 regression on the two-slot E03 pool with an empty placement ledger: raw `grant`,
+`edit` and `giveBack` change nothing through `step` or `advance`. No slot is taken, no return is
+counted, the pool stays covered, and the checked `grantTransmit` still succeeds afterwards. -/
+theorem raw_writer_controls : rawWriterChecks = true := by decide +kernel
+
+private def wipedReturnChecks : Bool :=
+  let ch := oneSlot
+  (ZeroCopy.initial ch.handle).any fun fresh =>
+  (ch.grantTransmit fresh 64 128 4 2 e03RequestMsg).toOption.any fun g =>
+  (ch.writeTransmit g e03Decoded [0, 0x61, 0x62, 0x63] [9, 8] (some (1, 3))).any fun st =>
+  (wipeUnsent st).any fun wiped =>
+    let held := match ch.grantTransmit wiped.pool 64 128 4 2 e03RequestMsg with
+      | .error .resourceExhausted => true
+      | _ => false
+    wiped.phase == .wiped && wiped.region == List.replicate 55 0 && held &&
+      wiped.pool.cells.all (·.owner != .free) &&
+      (wipeUnsent wiped).any (fun again => again.phase == .wiped &&
+        again.region == wiped.region && again.pool.returns == wiped.pool.returns) &&
+      (ch.returnUnsent wiped).any fun done =>
+        done.phase == .returnedWiped && done.region == List.replicate 55 0 &&
+          done.tokenSpan.isNone && done.grantAttrs.token.isNone &&
+          done.pool.live.isEmpty && done.pool.returns == wiped.pool.returns + 1 &&
+          done.pool.cells.all (·.owner == .free) &&
+          (ch.returnUnsent st).any (fun direct => direct.region == done.region &&
+            direct.pool.returns == done.pool.returns) &&
+          (ch.returnUnsent done).isNone &&
+          (ch.grantTransmit done.pool 64 128 4 2 e03RequestMsg).toOption.any fun next =>
+            next.grantKey.index == g.grantKey.index &&
+              next.grantKey.generation == g.grantKey.generation + 1
+
+/-- H1-02 regression on the single-slot E03 pool: after the public `wipeUnsent` the slot is
+still held (`RESOURCE_EXHAUSTED` for another grant), the wipe repeats to the same zero region,
+and the checked `returnUnsent` frees the slot with one neutral return, exactly as a direct
+return of the unwiped state does. A returned state cannot be returned twice, and the same slot
+is granted again at the next generation. -/
+theorem wiped_return_controls : wipedReturnChecks = true := by decide +kernel
+
+/-! ### Unknown-route precedence on the E03 pool -/
+
+private def grantCode {α : Type} : Except UCode α → UCode
+  | .ok _ => .ok
+  | .error c => c
+
+/-- Neutral and checked profile grant codes on the open or closed E03 pool. -/
+private def e03GrantCodes (closed : Bool) (size : Nat) : Option (UCode × UCode) := do
+  let p ← ZeroCopy.initial e03SendHandle.core
+  let q ← if closed then ZeroCopy.close p else some p
+  return (grantCode (ZeroCopy.grant e03SendHandle.core q size e03RequestMsg),
+    grantCode (e03CheckedChannel.grantTransmit q 64 128 4 size e03RequestMsg))
+
+/-- Profile, neutral, and closed-pool profile grant codes once both E03 slots are granted. -/
+private def e03FullCodes (size : Nat) : Option (UCode × UCode × UCode) := do
+  let p ← ZeroCopy.initial e03SendHandle.core
+  let g1 ← (e03CheckedChannel.grantTransmit p 64 128 4 2 e03RequestMsg).toOption
+  let g2 ← (e03CheckedChannel.grantTransmit g1.pool 192 256 4 2 e03RequestMsg).toOption
+  let z ← ZeroCopy.close g2.pool.toPool
+  return (grantCode (e03CheckedChannel.grantTransmit g2.pool 320 384 4 size e03RequestMsg),
+    grantCode (ZeroCopy.grant e03SendHandle.core g2.pool.toPool size e03RequestMsg),
+    grantCode (e03CheckedChannel.grantTransmit z 320 384 4 size e03RequestMsg))
+
+/-- DEEP11-01 regression (case `ZERR3`): on the closed E03 pool, whose slots held at most
+32 bytes, a 33-byte request fails with `NOT_FOUND` (5) at the checked profile layer exactly
+as at the neutral layer, never with `INVALID_ARGUMENT` (3). Controls: 2 bytes on the closed
+pool is `NOT_FOUND`. On the open pool 33 bytes is still `INVALID_ARGUMENT` and 2 bytes is
+granted. With no free slot, 2 bytes is `RESOURCE_EXHAUSTED` and 33 bytes `INVALID_ARGUMENT`
+at both layers, and once that pool is closed both are `NOT_FOUND`, ahead of the ledger check
+as well (`req~utransport-zerocopy-unknown-route-grant-not-found~1`,
+`req~utransport-zerocopy-loan-too-large~2`, `req~utransport-zerocopy-loan-no-free-slot~2`). -/
+theorem closed_oversize_not_found :
+    e03SendHandle.core.route.maxBytes = 32 ∧
+    e03GrantCodes true 33 = some (.notFound, .notFound) ∧
+    e03GrantCodes true 2 = some (.notFound, .notFound) ∧
+    e03GrantCodes false 33 = some (.invalidArgument, .invalidArgument) ∧
+    e03GrantCodes false 2 = some (.ok, .ok) ∧
+    e03FullCodes 2 = some (.resourceExhausted, .resourceExhausted, .notFound) ∧
+    e03FullCodes 33 = some (.invalidArgument, .invalidArgument, .notFound) ∧
+    UCode.notFound.toNat = 5 ∧ UCode.invalidArgument.toNat = 3 := by
+  decide +kernel
+
+/-! ### RTFIX-A `RT-22`: receive-only slot requests stop at the direction preflight -/
+
+/-- Receive-only E03 handle (same route and capability as `e03SendHandle`). -/
+private def e03RecvHandle : ProfileHandle :=
+  { direction := .receive
+    declared := e03Route
+    core := ⟨e03Route, e03Cap, by decide⟩
+    routeEq := rfl
+    admitted := by decide }
+
+/-- Profile grant codes of a receive-only and a send-only E03 handle, with the neutral code,
+on a fresh or closed pool. -/
+private def e03DirectionCodes (closed : Bool) (size : Nat) : Option (UCode × UCode × UCode) := do
+  let p ← ZeroCopy.initial e03SendHandle.core
+  let q ← if closed then ZeroCopy.close p else some p
+  return (grantCode (grantTransmit e03RecvHandle e03PrefixedDecoder q e03Limits 64 128 4 size
+      e03RequestMsg),
+    grantCode (e03CheckedChannel.grantTransmit q 64 128 4 size e03RequestMsg),
+    grantCode (ZeroCopy.grant e03SendHandle.core q size e03RequestMsg))
+
+/-- RTFIX-A `RT-22` precedence, decided. A receive-only profile handle holds no transmit
+authority, so its slot request never reaches the binding's slot contract: on a known live route
+it is the direction preflight `FAILED_PRECONDITION`, whether the request fits (2 bytes), sits
+exactly at the slot maximum (32) or exceeds it (33). Only a sender-capable handle reaches the
+size rule (`req~utransport-zerocopy-loan-too-large~2`: 33 is `INVALID_ARGUMENT`, 32 is granted),
+where it agrees with the neutral `grant`. Route liveness comes first for every handle: on the
+torn-down route every request of either direction is `NOT_FOUND`
+(`req~utransport-zerocopy-unknown-route-grant-not-found~1`). -/
+theorem receive_only_direction_precedence :
+    e03DirectionCodes false 2 = some (.failedPrecondition, .ok, .ok) ∧
+    e03DirectionCodes false 32 = some (.failedPrecondition, .ok, .ok) ∧
+    e03DirectionCodes false 33 =
+      some (.failedPrecondition, .invalidArgument, .invalidArgument) ∧
+    e03DirectionCodes true 2 = some (.notFound, .notFound, .notFound) ∧
+    e03DirectionCodes true 33 = some (.notFound, .notFound, .notFound) ∧
+    UCode.failedPrecondition.toNat = 9 := by
+  decide +kernel
+
+/-- RTFIX-A `RT-22` universally: on a known route a receive-only handle's grant is
+`FAILED_PRECONDITION` for every requested size, so its oversize result never depends on the
+size; on an unknown route it is `NOT_FOUND` for every size. -/
+theorem receive_only_grant_size_independent (ph : ProfileHandle) (decode : MetadataDecoder)
+    (p : MappedPool) (r : Limits) (headerBase base metaLen n n' : Nat) (attrs : Message)
+    (hNoSend : ph.direction.hasSender = false) :
+    grantTransmit ph decode p r headerBase base metaLen n attrs =
+      grantTransmit ph decode p r headerBase base metaLen n' attrs := by
+  cases live : ZeroCopy.routeKnown ph.core p.toPool
+  · rw [grantTransmit_unknown_route_not_found _ _ _ _ _ _ _ _ _ live,
+      grantTransmit_unknown_route_not_found _ _ _ _ _ _ _ _ _ live]
+  · rw [grantTransmit_rejects_non_sender _ _ _ _ _ _ _ _ _ live hNoSend,
+      grantTransmit_rejects_non_sender _ _ _ _ _ _ _ _ _ live hNoSend]
+
+/-! ### Profile claim -/
+
+/-- A profile claim carries the 64-bit target ABI, the recorded non-blank label, lockfile and
+patch names, the 64-bit address ceiling with signed displacements, coherent ceilings and a
+passing pairing check (`req~ssr-binding-iceoryx2-release-64-bit-abi~1`). -/
+theorem profileClaim_requires_64bit (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (claim : profileClaim e r h = true) :
+    e.abiBits = 64 ∧ e.lockfile.isSome = true ∧ e.patchOrder.isSome = true ∧
+      r.addressMax = 2^64 - 1 ∧ checkLimitsForHandle r h = none ∧
+      e.recorded = true ∧ r.signedDisplacements = true ∧ r.coherent = true := by
+  simp only [profileClaim, Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at claim
+  obtain ⟨⟨⟨⟨⟨bits, rec⟩, addr⟩, signed⟩, coh⟩, pair⟩ := claim
+  have rec' := rec
+  simp only [ReleaseEvidence.recorded, Bool.and_eq_true, Option.any_eq_true] at rec'
+  obtain ⟨⟨_, ⟨l, hl, _⟩⟩, ⟨ps, hp, _⟩⟩ := rec'
+  exact ⟨bits, by simp [hl], by simp [hp], addr, pair, rec, signed, coh⟩
+
+/-- The profile is never claimed for a 32-bit target, whatever the evidence or the limits
+(`req~ssr-binding-iceoryx2-no-32bit-claim~1`). -/
+theorem no_32bit_profile_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (bits : e.abiBits = 32) : profileClaim e r h = false := by
+  simp [profileClaim, bits]
+
+/-- A release label without a recorded lockfile or patch order never stands for the claim
+(`req~ssr-binding-iceoryx2-no-stock-label-claim~1`). -/
+theorem no_label_only_profile_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (labelOnly : e.lockfile = none ∨ e.patchOrder = none) : profileClaim e r h = false := by
+  rcases labelOnly with none | none <;>
+    simp [profileClaim, ReleaseEvidence.recorded, none]
+
+/-! #### RTFIX-A `CL-2A` / `RT-07` / `RT-08`: the claim names its evidence and its ceilings -/
+
+/-- RTFIX-A `RT-08`: an empty or whitespace-only lockfile identity never carries the claim
+(`req~ssr-binding-iceoryx2-lockfile-recorded~1`). -/
+theorem blank_lockfile_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle) (l : String)
+    (lock : e.lockfile = some l) (blank : nonBlank l = false) : profileClaim e r h = false := by
+  simp [profileClaim, ReleaseEvidence.recorded, lock, blank]
+
+/-- RTFIX-A `CL-2A`: a blank patch name anywhere in the recorded order never carries the claim
+(`req~ssr-binding-iceoryx2-patch-order-recorded~1`). The empty order of an unpatched build is
+not blank. -/
+theorem blank_patch_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (ps : List String) (q : String) (order : e.patchOrder = some ps) (mem : q ∈ ps)
+    (blank : nonBlank q = false) : profileClaim e r h = false := by
+  have bad : ps.all nonBlank = false := by
+    rw [List.all_eq_false]
+    exact ⟨q, mem, by simp [blank]⟩
+  simp [profileClaim, ReleaseEvidence.recorded, order, bad]
+
+/-- RTFIX-A `CL-2A`: a blank release label never carries the claim. -/
+theorem blank_label_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (blank : nonBlank e.label = false) : profileClaim e r h = false := by
+  simp [profileClaim, ReleaseEvidence.recorded, blank]
+
+/-- RTFIX-A `CL-2A`: declared unsigned displacements never carry the 64-bit Rust claim, whose
+single objects stop at `isize::MAX = 2^63 - 1`. -/
+theorem unsigned_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (unsigned : r.signedDisplacements = false) : profileClaim e r h = false := by
+  simp [profileClaim, unsigned]
+
+/-- RTFIX-A `CL-2A` / `RT-07`: incoherent limits never carry the claim. -/
+theorem incoherent_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (bad : r.coherent = false) : profileClaim e r h = false := by
+  simp [profileClaim, bad]
+
+/-- RTFIX-A `CL-2A`: once alignment, payload, metadata and storage pair with the handle,
+incoherent limits are refused exactly as `.width`, so `BoundChannel.bind` refuses them. -/
+theorem incoherent_limits_width (r : Limits) (h : Handle)
+    (align : r.alignment = h.route.alignment) (pow : alignmentOk r.alignment = true)
+    (small : r.alignment < 2^64) (pay : r.payload = h.route.maxBytes) (pos : 0 < r.metadata)
+    (zc : h.route.storage = .zeroCopy) (bad : r.coherent = false) :
+    checkLimitsForHandle r h = some .width := by
+  have hm : (r.metadata == 0) = false := by simp; omega
+  have pow' : alignmentOk h.route.alignment = true := align ▸ pow
+  have small' : h.route.alignment < 2^64 := align ▸ small
+  simp [checkLimitsForHandle, align, pow', Nat.not_le.mpr small', pay, hm, zc, bad]
+
+/-- Every bound channel carries coherent limits. -/
+theorem channel_coherent (ch : BoundChannel) : ch.limits.coherent = true := by
+  have ok := ch.limitsMatched
+  unfold checkLimitsForHandle at ok
+  cases hc : ch.limits.coherent
+  · simp only [hc, Bool.not_false, Bool.true_or, ↓reduceIte] at ok
+    repeat' first | contradiction | split at ok
+  · rfl
+
+private def labelOnly : ReleaseEvidence := { abiBits := 64, label := "0.9.3" }
+
+private def recorded (bits : Nat) : ReleaseEvidence :=
+  { abiBits := bits, label := "0.9.3", lockfile := some "Cargo.lock", patchOrder := some [] }
+
+/-- The E03 layout passes the arithmetic pairing check at the 64-bit ceiling and, rebuilt with
+`withAddressMax`, at the 32-bit ceiling; a structure-updated 32-bit width is incoherent and
+refused with `.width`. Only the 64-bit build with its lockfile and patch order recorded carries
+the claim: no evidence makes the 32-bit pass a claim, and neither does the label alone. -/
+theorem limits_pass_not_profile_claim :
+    checkLimitsForHandle e03Limits e03SendHandle.core = none ∧
+    checkLimitsForHandle (e03Limits.withAddressMax (2^32 - 1)) e03SendHandle.core = none ∧
+    checkLimitsForHandle { e03Limits with addressMax := 2^32 - 1 } e03SendHandle.core =
+      some .width ∧
+    (∀ e : ReleaseEvidence,
+      profileClaim e (e03Limits.withAddressMax (2^32 - 1)) e03SendHandle.core = false) ∧
+    profileClaim labelOnly e03Limits e03SendHandle.core = false ∧
+    profileClaim (recorded 32) e03Limits e03SendHandle.core = false ∧
+    profileClaim (recorded 64) e03Limits e03SendHandle.core = true := by
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, fun e => ?_,
+    by decide +kernel, by decide +kernel, by decide +kernel⟩
+  simp [profileClaim, Limits.withAddressMax]
+
+/-- RTFIX-A `CL-2A` / `RT-08` regressions on E03: incoherent and unsigned 64-bit limits, blank
+evidence (empty or whitespace lockfile, empty label, blank patch name) never claim; the exact
+recorded unpatched build does. -/
+theorem claim_evidence_regression :
+    let ok : ReleaseEvidence := recorded 64
+    profileClaim ok { e03Limits with objectMax := 2^64 - 1 } e03SendHandle.core = false ∧
+    profileClaim ok { e03Limits with signedDisplacements := false, objectMax := 2^64 - 1 }
+      e03SendHandle.core = false ∧
+    profileClaim { ok with lockfile := some "" } e03Limits e03SendHandle.core = false ∧
+    profileClaim { ok with lockfile := some "   " } e03Limits e03SendHandle.core = false ∧
+    profileClaim { ok with label := "" } e03Limits e03SendHandle.core = false ∧
+    profileClaim { ok with label := " \t" } e03Limits e03SendHandle.core = false ∧
+    profileClaim { ok with patchOrder := some [""] } e03Limits e03SendHandle.core = false ∧
+    profileClaim { ok with patchOrder := some ["p1", " "] } e03Limits e03SendHandle.core =
+      false ∧
+    profileClaim { ok with patchOrder := some ["p1", "p2"] } e03Limits e03SendHandle.core =
+      true ∧
+    profileClaim ok e03Limits e03SendHandle.core = true := by
+  decide +kernel
 
 end UPProtocol.Profile.Transport.Iceoryx2

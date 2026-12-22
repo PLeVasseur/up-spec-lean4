@@ -220,18 +220,25 @@ def Composition.responseReady : Composition → Bool
   | .serialized d => d.kind == .response && Serialized.setup d
   | c@(.native ..) => c.setupIssue.isNone
 
-/-- The plain method fixes its decoder before arrival. -/
+/-- The plain method fixes its decoder before arrival. The serialized identifier is a
+`Basics.Id16`, so a value outside `0x0000`..`0xFFFF` is unrepresentable
+(`dsn~up-attributes-payload-encoding-id-range~1`). -/
 inductive PlainWire where
-  /-- Serialized inner value and its assigned identifier. -/
-  | serialized (encoding : Nat)
+  /-- Serialized inner value and its assigned 16-bit identifier. -/
+  | serialized (encoding : Basics.Id16)
   /-- Plain native layout, access limits and peer agreement. -/
   | native (agreement : Native.Agreement) (ctx : ProfileContext)
   deriving DecidableEq, Repr
 
-/-- Plain identifier from the selected method. -/
+/-- Plain identifier from the selected method, as a raw number. -/
 def PlainWire.encoding : PlainWire → Nat
-  | .serialized n => n
+  | .serialized n => n.val
   | .native a _ => a.encoding
+
+/-- Checked serialized selection from a raw identifier. A value above `0xFFFF` is refused
+without wrapping, truncation or clamping (`req~uattributes-data-model-proto-read-width~2`). -/
+def PlainWire.serialized? (n : Nat) : Option PlainWire :=
+  if h : n < 65536 then some (.serialized ⟨n, h⟩) else none
 
 /-- One acquired payload. Presence is represented by Option, never by a length test. -/
 inductive Payload where
@@ -322,7 +329,8 @@ structure Protection where
   role : String := "client"
   /-- Exact response plan for the called method. -/
   plan : Plan
-  /-- Admitted server numbers for the method, supplied by route setup. -/
+  /-- Admitted server numbers for the method, supplied by route setup. Response identity is
+  derived from `plan` on every arrival, so this cached copy cannot refuse a reply. -/
   numbers : Numbers
   /-- Expected echo. -/
   tag : RequestTag
@@ -469,8 +477,12 @@ def checkedBody (ev : ArrivalEvidence) (w : ResponseWire)
   return w
 
 /-- Only the plan and echo fields are consumed by checkReply. The tie and clocks have
-already run. The wire judgment enforces setup, the physical ceiling, integrity, ID,
-echo, status and the reader in order. A crossed setup cannot supply a substitute ID. -/
+already run. The wire judgment enforces setup, the physical ceiling, integrity, source
+binding, ID, echo, status and the reader in order, so a corrupt or oversized frame is never
+masked by an unbindable sender and an undeclared Data-ID precedes the identity mismatch
+(`req~wire-e2e-corrupt-first~1`, `req~wire-e2e-undeclared-before-mismatch~1`). A crossed
+setup cannot supply a substitute ID. Sender identity is bound from the validated plan
+inside checkReply, never from the cached `numbers`. -/
 def verifySerialized (cfg : Protection) (ev : ArrivalEvidence)
     (d : Serialized.Composition UPProtocol.Wires.Bytes) (pkt : UPProtocol.Wires.Rpc.Packet)
     (available : Bool) : Except PayloadFailure ResponseWire := do
@@ -482,7 +494,6 @@ def verifySerialized (cfg : Protection) (ev : ArrivalEvidence)
   | .error .encoding | .error .setup => throw .encoding
   | .error (.wire .corrupt) => throw .wireCorrupt
   | _ => pure ()
-  if bindSource cfg.plan pkt.sender != .bound cfg.numbers then throw .identityMismatch
   let row ← result.mapError PayloadFailure.ofWire
   let control := fun (_ : Unit) =>
     d.controlDetail.bind fun f => Serialized.parse f.codec (pkt.bytes.drop 48)
@@ -492,7 +503,11 @@ def verifySerialized (cfg : Protection) (ev : ArrivalEvidence)
   | .finalRejection k => checkedBody ev (.final .aborted k) (control ())
   | .advisory k => checkedBody ev (.advisory .aborted k) (control ())
 
-/-- Row, body and tag come from this exact present, encoding-matched image. -/
+/-- Row, body and tag come from this exact present, encoding-matched image. On both paths the
+sender identity and its numbers are bound from the validated plan, never from cached `numbers`,
+and both judge in the same order: declared-sender membership, ceiling, integrity, then binding
+with an undeclared Data-ID ahead of the identity mismatch (`req~wire-e2e-corrupt-first~1`,
+`req~wire-e2e-undeclared-before-mismatch~1`). -/
 def verifyResponse (cfg : Protection) (ev : ArrivalEvidence) (p : Payload) :
     Except PayloadFailure ResponseWire := do
   match cfg.wire, p with
@@ -502,13 +517,16 @@ def verifyResponse (cfg : Protection) (ev : ArrivalEvidence) (p : Payload) :
     if f.packet.sender != rawFields ev.rawSource || f.packet.status != ev.response.code then
       throw .wireCorrupt
     let br ← (nativePreflight ctx a f ok true).mapError PayloadFailure.native
+    if !E2E.member cfg.plan f.packet.sender then throw .identityMismatch
     let bs := f.packet.bytes
     let row := field bs 29 1
     let value := br == .value
     let covered := if value then Native.meaningful a 48 bs else []
     if !integrity .response bs covered (value == (row == 0)) then throw .wireCorrupt
-    if bindSource cfg.plan f.packet.sender != .bound cfg.numbers then throw .identityMismatch
-    if let some why := classifyID cfg.numbers (field bs 0 4) then
+    let .bound ns := bindSource cfg.plan f.packet.sender |
+      throw ((unboundFault cfg.plan (field bs 0 4)).elim .identityMismatch
+        fun why => PayloadFailure.ofWire (.wire why))
+    if let some why := classifyID ns (field bs 0 4) then
       throw (PayloadFailure.ofWire (.wire why))
     let call : Call := ⟨cfg.tag.client, cfg.tag.sent, f.packet.outer⟩
     if let some why := UPProtocol.Wires.Rpc.checkEcho call bs then
@@ -548,10 +566,16 @@ def checkProtected (cfg : Protection) (r : Request) (ev : ArrivalEvidence)
       | .error cause => .refused cause
       | .ok w => checkedRow r (arrivalCopy ev .header wall 0) w
 
-/-- Non-OK completes before payload work. Permitted absence invokes no decoder. -/
+/-- Non-OK completes before payload work, on the status alone: an absent payload or an
+undeclared encoding never refuses it (`req~rpc-nonprotected-error-admission~1`). Its diagnostic
+projection must be the one read from the retained body, as on the protected path
+(`checkedBody`): a projection that the body does not carry is refused as corrupt, never trusted.
+Permitted absence invokes no decoder. -/
 def checkPlain (binding : Binding) (r : Request) (ev : ArrivalEvidence)
     (wall : Option Nat) : ResponseVerdict :=
-  if ev.response.code.getD 0 != 0 then .terminal
+  if ev.response.code.getD 0 != 0 then
+    if ev.response.parsed == parsedDetail ev.response.body then .terminal
+    else .refused .wireCorrupt
   else match ev.outer.filter Payload.present with
     | none => checkedRow r (arrivalCopy ev .absent wall 0) .unchecked
     | some p =>
@@ -1101,7 +1125,8 @@ inductive ProfileAction where
   | abandon (pass : Pass)
   /-- Caller observes delivered result (does NOT drop lease). -/
   | observe
-  /-- Drop the lease. Reuse also requires a terminal outcome and released owners. -/
+  /-- Drop the lease. On a still-pending call this is its cancellation and ends the tenure.
+  Reuse also requires a terminal outcome and released owners. -/
   | dropLease
   /-- Deferred owner cleanup pass (does NOT drop lease). -/
   | cleanup (pass : Pass)
@@ -1131,7 +1156,12 @@ def driveAbandoned (s1 : ProfileSlot) (a : ProfileAction) : ProfileSlot :=
   | .cleanup pass => releaseOwners s1 pass
   | .observe | .abandon _ | .closeDeadline | .submit _ | .report _ => s1
 
-/-- Caller action on a still-pending call (submit and abandon need a readable wall value). -/
+/-- Caller action on a still-pending call (submit, abandon and a lease drop need a readable
+wall value). Dropping the lease of a call that is still pending is its cancellation: it ends the
+tenure in the same step, exactly as `abandon` with an empty release pass, so the lease is never
+detached from an open call and no later response can complete it
+(`req~ssr-peer-rpc-tenure-ended-cancellation~1`,
+`req~sdk-owned-frame-async-kept-stale-completion~1`). -/
 def drivePending (s1 : ProfileSlot) (wall : Option Nat) (a : ProfileAction) : ProfileSlot :=
   match a with
   | .report event => applyReport s1 wall event
@@ -1153,14 +1183,18 @@ def drivePending (s1 : ProfileSlot) (wall : Option Nat) (a : ProfileAction) : Pr
         logicalClosedAt := some w
         leaseHeld := false } pass
     | none => s1
-  | .dropLease => { s1 with leaseHeld := false }
+  | .dropLease =>
+    match wall with
+    | some w =>
+      { s1 with outcome := some .abandoned, logicalClosedAt := some w, leaseHeld := false }
+    | none => s1
   | .cleanup pass => releaseOwners s1 pass
   | .observe => s1
 
 /-- Apply a caller/lifecycle action to a slot whose due expiry has already been applied.
 `wall` is the step's wall sample when readable. Actions on a committed outcome (observe, lease
 drop, cleanup, timer delivery) never need a fresh wall value; time-dependent actions on a pending
-call (submit, abandon) need one. -/
+call (submit, abandon, lease drop) need one. -/
 def driveSettled (s1 : ProfileSlot) (wall : Option Nat) (a : ProfileAction) : ProfileSlot :=
   match s1.outcome with
   | some (.delivered d) => driveDelivered s1 d wall a
@@ -1602,6 +1636,35 @@ def serverPreflight (x : ServerWire) (src : Uri) (p : Payload) : Option ServerRe
       some .encoding
     else none
 
+/-- Route-fixed part of the protected preflight. It reads the installed composition and the
+retained image only, never a bound sender, so it also judges a declared sender whose source
+binds no numbers. `serverPreflight` is this same check on a snapshot's composition. -/
+def Composition.preflight (wire : Composition) (src : Uri) (p : Payload) :
+    Option ServerRefusalCause :=
+  match wire, p with
+  | .native a ctx ok, .native f checks =>
+    if f.packet.sender != rawFields src then some .nativeShape
+    else match nativePreflight ctx a f ok false with
+      | .error .agreement => some .nativeAgreement
+      | .error _ => some .nativeShape
+      | .ok _ => if checks.complete then none else some .nativeShape
+  | .native .., _ => some .nativeShape
+  | .serialized .., .native .. => some .encoding
+  | .serialized d, .serialized _ bs _ =>
+    if !Serialized.setup d || d.kind != .request || bs.length > d.outerCeiling then
+      some .encoding
+    else none
+
+/-- Integrity of a retained request image under the installed composition, judged before any
+numerical identity is consulted (`req~wire-e2e-corrupt-first~1`). `requestWire` begins with this
+same test. -/
+def Composition.intact (wire : Composition) (p : Payload) : Bool :=
+  let bs := p.bytes
+  let covered := match wire with
+    | .serialized .. => bs.drop 48
+    | .native a .. => Native.meaningful a 48 bs
+  integrity .request bs covered true
+
 /-- The plain route performs its native layout check during decode. An unestablished
 writer keeps the agreement cause even if the supplied evidence is also incomplete. -/
 def serverPlainDecode (wire : PlainWire) (src : Uri) (p : Payload) : ServerDecision :=
@@ -1878,23 +1941,42 @@ def requestTimeCheck (wall : Option Nat) (isProtected : Bool) (req : ServerReque
       else none
 
 /-- Only a fully admitted image can reach the responder. The current table, including
-its held slot, is unchanged on every preflight failure. -/
-def screenProtected (rx : Receiver) (req : ServerRequest) : ServerScreen := Id.run do
+its held slot, is unchanged on every preflight failure. After an undeclared source and a route
+that was never set up, the order is the presence and protection encoding of the payload
+(`unprotected`) and only then the source's numerical binding. A declared sender whose source
+binds no numbers is judged on its image first: the route-fixed preflight, then integrity
+(`corrupt`), then an undeclared Data-ID, and only an intact frame with a declared Data-ID ends
+as the source-metadata refusal. Malformed source metadata therefore never turns an unprotected
+or a corrupt request into `INVALID_ARGUMENT`. With no bound numbers there is no tag, so each of
+these refusals is silent (`req~rpc-request-cause~1`, `req~wire-e2e-corrupt-first~1`,
+`req~wire-e2e-undeclared-before-mismatch~1`). -/
+def screenProtected (rx : Receiver) (req : ServerRequest) : ServerScreen :=
   let stop := earlyScreen req (some rx)
   let invalid := stop ⟨.preflightFailed, some .encoding, .silent⟩
   let absent := stop ⟨.unprotected, some .unprotected, .silent⟩
-  if rx.responder.role.sender != rawFields req.method then return invalid
-  else
-    let n ← match bindSource rx.current.table.plan (rawFields req.source) with
-      | .bound n => pure n
-      | .undeclaredSource => return stop undeclared
-      | _ => return invalid
-    let x := rx.snapshot n
-    let some p := req.payload.filter Payload.present | return absent
-    if p.encoding != x.wire.encoding then return absent
-    else return match serverPreflight x req.source p with
-      | some c => stop ⟨.preflightFailed, some c, .silent⟩
-      | none => screenWire rx req n p
+  let wire := rx.codec.composition
+  if rx.responder.role.sender != rawFields req.method then invalid
+  else match bindSource rx.current.table.plan (rawFields req.source) with
+    | .undeclaredSource => stop undeclared
+    | .setup => invalid
+    | bound =>
+      match req.payload.filter Payload.present with
+      | none => absent
+      | some p =>
+        if p.encoding != wire.encoding then absent
+        else match bound with
+          | .bound n =>
+            match serverPreflight (rx.snapshot n) req.source p with
+            | some c => stop ⟨.preflightFailed, some c, .silent⟩
+            | none => screenWire rx req n p
+          | _ =>
+            match wire.preflight req.source p with
+            | some c => stop ⟨.preflightFailed, some c, .silent⟩
+            | none =>
+              if !wire.intact p then stop ⟨.wireRefused .corrupt, some .wireCorrupt, .silent⟩
+              else if (unboundFault rx.current.table.plan (field p.bytes 0 4)).isSome then
+                stop ⟨.wireRefused .undeclaredDataId, some .wireUndeclaredId, .silent⟩
+              else invalid
 
 /-- On a protected route the installed plan's raw declared-sender membership runs first, so an
 undeclared caller is counted once as `undeclaredSource`, silently, with no TTL check or cause
@@ -2006,8 +2088,10 @@ def faultObservation (m : ProfileSystem) (u : Uri) (c : FaultCause) : Nat :=
   saturate (m.routeFaults u c)
 
 /-- Expire slot `i` on a failed required deadline-clock read when it is still pending, counting
-the expiry once in `deadlineClockFailures` and under the call's route, with no frame refusal
-(`req~ssr-clock-failure-counted~1`, `req~ssr-clock-failure-no-frame-refusal~1`). -/
+the expiry once in `deadlineClockFailures` and under the call's resolved method (the retained
+response route's method, else the requested one, exactly as `recordClient` keys refusals), with
+no frame refusal (`req~ssr-clock-failure-counted~1`, `req~ssr-clock-failure-no-frame-refusal~1`).
+-/
 def expireIndexOnClockFailure (m : ProfileSystem) (i : Bool) : ProfileSystem :=
   match m.slots i with
   | none => m
@@ -2018,7 +2102,8 @@ def expireIndexOnClockFailure (m : ProfileSystem) (i : Bool) : ProfileSystem :=
         slots := fun k => if k == i then some (expireSlotOnClockFailure s).1 else m.slots k
         ingress := { m.ingress with
           deadlineClockFailures := m.ingress.deadlineClockFailures + 1 }
-        routeFaults := bumpFault m.routeFaults r.method .deadlineClockFailure }
+        routeFaults := bumpFault m.routeFaults
+          ((s.responseRoute.map ResponseRoute.method).getD r.method) .deadlineClockFailure }
     | _, _ => m
 
 /-- Apply the step's clock sample: on a readable wall, strictly expire every slot with `D < wall`;
@@ -2110,6 +2195,32 @@ def serverAdmit (m : ProfileSystem) (req : ServerRequest) (reverseCanSend : Bool
           handler := some (req, k), handlerTag := q.saved.tag
           dispatched := m.dispatched ++ [req.id] })
 
+/-- Capacity outcome of a request that passes every ordered check but cannot be handed to the
+handler: the handler is busy (`RESOURCE_EXHAUSTED`) or the request ID was already dispatched
+(`FAILED_PRECONDITION`). `none` for an unmatched request, a refused request and a dispatchable
+one. -/
+def capacityDrop (m : ProfileSystem) (req : ServerRequest) : Option UCode :=
+  match m.method with
+  | none => none
+  | some (u, _) =>
+    if req.method != u then none
+    else if (screenServer m.wallNow m.receiver m.plain req).decision.cause.isSome then none
+    else if m.handler.isSome then some .resourceExhausted
+    else if m.dispatched.contains req.id then some .failedPrecondition
+    else none
+
+/-- Checked server admission. A request that the ordered checks would admit but that capacity
+drops was never delivered, so it commits nothing to the installed receiver: the frame is
+returned from the pre-commit state and the same request can be admitted when it is offered
+again. Every other request takes the ordered admission `serverAdmit` unchanged, including the
+refusals that commit their screened stamp. `stepProfile` dispatches through this entry
+(`req~ssr-peer-rpc-check-order~2`). -/
+def serverAdmitChecked (m : ProfileSystem) (req : ServerRequest) (reverseCanSend : Bool := true) :
+    ServerAdmitVerdict × ProfileSystem :=
+  match capacityDrop m req with
+  | some why => (.unmatched, unavailable m req why)
+  | none => serverAdmit m req reverseCanSend
+
 /-- The neutral typed writer preserves Empty versus record results and optional diagnostics.
 An invalid handler result cannot generate a response. `addAnswer` replaces the writer's
 request-derived ID with this issuer's next fresh response ID. -/
@@ -2195,7 +2306,7 @@ inductive ProfileEvent where
   | closeDue
   /-- Register method handler. -/
   | register (u : Uri) (kind : ResultType)
-  /-- Ordered server request admission & dispatch. -/
+  /-- Ordered server request admission & dispatch, through `serverAdmitChecked`. -/
   | serverAdmit (req : ServerRequest) (reverseCanSend : Bool := true)
   /-- Complete the active server handler and record sent/unsent answer. -/
   | serverComplete (result : Finish) (reverseCanSend : Bool := true)
@@ -2240,7 +2351,7 @@ def stepProfile (m : ProfileSystem) (raw : ClockSample) (e : ProfileEvent) : Pro
     else if t.handler.isSome || t.method.isSome then
       { t with refusals := t.refusals ++ [.resourceExhausted] }
     else { t with method := some (u, k) }
-  | .serverAdmit req revOk => (serverAdmit t req revOk).2
+  | .serverAdmit req revOk => (serverAdmitChecked t req revOk).2
   | .serverComplete res revOk => serverComplete t res revOk
   | .deliver i gen ev => deliverIngress t i gen ev
 

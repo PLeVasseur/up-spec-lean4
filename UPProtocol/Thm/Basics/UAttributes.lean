@@ -503,4 +503,25 @@ private def lostAckTrace : SendTrace :=
 #guard (send (samplePub (some "00-00000000000000000000000000000000-00f067aa0ba902b7-01"))
   none true none).code = .invalidArgument
 
+
+/-! ## W0C-HAMMERFIX-A1 `H2-08`: later-version empty extension is a policy decision
+
+The pinned W3C text (§3.2, commit `acab820…`) requires the later-version flags to end the value or
+be followed by `-`, and leaves every later field unparsed, so a bare trailing `-` is not refused by
+the version-independent validator. The default `knownPrefixPolicy` keeps accepting it; the opt-in
+`nonEmptyExtensionPolicy` refuses it (`dsn~up-attributes-traceparent~3`). -/
+
+/-- The opt-in strict policy refuses a present but empty extension, whatever the version. -/
+theorem nonEmptyExtension_refuses_bare_hyphen (v : List Char) :
+    nonEmptyExtensionPolicy v (some "") = false := rfl
+
+/-- The opt-in strict policy accepts exactly the suffixes other than a bare trailing `-`. -/
+theorem nonEmptyExtension_iff (v : List Char) (ext : Option String) :
+    nonEmptyExtensionPolicy v ext = true ↔ ext ≠ some "" := by
+  simp [nonEmptyExtensionPolicy]
+
+/-- The default known-prefix policy keeps the pinned W3C reading of a bare trailing `-`. -/
+theorem knownPrefix_accepts_bare_hyphen (v : List Char) :
+    knownPrefixPolicy v (some "") = true := rfl
+
 end UPProtocol.Basics

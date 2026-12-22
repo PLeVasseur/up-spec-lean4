@@ -1755,4 +1755,100 @@ private def destructorRoute (p : SetupPath) (independent : Bool := false) : Rout
 
 end Regression
 
+/-! ## Systemic property wave SPW-1: exact reported permit identities -/
+
+/-- Exact membership: a reported identity is keyed by a used Class 2 part with validated
+middleware, and is either that part's direct permit under the permit's own configuration or its
+shared reference under the part's configuration. -/
+theorem permitIdentities_mem_iff (r : Route) (a : Actor) (pid : PermitIdentity) :
+    (a, pid) ∈ permitIdentities r ↔
+      ∃ site ∈ inventory r, site.used = true ∧
+        actual site.entry = .class2PermittedMiddleware ∧ site.actor = a ∧
+        ∃ c, site.entry.middleware = some c ∧
+          ((∃ p, site.entry.declaration.permit = some p ∧ pid = .of p.name p.scope.config) ∨
+            (∃ sh, site.entry.declaration.shared = some sh ∧ pid = .of sh.name c)) := by
+  unfold permitIdentities
+  simp only [List.mem_flatMap, List.mem_filter, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨site, ⟨mem, used, level⟩, h⟩
+    cases hm : site.entry.middleware with
+    | none => simp [hm] at h
+    | some c =>
+      simp only [hm, List.mem_append, List.mem_map, Option.mem_toList, Prod.mk.injEq] at h
+      refine ⟨site, mem, used, level, ?_⟩
+      rcases h with ⟨p, hp, ha, hpid⟩ | ⟨sh, hs, ha, hpid⟩
+      · exact ⟨ha, c, hm, Or.inl ⟨p, hp, hpid.symm⟩⟩
+      · exact ⟨ha, c, hm, Or.inr ⟨sh, hs, hpid.symm⟩⟩
+  · rintro ⟨site, mem, used, level, ha, c, hm, h⟩
+    refine ⟨site, ⟨mem, used, level⟩, ?_⟩
+    simp only [hm, List.mem_append, List.mem_map, Option.mem_toList, Prod.mk.injEq]
+    rcases h with ⟨p, hp, hpid⟩ | ⟨sh, hs, hpid⟩
+    · exact Or.inl ⟨p, hp, ha, hpid.symm⟩
+    · exact Or.inr ⟨sh, hs, ha, hpid.symm⟩
+
+/-- A used Class 2 part with a direct permit reports that permit under its own configuration. -/
+theorem permitIdentities_direct (r : Route) (site : Site) (c : Configuration) (p : Permit)
+    (mem : site ∈ inventory r) (used : site.used = true)
+    (level : actual site.entry = .class2PermittedMiddleware)
+    (middleware : site.entry.middleware = some c)
+    (permit : site.entry.declaration.permit = some p) :
+    (site.actor, PermitIdentity.of p.name p.scope.config) ∈ permitIdentities r :=
+  (permitIdentities_mem_iff r _ _).mpr
+    ⟨site, mem, used, level, rfl, c, middleware, Or.inl ⟨p, permit, rfl⟩⟩
+
+/-- A used Class 2 part with a shared reference reports the shared name under the part's own
+validated configuration. -/
+theorem permitIdentities_shared (r : Route) (site : Site) (c : Configuration) (sh : Shared)
+    (mem : site ∈ inventory r) (used : site.used = true)
+    (level : actual site.entry = .class2PermittedMiddleware)
+    (middleware : site.entry.middleware = some c)
+    (shared : site.entry.declaration.shared = some sh) :
+    (site.actor, PermitIdentity.of sh.name c) ∈ permitIdentities r :=
+  (permitIdentities_mem_iff r _ _).mpr
+    ⟨site, mem, used, level, rfl, c, middleware, Or.inr ⟨sh, shared, rfl⟩⟩
+
+/-- Unused directions report no permit identity, whatever they declare. -/
+theorem permitIdentities_unused (r : Route) (a : Actor) (pid : PermitIdentity)
+    (unused : ∀ site ∈ inventory r, site.actor = a → site.used = false) :
+    (a, pid) ∉ permitIdentities r := by
+  intro h
+  obtain ⟨site, mem, used, _, ha, _⟩ := (permitIdentities_mem_iff r a pid).mp h
+  rw [unused site mem ha] at used
+  cases used
+
+/-- Parts outside Class 2 report no permit identity, even when they carry a permit. -/
+theorem permitIdentities_other_class (r : Route) (a : Actor) (pid : PermitIdentity)
+    (other : ∀ site ∈ inventory r, site.actor = a →
+      actual site.entry ≠ .class2PermittedMiddleware) :
+    (a, pid) ∉ permitIdentities r := by
+  intro h
+  obtain ⟨site, mem, _, level, ha, _⟩ := (permitIdentities_mem_iff r a pid).mp h
+  exact other site mem ha level
+
+/-- Without validated middleware no identity is reported, even for a named permit. -/
+theorem permitIdentities_no_middleware (r : Route) (a : Actor) (pid : PermitIdentity)
+    (absent : ∀ site ∈ inventory r, site.actor = a → site.entry.middleware = none) :
+    (a, pid) ∉ permitIdentities r := by
+  intro h
+  obtain ⟨site, mem, _, _, ha, c, hm, _⟩ := (permitIdentities_mem_iff r a pid).mp h
+  rw [absent site mem ha] at hm
+  cases hm
+
+/-- A route whose used parts are all outside Class 2 reports the empty identity list. -/
+theorem permitIdentities_empty (r : Route)
+    (none2 : ∀ site ∈ inventory r, site.used = true →
+      actual site.entry ≠ .class2PermittedMiddleware) :
+    permitIdentities r = [] := by
+  apply List.eq_nil_iff_forall_not_mem.mpr
+  rintro ⟨a, pid⟩ h
+  obtain ⟨site, mem, used, level, _⟩ := (permitIdentities_mem_iff r a pid).mp h
+  exact none2 site mem used level
+
+/-- Every reported identity is keyed by a part of the route inventory that is in use. -/
+theorem permitIdentities_keyed (r : Route) (a : Actor) (pid : PermitIdentity)
+    (h : (a, pid) ∈ permitIdentities r) :
+    ∃ site ∈ inventory r, site.actor = a ∧ site.used = true ∧ site.entry.middleware.isSome := by
+  obtain ⟨site, mem, used, _, ha, c, hm, _⟩ := (permitIdentities_mem_iff r a pid).mp h
+  exact ⟨site, mem, ha, used, by simp [hm]⟩
+
 end UPProtocol.Basics.Heap

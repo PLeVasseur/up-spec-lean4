@@ -1533,4 +1533,77 @@ theorem queued_diagnostic_controls :
     (deliverDiagnostic stale).slots false = (closeAllDue diagnosticQueue 40).slots false ∧
     pendingDiagnostic (deliverDiagnostic forged) .inconsistentEvidence := by decide +kernel
 
+
+/-! ## W0C-HAMMERFIX-A1 `H1-07`: a held handle keeps its slot -/
+
+/-- Reuse needs a terminal outcome, released resources, and a handle the caller gave up by
+dropping it or abandoning the call; a forgotten handle never gives it up
+(`req~sdk-owned-frame-async-kept-forgotten-slot-not-reused~1`). -/
+theorem available_iff (s : Slot) :
+    available s = true ↔ s.outcome.isSome = true ∧ s.owned = [] ∧ s.forgotten = false ∧
+      (s.dropped = true ∨ s.outcome = some .abandoned) := by
+  simp [available, handleGivenUp, and_assoc]
+
+/-- Observing and cleaning up a delivered call whose handle is still held never frees its slot. -/
+theorem observed_cleanup_keeps_slot (s : Slot) (d : Delivery) (p : Pass)
+    (hOut : s.outcome = some (.delivered d)) (hk : s.dropped = false) :
+    available (retired (retired s (.delivered d) .observe) (.delivered d) (.cleanup p)) =
+      false := by
+  cases hf : s.forgotten <;> simp [retired, release, available, handleGivenUp, hOut, hk, hf]
+
+/-- While a delivered call's handle is held, a new invocation on that slot is refused with
+`ResourceExhausted` and overwrites nothing. -/
+theorem invoke_refused_while_handle_held (m : System) (now : Nat) (i : Bool) (args : Invocation)
+    (s : Slot) (d : Delivery) (hn : m.now ≤ now) (hs : m.slots i = some s)
+    (hOut : s.outcome = some (.delivered d)) (hk : s.dropped = false) :
+    step m now (.invoke i args) = refuse (closeAllDue m now) .resourceExhausted := by
+  simp [step, closeAllDue, hs, closeIfExpired, hOut, available, handleGivenUp, hk,
+    Nat.not_lt.mpr hn]
+
+namespace HammerFixA1
+
+private def inv1 : Invocation :=
+  { source := ⟨"client", 1, 1, 1, 0⟩, method := ⟨"server", 2, 1, 1, 1⟩, micros := 10000
+    payload := some [1], protectedRoute := false }
+private def inv2 : Invocation := { inv1 with payload := some [2] }
+private def answer (r : Request) : Arrival :=
+  let resp : Response := ⟨1, r.id, r.method, r.source, 10, .cs4, some 0, some [9], none⟩
+  let copy : ResponseCopy := ⟨0, resp, .plain, some 101, some 102⟩
+  { packet := copy
+    evidence := { request := r, tenure := 0, sample := 102, checked := copy
+                  gates := ⟨true, true, true, true⟩, wire := .plainChecked } }
+private def allPass : Pass := { ready := [.request, .result, .callback] }
+
+/-- `H1-07` regression on the Hammer-1 trace: after observe and cleanup with the handle still
+held the slot is not available, so the second invoke is refused with `ResourceExhausted` and
+tenure 0 survives. -/
+theorem h1_07_held_handle_regression :
+    let m0 := step {} 100 (.invoke false inv1)
+    let m1 := step m0 100 (.act false 0 (.submit .ok))
+    let r0 := ((m1.slots false).bind Slot.request).getD
+      ⟨0, 100, inv1.method, inv1.source, 10, .cs4, some [1], false, false⟩
+    let m2 := step m1 102 (.act false 0 (.response (answer r0)))
+    let m3 := step m2 103 (.act false 0 .observe)
+    let m4 := step m3 103 (.act false 0 (.cleanup allPass))
+    let m5 := step m4 104 (.invoke false inv2)
+    (m4.slots false).map (fun s => (s.tenure, s.dropped, s.observed.isSome, available s)) =
+      some (0, false, true, false) ∧
+    (m5.slots false).map (fun s => s.tenure) = some 0 ∧
+    m5.refusals = [.resourceExhausted] := by
+  decide +kernel
+
+/-- Control: once the caller gives the handle up after delivery, the slot is reused at once. -/
+theorem h1_07_dropped_reuse_control :
+    let m0 := step {} 100 (.invoke false inv1)
+    let m1 := step m0 100 (.act false 0 (.submit .ok))
+    let r0 := ((m1.slots false).bind Slot.request).getD
+      ⟨0, 100, inv1.method, inv1.source, 10, .cs4, some [1], false, false⟩
+    let m2 := step m1 102 (.act false 0 (.response (answer r0)))
+    let m3 := step m2 103 (.act false 0 (.abandon allPass))
+    let m4 := step m3 104 (.invoke false inv2)
+    (m4.slots false).map (fun s => s.tenure) = some 1 ∧ m4.refusals = [] := by
+  decide +kernel
+
+end HammerFixA1
+
 end UPProtocol.Execution.Rpc

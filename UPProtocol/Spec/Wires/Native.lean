@@ -536,12 +536,18 @@ def meaningful (a : Agreement) (h : Nat) (bs : Bytes) : Bytes :=
   let spans := (a.release.map Release.spans).getD []
   spans.flatMap fun s => (bs.drop (offset a h + s.offset)).take s.size
 
-/-- Protected non-response ingress wire checks on an already admitted packet. -/
+/-- Protected non-response ingress wire checks on an already admitted packet. A sender outside
+the declared-sender membership is refused first. Otherwise a corrupt frame is refused as
+corrupt whatever data ID it names; only an intact frame binds its source, and an unbindable
+source naming an undeclared Data-ID is refused as undeclared
+(`req~wire-e2e-corrupt-first~1`, `req~wire-e2e-undeclared-before-mismatch~1`). -/
 def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Report := Id.run do
-  let .bound n := bindSource t.plan pkt.sender | return reject .metadata
+  if !member t.plan pkt.sender then return reject .metadata
   let k := Replay.incoming t.plan.key
   let bs := pkt.bytes
   if !integrity k bs (meaningful a (headerSize k) bs) true then return reject (.wire .corrupt)
+  let .bound n := bindSource t.plan pkt.sender |
+    return reject ((unboundFault t.plan (field bs 0 4)).elim .metadata .wire)
   if let some why := classifyID n (field bs 0 4) then return reject (.wire why)
   let p := t.policy n.expected
   if !Replay.eligible p || !Replay.onRoute t.plan.key p.route then return reject .metadata
@@ -555,15 +561,19 @@ def ingress (t : Replay.Table) (a : Agreement) (pkt : Rpc.Packet) : Report := Id
   return {outcome, update := some receipt}
 
 /-- Independently evaluate the wire response branch from acquired bytes and route constants
-inside the wire rather than trusting a pre-CRC branch argument. -/
+inside the wire rather than trusting a pre-CRC branch argument. After the declared-sender
+membership, length and integrity precede source binding, matching the serialized reply order
+(`req~wire-e2e-corrupt-first~1`, `req~wire-e2e-undeclared-before-mismatch~1`). -/
 def verifyReplyWire (c : Rpc.Client) (a : Agreement) (pkt : Rpc.Packet) : Report := Id.run do
-  let .bound n := bindSource c.plan pkt.sender | return reject .metadata
+  if !member c.plan pkt.sender then return reject .metadata
   let bs := pkt.bytes
   let some br := selectResponse (extent a 48) bs | return reject .length
   let result := field bs 29 1
   let inner := if br = .value then meaningful a 48 bs else []
   let row := decide (br = .value ↔ result = 0)
   if !integrity .response bs inner row then return reject (.wire .corrupt)
+  let .bound n := bindSource c.plan pkt.sender |
+    return reject ((unboundFault c.plan (field bs 0 4)).elim .metadata .wire)
   if let some why := classifyID n (field bs 0 4) then return reject (.wire why)
   match Rpc.checkEcho ⟨c.clientID,c.sent,pkt.outer⟩ bs with
   | some .misaddressed => return reject .misaddressed

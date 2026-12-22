@@ -290,13 +290,15 @@ inductive Verdict where
   deriving DecidableEq, Repr
 
 /-- Judge one arrival. Clock failure and call expiry concern the call; response age and the
-operation bound concern only this frame. -/
+operation bound concern only this frame. A positive matched TTL whose creation time is missing
+cannot be shown unexpired, so it fails closed as `.responseAged`
+(`dsn~up-attributes-ttl-timeout~3`). -/
 def timeVerdict (deadline : Nat) (k : Clocks) : Verdict :=
   match k.wall with
   | none => .clockFailed
   | some now =>
     if !isWithinDeadline now deadline then .callExpired
-    else if k.created.any (fun t => k.ttl.any (fun ttl => 0 < ttl && t + ttl < now)) then
+    else if k.ttl.any (fun ttl => 0 < ttl && k.created.all (fun t => t + ttl < now)) then
       .responseAged
     else if !k.operation then .operationExpired
     else .onTime
@@ -461,9 +463,16 @@ structure ChargeHistory where
   /-- Frame identities already debited. -/
   chargedFrames : List Nat := []
 
-/-- Debit a refused frame identity at most once into the tied plan's store. -/
+/-- A single-frame debit: its cause is charged to the frame, it names the bin that
+`counterFor` selects for that cause, and it carries exactly one increment. -/
+def Charge.unitEligible (d : Charge) : Bool :=
+  d.cause.chargesFrame && d.counter == counterFor d.cause && d.count == 1
+
+/-- Debit a refused frame identity at most once into the tied plan's store. Only a
+`Charge.unitEligible` charge naming the tied plan's key is posted; any other charge is
+refused before the frame is recorded, so it changes nothing. -/
 def postOnce (h : ChargeHistory) (frameId : Nat) (p : Plan) (d : Charge) : ChargeHistory :=
-  if frameId ∈ h.chargedFrames || d.route != p.key then h
+  if frameId ∈ h.chargedFrames || d.route != p.key || !d.unitEligible then h
   else { ledger := postTo h.ledger p d, chargedFrames := frameId :: h.chargedFrames }
 
 /-- Release the arrival claim in the same tenure and retain separate refusal records. -/
@@ -540,23 +549,34 @@ structure Update where
   timeout : Option Timeout := none
 
 /-- Acceptance at equality precedes expiry. A refused arrival releases its claim.
-Only an idle timer or the time gate can expire a call. Earlier refusals never run the clock.
+Only an idle timer, the time gate or the instant's own reading can expire a call. Earlier
+refusals never run the clock.
 An idle observation at exactly `t = D` commits nothing: the timer ends a still-pending call only
-on the first decision strictly after `D`, or on a failed wall-clock read. -/
+on the first decision strictly after `D`, or on a failed wall-clock read. A provisional arrival
+claim never delays expiry: the expiring timer revokes the claim and closes the call once
+(`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`). Any other refusal keeps
+the call pending only at a timely readable instant (`t ≤ D`). Delivered with a reading after `D`
+or a failed read, the refusal is recorded and the call expires at that same instant, as a late
+or unreadable success does, so no verdict paired with a late or failed reading can leave an
+expired call open for a later rolled-back reading to complete. -/
 def step {α : Type} (c : Client) (now : Option Nat) (event : Event c α) : Update :=
   let stop := fun x : Client => Update.mk {x with openCall := false} (some (timeoutName x))
   match event with
   | .timer =>
-    if c.openCall && !c.claimed && now.all (fun t => c.deadline < t) then stop c
+    if c.openCall && now.all (fun t => c.deadline < t) then stop {c with claimed := false}
     else {call := c}
   | .arrival _ (.error .ttl) => stop {c with claimed := false}
   | .arrival _ (.error .clockFailure) => stop {c with claimed := false}
-  | .arrival token (.error why) => {call := refuse token why}
+  | .arrival token (.error why) =>
+    if now.any (fun t => t ≤ c.deadline) then {call := refuse token why}
+    else stop (refuse token why)
   | .arrival token (.ok result) =>
     if now.any (fun t => t ≤ c.deadline) then {call := accept token result}
     else stop {c with claimed := false}
 
-/-- Serialized idle event. Reusing the returned state prevents repeat timeout reports. -/
+/-- Serialized idle event, signalled by the caller. Reusing the returned state prevents repeat
+timeout reports. Expiry strictly after `D` or on a failed read also revokes a provisional
+claim; at `t = D` the call stays pending. -/
 def expire (c : Client) (now : Nat) : Update := step (α := Unit) c (some now) .timer
 
 /-- Server-side wire disposition, separate from the client's numerical validation. -/

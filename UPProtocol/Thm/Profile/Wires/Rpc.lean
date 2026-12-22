@@ -39,11 +39,38 @@ open UPProtocol.Wires.E2E
 open UPProtocol.Wires.Replay
 open UPProtocol.Wires.Rpc
 
+/-- A call is due exactly when it is open and the instant is strictly past `D` or unreadable.
+At `t = D`, and at every earlier readable instant, an open call is not due; a closed call is
+never due. -/
+theorem call_due_iff (c : Client) (now : Option Nat) :
+    callDue c now = true ↔ c.openCall = true ∧ ∀ t, now = some t → c.deadline < t := by
+  unfold callDue
+  cases now <;> simp
+
+/-- A due call expires first, whatever the event of that instant is. The call closes with the
+claim revoked and names exactly the cause it had before this instant: its last timely refusal
+and advisory are untouched, so a late or unreadable arrival can neither complete the call nor
+replace its expiry diagnostic (`req~ssr-rpc-ttl-end-names-last-refusal~3`). -/
+theorem arbitrate_due_expires_first {α : Type} (c : Client) (now : Option Nat)
+    (ev : Event c α) (due : callDue c now = true) :
+    let u := arbitrateStep c now ev
+    u = Rpc.step (α := Unit) c now .timer ∧
+    u.call.openCall = false ∧ u.call.claimed = false ∧ u.call.last = c.last ∧
+    u.call.advisory = c.advisory ∧ u.timeout = some (timeoutName c) := by
+  have parts : c.openCall = true ∧ now.all (fun t => decide (c.deadline < t)) = true := by
+    simpa [callDue] using due
+  simp [arbitrateStep, due, Rpc.step, parts.1, parts.2, timeoutName]
+
+/-- On a call that is not due the arbitration is exactly the neutral frame step. -/
+theorem arbitrate_timely_is_step {α : Type} (c : Client) (now : Option Nat) (ev : Event c α)
+    (timely : callDue c now = false) : arbitrateStep c now ev = Rpc.step c now ev := by
+  simp [arbitrateStep, timely]
+
 /-- A timely terminal success at exact deadline `D` wins and is not expired. -/
 theorem arbitrate_success_at_deadline_wins {α : Type} {c : Client} (token : Claim c) (v : α) :
     let u := arbitrateStep c (some c.deadline) (.arrival token (.ok (.value v)))
     u.call.openCall = false ∧ u.timeout = none := by
-  simp [arbitrateStep, Rpc.step, Rpc.accept, Rpc.claimed]
+  simp [arbitrateStep, callDue, Rpc.step, Rpc.accept, Rpc.claimed]
 
 /-- Under `req~ssr-wait-returns~5`, a still-false check at exact deadline `t = D` commits
 nothing, so a qualifying terminal response serialized at the same instant `t = D` still
@@ -54,7 +81,7 @@ theorem arbitrate_still_pending_at_deadline_then_same_instant_commits {α : Type
     u1 = {call := c} ∧
     let u2 := arbitrateStep c (some c.deadline) (.arrival token (.ok (.value v)))
     u2.call.openCall = false ∧ u2.timeout = none := by
-  simp [arbitrateStep, Rpc.step, Rpc.accept, Rpc.claimed]
+  simp [arbitrateStep, callDue, Rpc.step, Rpc.accept, Rpc.claimed]
 
 /-- An advisory at exactly `D` is recorded and the call stays pending: the
 still-pending observation at `D` commits nothing. -/
@@ -62,7 +89,7 @@ theorem arbitrate_advisory_at_deadline_pending {α : Type} {c : Client} (token :
     (k : Nat) :
     let u := arbitrateStep (α := α) c (some c.deadline) (.arrival token (.ok (.advisory k)))
     u.call.openCall = true ∧ u.call.advisory = some k ∧ u.timeout = none := by
-  simp [arbitrateStep, Rpc.step, Rpc.accept, Rpc.claimed, token.pending]
+  simp [arbitrateStep, callDue, Rpc.step, Rpc.accept, Rpc.claimed, token.pending]
 
 /-- After an advisory at `D`, the first decision strictly after `D` closes the
 call naming that advisory. -/
@@ -71,32 +98,59 @@ theorem arbitrate_advisory_closes_after_deadline {α : Type} {c : Client} (token
     let u := arbitrateStep (α := α) c (some c.deadline) (.arrival token (.ok (.advisory k)))
     let v := arbitrateStep (α := Unit) u.call (some t) .timer
     v.call.openCall = false ∧ v.timeout = some (.advisory k) := by
-  simp [arbitrateStep, Rpc.step, Rpc.accept, Rpc.claimed, Rpc.timeoutName, token.pending,
-    late]
+  simp [arbitrateStep, callDue, Rpc.step, Rpc.accept, Rpc.claimed, Rpc.timeoutName,
+    token.pending, late]
 
-/-- A membership refusal strictly after `D` records the refusal (preserving the membership
-short-circuit) AND closes the due call via the independent timer step. -/
+/-- A refusal that arrives strictly after `D`, membership included, closes the due call without
+being recorded: the call names the cause it had at `D`, never the late frame's. -/
 theorem arbitrate_membership_after_deadline_closes {α : Type} {c : Client} (token : Claim c)
-    (now : Nat) (hDue : c.deadline < now) :
-    let u := arbitrateStep (α := α) c (some now) (.arrival token (.error .membership))
-    u.call.openCall = false ∧ u.call.last = some .membership ∧
-    u.timeout = some (timeoutName (refuse token .membership)) := by
-  simp [arbitrateStep, Rpc.step, Rpc.refuse, Rpc.claimed, token.pending, hDue]
+    (now : Nat) (hDue : c.deadline < now) (why : Failure) :
+    let u := arbitrateStep (α := α) c (some now) (.arrival token (.error why))
+    u.call.openCall = false ∧ u.call.last = c.last ∧ u.timeout = some (timeoutName c) := by
+  have due : callDue c (some now) = true := by simp [callDue, token.pending, hDue]
+  have h := arbitrate_due_expires_first (α := α) c (some now) (.arrival token (.error why)) due
+  exact ⟨h.2.1, h.2.2.2.1, h.2.2.2.2.2⟩
 
 /-- A membership refusal at exactly `D` leaves the call pending. -/
 theorem arbitrate_membership_at_deadline_pending {α : Type} {c : Client} (token : Claim c) :
     let u := arbitrateStep (α := α) c (some c.deadline) (.arrival token (.error .membership))
     u.call.openCall = true ∧ u.timeout = none := by
-  simp [arbitrateStep, Rpc.step, Rpc.refuse, Rpc.claimed, token.pending]
+  simp [arbitrateStep, callDue, Rpc.step, Rpc.refuse, Rpc.claimed, token.pending]
+
+/-- A timely refusal is recorded and leaves the call pending; it is then the cause that a later
+expiry names. A refusal at a late instant never takes its place. -/
+theorem arbitrate_timely_refusal_named_at_expiry {α : Type} {c : Client} (token : Claim c)
+    (t later : Nat) (timely : t ≤ c.deadline) (late : c.deadline < later)
+    (why other : Failure) (quiet : c.advisory = none) :
+    let u := arbitrateStep (α := α) c (some t) (.arrival token (.error why))
+    (why ≠ .ttl ∧ why ≠ .clockFailure → u.call.openCall = true ∧ u.call.last = some why ∧
+      ∀ token' : Claim u.call,
+        (arbitrateStep (α := α) u.call (some later) (.arrival token' (.error other))).timeout =
+          some (.refusal why)) := by
+  intro u named
+  have open_ : callDue c (some t) = false := by simp [callDue, Nat.not_lt.mpr timely]
+  have shape : u = {call := refuse token why} := by
+    show arbitrateStep c (some t) (.arrival token (.error why)) = _
+    rw [arbitrate_timely_is_step c _ _ open_]
+    cases why <;> simp_all [Rpc.step]
+  refine ⟨by rw [shape]; exact token.pending, by rw [shape]; rfl, fun token' => ?_⟩
+  have due : callDue u.call (some later) = true := by
+    simp [callDue, shape, Rpc.refuse, Rpc.claimed, late, token.pending]
+  have h := arbitrate_due_expires_first (α := α) u.call (some later)
+    (.arrival token' (.error other)) due
+  rw [h.2.2.2.2.2]
+  simp [shape, timeoutName, Rpc.refuse, Rpc.claimed, quiet]
 
 /-- Under `req~ssr-wait-returns~5`, a failed wall-clock read (`now = none`) expires a
-still-pending call, including after a nonterminal membership refusal, while preserving the
-membership short-circuit record. -/
-theorem arbitrate_clock_failure_expires_pending {α : Type} {c : Client} (token : Claim c) :
-    let u := arbitrateStep (α := α) c none (.arrival token (.error .membership))
-    u.call.openCall = false ∧ u.call.last = some .membership ∧
-    u.timeout = some (timeoutName (refuse token .membership)) := by
-  simp [arbitrateStep, Rpc.step, Rpc.refuse, Rpc.claimed, token.pending]
+still-pending call before any frame of that instant: the refusal is not recorded, and the call
+names the cause it already had. -/
+theorem arbitrate_clock_failure_expires_pending {α : Type} {c : Client} (token : Claim c)
+    (why : Failure) :
+    let u := arbitrateStep (α := α) c none (.arrival token (.error why))
+    u.call.openCall = false ∧ u.call.last = c.last ∧ u.timeout = some (timeoutName c) := by
+  have due : callDue c none = true := by simp [callDue, token.pending]
+  have h := arbitrate_due_expires_first (α := α) c none (.arrival token (.error why)) due
+  exact ⟨h.2.1, h.2.2.2.1, h.2.2.2.2.2⟩
 
 /-- Under `req~ssr-wait-returns~5`, first readiness observed strictly after `D` (`t > D`) is
 too late and commits expiry rather than accepting the value. -/
@@ -104,14 +158,14 @@ theorem arbitrate_late_arrival_expires {α : Type} {c : Client} (token : Claim c
     (t : Nat) (late : c.deadline < t) :
     let u := arbitrateStep c (some t) (.arrival token (.ok (.value v)))
     u.call.openCall = false ∧ u.timeout = some (timeoutName {c with claimed := false}) := by
-  simp [arbitrateStep, Rpc.step, Nat.not_le.mpr late]
+  simp [arbitrateStep, callDue, Rpc.step, token.pending, late]
 
 /-- Under `req~ssr-wait-returns~5`, once a call has committed (`openCall = false`), neither a
 subsequent late timer nor a failed clock read alters it or emits a second timeout. -/
 theorem arbitrate_committed_preserved (c : Client) (now : Option Nat)
     (closed : c.openCall = false) :
     arbitrateStep (α := Unit) c now .timer = {call := c} := by
-  simp [arbitrateStep, Rpc.step, closed]
+  simp [arbitrateStep, callDue, Rpc.step, closed]
 
 /-- The profile answer is the neutral classifier under the Rust finality rule over the
 shared undeliverability fact. -/
@@ -393,7 +447,7 @@ theorem profile_time_checked (deadline : Nat) (k : Clocks) :
     profileTime deadline k = .onTime ↔ timeVerdict deadline k = .onTime ∧
       k.ageDecided = true := by
   unfold profileTime
-  cases timeVerdict deadline k <;> cases k.ageDecided <;> simp
+  cases timeVerdict deadline k <;> cases k.ageDecided <;> simp <;> split <;> simp
 
 #guard profileTime 100 ⟨some 99, some 88, some 10, true⟩ == .responseAged
 #guard profileTime 100 ⟨some 99, none, some 10, true⟩ == .responseAged
@@ -408,6 +462,85 @@ theorem profile_time_agrees (d : Nat) (k : Clocks) (h : k.ageDecided = true) :
     profileTime d k = timeVerdict d k := by
   unfold profileTime
   cases timeVerdict d k <;> simp [h]
+  intro positive gone
+  unfold Clocks.ageDecided at h
+  cases ttl : k.ttl with
+  | none => simp [ttl] at positive
+  | some t =>
+    simp only [ttl, Option.any_some, decide_eq_true_eq] at positive
+    simp only [ttl, gone, Option.isSome_none, Bool.and_false, Bool.or_false, beq_iff_eq,
+      Option.some.injEq] at h
+    omega
+
+/-- A missed operation bound keeps its own name whenever the frame is not already refused by
+the message expiry rule. In particular an absent matched TTL, an explicit zero TTL and a
+positive TTL with a creation instant all leave it `operationExpired`; it is never reported as
+response age (`req~rpc-ttl-order~1`). -/
+theorem operation_bound_keeps_name (deadline : Nat) (k : Clocks)
+    (missed : timeVerdict deadline k = .operationExpired)
+    (evidence : k.ttl.any (0 < ·) = false ∨ k.created.isSome = true) :
+    profileTime deadline k = .operationExpired := by
+  unfold profileTime
+  rw [missed]
+  rcases evidence with none_ | some_
+  · simp [none_]
+  · cases made : k.created with
+    | none => simp [made] at some_
+    | some t => simp
+
+/-- With no matched TTL at all, a missed operation bound is `operationExpired`. -/
+theorem operation_bound_without_ttl (deadline : Nat) (k : Clocks)
+    (missed : timeVerdict deadline k = .operationExpired) (absent : k.ttl = none) :
+    profileTime deadline k = .operationExpired :=
+  operation_bound_keeps_name deadline k missed (.inl (by simp [absent]))
+
+/-- A positive matched TTL with no creation instant is refused at the age gate, ahead of the
+operation gate, under the message expiry rule (`dsn~up-attributes-ttl-timeout~3`). -/
+theorem positive_ttl_without_creation_aged (deadline : Nat) (k : Clocks)
+    (missed : timeVerdict deadline k = .operationExpired)
+    (positive : k.ttl.any (0 < ·) = true) (gone : k.created = none) :
+    profileTime deadline k = .responseAged := by
+  unfold profileTime
+  rw [missed]
+  simp [positive, gone]
+
+/-- Call expiry and a failed call clock pass through unchanged, and so does an observed age
+fault. The profile only ever adds a refusal; it never turns one cause into `onTime`. -/
+theorem profile_time_call_verdicts (deadline : Nat) (k : Clocks) :
+    (timeVerdict deadline k = .callExpired → profileTime deadline k = .callExpired) ∧
+    (timeVerdict deadline k = .clockFailed → profileTime deadline k = .clockFailed) ∧
+    (timeVerdict deadline k = .responseAged → profileTime deadline k = .responseAged) := by
+  unfold profileTime
+  refine ⟨fun v => ?_, fun v => ?_, fun v => ?_⟩ <;> rw [v]
+
+/-- Exactly three ways lead to `responseAged`: an observed age fault, a timely frame without a
+complete age judgment, and a missed operation bound on a positive-TTL frame without a creation
+instant. -/
+theorem profile_time_aged_iff (deadline : Nat) (k : Clocks) :
+    profileTime deadline k = .responseAged ↔
+      timeVerdict deadline k = .responseAged ∨
+      (timeVerdict deadline k = .onTime ∧ k.ageDecided = false) ∨
+      (timeVerdict deadline k = .operationExpired ∧ k.ttl.any (0 < ·) = true ∧
+        k.created = none) := by
+  unfold profileTime
+  cases timeVerdict deadline k <;> cases k.ageDecided <;> simp <;> split <;> simp_all
+
+/-- H2-04b regression. A missed operation bound with no matched TTL, with a zero TTL, or with a
+positive TTL and a creation instant is named `operationExpired`. A positive TTL without a
+creation instant is `responseAged` with or without the operation fault, and call expiry and a
+failed clock still come first. -/
+theorem operation_precedence_regression :
+    profileTime 2000 ⟨some 50, some 10, none, false⟩ = .operationExpired ∧
+    profileTime 2000 ⟨some 50, none, none, false⟩ = .operationExpired ∧
+    profileTime 2000 ⟨some 50, none, some 0, false⟩ = .operationExpired ∧
+    profileTime 2000 ⟨some 50, some 10, some 100, false⟩ = .operationExpired ∧
+    profileTime 2000 ⟨some 50, none, some 100, false⟩ = .responseAged ∧
+    profileTime 2000 ⟨some 50, none, some 100, true⟩ = .responseAged ∧
+    profileTime 2000 ⟨some 50, some 10, none, true⟩ = .responseAged ∧
+    profileTime 2000 ⟨some 500, some 10, some 100, false⟩ = .responseAged ∧
+    profileTime 2000 ⟨some 2001, some 10, none, false⟩ = .callExpired ∧
+    profileTime 2000 ⟨none, some 10, none, false⟩ = .clockFailed := by
+  decide
 
 /-- Repeated delivery is never certified by the server as impossible. -/
 theorem duplicate_advisory (p : Policy) (x : Slot) (s : Stamp) (rpc : p.route = .request) :

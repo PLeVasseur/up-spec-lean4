@@ -18,7 +18,10 @@ import UPProtocol.Thm.Safety.StrictMode
   `req~ssr-strict-report-claims-evidence-state~2`
 * safety/elements/up-rust/strict-mode/how-checks-run.adoc
   `req~ssr-strict-report-capacity-preflight~2`,
-  `req~ssr-strict-report-capacity-shortage-refused~1`
+  `req~ssr-strict-report-capacity-shortage-refused~1`, `req~ssr-strict-lock~1`,
+  `req~ssr-strict-lock-deployment-data-refused~1`
+* safety/elements/up-rust/strict-mode/states.adoc
+  `req~ssr-strict-default-state-locked~1`
 * safety/elements/up-rust/strict-mode/report-guarantees.adoc
   `req~ssr-strict-report-guarantee-admitted-gate~1`,
   `req~ssr-strict-report-guarantee-no-narrow-broadening~1`,
@@ -26,14 +29,50 @@ import UPProtocol.Thm.Safety.StrictMode
   `req~ssr-strict-report-rg-required~1`, `req~ssr-strict-report-rg-established~1`,
   `req~ssr-strict-report-rg-admitted~1`
 * safety/elements/up-rust/strict-mode/report-duties-and-warnings.adoc
-  `req~ssr-strict-report-skipped-checks~1`, `req~ssr-strict-report-ran-check-findings~1`
+  `req~ssr-strict-report-skipped-checks~1`, `req~ssr-strict-report-ran-check-findings~1`,
+  `req~ssr-strict-report-duties-custom-platform~1`,
+  `req~ssr-strict-report-duties-custom-platform-contract-test~1`
+* safety/elements/up-rust/strict-mode/enforce-capability-and-selections.adoc
+  `req~ssr-strict-rule-custom-platform~1`
+* safety/elements/up-rust/strict-mode/enforce-authority-and-report-state.adoc
+  `req~ssr-strict-rules-report-state~1`, `req~ssr-strict-rules-report-no-refusal~1`
+* safety/elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc
+  `aou~seooc-custom-evidence-named~1`
 * basics/resources/resource-guarantees.adoc `def~sdk-guarantee-scope-status~3`,
   `req~sdk-guarantee-setup-refusal-status~4`
 * safety/requirements/up-rust/basics/resources/heap-invariants-and-guarantees.adoc
   `req~ssr-guarantee-ambiguous-refused~1`, `req~ssr-guarantee-ambiguous-scope-refused~1`
-* safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`
+* safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc
+  `req~ssr-strict-report-named-refusals~1`
+* safety/requirements/up-rust/up-l1/runtime/transitive-cleanup-and-capacity.adoc
+  `req~ssr-recovery-claim-refused~1`, `req~ssr-recovery-claim-refusal-named-element~1`,
+  `req~ssr-throughput-claim-refused-element~1`, `req~ssr-throughput-claim-refusal-named-element~1`
+* safety/requirements/up-rust/up-l1/runtime/mode-entry.adoc `req~ssr-mode-entry~1`,
+  `req~ssr-mode-entry-route-refused~1`,
+  `req~ssr-mode-entry-refusal-names-route~1`,
+  `req~ssr-mode-entry-refusal-names-setting~1`,
+  `req~ssr-mode-entry-clock-unreadable-refused~1`,
+  `req~ssr-mode-entry-clock-unreadable-error~1`,
+  `req~ssr-mode-entry-provider-failed-refused~1`,
+  `req~ssr-mode-entry-provider-failed-error~1`
 * safety/requirements/up-rust/up-l1/runtime/mode-one-way-and-init-failure.adoc
-  `req~ssr-mode-one-way~2`, `req~ssr-mode-fresh-checks-again~1`
+  `req~ssr-mode-one-way~2`, `req~ssr-mode-ends-with-process~1`,
+  `req~ssr-mode-fresh-checks-again~1`, `req~ssr-mode-fresh-places-again~1`,
+  `req~ssr-mode-fresh-no-reuse-runtime-value~1`, `req~ssr-mode-init-failure-consumes-value~1`,
+  `req~ssr-mode-init-failure-names-cause~1`, `req~ssr-mode-init-failure-names-route~1`,
+  `req~ssr-mode-init-failure-names-setter~1`
+* safety/requirements/up-rust/up-l1/runtime/setup-refusal-dispositions.adoc
+  `req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-first~1`,
+  `req~ssr-init-disposition-established-before-acquisition~1`,
+  `req~ssr-init-disposition-happens~1`, `req~ssr-init-destroyed-at-most-once~2`,
+  `req~ssr-init-destroyed-on-refusing-path~2`, `req~ssr-init-retain-startup-only~1`,
+  `req~ssr-init-no-release-service~1`, `req~ssr-init-no-pending-cleanup-queue~2`
+* safety/requirements/up-rust/up-l1/runtime/setup-refusal-and-restart.adoc
+  `req~ssr-init-refusal-returned-after-dispositions~1`,
+  `req~ssr-init-refusal-reachable-storage-kept~1`, `req~ssr-mode-restart~1`
+* safety/elements/up-rust/assumptions-of-use/supervision-and-isolation.adoc
+  `aou~seooc-supervisor-restart~1`, `aou~seooc-supervisor-restarts-or-safe-state~1`,
+  `aou~seooc-no-runtime-recovery~1`, `aou~seooc-whole-domain-restart~1`
 * safety/elements/up-rust/build/build-checks-and-classic-routes.adoc
   `req~ssr-asil-build-check-refuses-unwind~1`
 * safety/elements/up-rust/assumptions-of-use/build-configuration.adoc
@@ -157,6 +196,48 @@ theorem conflicts_len (rs : List Route) : (conflicts rs).length ≤ 3 * rs.lengt
       simp only [Nat.mul_add, Nat.add_mul, Nat.mul_one]; omega
     omega
 
+/-- Conflicts are bounded by three per unordered pair of distinct routes, which leaves room for
+the duplicate-key refusal inside the `3 * n * n` reservation whenever a route exists. -/
+theorem conflicts_len_pairs (rs : List Route) :
+    (conflicts rs).length ≤ 3 * rs.length * (rs.length - 1) := by
+  induction rs with
+  | nil => simp [conflicts]
+  | cons a rest ih =>
+    rw [conflicts]
+    have e := eraseDups_len
+      ((rest.flatMap fun b => (disagreements a b).map fun k => (a.routeId, k)) ++
+      conflicts rest)
+    have f : (rest.flatMap fun b => (disagreements a b).map fun k => (a.routeId, k)).length ≤
+        rest.length * 3 := by
+      rw [List.length_flatMap]
+      exact sum_le_mul _ _ 3 fun b _ => by simpa using disagreements_len a b
+    simp only [List.length_append, List.length_cons, Nat.add_sub_cancel] at e ⊢
+    have grow : 3 * rest.length * (rest.length - 1) + 3 * rest.length ≤
+        3 * (rest.length + 1) * rest.length := by
+      cases rest.length with
+      | zero => simp
+      | succ k =>
+        have : 3 * (k + 1 + 1) * (k + 1) = 3 * (k + 1) * k + 3 * (k + 1) + 3 * (k + 1) := by
+          simp only [Nat.mul_add, Nat.add_mul, Nat.mul_one]; omega
+        simp only [Nat.add_sub_cancel]
+        omega
+    omega
+
+/-- With no route there is no duplicate key, so the duplicate-key refusal and all route conflicts
+together fit the `3 * n * n` reservation. -/
+theorem route_refusals_len (rs : List Route) :
+    (conflicts rs).length + (if normalized rs = true then 0 else 1) ≤
+      3 * rs.length * rs.length := by
+  have hc := conflicts_len_pairs rs
+  cases rs with
+  | nil => simp [conflicts, normalized]
+  | cons a rest =>
+    simp only [List.length_cons, Nat.add_sub_cancel] at hc ⊢
+    have : 3 * (rest.length + 1) * (rest.length + 1) =
+        3 * (rest.length + 1) * rest.length + 3 * (rest.length + 1) := by
+      simp only [Nat.mul_add, Nat.mul_one]
+    split <;> omega
+
 /-- Reserve up to three findings per requested revision, including an uncited claim. -/
 theorem package_len (r : Route) (e : Evidence) (others : List Route) :
     (packageTriggers r e others).length ≤ 3 * (citedPackages r).length + 1 := by
@@ -224,10 +305,91 @@ theorem budget_len (m : Mode) (peers : List Route) :
   · simp
   · exact List.length_filterMap_le _ _
 
+/-- Route builds never exceed the declared routes; under a strict-build lock conflict none run
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem buildsFor_length_le (s : Setup) : (buildsFor s).length ≤ s.routes.length := by
+  unfold buildsFor; split <;> simp
+
+/-- Away from a strict-build lock conflict every declared route is built. -/
+theorem buildsFor_unlocked (s : Setup) (free : strictLockConflict s = false) :
+    buildsFor s = s.routes.map fun r =>
+      { buildRoute s.mode (s.resolve r) s.evidence s.resolvedRoutes with route := r } := by
+  simp [buildsFor, free]
+
+/-- Under a strict-build lock conflict no route build executes in any mode
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem buildsFor_locked (s : Setup) (conflict : strictLockConflict s = true) :
+    buildsFor s = [] := by
+  simp [buildsFor, conflict]
+
+/-- Every recorded execution was scheduled and ready. -/
+theorem mem_checkKeys {s : Setup} {k : CheckKey} (mem : k ∈ checkKeys s) :
+    k ∈ plannedKeys s ∧ executed s k = true := by
+  unfold checkKeys at mem
+  split at mem
+  · simp at mem
+  · exact List.mem_filter.mp (List.mem_eraseDups.mp mem)
+
+/-- Executions never exceed the schedule. -/
+theorem checkKeys_length_le (s : Setup) : (checkKeys s).length ≤ (plannedKeys s).length := by
+  unfold checkKeys
+  split
+  · simp
+  · exact Nat.le_trans (eraseDups_len _) (List.length_filter_le _ _)
+
+/-- Away from a strict-build lock conflict every scheduled, ready check executes. -/
+theorem checkKeys_unlocked (s : Setup) (free : strictLockConflict s = false) :
+    checkKeys s = ((plannedKeys s).filter (executed s)).eraseDups := by
+  simp [checkKeys, free]
+
+/-- Away from a strict-build lock conflict every declared route has its build.
+-/
+theorem mem_buildsFor {s : Setup} (free : strictLockConflict s = false) {r : Route}
+    (mem : r ∈ s.routes) :
+    { buildRoute s.mode (s.resolve r) s.evidence s.resolvedRoutes with route := r } ∈
+      buildsFor s := by
+  rw [buildsFor_unlocked s free]
+  exact List.mem_map.mpr ⟨r, mem, rfl⟩
+
+/-- Route-build findings are findings of the setup. -/
+theorem mem_allFindings_of_build {s : Setup} {f : Finding} (h : f ∈ buildFindings s) :
+    f ∈ allFindings s :=
+  List.mem_append_left _ (List.mem_append_left _ h)
+
+/-- Transition findings are findings of the setup. -/
+theorem mem_allFindings_of_transition {s : Setup} {f : Finding} (h : f ∈ transitionFindings s) :
+    f ∈ allFindings s :=
+  List.mem_append_left _ (List.mem_append_right _ h)
+
+/-- A strict-build lock conflict is always named in the setup refusals
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem setupErrors_lock (s : Setup) (conflict : strictLockConflict s = true) :
+    (Subject.setup, Cause.policy strictLockFinding) ∈ setupErrors s := by
+  simp [setupErrors, coreErrors, strictLockErrors, conflict]
+
+/-- A strict-build lock conflict always refuses `prepare`, in every mode and on every capacity
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem prepare_lock_refused (s : Setup) (conflict : strictLockConflict s = true) :
+    (prepare s).errors ≠ [] := by
+  have mem := setupErrors_lock s conflict
+  unfold prepare
+  split
+  · exact List.ne_nil_of_mem mem
+  · split
+    · simp
+    · exact List.ne_nil_of_mem mem
+
+/-- An admitted setup has no strict-build lock conflict. -/
+theorem prepare_ok_unlocked (s : Setup) (ok : (prepare s).errors = []) :
+    strictLockConflict s = false := by
+  cases h : strictLockConflict s with
+  | false => rfl
+  | true => exact absurd ok (prepare_lock_refused s h)
+
 /-- All active findings fit the setup-data finding bound. -/
 theorem findings_len (s : Setup) : (allFindings s).length ≤ findingBound s := by
-  unfold allFindings findingBound buildFindings transitionFindings
-  rw [List.length_append]
+  unfold allFindings findingBound buildFindings transitionFindings strictLockFindings
+  simp only [List.length_append]
   have composition : (compositionFindings s).length ≤
       2 * (requiredChecks s).length +
         (3 * (helperRequests s).length + (admissionPlan s).length + 1) := by
@@ -259,14 +421,27 @@ theorem findings_len (s : Setup) : (allFindings s).length ≤ findingBound s := 
     have := List.length_filterMap_le runAdmission (admissionPlan s)
     simp only [List.length_append]
     omega
-  rw [List.length_append]
+  have custom : (customPlatformFindings s).length ≤
+      if s.customPlatform && s.mode != .off then 1 else 0 := by
+    unfold customPlatformFindings
+    cases s.mode <;> cases s.customPlatform <;> simp <;> split <;> simp
+  have lock : (if strictLockConflict s then [strictLockFinding] else []).length ≤
+      if strictLockConflict s then 1 else 0 := by
+    split <;> simp
   have bound := transition_len s.mode (observedGraph s) s.utcNs s.releaseDay
     (s.routes.any Route.claimsAsil)
-  apply Nat.add_le_add _ (Nat.add_le_add bound composition)
-  apply Nat.le_trans (eraseDups_len _)
-  simp only [buildsFor, List.length_flatMap, List.map_map]
-  exact sum_le_sum s.routes _ _ fun r _ =>
-    inspect_len s.mode (s.resolve r) s.evidence s.resolvedRoutes
+  have hRoutes : ((buildsFor s).flatMap RouteResult.findings).eraseDups.length ≤
+      (s.routes.map fun r =>
+        s.evidence.issues.length + 9 * r.uses.length + r.sources.length +
+          3 * (citedPackages r).length + 5).sum := by
+    apply Nat.le_trans (eraseDups_len _)
+    unfold buildsFor
+    split
+    · simp
+    · simp only [List.length_flatMap, List.map_map]
+      exact sum_le_sum s.routes _ _ fun r _ =>
+        inspect_len s.mode (s.resolve r) s.evidence s.resolvedRoutes
+  omega
 
 /-- At most four claim rows arise per endpoint. -/
 theorem claims_len (f : Nat → Bool) (b : RouteResult) : (claimRows f b).length ≤ 4 := by
@@ -307,31 +482,59 @@ theorem guarantee_errors_len (s : Setup) :
 
 /-- Setup refusals fit their setup-data bound. -/
 theorem errors_len (s : Setup) :
-    (setupErrors s).length ≤ 3 * s.routes.length * s.routes.length + 4 + 3 * s.routes.length +
+    (setupErrors s).length ≤ 3 * s.routes.length * s.routes.length + 4 +
+      (if s.locked then 1 else 0) + 5 * s.routes.length +
       findingBound s + 4 * (guaranteeScopes s).length + (helperRequests s).length := by
-  have core : (coreErrors s).length ≤ 3 * s.routes.length * s.routes.length + 4 := by
+  have core : (coreErrors s).length ≤
+      3 * s.routes.length * s.routes.length + 4 + (if s.locked then 1 else 0) := by
     unfold coreErrors
     simp only [List.length_append, List.length_map]
-    have := conflicts_len s.routes
-    have := ite_len (normalized s.routes = false) ((Subject.setup, Cause.duplicateKey))
+    have hLock : (strictLockErrors s).length ≤ if s.locked then 1 else 0 := by
+      unfold strictLockErrors strictLockConflict
+      cases s.locked <;> simp
+      split <;> simp
+    have := route_refusals_len s.routes
+    have : (if normalized s.routes = true then ([] : List (Subject × Cause)) else
+      [(.setup, .duplicateKey)]).length = if normalized s.routes = true then 0 else 1 := by
+      split <;> simp
     have : (if s.placed = true then ([] : List (Subject × Cause)) else
       [(.transport, .storage)]).length ≤ 1 := by split <;> simp
-    have : (if !s.readable = true then [(Subject.transport, Cause.clocks)]
-      else if s.check ≠ ⟨s.provider, s.contract, true⟩ then [(.transport, .providerFailed)]
-      else []).length ≤ 1 := by split <;> (try split) <;> simp
-    cases h : unboundAdapter s <;> split at * <;> simp_all <;> omega
+    have : (if !s.readable = true then
+        [(Subject.transport, Cause.clocks s.provider s.clockReadDiagnosis)]
+      else []).length ≤ 1 := by split <;> simp
+    have : (if s.check ≠ ⟨s.provider, s.contract, true⟩ then
+        [(Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis)]
+      else []).length ≤ 1 := by split <;> simp
+    cases h : unboundAdapter s <;> simp_all <;> omega
   have policy (fs : List Finding) : (policyErrors s.mode fs).length ≤ fs.length :=
     List.length_filterMap_le _ _
-  have primary : (buildErrors s).length ≤ s.routes.length + (buildFindings s).length := by
+  have claimLen : ((buildsFor s).flatMap fun b =>
+      (b.route.recovery.map fun t => (Subject.route b.route.routeId, Cause.recovery t)).toList ++
+        (b.route.throughput.map fun k =>
+          (Subject.route b.route.routeId, Cause.throughput k)).toList).length ≤
+      2 * s.routes.length := by
+    rw [List.length_flatMap]
+    have h := sum_le_mul (buildsFor s) (fun b =>
+      ((b.route.recovery.map fun t => (Subject.route b.route.routeId, Cause.recovery t)).toList ++
+        (b.route.throughput.map fun k =>
+          (Subject.route b.route.routeId, Cause.throughput k)).toList).length) 2
+      (fun b _ => by
+        simp only [List.length_append]
+        cases b.route.recovery <;> cases b.route.throughput <;> simp)
+    have hlen := buildsFor_length_le s
+    omega
+  have primary : (buildErrors s).length ≤ 3 * s.routes.length + (buildFindings s).length := by
     unfold buildErrors
     refine Nat.le_trans (eraseDups_len _) ?_
-    rw [List.length_append, List.length_map]
-    have h : (buildsFor s).length = s.routes.length := List.length_map _
-    exact Nat.add_le_add (Nat.le_trans (List.length_filterMap_le _ _) (Nat.le_of_eq h))
-      (policy _)
+    rw [List.length_append, List.length_append, List.length_map]
+    have h1 : ((buildsFor s).filterMap fun b =>
+        b.error.map fun c => (Subject.route b.route.routeId, c)).length ≤ s.routes.length :=
+      Nat.le_trans (List.length_filterMap_le _ _) (buildsFor_length_le s)
+    have h2 := policy (buildFindings s)
+    omega
   have := policy (transitionFindings s)
   have fs := findings_len s
-  rw [allFindings, List.length_append] at fs
+  simp only [allFindings, List.length_append] at fs
   have := deadline_choice_len s.routes
   have := detector_len s.routes
   have := guarantee_errors_len s
@@ -343,7 +546,7 @@ theorem errors_len (s : Setup) :
 /-- The complete logical report always fits the preflight capacity, which is
 computed from setup data alone before any check runs. -/
 theorem report_fits (s : Setup) : rows (reportFor s) ≤ requiredCapacity s := by
-  have routesR : (buildsFor s).length = s.routes.length := by simp [buildsFor]
+  have routesR := buildsFor_length_le s
   have fnd := findings_len s
   have checkBound : (recordedKeys s).length ≤
       (checkKeys s).length + (allFindings s).length := by
@@ -436,11 +639,10 @@ theorem report_fits (s : Setup) : rows (reportFor s) ≤ requiredCapacity s := b
       2 * (s.evidence.issues.length * (1 + s.routes.length)) +
         s.evidence.acks.length * (1 + s.routes.length) := by
     rw [Nat.add_mul, Nat.mul_assoc]
-  have run : (checkKeys s).length ≤ (plannedKeys s).length :=
-    Nat.le_trans (eraseDups_len _) (List.length_filter_le _ _)
+  have run := checkKeys_length_le s
   have unrun : (skippedKeys s).length ≤ (plannedKeys s).length :=
     Nat.le_trans (eraseDups_len _) (List.length_filter_le _ _)
-  simp only [rows, reportFor, requiredCapacity, List.length_map, routesR] at *
+  simp only [rows, reportFor, requiredCapacity, List.length_map] at *
   omega
 
 
@@ -492,22 +694,28 @@ theorem report_content (s : Setup) (r : Report) (out : (prepare s).report = some
       simp [reportFor]
 
 /-- A capacity shortage in an active mode fails setup immediately with only a distinct
-storage failure: zero checks run, so no build, no finding and no report, partial or otherwise. -/
+storage failure: zero checks run, so no build, no finding and no report, partial or otherwise,
+while completing pre-established refusal-path dispositions for any owned resources. -/
 theorem capacity_shortage (s : Setup) (active : s.mode ≠ .off)
     (short : s.capacity < requiredCapacity s) :
-    prepare s = ⟨[], [(.setup, .storage)], none, none⟩ := by
-  simp [prepare, active, short]
+    prepare s = ⟨[], [(.setup, .storage)], none, none, disposeOwned s.ownedResources⟩ := by
+  simp [prepare, refusalDispositions, active, short]
 
-/-- The shortage refusal is the first cause at entry, never a policy denial. -/
+/-- The shortage refusal is the first cause at entry, preserving setup subject, the
+report-capacity setter diagnosis, and completed refusal-path dispositions, never a policy
+denial or physical placement failure. -/
 theorem shortage_entry (s : Setup) (n : Nat) (active : s.mode ≠ .off)
     (short : s.capacity < requiredCapacity s) :
-    advance (.init n) (.enter n s) = (.init (n + 1), some .storage) := by
-  simp [advance, capacity_shortage s active short]
+    advance (.init n) (.enter n s) =
+      (.init (n + 1), some ⟨.setup, .storage, none, .setter .reportCapacity,
+        disposeOwned s.ownedResources⟩) := by
+  simp [advance, advanceError, initDiagnosis, capacity_shortage s active short]
 
 /-- The `C − 1` versus `C` boundary: one row short refuses before any check, while
 exactly `C` rows start the run and receive the one complete report. -/
 theorem capacity_boundary (s : Setup) (active : s.mode ≠ .off) :
-    prepare { s with capacity := requiredCapacity s - 1 } = ⟨[], [(.setup, .storage)], none, none⟩ ∧
+    prepare { s with capacity := requiredCapacity s - 1 } =
+        ⟨[], [(.setup, .storage)], none, none, disposeOwned s.ownedResources⟩ ∧
       (prepare { s with capacity := requiredCapacity s }).stored = some (reportFor s) := by
   have pos : 0 < requiredCapacity s := by simp only [requiredCapacity]; omega
   constructor
@@ -540,7 +748,8 @@ theorem entry_clear (s : Setup) (ok : (prepare s).errors = []) :
     intro x hx
     have := List.mem_eraseDups.mpr hx
     simp [nil] at this
-  obtain ⟨primary, policy⟩ := List.append_eq_nil_iff.mp (empty _ route)
+  obtain ⟨primaryAndClaims, policy⟩ := List.append_eq_nil_iff.mp (empty _ route)
+  obtain ⟨primary, _⟩ := List.append_eq_nil_iff.mp primaryAndClaims
   exact ⟨cleared.1.1.1.1.1, List.map_eq_nil_iff.mp primary, policy, cleared.1.1.1.2,
     cleared.1.1.2, cleared.1.2,
     cleared.2⟩
@@ -593,7 +802,7 @@ theorem entry_admits_all (s : Setup) (ok : (prepare s).errors = []) (r : Route)
     have present : (Subject.route r.routeId, c) ∈
         (buildsFor s).filterMap
           (fun b => b.error.map fun cause => (Subject.route b.route.routeId, cause)) :=
-      List.mem_filterMap.mpr ⟨_, List.mem_map.mpr ⟨r, mem, rfl⟩, by
+      List.mem_filterMap.mpr ⟨_, mem_buildsFor (prepare_ok_unlocked s ok) mem, by
             change ((buildRoute s.mode (s.resolve r) s.evidence s.resolvedRoutes).error.map
               fun e => (Subject.route r.routeId, e)) = _
             rw [h]; rfl⟩
@@ -603,10 +812,11 @@ theorem entry_admits_all (s : Setup) (ok : (prepare s).errors = []) (r : Route)
 theorem retry_from_scratch (n : Nat) (s fresh : Setup) (err : Subject × Cause)
     (rest : List (Subject × Cause)) (fail : (prepare s).errors = err :: rest) :
     let after := (advance (.init n) (.enter n s)).1
-    advance after (.enter n fresh) = (after, some .consumed) ∧
+    advance after (.enter n fresh) =
+      (after, some ⟨.setup, .consumed, none, .nonSetter .handleConsumed, []⟩) ∧
     ((advance after (.enter (n + 1) fresh)).1 = .running fresh.routes ↔
       (prepare fresh).errors = []) := by
-  simp [advance, fail]
+  simp [advance, advanceError, initDiagnosis, fail]
   cases (prepare fresh).errors <;> simp
 
 /-- A single successful entry freezes exactly the requested route settings. -/
@@ -743,7 +953,7 @@ theorem check_prerequisites (s : Setup) (c : CheckRow) (hit : c ∈ (reportFor s
   have ready : readyFor s.evidence k = true := by
     rcases List.mem_append.mp (List.mem_eraseDups.mp hk) with clean | failed
     · exact (Bool.and_eq_true _ _ |>.mp
-        (List.mem_filter.mp (List.mem_eraseDups.mp clean)).2).1
+        (mem_checkKeys clean).2).1
     · obtain ⟨f, _, rfl⟩ := List.mem_map.mp failed
       simp only [findingKey]
       have direct : readyFor s.evidence (⟨f.subject, .whole⟩, useRule) = true := by rfl
@@ -789,7 +999,7 @@ theorem positive_execution (s : Setup) (c : CheckRow) (hit : c ∈ (reportFor s)
     simp [checkRow] at pass
     simpa using pass
   rcases List.mem_append.mp (List.mem_eraseDups.mp mem) with run | failed
-  · have pair := List.mem_filter.mp (List.mem_eraseDups.mp run)
+  · have pair := mem_checkKeys run
     exact ⟨pair.1, pair.2, empty⟩
   · obtain ⟨f, seen, rfl⟩ := List.mem_map.mp failed
     have h : f ∈ (allFindings s).filter (fun x =>
@@ -814,9 +1024,10 @@ theorem invocation_covered (s : Setup) (k : CheckKey) (scheduled : k ∈ planned
   · exact Or.inr (List.mem_eraseDups.mpr (List.mem_filter.mpr ⟨scheduled, by simp [ran]⟩))
 
 /-- An observed setup use always runs direct validation, even if graph membership must
-skip. Helper admission tasks have distinct inputs and cannot gate this whole-setup check. -/
+skip. Helper admission tasks have distinct inputs and cannot gate this whole-setup check. A
+strict-build lock conflict instead refuses before any check runs (`strict_lock_report_blocked`). -/
 theorem resolved_use_recorded (s : Setup) (active : s.mode ≠ .off)
-    (used : (observedGraph s).uses ≠ []) :
+    (free : strictLockConflict s = false) (used : (observedGraph s).uses ≠ []) :
     (CheckTarget.setup, useRule) ∈ (reportFor s).checks.map CheckRow.key := by
   let key : CheckKey := (.setup, useRule)
   have planned : key ∈ plannedKeys s := by
@@ -835,7 +1046,9 @@ theorem resolved_use_recorded (s : Setup) (active : s.mode ≠ .off)
         or_false, List.mem_map] at check
       rcases check with (rfl | rfl | rfl) | ⟨_, _, rfl⟩ <;> simp [key, CheckTarget.setup]
     simp [other]
-  have ran : key ∈ checkKeys s := List.mem_eraseDups.mpr (List.mem_filter.mpr ⟨planned, ready⟩)
+  have ran : key ∈ checkKeys s := by
+    rw [checkKeys_unlocked s free]
+    exact List.mem_eraseDups.mpr (List.mem_filter.mpr ⟨planned, ready⟩)
   have recd : key ∈ recordedKeys s := List.mem_eraseDups.mpr (List.mem_append_left _ ran)
   exact List.mem_map.mpr ⟨_, List.mem_map.mpr ⟨key, recd, rfl⟩, rfl⟩
 
@@ -936,9 +1149,10 @@ theorem stored_obligation (s : Setup) (r : Report) (stored : (prepare s).stored 
     · cases stored; exact report_obligation s
 
 /-- Removing the direct-use status alone defeats both coverage and the full obligation.
-The premise concerns the physical uses seen by the transition, independent of its schedule. -/
+The premise concerns the physical uses seen by the transition, independent of its schedule, on a
+setup whose deployment state the strict-build lock does not refuse. -/
 theorem erased_resolved_use_fails (s : Setup) (r : Report) (active : s.mode ≠ .off)
-    (used : (observedGraph s).uses ≠ []) :
+    (free : strictLockConflict s = false) (used : (observedGraph s).uses ≠ []) :
     let cut := {r with checks := r.checks.filter (·.key != (.setup, useRule))}
     ¬ CheckCoverage s cut ∧ ¬ ReportObligation s cut := by
   intro cut
@@ -946,7 +1160,7 @@ theorem erased_resolved_use_fails (s : Setup) (r : Report) (active : s.mode ≠ 
     simp [cut]
   have bad : ¬ CheckCoverage s cut := by
     rintro ⟨_, _, _, _, _, _, required, _⟩
-    exact missing (required active used)
+    exact missing (required active free used)
   refine ⟨bad, fun valid => bad ?_⟩
   rw [report_obligation_unique s cut valid]
   exact checked_coverage s
@@ -1276,15 +1490,36 @@ theorem guarantee_status_perm (s : Setup) (ds : List GuaranteeDecl) (hp : s.guar
   · unfold establishedFor; rw [hd]; rfl
   · unfold gapFor; rw [hr, hd]; rfl
 
-/-! ## Stage 5 one-way entry (`req~ssr-mode-one-way~2`) -/
+/-! ## Stage 5 one-way entry and external-supervisor restart premise (`req~ssr-mode-one-way~2`,
+`W0C-SAF-05`, `DMC2-A04`, `DEEP-32:F-L-01`) -/
 
-/-- No action sequence takes a transport from runtime mode back to initialization mode. -/
+/-- No element action sequence takes a transport from runtime mode or supervisor safe-stop back
+to initialization mode, and no external-supervisor `SupervisorDomainEnd` restart premise exists
+for any partial, under-covered, or unterminated reset domain (`req~ssr-mode-one-way~2`,
+`req~ssr-mode-ends-with-process~1`, `req~ssr-mode-fresh-no-reuse-runtime-value~1`,
+`aou~seooc-whole-domain-restart~1`). -/
 theorem no_way_back (rs : List Route) (xs : List Action) :
-    ∀ n, xs.foldl (fun p a => (advance p a).1) (.running rs) ≠ .init n := by
-  intro n h
-  have := runtime_frozen (.running rs) rs xs rfl
-  rw [h] at this
-  simp [frozen] at this
+    (∀ n, xs.foldl (fun p a => (advance p a).1) (.running rs) ≠ .init n) ∧
+    (∀ n, xs.foldl (fun p a => (advance p a).1) (.safeStop rs) ≠ .init n) ∧
+    (∀ (group : List Phase) (d : ResetDomain),
+      (d.members ≠ group ∨ d.wholeDomainEnded = false ∨ d.participants.length < group.length) →
+      ¬ ∃ e : SupervisorDomainEnd group, e.domain = d) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro n h
+    have := runtime_frozen (.running rs) rs xs rfl
+    rw [h] at this
+    simp [frozen] at this
+  · intro n h
+    have := runtime_frozen (.safeStop rs) rs xs rfl
+    rw [h] at this
+    simp [frozen] at this
+  · intro group d hBad ⟨e, hDom⟩
+    rcases hBad with hMem | hEnd | hLen
+    · exact hMem (hDom ▸ e.coversWholeDomain)
+    · have hTrue : d.wholeDomainEnded = true := hDom ▸ e.domainEnded
+      simp [hEnd] at hTrue
+    · have hGe : group.length ≤ d.participants.length := hDom ▸ e.coversParticipants
+      omega
 
 
 /-! ## Regression controls
@@ -1323,19 +1558,21 @@ theorem adapter_entry_path (s : Setup) (r : Route) (mem : r ∈ s.routes) (u : U
       (reportFor s).endingPaths :=
   entry_path s r mem (adapter_owns r s.evidence u site sel kind) strict clear
 
-/-- Even a prior ordinary failure cannot mask a named route refusal at setup. -/
+/-- Even a prior ordinary failure cannot mask a named route refusal at setup, whenever route
+builds run (no strict-build lock conflict; otherwise `strict_lock_report_blocked`). -/
 theorem enforcing_build_finding_named (s : Setup) (r : Route) (mem : r ∈ s.routes)
     (f : Finding)
     (hit : f ∈ (buildRoute s.mode (s.resolve r) s.evidence s.resolvedRoutes).findings)
-    (hard : f.severity ≠ .warning) (strict : s.mode = .enforce ∨ s.mode = .locked) :
+    (hard : f.severity ≠ .warning) (strict : s.mode = .enforce ∨ s.mode = .locked)
+    (free : strictLockConflict s = false) :
     f ∈ (reportFor s).findings ∧ (f.subject, Cause.policy f) ∈ setupErrors s := by
   have hf : f ∈ buildFindings s := List.mem_eraseDups.mpr
-    (List.mem_flatMap.mpr ⟨_, List.mem_map.mpr ⟨r, mem, rfl⟩, hit⟩)
+    (List.mem_flatMap.mpr ⟨_, mem_buildsFor free mem, hit⟩)
   have hp : (f.subject, Cause.policy f) ∈ policyErrors s.mode (buildFindings s) :=
     List.mem_filterMap.mpr ⟨f, hf, by simp [dispatch, strict, hard]⟩
   have hb : (f.subject, Cause.policy f) ∈ buildErrors s :=
     List.mem_eraseDups.mpr (List.mem_append_right _ hp)
-  exact ⟨List.mem_append_left _ hf, by simp [setupErrors, hb]⟩
+  exact ⟨mem_allFindings_of_build hf, by simp [setupErrors, hb]⟩
 
 /-- Each selected assured helper adds both scoped dependencies independently of request flags. -/
 theorem helper_guarantees_required (s : Setup) (rid : Option Nat) (p : Source)
@@ -1630,7 +1867,7 @@ theorem required_scope_checked (s : Setup) (sc : GuaranteeScope) (g : ResourceGu
   have checked : (sc, g) ∈ requiredChecks s :=
     List.mem_flatMap.mpr ⟨_, requiredFor_mem_guaranteeScopes s sc g req,
       List.mem_map.mpr ⟨g, List.mem_filter.mpr ⟨by cases g <;> decide, req⟩, rfl⟩⟩
-  refine ⟨checked, fun f hit => List.mem_append_right _ (List.mem_append_right _ ?_)⟩
+  refine ⟨checked, fun f hit => mem_allFindings_of_transition (List.mem_append_right _ ?_)⟩
   unfold compositionFindings
   rw [ite_eq_right active]
   exact List.mem_append_left _ (List.mem_flatMap.mpr ⟨_, checked, hit⟩)
@@ -1687,7 +1924,7 @@ theorem helper_gap_reported (s : Setup) (req : PackageRequest) (hit : req ∈ he
         input := .package none req.1 req.2
         rule := "req~ssr-strict-rule-package-unoffered~1", severity := .forbidden,
         fix := "Supply the selected helper's offered package" }
-    refine ⟨f, List.mem_append_right _ (List.mem_append_right _ ?_), rfl, rfl⟩
+    refine ⟨f, mem_allFindings_of_transition (List.mem_append_right _ ?_), rfl, rfl⟩
     unfold compositionFindings
     rw [ite_eq_right active]
     exact List.mem_append_right _ (List.mem_append_left _ (List.mem_filterMap.mpr
@@ -1698,7 +1935,8 @@ and the exact snapshot lookup of the final check and all duty citations. -/
 theorem group_citations_complete (g : GroupCall) (r : GroupReport)
     (stored : (enterGroup g).report = some r) :
     r.duties = basicDuties ∧ r.observation = observationLimits ∧
-    ∀ sid ∈ survivorFinding.rule :: r.duties, statusAt g.repository g.statuses sid ∈ r.items := by
+    ∀ sid ∈ survivorFinding.rule :: r.duties,
+      statusAtReported g.repository g.statuses sid ∈ r.items := by
   unfold enterGroup at stored
   split at stored
   · contradiction
@@ -1919,6 +2157,1261 @@ theorem group_obligation (g : GroupCall) (r : GroupReport)
   · contradiction
   cases stored
   exact ⟨rfl, rfl, rfl⟩
+
+/-! ## Dual-claim refusal completeness (`R2-SAF-03`, `Q191`) and enriched `advance` diagnostics
+(`R2-SAF-06`, `Cov-4:A05`, `Cov-4:A06`) -/
+
+/-- Any requested recovery claim on a route is always named in `buildErrors`, `setupErrors` and
+the complete report's refusal list, even if another ordinary error occurred first, whenever route
+builds run (no strict-build lock conflict) (`req~ssr-recovery-claim-refused~1`,
+`req~ssr-recovery-claim-refusal-named-element~1`, `req~ssr-strict-report-named-refusals~1`). -/
+theorem recovery_claim_refusal_named (s : Setup) (r : Route) (ticks : Nat)
+    (mem : r ∈ s.routes) (req : r.recovery = some ticks) (free : strictLockConflict s = false) :
+    (Subject.route r.routeId, Cause.recovery ticks) ∈ buildErrors s ∧
+      (Subject.route r.routeId, Cause.recovery ticks) ∈ setupErrors s ∧
+      (Subject.route r.routeId, Cause.recovery ticks) ∈ (reportFor s).refusals := by
+  have hb : (Subject.route r.routeId, Cause.recovery ticks) ∈ buildErrors s := by
+    unfold buildErrors
+    apply List.mem_eraseDups.mpr
+    refine List.mem_append_left _ (List.mem_append_right _ ?_)
+    refine List.mem_flatMap.mpr ⟨_, mem_buildsFor free mem, ?_⟩
+    simp [req]
+  have hs : (Subject.route r.routeId, Cause.recovery ticks) ∈ setupErrors s := by
+    simp [setupErrors, hb]
+  exact ⟨hb, hs, hs⟩
+
+/-- Any requested throughput claim on a route is always named in `buildErrors`, `setupErrors` and
+the complete report's refusal list, never masked behind a recovery refusal or earlier failure,
+whenever route builds run (no strict-build lock conflict)
+(`req~ssr-throughput-claim-refused-element~1`,
+`req~ssr-throughput-claim-refusal-named-element~1`,
+`req~ssr-strict-report-named-refusals~1`). -/
+theorem throughput_claim_refusal_named (s : Setup) (r : Route) (rate : Nat)
+    (mem : r ∈ s.routes) (req : r.throughput = some rate) (free : strictLockConflict s = false) :
+    (Subject.route r.routeId, Cause.throughput rate) ∈ buildErrors s ∧
+      (Subject.route r.routeId, Cause.throughput rate) ∈ setupErrors s ∧
+      (Subject.route r.routeId, Cause.throughput rate) ∈ (reportFor s).refusals := by
+  have hb : (Subject.route r.routeId, Cause.throughput rate) ∈ buildErrors s := by
+    unfold buildErrors
+    apply List.mem_eraseDups.mpr
+    refine List.mem_append_left _ (List.mem_append_right _ ?_)
+    refine List.mem_flatMap.mpr ⟨_, mem_buildsFor free mem, ?_⟩
+    simp [req]
+  have hs : (Subject.route r.routeId, Cause.throughput rate) ∈ setupErrors s := by
+    simp [setupErrors, hb]
+  exact ⟨hb, hs, hs⟩
+
+/-- When a route requests both an unestablished recovery claim and an unestablished throughput
+claim, both exact named refusals appear in `buildErrors` and the complete report while both
+corresponding claim rows are recorded as not admitted, whenever route builds run. -/
+theorem dual_claim_refusals_named (s : Setup) (r : Route) (ticks rate : Nat)
+    (mem : r ∈ s.routes) (hRec : r.recovery = some ticks) (hThr : r.throughput = some rate)
+    (free : strictLockConflict s = false) :
+    (Subject.route r.routeId, Cause.recovery ticks) ∈ buildErrors s ∧
+      (Subject.route r.routeId, Cause.throughput rate) ∈ buildErrors s ∧
+      (Subject.route r.routeId, Cause.recovery ticks) ∈ (reportFor s).refusals ∧
+      (Subject.route r.routeId, Cause.throughput rate) ∈ (reportFor s).refusals ∧
+      ClaimRow.mk r.routeId r.key (.recovery ticks) r.recoverySupport false ∈
+        (reportFor s).claims ∧
+      ClaimRow.mk r.routeId r.key (.throughput rate) r.throughputSupport false ∈
+        (reportFor s).claims := by
+  have h1 := recovery_claim_refusal_named s r ticks mem hRec free
+  have h2 := throughput_claim_refusal_named s r rate mem hThr free
+  have hRef : refusedRoute (setupErrors s) r.routeId = true := by
+    unfold refusedRoute
+    exact List.any_eq_true.mpr ⟨_, h1.2.1, by simp⟩
+  have hRecRow :
+      ClaimRow.mk r.routeId r.key (.recovery ticks) r.recoverySupport false ∈
+        (reportFor s).claims := by
+    refine List.mem_flatMap.mpr ⟨_, mem_buildsFor free mem, ?_⟩
+    simp [claimRows, hRec, hRef]
+  have hThrRow :
+      ClaimRow.mk r.routeId r.key (.throughput rate) r.throughputSupport false ∈
+        (reportFor s).claims := by
+    refine List.mem_flatMap.mpr ⟨_, mem_buildsFor free mem, ?_⟩
+    simp [claimRows, hThr, hRef]
+  exact ⟨h1.1, h2.1, h1.2.2, h2.2.2, hRecRow, hThrRow⟩
+
+/-- `advance` preserves the exact failing subject and cause of the first setup refusal
+(`req~ssr-mode-init-failure-names-cause~1`, `req~ssr-mode-init-failure-names-route~1`). -/
+theorem advance_preserves_subject_cause (n : Nat) (s : Setup) (sub : Subject) (cause : Cause)
+    (rest : List (Subject × Cause)) (fail : (prepare s).errors = (sub, cause) :: rest) :
+    ∃ err, advance (.init n) (.enter n s) = (.init (n + 1), some err) ∧
+      err.subject = sub ∧ err.cause = cause := by
+  refine ⟨advanceError (some s.provider) sub cause (prepare s).dispositions,
+    by simp [advance, fail], rfl, rfl⟩
+
+/-- A zero-depth route refusal through `advance` preserves the route identifier, cause `.depth`,
+the queue-depth configuration setter, and completed refusal-path dispositions
+(`req~ssr-mode-init-failure-names-route~1`, `req~ssr-mode-init-failure-names-setter~1`). -/
+theorem advance_route_depth_named (n id : Nat) (s : Setup) (rest : List (Subject × Cause))
+    (fail : (prepare s).errors = (.route id, .depth) :: rest) :
+    advance (.init n) (.enter n s) =
+      (.init (n + 1), some ⟨.route id, .depth, none, .setter .queueDepth,
+        (prepare s).dispositions⟩) := by
+  simp [advance, advanceError, initDiagnosis, fail]
+
+/-- A clock-provider check failure through `advance` preserves provider identity `p` alongside
+subject `.transport`, cause `.providerFailed p diag`, the matching setter or non-setter diagnosis,
+and completed refusal-path dispositions (`req~ssr-mode-entry-provider-failed-error~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem advance_provider_failure_named (n p : Nat) (s : Setup) (diag : ClockDiagnosis)
+    (rest : List (Subject × Cause))
+    (fail : (prepare s).errors = (.transport, .providerFailed p diag) :: rest) :
+    advance (.init n) (.enter n s) =
+      (.init (n + 1), some ⟨.transport, .providerFailed p diag, some p,
+        (match diag with | .providerSetter => .setter .clockProvider
+                         | .nonSetter => .nonSetter .providerUnavailable),
+        (prepare s).dispositions⟩) := by
+  cases diag <;> simp [advance, advanceError, initDiagnosis, fail]
+
+/-- An unreadable wall-clock failure through `advance` preserves provider identity `p` alongside
+cause `.clocks p diag`, the matching setter or explicit non-setter diagnosis, and completed
+refusal-path dispositions (`req~ssr-mode-entry-clock-unreadable-error~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem advance_clock_failure_named (n p : Nat) (s : Setup) (diag : ClockDiagnosis)
+    (rest : List (Subject × Cause))
+    (fail : (prepare s).errors = (.transport, .clocks p diag) :: rest) :
+    advance (.init n) (.enter n s) =
+      (.init (n + 1), some ⟨.transport, .clocks p diag, some p,
+        (match diag with | .nonSetter => .nonSetter .clockUnreadable
+                         | .providerSetter => .setter .clockProvider),
+        (prepare s).dispositions⟩) := by
+  cases diag <;> simp [advance, advanceError, initDiagnosis, fail]
+
+/-- Report-storage preflight shortage (`C − 1`, setup storage) and post-preflight physical
+placement failure (`placed = false`, transport storage) produce distinct `advance` diagnostics
+(`req~ssr-strict-report-capacity-shortage-refused~1`,
+`req~ssr-strict-report-capacity-preflight~2`). -/
+theorem advance_shortage_vs_placement_distinct (n : Nat) (sShort sPlace : Setup)
+    (active : sShort.mode ≠ .off) (short : sShort.capacity < requiredCapacity sShort)
+    (rest : List (Subject × Cause))
+    (placeFail : (prepare sPlace).errors = (.transport, .storage) :: rest) :
+    (advance (.init n) (.enter n sShort)).2 =
+      some ⟨.setup, .storage, none, .setter .reportCapacity,
+        disposeOwned sShort.ownedResources⟩ ∧
+    (advance (.init n) (.enter n sPlace)).2 =
+      some ⟨.transport, .storage, none, .nonSetter .placementFailed,
+        (prepare sPlace).dispositions⟩ ∧
+    (advance (.init n) (.enter n sShort)).2 ≠ (advance (.init n) (.enter n sPlace)).2 := by
+  have hS : (advance (.init n) (.enter n sShort)).2 =
+      some ⟨.setup, .storage, none, .setter .reportCapacity,
+        disposeOwned sShort.ownedResources⟩ := by
+    rw [shortage_entry sShort n active short]
+  have hP : (advance (.init n) (.enter n sPlace)).2 =
+      some ⟨.transport, .storage, none, .nonSetter .placementFailed,
+        (prepare sPlace).dispositions⟩ := by
+    simp [advance, advanceError, initDiagnosis, placeFail]
+  refine ⟨hS, hP, ?_⟩
+  rw [hS, hP]
+  intro hEq
+  cases hEq
+
+/-! ## Strict-build lock enforcement across entry points (`W0C-SAF-02`, `DMC2-A07`) -/
+
+/-- Unlocked builds never trigger a strict-build lock conflict, keeping unlocked setup and group
+behavior invariant (`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem strict_lock_unlocked_invariant (s : Setup) (h : s.locked = false) :
+    strictLockConflict s = false ∧ strictLockErrors s = [] := by
+  simp [strictLockConflict, strictLockErrors, h]
+
+/-- Under the strict-build setting, omitting a deployment selection yields `Locked`
+(`req~ssr-strict-default-state-locked~1`). -/
+theorem strict_lock_default_selection :
+    selectMode true none = some .locked ∧ (Selection.locked).mode = .locked :=
+  ⟨rfl, rfl⟩
+
+/-- A strict-build locked setup requesting any mode other than `Locked` (`Off`, `Report`, or
+explicit `Enforce`) is always refused by `prepare`; on `Off` it runs zero builds and names the
+strict-build lock refusal first (`req~ssr-strict-lock~1`,
+`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem strict_lock_refuses_prepare (s : Setup) (locked : s.locked = true)
+    (nonLocked : s.mode ≠ .locked) :
+    (prepare s).errors ≠ [] ∧
+    (s.mode = .off → (prepare s).builds = []) ∧
+    (s.mode = .off ∨ requiredCapacity s ≤ s.capacity →
+      ∃ rest, (prepare s).errors = (.setup, .policy strictLockFinding) :: rest) := by
+  have hConf : strictLockConflict s = true := by
+    cases hm : s.mode <;> simp_all [strictLockConflict, selectMode]
+  have hLockErr : strictLockErrors s = [(.setup, .policy strictLockFinding)] := by
+    simp [strictLockErrors, hConf]
+  have hSetupHead : ∃ rest, setupErrors s = (.setup, .policy strictLockFinding) :: rest := by
+    simp [setupErrors, coreErrors, hLockErr]
+  obtain ⟨rest, hRest⟩ := hSetupHead
+  refine ⟨?_, ?_, ?_⟩
+  · unfold prepare
+    split
+    · simp [hRest]
+    · split
+      · simp
+      · simp [hRest]
+  · intro hOff
+    simp [prepare, hOff, hConf]
+  · intro hBranch
+    unfold prepare
+    rcases hBranch with hOff | hFits
+    · simp [hOff, hRest]
+    · split
+      · exact ⟨rest, hRest⟩
+      · have hNotShort : ¬ s.capacity < requiredCapacity s := Nat.not_lt.mpr hFits
+        simp [hNotShort, hRest]
+
+/-- Successful `prepare` on a strict-build locked setup implies `s.mode = .locked`
+(`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-default-state-locked~1`). -/
+theorem strict_lock_entry_requires_locked (s : Setup) (locked : s.locked = true)
+    (ok : (prepare s).errors = []) : s.mode = .locked := by
+  by_cases h : s.mode = .locked
+  · exact h
+  · exact absurd ok (strict_lock_refuses_prepare s locked h).1
+
+/-- No `advance` transition from initialization reaches `.running` on a strict-build locked
+setup requesting a non-`Locked` mode; when `Off` or capacity suffices, `advance` surfaces the
+exact strict-build lock policy diagnostic (`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem strict_lock_no_running_advance (s : Setup) (locked : s.locked = true)
+    (nonLocked : s.mode ≠ .locked) (n token : Nat) :
+    (∀ rs, (advance (.init n) (.enter token s)).1 ≠ .running rs) ∧
+    (s.mode = .off ∨ requiredCapacity s ≤ s.capacity →
+      advance (.init n) (.enter n s) =
+        (.init (n + 1), some ⟨.setup, .policy strictLockFinding, none,
+          .setter (.policy "req~ssr-strict-lock-deployment-data-refused~1"),
+          (prepare s).dispositions⟩)) := by
+  obtain ⟨hNe, _, hHead⟩ := strict_lock_refuses_prepare s locked nonLocked
+  refine ⟨?_, ?_⟩
+  · intro rs
+    dsimp only [advance]
+    split
+    · simp
+    · cases hErr : (prepare s).errors with
+      | nil => exact absurd hErr hNe
+      | cons e es => simp
+  · intro hBranch
+    obtain ⟨rest, hErr⟩ := hHead hBranch
+    simp [advance, advanceError, initDiagnosis, strictLockFinding, hErr]
+
+/-- No member outcome in `enterGroup` reaches `.running` on a strict-build locked setup with a
+non-`Locked` mode (`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem strict_lock_no_running_group (g : GroupCall) (o : GroupOutcome) (rs : List Route)
+    (hit : o ∈ (enterGroup g).outcomes) (run : o.phase = .running rs) :
+    ∃ m ∈ g.members, m.id = o.id ∧ (m.setup.locked = true → m.setup.mode = .locked) := by
+  have member : o ∈ runMembers true g.members := by
+    unfold enterGroup at hit
+    split at hit
+    · contradiction
+    split at hit
+    · contradiction
+    split at hit
+    · contradiction
+    unfold finalizeGroup at hit
+    split at hit <;> exact hit
+  obtain ⟨m, mem, eq, _, clear⟩ := running_member _ _ _ _ member run
+  exact ⟨m, mem, eq, fun hLock => strict_lock_entry_requires_locked m.setup hLock clear⟩
+
+/-- When every member of a group call is built with strict-build lock enabled and the group
+requests any state other than `Locked`, zero members reach `.running` and any non-empty group
+fails (`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem strict_lock_group_all_locked_no_running (g : GroupCall)
+    (allLocked : ∀ m ∈ g.members, m.setup.locked = true) (nonLocked : g.mode ≠ .locked) :
+    (∀ o ∈ (enterGroup g).outcomes, ∀ rs, o.phase ≠ .running rs) ∧
+    (g.members ≠ [] → (enterGroup g).success = false) := by
+  have noRun : ∀ o ∈ (enterGroup g).outcomes, ∀ rs, o.phase ≠ .running rs := by
+    intro o hit rs hRun
+    have hAlign : ¬ (g.members.any fun m => m.setup.mode != g.mode) = true := by
+      unfold enterGroup at hit
+      split at hit
+      · contradiction
+      split at hit
+      · contradiction
+      split at hit
+      · contradiction
+      assumption
+    obtain ⟨m, mem, _, hLockMode⟩ := strict_lock_no_running_group g o rs hit hRun
+    by_cases hEq : m.setup.mode = g.mode
+    · exact nonLocked (hEq ▸ hLockMode (allLocked m mem))
+    · exact hAlign (List.any_eq_true.mpr ⟨m, mem, by simp [hEq]⟩)
+  refine ⟨noRun, ?_⟩
+  intro hNonEmpty
+  unfold enterGroup
+  split
+  · rfl
+  split
+  · rfl
+  split
+  · rfl
+  rename_i hNotAlign
+  cases hms : g.members with
+  | nil => exact absurd hms hNonEmpty
+  | cons m rest =>
+    have hMem : m ∈ g.members := hms ▸ List.mem_cons_self
+    have hMode : m.setup.mode = g.mode := by
+      by_cases hEq : m.setup.mode = g.mode
+      · exact hEq
+      · exact False.elim (hNotAlign (List.any_eq_true.mpr ⟨m, hMem, by simp [hEq]⟩))
+    have hRef : (prepare m.setup).errors ≠ [] :=
+      (strict_lock_refuses_prepare m.setup (allLocked m hMem) (hMode ▸ nonLocked)).1
+    have hHeadFail : (attemptMember m).errors.isEmpty = false := by
+      unfold attemptMember
+      split
+      · simp
+      · simp [hRef]
+    unfold finalizeGroup
+    simp only [runMembers, ite_true, List.all_cons, hHeadFail, Bool.and_false, Bool.false_and]
+    split <;> rfl
+
+/-! ## Refusal-path one-disposition-per-owned-resource duty (`W0C-SAF-04`, `DMC2-A03`), hardened
+against duplicate identities and unlawful retention (`CL-4C`, `RT-04`, `RT-05`) -/
+
+/-- Every kept statement comes from the input and carries an identity not yet seen. -/
+theorem firstById_sub (seen : List Nat) :
+    ∀ (L : List SetupResource) (y : SetupResource), y ∈ firstById seen L → y ∈ L ∧ y.id ∉ seen
+  | [], y, h => by simp [firstById] at h
+  | r :: rest, y, h => by
+    unfold firstById at h
+    split at h
+    · have := firstById_sub seen rest y h
+      exact ⟨List.mem_cons_of_mem _ this.1, this.2⟩
+    · rename_i hr
+      rcases List.mem_cons.mp h with rfl | h'
+      · exact ⟨List.mem_cons_self, hr⟩
+      · have := firstById_sub (r.id :: seen) rest y h'
+        exact ⟨List.mem_cons_of_mem _ this.1, fun hs => this.2 (List.mem_cons_of_mem _ hs)⟩
+
+/-- Kept identities are pairwise distinct. -/
+theorem firstById_nodup (seen : List Nat) :
+    ∀ L : List SetupResource, ((firstById seen L).map SetupResource.id).Nodup
+  | [] => by simp [firstById]
+  | r :: rest => by
+    unfold firstById
+    split
+    · exact firstById_nodup seen rest
+    · simp only [List.map_cons, List.nodup_cons]
+      refine ⟨?_, firstById_nodup (r.id :: seen) rest⟩
+      intro hm
+      obtain ⟨y, hy, hid⟩ := List.mem_map.mp hm
+      exact (firstById_sub (r.id :: seen) rest y hy).2 (by rw [hid]; exact List.mem_cons_self)
+
+/-- Every input identity is either already seen or kept once. -/
+theorem firstById_covers (seen : List Nat) :
+    ∀ (L : List SetupResource) (x : SetupResource), x ∈ L →
+      x.id ∈ seen ∨ ∃ y ∈ firstById seen L, y.id = x.id
+  | [], x, h => by simp at h
+  | r :: rest, x, h => by
+    unfold firstById
+    split
+    · rename_i hr
+      rcases List.mem_cons.mp h with rfl | h'
+      · exact Or.inl hr
+      · exact firstById_covers seen rest x h'
+    · rcases List.mem_cons.mp h with rfl | h'
+      · exact Or.inr ⟨x, List.mem_cons_self, rfl⟩
+      · rcases firstById_covers (r.id :: seen) rest x h' with hs | ⟨y, hy, hid⟩
+        · rcases List.mem_cons.mp hs with heq | hs'
+          · exact Or.inr ⟨r, List.mem_cons_self, heq.symm⟩
+          · exact Or.inl hs'
+        · exact Or.inr ⟨y, List.mem_cons_of_mem _ hy, hid⟩
+
+/-- A disposable statement is owned, lawful and agrees with every owned statement of its
+identity. -/
+theorem disposable_spec {rs : List SetupResource} {x : SetupResource}
+    (hx : x.disposable rs = true) :
+    x.ownedBySetup = true ∧ ∀ y ∈ rs, y.ownedBySetup = true → y.id = x.id →
+      y.lawfulDisposition = true ∧ y.disposition = x.disposition := by
+  simp only [SetupResource.disposable, Bool.and_eq_true, List.all_eq_true, List.mem_filter,
+    beq_iff_eq] at hx
+  exact ⟨hx.1, fun y hy own hid => hx.2 y ⟨hy, own, hid⟩⟩
+
+/-- Disposability is a property of the identity: every owned statement of a disposable identity is
+disposable with the same disposition. -/
+theorem disposable_same_id {rs : List SetupResource} {x y : SetupResource}
+    (hx : x.disposable rs = true) (hy : y ∈ rs) (own : y.ownedBySetup = true) (hid : y.id = x.id) :
+    y.disposable rs = true ∧ y.disposition = x.disposition := by
+  obtain ⟨_, all⟩ := disposable_spec hx
+  have hyx := all y hy own hid
+  refine ⟨?_, hyx.2⟩
+  simp only [SetupResource.disposable, Bool.and_eq_true, List.all_eq_true, List.mem_filter,
+    beq_iff_eq]
+  refine ⟨own, fun z ⟨hz, zown, zid⟩ => ?_⟩
+  have hzx := all z hz zown (zid.trans hid)
+  exact ⟨hzx.1, by simp [hzx.2, hyx.2]⟩
+
+/-- Every disposable owned statement is lawful. -/
+theorem disposable_lawful {rs : List SetupResource} {x : SetupResource} (mem : x ∈ rs)
+    (hx : x.disposable rs = true) : x.lawfulDisposition = true :=
+  ((disposable_spec hx).2 x mem (disposable_spec hx).1 rfl).1
+
+/-- Members of the validated inventory are disposable statements of the input. -/
+theorem mem_disposalInventory {rs : List SetupResource} {y : SetupResource}
+    (h : y ∈ disposalInventory rs) : y ∈ rs ∧ y.disposable rs = true :=
+  List.mem_filter.mp (firstById_sub [] _ y h).1
+
+/-- Count of records for an identity, read on the validated inventory. -/
+theorem dispositionCount_disposeOwned (id : Nat) (rs : List SetupResource) :
+    dispositionCount id (disposeOwned rs) =
+      ((disposalInventory rs).filter fun r => r.id == id).length := by
+  simp [dispositionCount, disposeOwned, List.filter_map, Function.comp_def]
+
+/-- A list with distinct identities holds at most one entry per identity. -/
+theorem filter_id_le_one (id : Nat) :
+    ∀ L : List SetupResource, (L.map SetupResource.id).Nodup →
+      (L.filter fun r => r.id == id).length ≤ 1
+  | [], _ => by simp
+  | r :: rest, nd => by
+    simp only [List.map_cons, List.nodup_cons] at nd
+    by_cases h : r.id = id
+    · have zero : (rest.filter fun r => r.id == id) = [] := by
+        apply List.eq_nil_iff_forall_not_mem.mpr
+        intro z hz
+        obtain ⟨zmem, zid⟩ := List.mem_filter.mp hz
+        exact nd.1 (List.mem_map.mpr ⟨z, zmem, by simpa [h] using zid⟩)
+      simp [h, zero]
+    · simpa [List.filter_cons, h] using filter_id_le_one id rest nd.2
+
+/-- Unconditional at-most-once execution: for every identity and every inventory, including
+duplicated, conflicting, transferred-out and unlawful rows, the refusal path completes at most one
+disposition record (`req~ssr-init-destroyed-at-most-once~2`, `req~ssr-init-one-disposition~2`).
+No caller-supplied `Nodup` premise is needed. -/
+theorem dispose_owned_at_most_once (rs : List SetupResource) (id : Nat) :
+    dispositionCount id (disposeOwned rs) ≤ 1 := by
+  rw [dispositionCount_disposeOwned]
+  exact filter_id_le_one id _ (firstById_nodup [] _)
+
+/-- Exact count: an identity receives one record exactly when some owned statement of it is
+lawfully and consistently established, and none otherwise (`req~ssr-init-one-disposition~2`,
+`req~ssr-init-destroyed-at-most-once~2`, `req~ssr-init-retain-startup-only~1`). -/
+theorem dispose_owned_count (rs : List SetupResource) (id : Nat) :
+    dispositionCount id (disposeOwned rs) =
+      if rs.any (fun x => x.id == id && x.disposable rs) then 1 else 0 := by
+  have le := dispose_owned_at_most_once rs id
+  rw [dispositionCount_disposeOwned] at le ⊢
+  split
+  · rename_i hany
+    obtain ⟨x, hx, hxp⟩ := List.any_eq_true.mp hany
+    simp only [Bool.and_eq_true, beq_iff_eq] at hxp
+    rcases firstById_covers [] _ x (List.mem_filter.mpr ⟨hx, hxp.2⟩) with hs | ⟨y, hy, hid⟩
+    · simp at hs
+    · have pos : 0 < ((disposalInventory rs).filter fun r => r.id == id).length :=
+        List.length_pos_of_mem (List.mem_filter.mpr ⟨hy, by simp [hid, hxp.1]⟩)
+      omega
+  · rename_i hnone
+    apply List.length_eq_zero_iff.mpr
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro y hy
+    obtain ⟨yinv, yid⟩ := List.mem_filter.mp hy
+    obtain ⟨ymem, ydisp⟩ := mem_disposalInventory yinv
+    exact hnone (List.any_eq_true.mpr ⟨y, ymem, by simpa [ydisp] using yid⟩)
+
+/-- Every completed record is synchronous on the refusing path, uses no release service or
+pending-cleanup queue, and executes the lawful, consistently established disposition of an owned
+statement of its identity (`req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-happens~1`,
+`req~ssr-init-destroyed-on-refusing-path~2`, `req~ssr-init-no-release-service~1`,
+`req~ssr-init-no-pending-cleanup-queue~2`, `req~ssr-init-retain-startup-only~1`). -/
+theorem dispose_owned_sound (rs : List SetupResource) (d : DispositionRecord)
+    (hd : d ∈ disposeOwned rs) :
+    d.onRefusingPath = true ∧ d.usedReleaseService = false ∧ d.usedPendingCleanup = false ∧
+      ∃ r ∈ rs, r.ownedBySetup = true ∧ r.lawfulDisposition = true ∧ r.disposable rs = true ∧
+        r.id = d.resourceId ∧ r.disposition = d.executed := by
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hd
+  obtain ⟨rmem, rdisp⟩ := mem_disposalInventory hr
+  exact ⟨rfl, rfl, rfl, r, rmem, (disposable_spec rdisp).1, disposable_lawful rmem rdisp, rdisp,
+    rfl, rfl⟩
+
+/-- Every emitted `.retained` record retains startup storage only: the owned statement it executes
+is startup storage with a lawful disposition. Non-startup storage can never be emitted as retained
+(`req~ssr-init-retain-startup-only~1`). -/
+theorem dispose_owned_retained_lawful (rs : List SetupResource) (d : DispositionRecord)
+    (hd : d ∈ disposeOwned rs) (ret : d.executed = .retained) :
+    ∃ r ∈ rs, r.ownedBySetup = true ∧ r.startupStorage = true ∧ r.lawfulDisposition = true ∧
+      r.id = d.resourceId := by
+  obtain ⟨_, _, _, r, rmem, own, lawful, _, rid, rdisp⟩ := dispose_owned_sound rs d hd
+  have start : r.startupStorage = true := by
+    simp only [SetupResource.lawfulDisposition, Bool.or_eq_true, bne_iff_ne, ne_eq] at lawful
+    rcases lawful with h | h
+    · exact absurd (rdisp.trans ret) h
+    · exact h
+  exact ⟨r, rmem, own, start, lawful, rid⟩
+
+/-- A non-startup statement whose stated disposition is `Retained` is never executed: its identity
+receives no record and the statement is reported unaccounted
+(`req~ssr-init-retain-startup-only~1`). -/
+theorem unlawful_retention_never_executed (rs : List SetupResource) (r : SetupResource)
+    (mem : r ∈ rs) (own : r.ownedBySetup = true) (ret : r.disposition = .retained)
+    (nonStartup : r.startupStorage = false) :
+    (∀ d ∈ disposeOwned rs, d.resourceId = r.id → False) ∧
+      r ∈ unaccountedOwned rs (disposeOwned rs) := by
+  have unlawful : r.lawfulDisposition = false := by
+    simp [SetupResource.lawfulDisposition, ret, nonStartup]
+  have none : ∀ d ∈ disposeOwned rs, d.resourceId = r.id → False := by
+    intro d hd hid
+    obtain ⟨_, _, _, x, _, _, _, xdisp, xid, _⟩ := dispose_owned_sound rs d hd
+    have := (disposable_spec xdisp).2 r mem own (hid.symm.trans xid.symm) |>.1
+    rw [unlawful] at this
+    contradiction
+  refine ⟨none, List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨mem, own⟩, by simp [unlawful]⟩⟩
+
+/-- Exact accounting: after the refusal path, the unaccounted owned statements are exactly the
+owned statements without a lawfully and consistently established disposition. Unlawful retention
+and conflicting duplicate statements are therefore always visible, never silently passed
+(`req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-happens~1`,
+`req~ssr-init-destroyed-at-most-once~2`, `req~ssr-init-retain-startup-only~1`). -/
+theorem dispose_owned_unaccounted (rs : List SetupResource) :
+    unaccountedOwned rs (disposeOwned rs) =
+      rs.filter fun r => r.ownedBySetup && !r.disposable rs := by
+  unfold unaccountedOwned
+  rw [List.filter_filter]
+  apply List.filter_congr
+  intro r mem
+  cases own : r.ownedBySetup
+  · simp
+  · simp only [Bool.true_and, Bool.and_true]
+    congr 1
+    cases hr : r.disposable rs
+    · -- Not disposable: no record exists for this identity, or the statement is unlawful.
+      have zero : dispositionCount r.id (disposeOwned rs) = 0 := by
+        rw [dispose_owned_count]
+        split
+        · rename_i hany
+          obtain ⟨x, hx, hxp⟩ := List.any_eq_true.mp hany
+          simp only [Bool.and_eq_true, beq_iff_eq] at hxp
+          have := (disposable_same_id hxp.2 mem own hxp.1.symm).1
+          rw [hr] at this
+          contradiction
+        · rfl
+      simp [zero]
+    · have lawful := disposable_lawful mem hr
+      have one : dispositionCount r.id (disposeOwned rs) = 1 := by
+        rw [dispose_owned_count]
+        have hany : rs.any (fun x => x.id == r.id && x.disposable rs) = true :=
+          List.any_eq_true.mpr ⟨r, mem, by simp [hr]⟩
+        simp [hany]
+      obtain hs | ⟨y, hy, hid⟩ := firstById_covers [] _ r (List.mem_filter.mpr ⟨mem, hr⟩)
+      · simp at hs
+      obtain ⟨ymem, ydisp⟩ := mem_disposalInventory hy
+      have same := (disposable_same_id ydisp mem own hid.symm).2
+      have hit : ((disposeOwned rs).any fun d =>
+          d.resourceId == r.id && d.executed == r.disposition &&
+          d.onRefusingPath && !d.usedReleaseService && !d.usedPendingCleanup) = true :=
+        List.any_eq_true.mpr ⟨_, List.mem_map.mpr ⟨y, hy, rfl⟩, by simp [hid, same]⟩
+      simp [lawful, one, hit]
+
+/-- Nothing is left unaccounted exactly when the owned inventory states one lawful, consistent
+disposition per identity (`req~ssr-init-one-disposition~2`, `req~ssr-init-retain-startup-only~1`).
+-/
+theorem dispose_owned_unaccounted_iff (rs : List SetupResource) :
+    unaccountedOwned rs (disposeOwned rs) = [] ↔ inventoryValid rs = true := by
+  rw [dispose_owned_unaccounted, inventoryValid, List.filter_eq_nil_iff, List.all_eq_true]
+  constructor
+  · intro h r hr
+    obtain ⟨mem, own⟩ := List.mem_filter.mp hr
+    have := h r mem
+    simp only [own, Bool.true_and, Bool.not_eq_true'] at this
+    simpa using this
+  · intro h r mem
+    cases own : r.ownedBySetup
+    · simp
+    · have := h r (List.mem_filter.mpr ⟨mem, own⟩)
+      simp [this]
+
+/-- `disposeOwned` executes every lawfully established disposition synchronously on the refusing
+path without touching any runtime release service or pending-cleanup queue, emits records strictly
+for owned, lawful statements, and leaves unaccounted exactly the statements lacking a lawful,
+consistent disposition (`req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-happens~1`,
+`req~ssr-init-destroyed-on-refusing-path~2`, `req~ssr-init-no-release-service~1`,
+`req~ssr-init-no-pending-cleanup-queue~2`, `req~ssr-init-retain-startup-only~1`,
+`req~ssr-init-refusal-returned-after-dispositions~1`). -/
+theorem dispose_owned_complete (rs : List SetupResource) :
+    (unaccountedOwned rs (disposeOwned rs) = [] ↔ inventoryValid rs = true) ∧
+    (∀ d ∈ disposeOwned rs,
+      d.onRefusingPath = true ∧ d.usedReleaseService = false ∧ d.usedPendingCleanup = false ∧
+      ∃ r ∈ rs, r.ownedBySetup = true ∧ r.lawfulDisposition = true ∧ r.id = d.resourceId ∧
+        r.disposition = d.executed) := by
+  refine ⟨dispose_owned_unaccounted_iff rs, fun d hd => ?_⟩
+  obtain ⟨h1, h2, h3, r, rmem, own, lawful, _, rid, rdisp⟩ := dispose_owned_sound rs d hd
+  exact ⟨h1, h2, h3, r, rmem, own, lawful, rid, rdisp⟩
+
+/-- `prepare` executes the identity-keyed, lawful disposition inventory on any refusal (leaving
+unaccounted exactly the invalid statements, hence nothing on a valid inventory) and executes none
+on admission (`req~ssr-init-one-disposition~2`, `req~ssr-init-disposition-happens~1`,
+`req~ssr-init-refusal-returned-after-dispositions~1`). -/
+theorem prepare_refusal_dispositions (s : Setup) :
+    ((prepare s).errors ≠ [] →
+      (prepare s).dispositions = disposeOwned s.ownedResources ∧
+      (unaccountedOwned s.ownedResources (prepare s).dispositions = [] ↔
+        inventoryValid s.ownedResources = true)) ∧
+    ((prepare s).errors = [] → (prepare s).dispositions = []) := by
+  have hDisp : (prepare s).dispositions = refusalDispositions s (prepare s).errors := by
+    unfold prepare
+    split
+    · rfl
+    · split <;> rfl
+  refine ⟨?_, ?_⟩
+  · intro hNe
+    have hEq : (prepare s).dispositions = disposeOwned s.ownedResources := by
+      rw [hDisp, refusalDispositions]
+      simp [hNe]
+    exact ⟨hEq, hEq ▸ dispose_owned_unaccounted_iff s.ownedResources⟩
+  · intro hEmpty
+    rw [hDisp, refusalDispositions, hEmpty]
+    rfl
+
+/-- Every refusal-path record of `prepare` is at most once per identity, unconditionally
+(`req~ssr-init-destroyed-at-most-once~2`). -/
+theorem prepare_dispositions_at_most_once (s : Setup) (id : Nat) :
+    dispositionCount id (prepare s).dispositions ≤ 1 := by
+  by_cases h : (prepare s).errors = []
+  · rw [(prepare_refusal_dispositions s).2 h]; simp [dispositionCount]
+  · rw [((prepare_refusal_dispositions s).1 h).1]; exact dispose_owned_at_most_once _ id
+
+/-- Every refused `advance` entry carries the completed synchronous refusal-path dispositions,
+at most once per identity, accounting for every owned resource exactly when the inventory is valid,
+and never touching a runtime release service or pending-cleanup queue
+(`req~ssr-mode-init-failure-consumes-value~1`, `req~ssr-init-one-disposition~2`,
+`req~ssr-init-destroyed-at-most-once~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+theorem advance_refusal_dispositions_complete (n : Nat) (s : Setup) (sub : Subject)
+    (cause : Cause) (rest : List (Subject × Cause))
+    (fail : (prepare s).errors = (sub, cause) :: rest) :
+    ∃ err, advance (.init n) (.enter n s) = (.init (n + 1), some err) ∧
+      err.subject = sub ∧ err.cause = cause ∧
+      err.dispositions = disposeOwned s.ownedResources ∧
+      (unaccountedOwned s.ownedResources err.dispositions = [] ↔
+        inventoryValid s.ownedResources = true) ∧
+      (∀ id, dispositionCount id err.dispositions ≤ 1) ∧
+      ∀ d ∈ err.dispositions,
+        d.onRefusingPath = true ∧ d.usedReleaseService = false ∧ d.usedPendingCleanup = false := by
+  have hNe : (prepare s).errors ≠ [] := by simp [fail]
+  have hPrepDisp := (prepare_refusal_dispositions s).1 hNe
+  refine ⟨advanceError (some s.provider) sub cause (prepare s).dispositions,
+    by simp [advance, fail], rfl, rfl, hPrepDisp.1, hPrepDisp.2,
+    fun id => prepare_dispositions_at_most_once s id, ?_⟩
+  intro d hd
+  rw [hPrepDisp.1] at hd
+  obtain ⟨hPath, hRel, hPend, _⟩ := dispose_owned_sound s.ownedResources d hd
+  exact ⟨hPath, hRel, hPend⟩
+
+/-- On a refused entry, every resource owned by `s` with a lawfully established disposition is
+already accounted for by its completed refusal-path disposition before the refusal returns (all of
+them on a valid inventory); the stale handle `n` is still refused as `.consumed` (without taking or
+disposing any resource), and presenting a fresh setup with fresh token `n + 1` recomputes all checks
+and placements from scratch (`req~ssr-mode-init-failure-consumes-value~1`,
+`req~ssr-mode-fresh-checks-again~1`, `req~ssr-mode-fresh-places-again~1`,
+`req~ssr-init-one-disposition~2`, `req~ssr-init-refusal-returned-after-dispositions~1`). -/
+theorem retry_after_refusal_clean (n : Nat) (s fresh : Setup) (err : Subject × Cause)
+    (rest : List (Subject × Cause)) (fail : (prepare s).errors = err :: rest) :
+    let res := advance (.init n) (.enter n s)
+    (∃ advErr, res = (.init (n + 1), some advErr) ∧
+      (unaccountedOwned s.ownedResources advErr.dispositions = [] ↔
+        inventoryValid s.ownedResources = true)) ∧
+    advance res.1 (.enter n fresh) =
+      (res.1, some ⟨.setup, .consumed, none, .nonSetter .handleConsumed, []⟩) ∧
+    ((advance res.1 (.enter (n + 1) fresh)).1 = .running fresh.routes ↔
+      (prepare fresh).errors = []) := by
+  obtain ⟨advErr, hAdv, _, _, _, hClean, _⟩ :=
+    advance_refusal_dispositions_complete n s err.1 err.2 rest fail
+  have hRetry := retry_from_scratch n s fresh err rest fail
+  exact ⟨⟨advErr, hAdv, hClean⟩, hRetry.1, hRetry.2⟩
+
+/-! ## External-supervisor reset-domain restart premise (`W0C-SAF-05`, `DMC2-A04`,
+`DEEP-32:F-L-01`) -/
+
+/-- One element-level step on a group preserves the frozen settings of every runtime or
+safe-stop member (`req~ssr-mode-one-way~2`). -/
+theorem group_element_step_frozen (group : List Phase) (idx k : Nat) (a : Action)
+    (p : Phase) (rs : List Route) (hAt : group[k]? = some p) (hFrozen : frozen p = some rs) :
+    ∃ p', (groupElementStep group idx a)[k]? = some p' ∧ frozen p' = some rs := by
+  induction group generalizing idx k with
+  | nil => simp at hAt
+  | cons hd tl ih =>
+    cases idx with
+    | zero =>
+      cases k with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hAt
+        subst hAt
+        refine ⟨(advance hd a).1, by simp [groupElementStep], ?_⟩
+        exact runtime_frozen hd rs [a] hFrozen
+      | succ k' =>
+        simp only [List.getElem?_cons_succ] at hAt
+        exact ⟨p, by simp [groupElementStep, hAt], hFrozen⟩
+    | succ idx' =>
+      cases k with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hAt
+        subst hAt
+        exact ⟨hd, by simp [groupElementStep], hFrozen⟩
+      | succ k' =>
+        simp only [List.getElem?_cons_succ] at hAt
+        obtain ⟨p', hNext, hFrz⟩ := ih idx' k' hAt
+        exact ⟨p', by simp [groupElementStep, hNext], hFrz⟩
+
+/-- Across any finite trace of element actions on a group, no member that has entered runtime
+mode or safe-stop ever returns to `.init` (`req~ssr-mode-one-way~2`,
+`req~ssr-mode-ends-with-process~1`). -/
+theorem group_element_steps_no_way_back (group : List Phase) (steps : List (Nat × Action))
+    (k : Nat) (p : Phase) (rs : List Route) (hAt : group[k]? = some p)
+    (hFrozen : frozen p = some rs) :
+    ∃ p', (steps.foldl (fun g st => groupElementStep g st.1 st.2) group)[k]? = some p' ∧
+      frozen p' = some rs ∧ ∀ n, p' ≠ .init n := by
+  induction steps generalizing group p with
+  | nil =>
+    refine ⟨p, hAt, hFrozen, fun n hInit => ?_⟩
+    rw [hInit] at hFrozen
+    simp [frozen] at hFrozen
+  | cons st rest ih =>
+    obtain ⟨p1, hAt1, hFrz1⟩ := group_element_step_frozen group st.1 k st.2 p rs hAt hFrozen
+    exact ih (groupElementStep group st.1 st.2) p1 hAt1 hFrz1
+
+/-- Any external-supervisor `restartGroup` carries whole-domain coverage, complete participant
+termination, strict incarnation monotonicity, and fresh instance-scoped handles
+(`req~ssr-mode-one-way~2`, `req~ssr-mode-ends-with-process~1`,
+`req~ssr-mode-fresh-no-reuse-runtime-value~1`, `req~ssr-mode-restart~1`,
+`aou~seooc-whole-domain-restart~1`). -/
+theorem restart_requires_whole_domain_end (group : List Phase) (ended : SupervisorDomainEnd group) :
+    ended.domain.members = group ∧
+    (ended.domain.participants.map DomainParticipant.id).Nodup ∧
+    group.length ≤ ended.domain.participants.length ∧
+    ended.domain.wholeDomainEnded = true ∧
+    ended.domain.endedIncarnation < ended.nextIncarnation ∧
+    (∀ n, Phase.init n ∈ group → n < ended.freshToken) ∧
+    (∀ n ∈ ended.domain.tokenHistory, n < ended.freshToken) ∧
+    restartGroup group ended = group.map fun _ => .init ended.freshToken :=
+  ⟨ended.coversWholeDomain, ended.participantsUnique, ended.coversParticipants, ended.domainEnded,
+    ended.freshIncarnation, fun n h => ended.tokenFresh n (ended.historyCoversLive n h),
+    ended.tokenFresh, rfl⟩
+
+/-- An unterminated participant in the reset domain makes `SupervisorDomainEnd` uninhabited,
+so no whole-domain restart premise can be formed while any core, peer, transport, or DMA
+participant has not terminated (`req~ssr-mode-ends-with-process~1`,
+`aou~seooc-whole-domain-restart~1`, `DEEP-32:F-L-01`). -/
+theorem restart_blocked_by_unterminated (group : List Phase) (d : ResetDomain)
+    (pt : DomainParticipant) (mem : pt ∈ d.participants) (live : pt.terminated = false) :
+    ¬ ∃ e : SupervisorDomainEnd group, e.domain = d := by
+  rintro ⟨e, hDom⟩
+  have hAll : d.wholeDomainEnded = true := hDom ▸ e.domainEnded
+  have hTerm := List.all_eq_true.mp hAll pt mem
+  simp [live] at hTerm
+
+/-- A partial reset domain omitting or altering members of `group` cannot satisfy
+`SupervisorDomainEnd` (`aou~seooc-whole-domain-restart~1`). -/
+theorem restart_blocked_by_partial_domain (group : List Phase) (d : ResetDomain)
+    (partialDom : d.members ≠ group) :
+    ¬ ∃ e : SupervisorDomainEnd group, e.domain = d := by
+  rintro ⟨e, hDom⟩
+  exact partialDom (hDom ▸ e.coversWholeDomain)
+
+/-- Repeated participant identities make `SupervisorDomainEnd` uninhabited, so a duplicated
+participant can never stand in for an omitted one (`aou~seooc-whole-domain-restart~1`,
+`CL-4D`, `RT-11`). -/
+theorem restart_blocked_by_duplicate_participants (group : List Phase) (d : ResetDomain)
+    (dup : ¬ (d.participants.map DomainParticipant.id).Nodup) :
+    ¬ ∃ e : SupervisorDomainEnd group, e.domain = d := by
+  rintro ⟨e, rfl⟩
+  exact dup e.participantsUnique
+
+/-- The supervisor's token history is never empty for a non-empty domain, so the fresh token
+strictly exceeds at least one recorded handle and is never vacuously `0`, even when every member is
+running or stopped (`req~ssr-mode-fresh-no-reuse-runtime-value~1`, `CL-4D`, `RT-11`). -/
+theorem restart_token_nonvacuous (group : List Phase) (ended : SupervisorDomainEnd group)
+    (nonempty : group ≠ []) : ∃ n ∈ ended.domain.tokenHistory, n < ended.freshToken ∧
+      0 < ended.freshToken := by
+  have len := ended.historyPerMember
+  cases h : ended.domain.tokenHistory with
+  | nil =>
+    rw [h] at len
+    cases group with
+    | nil => exact absurd rfl nonempty
+    | cons _ _ => simp at len
+  | cons n _ =>
+    have lt := ended.tokenFresh n (by rw [h]; exact List.mem_cons_self)
+    exact ⟨n, List.mem_cons_self, lt, Nat.lt_of_le_of_lt (Nat.zero_le n) lt⟩
+
+/-- After a supervised restart, every successor phase refuses any saved `.enter` whose handle the
+ended instance issued (active or historical) as consumed, preserving its fresh phase, so no prior
+action replays into the successor instance (`req~ssr-mode-fresh-no-reuse-runtime-value~1`,
+`req~ssr-mode-restart~1`, `CL-4D`, `RT-11`). -/
+theorem restart_refuses_prior_tokens (group : List Phase) (ended : SupervisorDomainEnd group)
+    (t : Nat) (prior : t ∈ ended.domain.tokenHistory) (s : Setup) :
+    ∀ p ∈ restartGroup group ended,
+      advance p (.enter t s) = (p, some (advanceError none .setup .consumed)) := by
+  intro p hp
+  obtain ⟨_, _, rfl⟩ := List.mem_map.mp hp
+  have ne : t ≠ ended.freshToken := Nat.ne_of_lt (ended.tokenFresh t prior)
+  simp [advance, ne]
+
+/-- Concrete `RT-11` replay witness from the red-team report, now refused: a running/stopped pair
+with duplicated participant `1` admits no supervisor premise, and with distinct participants and a
+recorded history the restarted phases refuse the saved `.enter 0`. -/
+private def rt11Ended : List Phase := [.running [], .safeStop []]
+
+private def rt11Witness : SupervisorDomainEnd rt11Ended :=
+  { domain := ⟨1, 0, rt11Ended, [⟨1, true⟩, ⟨2, true⟩], [0, 1]⟩
+    coversWholeDomain := rfl
+    participantsUnique := by decide
+    coversParticipants := by decide
+    domainEnded := rfl
+    historyCoversLive := by intro n hn; simp [rt11Ended] at hn
+    historyPerMember := by decide
+    nextIncarnation := 1
+    freshIncarnation := by decide
+    freshToken := 2
+    tokenFresh := by intro n hn; simp at hn; omega }
+
+theorem rt11_replay_blocked :
+    (¬ ∃ e : SupervisorDomainEnd rt11Ended,
+      e.domain = ⟨1, 0, rt11Ended, [⟨1, true⟩, ⟨1, true⟩], [0, 1]⟩) ∧
+    restartGroup rt11Ended rt11Witness = [.init 2, .init 2] ∧
+    ∀ p ∈ restartGroup rt11Ended rt11Witness, ∀ s : Setup,
+      advance p (.enter 0 s) = (p, some (advanceError none .setup .consumed)) :=
+  ⟨restart_blocked_by_duplicate_participants _ _ (by decide), rfl,
+    fun p hp s => restart_refuses_prior_tokens _ rt11Witness 0 (by decide) s p hp⟩
+
+/-! ## Custom-platform contract-test evidence check (`W0C2-SAF-01`, `EC6`) -/
+
+/-- Non-custom setups (`customPlatform = false`) produce zero custom-platform findings and retain
+bit-identical `plannedKeys`, `transitionFindings`, `findingBound`, and `requiredCapacity`
+independently of `customEvidence`, preserving `HOLD-RT2-Q262` (`enterGroup`) thresholds
+(`req~ssr-strict-rule-custom-platform~1`). -/
+theorem custom_platform_non_custom_invariant (s : Setup) (h : s.customPlatform = false)
+    (ev : Option String) :
+    customPlatformFindings s = [] ∧
+    plannedKeys { s with customEvidence := ev } = plannedKeys s ∧
+    transitionFindings { s with customEvidence := ev } = transitionFindings s ∧
+    findingBound { s with customEvidence := ev } = findingBound s ∧
+    requiredCapacity { s with customEvidence := ev } = requiredCapacity s := by
+  have hc1 : customPlatformFindings s = [] := by simp [customPlatformFindings, h]
+  have hc2 : customPlatformFindings { s with customEvidence := ev } = [] := by
+    simp [customPlatformFindings, h]
+  have hObs : observedGraph { s with customEvidence := ev } = observedGraph s := by
+    rfl
+  have hComp : compositionFindings { s with customEvidence := ev } = compositionFindings s := by
+    rfl
+  have hPlan : plannedKeys { s with customEvidence := ev } = plannedKeys s := by
+    rfl
+  have hTrans : transitionFindings { s with customEvidence := ev } = transitionFindings s := by
+    simp only [transitionFindings, hObs, hComp, hc1, hc2]
+  have hFB : findingBound { s with customEvidence := ev } = findingBound s := by
+    rfl
+  have hCap : requiredCapacity { s with customEvidence := ev } = requiredCapacity s := by
+    rfl
+  exact ⟨hc1, hPlan, hTrans, hFB, hCap⟩
+
+/-- In `Off`, no custom-platform finding or check is scheduled and `findingBound` adds zero
+(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`). -/
+theorem custom_platform_off_no_finding (s : Setup) (hOff : s.mode = .off) :
+    customPlatformFindings s = [] ∧ plannedKeys s = [] := by
+  simp [customPlatformFindings, plannedKeys, hOff]
+
+/-- In any active mode, a custom platform schedules `"req~ssr-strict-rule-custom-platform~1"` on
+`CheckTarget.setup` (`req~ssr-strict-rule-custom-platform~1`). -/
+theorem custom_platform_planned_active (s : Setup) (active : s.mode ≠ .off)
+    (custom : s.customPlatform = true) :
+    (CheckTarget.setup, "req~ssr-strict-rule-custom-platform~1") ∈ plannedKeys s := by
+  have hNe : (s.mode == .off) = false := beq_false_of_ne active
+  simp [plannedKeys, hNe, custom]
+
+/-- In `Report`, a custom platform lacking named contract-test evidence records
+`customPlatformFinding` in `transitionFindings` and the compliance report without emitting any
+strict refusal from that finding (`req~ssr-strict-rule-custom-platform~1`,
+`req~ssr-strict-rules-report-state~1`, `req~ssr-strict-rules-report-no-refusal~1`,
+`aou~seooc-custom-evidence-named~1`). -/
+theorem custom_platform_report_records_without_refusal (s : Setup) (hRep : s.mode = .report)
+    (custom : s.customPlatform = true) (missing : s.customEvidence.any nonBlank = false) :
+    customPlatformFinding ∈ transitionFindings s ∧
+    customPlatformFinding ∈ (reportFor s).findings ∧
+    policyErrors s.mode (customPlatformFindings s) = [] := by
+  have hCF : customPlatformFindings s = [customPlatformFinding] := by
+    simp [customPlatformFindings, hRep, custom, missing]
+  have hTrans : customPlatformFinding ∈ transitionFindings s := by
+    simp [transitionFindings, hCF]
+  have hAll : customPlatformFinding ∈ (reportFor s).findings := by
+    simp [reportFor, allFindings, hTrans]
+  have hNoRef : policyErrors s.mode (customPlatformFindings s) = [] := by
+    simp [hCF, hRep, policyErrors, dispatch]
+  exact ⟨hTrans, hAll, hNoRef⟩
+
+/-- In `Enforce` and `Locked`, a custom platform lacking named contract-test evidence emits
+`customPlatformFinding` and refuses setup (`req~ssr-strict-rule-custom-platform~1`,
+`aou~seooc-custom-evidence-named~1`). -/
+theorem custom_platform_enforce_locked_refused (s : Setup)
+    (hMode : s.mode = .enforce ∨ s.mode = .locked) (custom : s.customPlatform = true)
+    (missing : s.customEvidence.any nonBlank = false) :
+    customPlatformFinding ∈ transitionFindings s ∧
+    (.setup, .policy customPlatformFinding) ∈ setupErrors s ∧
+    (prepare s).errors ≠ [] := by
+  have hNotOff : (s.mode != .off) = true := by rcases hMode with h | h <;> simp [h]
+  have hCF : customPlatformFindings s = [customPlatformFinding] := by
+    simp [customPlatformFindings, hNotOff, custom, missing]
+  have hTrans : customPlatformFinding ∈ transitionFindings s := by
+    simp [transitionFindings, hCF]
+  have hDisp : dispatch s.mode customPlatformFinding = some .setup := by
+    rcases hMode with h | h <;> simp [dispatch, customPlatformFinding, h]
+  have hPol :
+      (.setup, .policy customPlatformFinding) ∈ policyErrors s.mode (transitionFindings s) :=
+    List.mem_filterMap.mpr ⟨customPlatformFinding, hTrans, by simp [hDisp]⟩
+  have hErr : (.setup, .policy customPlatformFinding) ∈ setupErrors s := by
+    simp [setupErrors, hPol]
+  have hPrep : (prepare s).errors ≠ [] := by
+    have hOffFalse : s.mode ≠ .off := by rcases hMode with h | h <;> simp [h]
+    unfold prepare
+    simp only [hOffFalse, ite_false]
+    split
+    · simp
+    · intro hNil
+      dsimp only at hNil
+      rw [hNil] at hErr
+      contradiction
+  exact ⟨hTrans, hErr, hPrep⟩
+
+/-- Supplying a contract-test evidence name containing a non-whitespace character clears
+`customPlatformFindings` in every mode (`req~ssr-strict-rule-custom-platform~1`,
+`aou~seooc-custom-evidence-named~1`). -/
+theorem custom_platform_named_evidence_clears_finding (s : Setup) (ev : String)
+    (named : nonBlank ev = true) (hEv : s.customEvidence = some ev) :
+    customPlatformFindings s = [] := by
+  simp [customPlatformFindings, hEv, named]
+
+/-- Exact characterization: a custom-platform finding is emitted exactly in active modes on a
+custom platform whose evidence is absent, empty or whitespace-only
+(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`, `CL-4B`, `RT-13`). -/
+theorem custom_platform_findings_iff (s : Setup) :
+    customPlatformFindings s =
+      if s.mode != .off && s.customPlatform && !s.customEvidence.any nonBlank then
+        [customPlatformFinding] else [] := rfl
+
+/-- Every whitespace-only evidence name, of any length (spaces, tabs, line breaks, ...), leaves
+an active custom platform with the forbidden custom-platform finding, exactly as absent or empty
+evidence does (`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`,
+`CL-4B`, `RT-13`). -/
+theorem custom_platform_whitespace_evidence_flagged (s : Setup) (ev : String)
+    (ws : ∀ c ∈ ev.toList, c.isWhitespace = true) (active : s.mode ≠ .off) :
+    customPlatformFindings { s with customPlatform := true, customEvidence := some ev } =
+      [customPlatformFinding] := by
+  have blank := whitespace_not_nonBlank ev ws
+  simp [customPlatformFindings, blank, active]
+
+/-- Whitespace-only evidence refuses setup in `Enforce` and `Locked` exactly like missing evidence
+(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`, `CL-4B`, `RT-13`).
+-/
+theorem custom_platform_whitespace_evidence_refused (s : Setup) (ev : String)
+    (ws : ∀ c ∈ ev.toList, c.isWhitespace = true)
+    (hMode : s.mode = .enforce ∨ s.mode = .locked) :
+    (prepare { s with customPlatform := true, customEvidence := some ev }).errors ≠ [] :=
+  (custom_platform_enforce_locked_refused
+    { s with customPlatform := true, customEvidence := some ev }
+    hMode rfl (by simp [whitespace_not_nonBlank ev ws])).2.2
+
+/-! ## Clock-unreadability and provider-check identity & diagnosis (`W0C2-SAF-03`, `D22-04`) -/
+
+/-- When the wall clock cannot be read (`utcNs = none`), `coreErrors` and `setupErrors` carry
+`s.provider` and `s.clockReadDiagnosis` inside `Cause.clocks`
+(`req~ssr-mode-entry-clock-unreadable-refused~1`, `req~ssr-mode-entry-clock-unreadable-error~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem core_errors_clock_unreadable_names_provider (s : Setup) (hNone : s.utcNs = none) :
+    (Subject.transport, Cause.clocks s.provider s.clockReadDiagnosis) ∈ coreErrors s ∧
+    (Subject.transport, Cause.clocks s.provider s.clockReadDiagnosis) ∈ setupErrors s := by
+  have hUnr : s.readable = false := by simp [Setup.readable, hNone]
+  have hCore :
+      (Subject.transport, Cause.clocks s.provider s.clockReadDiagnosis) ∈ coreErrors s := by
+    simp [coreErrors, hUnr]
+  exact ⟨hCore, by simp [setupErrors, hCore]⟩
+
+/-- When the wall clock is readable but the time-provider setup check fails, `coreErrors` and
+`setupErrors` carry `s.provider` and `s.providerCheckDiagnosis` inside `Cause.providerFailed`
+(`req~ssr-mode-entry-provider-failed-refused~1`, `req~ssr-mode-entry-provider-failed-error~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem core_errors_provider_failed_names_provider (s : Setup) (t : Nat)
+    (hRead : s.utcNs = some t) (hBad : s.check ≠ ⟨s.provider, s.contract, true⟩) :
+    (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈ coreErrors s ∧
+    (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈
+      setupErrors s := by
+  have hOk : s.readable = true := by simp [Setup.readable, hRead]
+  have hCore :
+      (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈
+        coreErrors s := by
+    simp [coreErrors, hOk, hBad]
+  exact ⟨hCore, by simp [setupErrors, hCore]⟩
+
+/-- Distinct providers produce distinct `Cause.clocks` and `Cause.providerFailed` payloads, and
+wall-clock unreadability stays distinct from provider-check failure even for the same provider
+and diagnosis (`req~ssr-mode-entry-clock-unreadable-error~1`,
+`req~ssr-mode-entry-provider-failed-error~1`). -/
+theorem clock_provider_causes_discriminate (p₁ p₂ : Nat) (hNe : p₁ ≠ p₂)
+    (d₁ d₂ : ClockDiagnosis) :
+    Cause.clocks p₁ d₁ ≠ Cause.clocks p₂ d₂ ∧
+    Cause.providerFailed p₁ d₁ ≠ Cause.providerFailed p₂ d₂ ∧
+    Cause.clocks p₁ d₁ ≠ Cause.providerFailed p₁ d₂ := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; cases h; exact hNe rfl
+  · intro h; cases h; exact hNe rfl
+  · intro h; cases h
+
+/-- Substituting a distinct provider `p₁ ≠ p₂` on an otherwise clean unreadable-clock setup yields
+distinct `coreErrors` and distinct `setupErrors`, reversing the `Deep22.clockIdentity` witness
+(`req~ssr-mode-entry-clock-unreadable-error~1`, `req~ssr-mode-init-failure-names-setter~1`). -/
+theorem clock_unreadable_provider_substitution_distinct (s : Setup) (p₁ p₂ : Nat) (hNe : p₁ ≠ p₂)
+    (hNone : s.utcNs = none) (hNoLock : strictLockConflict s = false)
+    (hConf : conflicts s.routes = []) (hNorm : normalized s.routes = true)
+    (hPlaced : s.placed = true) (hUnbound : unboundAdapter s = none) :
+    let s₁ := { s with provider := p₁, check := ⟨p₁, s.contract, true⟩ }
+    let s₂ := { s with provider := p₂, check := ⟨p₂, s.contract, true⟩ }
+    coreErrors s₁ = [(.transport, .clocks p₁ s.clockReadDiagnosis)] ∧
+    coreErrors s₂ = [(.transport, .clocks p₂ s.clockReadDiagnosis)] ∧
+    coreErrors s₁ ≠ coreErrors s₂ := by
+  have hStep (p : Nat) :
+      coreErrors { s with provider := p, check := ⟨p, s.contract, true⟩ } =
+        [(.transport, .clocks p s.clockReadDiagnosis)] := by
+    have hLockP :
+        strictLockConflict { s with provider := p, check := ⟨p, s.contract, true⟩ } = false :=
+      hNoLock
+    have hUnbP :
+        unboundAdapter { s with provider := p, check := ⟨p, s.contract, true⟩ } = none :=
+      hUnbound
+    unfold coreErrors strictLockErrors
+    rw [hLockP, hUnbP]
+    simp [Setup.readable, hConf, hNorm, hNone, hPlaced]
+  have h1 := hStep p₁
+  have h2 := hStep p₂
+  refine ⟨h1, h2, ?_⟩
+  rw [h1, h2]
+  intro hEq
+  cases hEq
+  exact hNe rfl
+
+/-- Both sealed clock-diagnosis alternatives (`.nonSetter` and `.providerSetter`) are preserved
+distinctly in `Cause.clocks` and mapped to distinct `InitDiagnosis` values by `initDiagnosis`
+(`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem clock_diagnosis_alternatives_distinct (p : Nat) :
+    Cause.clocks p .nonSetter ≠ Cause.clocks p .providerSetter ∧
+    initDiagnosis .transport (.clocks p .nonSetter) = .nonSetter .clockUnreadable ∧
+    initDiagnosis .transport (.clocks p .providerSetter) = .setter .clockProvider ∧
+    initDiagnosis .transport (.providerFailed p .providerSetter) = .setter .clockProvider ∧
+    initDiagnosis .transport (.providerFailed p .nonSetter) = .nonSetter .providerUnavailable := by
+  refine ⟨(by intro h; cases h), rfl, rfl, rfl, rfl⟩
+
+/-! ## Named `QoS` capability mismatch propagation (`W0C2-SAF-02`, `Opus F-01`, `Opus F-03`) -/
+
+/-- A `Cause.qosMismatch` refusal through `advance` preserves the route identifier, the exact
+differing `QoSSetting` list, the typed `.qosSettings` setter diagnosis, and completed
+refusal-path dispositions (`req~ssr-mode-entry-route-refused~1`,
+`req~ssr-mode-entry-refusal-names-route~1`, `req~ssr-mode-entry-refusal-names-setting~1`,
+`req~ssr-mode-init-failure-names-setter~1`). -/
+theorem advance_qos_mismatch_named (n id : Nat) (s : Setup) (settings : List QoSSetting)
+    (rest : List (Subject × Cause))
+    (fail : (prepare s).errors = (.route id, .qosMismatch settings) :: rest) :
+    advance (.init n) (.enter n s) =
+      (.init (n + 1), some ⟨.route id, .qosMismatch settings, none,
+        .setter (.qosSettings settings), (prepare s).dispositions⟩) := by
+  simp [advance, advanceError, initDiagnosis, fail]
+
+/-! ## Strict-lock report, image-lock and group seams (`W0C-SAF-02` hardening, `CL-4A`, `RT-12`) -/
+
+/-- A status lookup always reports the item it was asked about. -/
+theorem statusAt_sid (repository : String) (statuses : List ItemStatus) (sid : String) :
+    (statusAt repository statuses sid).sid = sid := by
+  unfold statusAt
+  dsimp only
+  split
+  · next row h =>
+    have mem : row ∈ [row] := List.mem_cons_self
+    rw [← h] at mem
+    have := (List.mem_filter.mp (List.mem_eraseDups.mp mem)).2
+    simp only [Bool.and_eq_true, beq_iff_eq] at this
+    exact this.1.2
+  · rfl
+
+/-- The reported row reports the item it was asked about. -/
+theorem statusAtReported_sid (repository : String) (statuses : List ItemStatus) (sid : String) :
+    (statusAtReported repository statuses sid).sid = sid :=
+  statusAt_sid repository statuses sid
+
+/-- On a strict-build lock conflict, the computed report records the strict-lock finding and its
+SID, every recorded check is failed (none claims a pass for a check that never ran), no route
+build executes in the report or in `prepare`, and the refusal is named
+(`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-report-ran-check-findings~1`,
+`req~ssr-strict-report-skipped-checks~1`, `CL-4A`). -/
+theorem strict_lock_report_blocked (s : Setup) (conflict : strictLockConflict s = true) :
+    strictLockFinding ∈ (reportFor s).findings ∧
+    "req~ssr-strict-lock-deployment-data-refused~1" ∈ (reportFor s).items.map ItemStatus.sid ∧
+    (∀ c ∈ (reportFor s).checks, c.outcome = .failed) ∧
+    (reportFor s).builds = [] ∧ (prepare s).builds = [] ∧
+    (Subject.setup, Cause.policy strictLockFinding) ∈ (reportFor s).refusals ∧
+    (prepare s).errors ≠ [] := by
+  have hLock : strictLockFinding ∈ allFindings s :=
+    List.mem_append_right _ (by simp [strictLockFindings, conflict])
+  have hBuilds := buildsFor_locked s conflict
+  refine ⟨hLock, ?_, ?_, hBuilds, ?_, setupErrors_lock s conflict, prepare_lock_refused s conflict⟩
+  · have key : (findingKey s strictLockFinding).2 =
+        "req~ssr-strict-lock-deployment-data-refused~1" := by
+      simp [findingKey, readyFor, strictLockFinding, membershipRule]
+    have inner : "req~ssr-strict-lock-deployment-data-refused~1" ∈
+        ((checkKeys s ++ skippedKeys s).map Prod.snd ++ checklist s ++
+          (allFindings s).flatMap (fun f => (findingKey s f).2 :: f.requirements)).eraseDups :=
+      List.mem_eraseDups.mpr (List.mem_append_right _
+        (List.mem_flatMap.mpr ⟨strictLockFinding, hLock, by rw [key]; exact List.mem_cons_self⟩))
+    simp only [reportFor, itemRows, List.map_map]
+    exact List.mem_map.mpr ⟨_, inner, statusAtReported_sid _ _ _⟩
+  · intro c hc
+    obtain ⟨key, mem, rfl⟩ := List.mem_map.mp hc
+    have noRun : checkKeys s = [] := by simp [checkKeys, conflict]
+    simp only [recordedKeys, noRun, List.nil_append] at mem
+    obtain ⟨f, seen, rfl⟩ := List.mem_map.mp (List.mem_eraseDups.mp mem)
+    have emitted : f ∈ (allFindings s).filter fun x => checkEmitted s x (findingKey s f) :=
+      List.mem_filter.mpr ⟨seen, by simp [checkEmitted]⟩
+    have ne : ((allFindings s).filter fun x => checkEmitted s x (findingKey s f)) ≠ [] :=
+      List.ne_nil_of_mem emitted
+    simp [checkRow, ne]
+  · unfold prepare
+    split
+    · simp
+    · split
+      · rfl
+      · exact hBuilds
+
+/-- The setup helper never weakens an existing strict-build lock (`req~ssr-strict-lock~1`,
+`RT-12`). -/
+theorem withSelection_locked {locked : Bool} (s : Setup) (sel : Selection locked) :
+    (s.withSelection sel).locked = (s.locked || locked) := rfl
+
+/-- Re-selecting `Off`, `Report` or `Enforce` on an already locked setup keeps the lock and is
+refused by the strict-build lock in every entry point: `prepare` refuses, and `advance` never
+enters (`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`, `RT-12`). -/
+theorem withSelection_downgrade_refused (s : Setup) (locked : s.locked = true)
+    (sel : Selection false) (n : Nat) :
+    (s.withSelection sel).locked = true ∧ strictLockConflict (s.withSelection sel) = true ∧
+    (prepare (s.withSelection sel)).errors ≠ [] ∧
+    (advance (.init n) (.enter n (s.withSelection sel))).1 = .init (n + 1) := by
+  have hc : strictLockConflict (s.withSelection sel) = true := by
+    cases sel <;> simp [strictLockConflict, Setup.withSelection, locked, Selection.mode, selectMode]
+  have hne := prepare_lock_refused _ hc
+  refine ⟨by simp [Setup.withSelection, locked], hc, hne, ?_⟩
+  cases h : (prepare (s.withSelection sel)).errors with
+  | nil => exact absurd h hne
+  | cons e rest => simp [advance, h]
+
+/-- A selection available in an image never conflicts with that image's lock. -/
+theorem selection_no_conflict {b : Bool} (s : Setup) (sel : Selection b) :
+    strictLockConflict { s with locked := b, mode := sel.mode } = false := by
+  cases sel <;> simp [strictLockConflict, Selection.mode, selectMode]
+
+/-- A setup bound to an image carries exactly that image's immutable lock and a state available in
+it, so it never has a strict-lock conflict (`req~ssr-strict-lock~1`, `RT-12`). -/
+theorem forImage_bound (s : Setup) (i : Image) (sel : Selection i.locked) :
+    (s.forImage i sel).locked = i.locked ∧ strictLockConflict (s.forImage i sel) = false :=
+  ⟨rfl, selection_no_conflict s sel⟩
+
+/-- Mixed-lock groups are refused before any member is attempted (`CL-4A`). -/
+theorem enterGroupLocked_mixed_refused (g : GroupCall) (mixed : g.lockUniform = false) :
+    enterGroupLocked g = ⟨[], false, some .capability, none⟩ := by
+  simp [enterGroupLocked, mixed]
+
+/-- Uniform groups with any member's strict-lock conflict are refused before any member is
+attempted, naming the strict-lock finding (`req~ssr-strict-lock-deployment-data-refused~1`,
+`CL-4A`). -/
+theorem enterGroupLocked_conflict_refused (g : GroupCall) (uniform : g.lockUniform = true)
+    (conflict : g.lockConflict = true) :
+    enterGroupLocked g = ⟨[], false, some (.policy strictLockFinding), none⟩ := by
+  simp [enterGroupLocked, uniform, conflict]
+
+/-- Without a lock issue the wrapper is exactly the governed `enterGroup`. -/
+theorem enterGroupLocked_eq (g : GroupCall) (uniform : g.lockUniform = true)
+    (free : g.lockConflict = false) : enterGroupLocked g = enterGroup g := by
+  simp [enterGroupLocked, uniform, free]
+
+/-- No member of a lock-mixed or lock-conflicting group reaches `.running` or `.safeStop`: the
+wrapper returns no outcome at all (`CL-4A`). -/
+theorem enterGroupLocked_no_partial_running (g : GroupCall)
+    (issue : g.lockUniform = false ∨ g.lockConflict = true) :
+    (enterGroupLocked g).outcomes = [] := by
+  rcases issue with h | h
+  · simp [enterGroupLocked_mixed_refused g h]
+  · cases hu : g.lockUniform
+    · simp [enterGroupLocked_mixed_refused g hu]
+    · simp [enterGroupLocked_conflict_refused g hu h]
+
+/-- The four preflight causes of the wrapped group entry are pairwise distinct: no preflight tag
+is discarded or conflated (`CL-4A`, `CL-4C`). -/
+theorem group_preflight_causes_distinct :
+    [Cause.storage, Cause.duplicateKey, Cause.capability,
+      Cause.policy strictLockFinding].Nodup := by
+  decide
+
+/-- A fresh attempted member's group outcome carries exactly its individual `prepare` errors. -/
+theorem attemptMember_errors (m : GroupMember) (fresh : m.token = m.next) :
+    (attemptMember m).errors = (prepare m.setup).errors := by
+  simp [attemptMember, fresh]
+
+/-- A stale handle starts no check and transfers nothing: no disposition. -/
+theorem memberDispositions_stale (m : GroupMember) (stale : m.token ≠ m.next) :
+    memberDispositions m = [] := by
+  simp [memberDispositions, stale]
+
+/-- A refused fresh member carries every lawful owned disposition of its setup, exactly as its
+individual `prepare` executed them (`req~ssr-init-one-disposition~2`, `CL-4C`). -/
+theorem memberDispositions_refused (m : GroupMember) (fresh : m.token = m.next)
+    (refused : (attemptMember m).errors ≠ []) :
+    memberDispositions m = disposeOwned m.setup.ownedResources ∧
+    (unaccountedOwned m.setup.ownedResources (memberDispositions m) = [] ↔
+      inventoryValid m.setup.ownedResources = true) := by
+  rw [attemptMember_errors m fresh] at refused
+  have h := (prepare_refusal_dispositions m.setup).1 refused
+  simp only [memberDispositions, fresh, ne_eq, not_true_eq_false, ite_false]
+  exact h
+
+/-- An admitted member executes no disposition. -/
+theorem memberDispositions_admitted (m : GroupMember) (ok : (attemptMember m).errors = []) :
+    memberDispositions m = [] := by
+  by_cases fresh : m.token = m.next
+  · rw [attemptMember_errors m fresh] at ok
+    simp [memberDispositions, fresh, (prepare_refusal_dispositions m.setup).2 ok]
+  · exact memberDispositions_stale m fresh
+
+/-- Member dispositions are at most once per identity, unconditionally
+(`req~ssr-init-destroyed-at-most-once~2`). -/
+theorem memberDispositions_at_most_once (m : GroupMember) (id : Nat) :
+    dispositionCount id (memberDispositions m) ≤ 1 := by
+  unfold memberDispositions
+  split
+  · simp [dispositionCount]
+  · exact prepare_dispositions_at_most_once _ id
+
+/-- Every ledger entry belongs to an attempted outcome of a listed member and carries exactly that
+member's dispositions (`req~ssr-init-one-disposition~2`, `CL-4C`). -/
+theorem groupDispositions_sound (g : GroupCall) (r : GroupResult)
+    (e : Nat × List DispositionRecord) (he : e ∈ groupDispositions g r) :
+    ∃ o ∈ r.outcomes, o.attempted = true ∧ o.id = e.1 ∧
+      ∃ m ∈ g.members, m.id = o.id ∧ e.2 = memberDispositions m := by
+  obtain ⟨o, ho, hsome⟩ := List.mem_filterMap.mp he
+  split at hsome
+  · rename_i att
+    obtain ⟨m, hm, rfl⟩ := Option.map_eq_some_iff.mp hsome
+    have hmem := List.mem_of_find?_eq_some hm
+    have hid := List.find?_some hm
+    simp only [beq_iff_eq] at hid
+    exact ⟨o, ho, att, rfl, m, hmem, hid, rfl⟩
+  · contradiction
+
+/-! ## Disposition and refusal tag pinning (`CL-4C`, zero tag discard) -/
+
+/-- Every stated disposition constructor survives the refusal path verbatim for a lawful owned
+singleton: `returned`, `destroyed` and startup-storage `retained` are each executed as stated,
+once, synchronously (`req~ssr-init-one-disposition~2`, `req~ssr-init-retain-startup-only~1`). -/
+theorem dispose_owned_tag_preserved (id : Nat) (k : FailureDisposition) (startup : Bool)
+    (lawful : k ≠ .retained ∨ startup = true) :
+    disposeOwned [⟨id, k, true, startup⟩] = [⟨id, k, true, false, false⟩] := by
+  cases k <;> cases startup <;>
+    simp_all [disposeOwned, disposalInventory, firstById, SetupResource.disposable,
+      SetupResource.lawfulDisposition]
+
+/-- The only unlawful constructor, non-startup `retained`, is never executed under any tag and is
+reported unaccounted (`req~ssr-init-retain-startup-only~1`). -/
+theorem dispose_owned_unlawful_tag_blocked (id : Nat) :
+    disposeOwned [⟨id, .retained, true, false⟩] = [] ∧
+    unaccountedOwned [⟨id, .retained, true, false⟩] [] = [⟨id, .retained, true, false⟩] := by
+  simp [disposeOwned, disposalInventory, firstById, SetupResource.disposable,
+    SetupResource.lawfulDisposition, unaccountedOwned, dispositionCount]
+
+/-- Strict-lock and custom-platform refusals keep their exact finding tags, distinct from each
+other and from the capacity refusal (`CL-4A`, `CL-4B`). -/
+theorem lock_custom_tags_distinct :
+    [Cause.policy strictLockFinding, Cause.policy customPlatformFinding, Cause.storage].Nodup := by
+  decide
 
 namespace Regression
 
@@ -2165,7 +3658,8 @@ private def disclosed : PackageRow :=
   capacity := requiredCapacity (guarded [{ release with state := .failed }]) - 1 }).errors =
   [(.setup, .storage)]
 -- `req~ssr-mode-one-way~2`: runtime entry is final; a fresh attempt from runtime is refused.
-#guard advance (.running [route]) (.enter 0 setup) = (.running [route], some .runtime)
+#guard advance (.running [route]) (.enter 0 setup) =
+  (.running [route], some ⟨.transport, .runtime, none, .nonSetter .invalidPhase, []⟩)
 #guard advance (.running [route]) .stop = (.safeStop [route], none)
 #guard (advance (.safeStop [route]) (.enter 0 setup)).1 = .safeStop [route]
 -- `req~ssr-qos-consistent-declarations~2`,
@@ -2418,7 +3912,7 @@ private def groupCall (mode : Mode) (partialRun : Bool) : GroupCall :=
   enterGroup { g with capacity := c - 1 } == ⟨[], false, some .storage, none⟩ &&
   !out.success && out.outcomes.map GroupOutcome.phase == [.running [route], .init 2, .init 2] &&
   out.outcomes.map GroupOutcome.attempted == [true, true, false] &&
-  out.outcomes.map GroupOutcome.errors == [[], [(.transport, .clocks)], []] &&
+  out.outcomes.map GroupOutcome.errors == [[], [(.transport, .clocks 4 .nonSetter)], []] &&
   out.report.any fun r => groupRows r ≤ c && r.finalCheck == .failed &&
     r.findings.map Prod.fst == [2, 3, 4, 5] && r.refusals.map Prod.fst == [2, 3, 4, 5]
 #guard
@@ -2441,7 +3935,7 @@ private def groupCall (mode : Mode) (partialRun : Bool) : GroupCall :=
 #guard
   let s := { setup with utcNs := none }
   let out := prepare { s with capacity := requiredCapacity s }
-  out.errors == [(.transport, .clocks)] && out.stored == some (reportFor s)
+  out.errors == [(.transport, .clocks 4 .nonSetter)] && out.stored == some (reportFor s)
 
 private def cleanKey : CheckKey := (.route 12, "req~ssr-strict-rule-ending-path~2")
 #guard (reportFor setup).checks.contains ⟨cleanKey, .passed, []⟩
@@ -2691,6 +4185,544 @@ private def scalePeer : Route :=
       rep.duties == basicDuties && rep.items.contains adopted && groupRows rep == c
 #guard (buildRoute .locked neitherEndpoint evidence []).error.isSome
 #guard (buildRoute .locked (slow 19) evidence []).error.isSome
+
+/-! ### `R2-SAF-03` (`Q191`) and `R2-SAF-06` (`Cov-4:A05`, `Cov-4:A06`) regressions -/
+
+/-- Route 12 requesting both an unestablished recovery claim and an unestablished throughput
+claim (`Q191`). -/
+private def dualClaimRoute : Route :=
+  { route with recovery := some 10, throughput := some 4 }
+
+/-- Route 12 requesting only an unestablished recovery claim. -/
+private def recoveryOnlyRoute : Route := { route with recovery := some 10 }
+
+/-- Route 12 requesting only an unestablished throughput claim. -/
+private def throughputOnlyRoute : Route := { route with throughput := some 4 }
+
+/-- Route 12 with zero depth plus both recovery and throughput claims. -/
+private def depthAndDualRoute : Route :=
+  { dualClaimRoute with requested.depth := 0, offered.depth := 0 }
+
+/-- Report-mode setup with both unestablished claims on route 12 (`Q191`). -/
+private def dualClaimSetup : Setup := { setup with mode := .report, routes := [dualClaimRoute] }
+
+-- R2-SAF-03: both claims named, first cause preserved for control flow, fits requiredCapacity.
+#guard (buildRoute .report dualClaimRoute evidence).error = some (.recovery 10)
+#guard buildErrors dualClaimSetup = [(.route 12, .recovery 10), (.route 12, .throughput 4)]
+#guard modes.all fun m =>
+  let s := { dualClaimSetup with mode := m }
+  (prepare s).errors == [(.route 12, .recovery 10), (.route 12, .throughput 4)] &&
+    (advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .recovery 10, none, .setter .claimSupport, []⟩))
+#guard (prepare dualClaimSetup).stored.any fun r =>
+  r.refusals == [(.route 12, .recovery 10), (.route 12, .throughput 4)] &&
+    r.claims.contains ⟨12, 19, .recovery 10, route.recoverySupport, false⟩ &&
+    r.claims.contains ⟨12, 19, .throughput 4, route.throughputSupport, false⟩ &&
+    rows r ≤ requiredCapacity dualClaimSetup
+#guard
+  let c := requiredCapacity dualClaimSetup
+  prepare { dualClaimSetup with capacity := c - 1 } ==
+      ⟨[], [(.setup, .storage)], none, none, []⟩ &&
+    (prepare { dualClaimSetup with capacity := c }).stored.isSome
+-- Single recovery claim alone, single throughput claim alone, and neither (control).
+#guard buildErrors { setup with mode := .report, routes := [recoveryOnlyRoute] } =
+  [(.route 12, .recovery 10)]
+#guard buildErrors { setup with mode := .report, routes := [throughputOnlyRoute] } =
+  [(.route 12, .throughput 4)]
+#guard buildErrors { setup with mode := .report } = []
+#guard enters { setup with mode := .report }
+-- Earlier ordinary failure (.depth) does not mask either named claim refusal and still fits C.
+#guard
+  let s := { setup with mode := .report, routes := [depthAndDualRoute] }
+  buildErrors s == [(.route 12, .depth), (.route 12, .recovery 10), (.route 12, .throughput 4)] &&
+    rows (reportFor s) ≤ requiredCapacity s
+
+-- R2-SAF-06 (Cov-4:A05): route 12 zero depth preserves route + setter; provider check failure
+-- preserves distinct provider IDs + setter; unreadable clock preserves provider + non-setter.
+/-- Route 12 with zero depth. -/
+private def zeroDepthRoute : Route := { route with requested.depth := 0, offered.depth := 0 }
+#guard advance (.init 0) (.enter 0 { setup with routes := [zeroDepthRoute] }) =
+  (.init 1, some ⟨.route 12, .depth, none, .setter .queueDepth, []⟩)
+#guard
+  let p4 :=
+    advance (.init 0) (.enter 0 { setup with check := { setup.check with passed := false } })
+  let p17 := advance (.init 0) (.enter 0 { setup with provider := 17 })
+  p4 == (.init 1, some ⟨.transport, .providerFailed 4 .providerSetter, some 4,
+      .setter .clockProvider, []⟩) &&
+    p17 == (.init 1, some ⟨.transport, .providerFailed 17 .providerSetter, some 17,
+      .setter .clockProvider, []⟩) &&
+    p4 != p17
+#guard advance (.init 0) (.enter 0 { setup with utcNs := none }) =
+  (.init 1, some ⟨.transport, .clocks 4 .nonSetter, some 4, .nonSetter .clockUnreadable, []⟩)
+
+-- R2-SAF-06 (Cov-4:A06): C-1 report shortage vs post-preflight placement failure vs Off bypass.
+#guard
+  let unplaced := { setup with placed := false }
+  let c := requiredCapacity unplaced
+  let aShort := advance (.init 0) (.enter 0 { unplaced with capacity := c - 1 })
+  let aPlace := advance (.init 0) (.enter 0 { unplaced with capacity := c })
+  let aOff := advance (.init 0) (.enter 0 { unplaced with mode := .off, capacity := 0 })
+  aShort == (.init 1, some ⟨.setup, .storage, none, .setter .reportCapacity, []⟩) &&
+    aPlace == (.init 1, some ⟨.transport, .storage, none, .nonSetter .placementFailed, []⟩) &&
+    aOff == (.init 1, some ⟨.transport, .storage, none, .nonSetter .placementFailed, []⟩) &&
+    aShort != aPlace &&
+    (prepare { unplaced with capacity := c - 1 }).builds.isEmpty &&
+    (prepare { unplaced with capacity := c - 1 }).stored.isNone &&
+    (prepare { unplaced with capacity := c }).stored.isSome &&
+    (prepare { unplaced with mode := .off, capacity := 0 }).report.isNone
+
+/-- Concrete witness theorem: `Q191` dual-claim refusal names both claims while keeping recovery
+as the primary control cause, and `Cov-4:A05`/`A06` diagnostics distinguish route 12 depth,
+provider identity, report-capacity shortage, and physical placement failure. -/
+theorem saf03_and_saf06_witnesses :
+    let unplaced := { setup with placed := false }
+    let c := requiredCapacity unplaced
+    buildErrors dualClaimSetup = [(.route 12, .recovery 10), (.route 12, .throughput 4)] ∧
+    advance (.init 0) (.enter 0 dualClaimSetup) =
+      (.init 1, some ⟨.route 12, .recovery 10, none, .setter .claimSupport, []⟩) ∧
+    advance (.init 0) (.enter 0 { setup with routes := [zeroDepthRoute] }) =
+      (.init 1, some ⟨.route 12, .depth, none, .setter .queueDepth, []⟩) ∧
+    advance (.init 0) (.enter 0 { setup with provider := 17 }) =
+      (.init 1, some ⟨.transport, .providerFailed 17 .providerSetter, some 17,
+        .setter .clockProvider, []⟩) ∧
+    (advance (.init 0) (.enter 0 { unplaced with capacity := c - 1 })).2 ≠
+    (advance (.init 0) (.enter 0 { unplaced with capacity := c })).2 := by
+  decide +kernel
+
+/-! ### `W0C-SAF-02`, `W0C-SAF-04`, and `W0C-SAF-05` regressions -/
+
+/-- Resources with all three sealed dispositions plus one non-owned/transferred resource. -/
+private def w0cResources : List SetupResource :=
+  [ ⟨21, .returned, true, false⟩,
+    ⟨22, .destroyed, true, false⟩,
+    ⟨23, .retained, true, true⟩,
+    ⟨24, .destroyed, false, false⟩ ]
+
+/-- Ended group phase snapshot for `W0C-SAF-05` external-supervisor restart witness. -/
+private def w0cEndedGroup : List Phase := [.running [route], .safeStop [route]]
+
+/-- External-supervisor whole-domain termination witness for `w0cEndedGroup`. -/
+private def w0cEndedWitness : SupervisorDomainEnd w0cEndedGroup :=
+  { domain := ⟨9, 1, w0cEndedGroup, [⟨1, true⟩, ⟨2, true⟩], [3, 6]⟩,
+    coversWholeDomain := rfl,
+    participantsUnique := by decide,
+    coversParticipants := by decide,
+    domainEnded := rfl,
+    historyCoversLive := by intro n hn; simp [w0cEndedGroup] at hn,
+    historyPerMember := by decide,
+    nextIncarnation := 2,
+    freshIncarnation := by decide,
+    freshToken := 7,
+    tokenFresh := by intro n hn; simp at hn; omega }
+
+/-- Concrete witness theorem: `W0C-SAF-02` strict-build lock refuses `Off`/`Report`/`Enforce`
+across `prepare`/`advance`/`enterGroup` while admitting `Locked`; `W0C-SAF-04` completes every
+pre-established disposition for owned resources with zero unaccounted resources; `W0C-SAF-05`
+restarts a whole terminated domain with fresh incarnation/tokens while an unterminated
+participant yields `wholeDomainEnded = false`. -/
+theorem w0c_safety_witnesses :
+    let lockedOff := { setup with locked := true, mode := .off, capacity := 0 }
+    let lockedRep := { setup with locked := true, mode := .report }
+    let lockedEnf := { setup with locked := true, mode := .enforce }
+    let lockedOk := setup.withSelection .locked
+    let badOwned :=
+      { setup with check := { setup.check with passed := false }, ownedResources := w0cResources }
+    let expectedDisp : List DispositionRecord :=
+      [ ⟨21, .returned, true, false, false⟩,
+        ⟨22, .destroyed, true, false, false⟩,
+        ⟨23, .retained, true, false, false⟩ ]
+    let liveDomain : ResetDomain := ⟨9, 1, w0cEndedGroup, [⟨1, true⟩, ⟨2, false⟩], [3, 6]⟩
+    (prepare lockedOff).builds = [] ∧
+    (prepare lockedOff).errors = [(.setup, .policy strictLockFinding)] ∧
+    (prepare lockedRep).errors = [(.setup, .policy strictLockFinding)] ∧
+    (prepare lockedEnf).errors = [(.setup, .policy strictLockFinding)] ∧
+    (prepare lockedOk).errors = [] ∧
+    advance (.init 0) (.enter 0 badOwned) =
+      (.init 1, some ⟨.transport, .providerFailed 4 .providerSetter, some 4,
+        .setter .clockProvider, expectedDisp⟩) ∧
+    unaccountedOwned w0cResources expectedDisp = [] ∧
+    dispositionCount 22 expectedDisp = 1 ∧
+    dispositionCount 24 expectedDisp = 0 ∧
+    liveDomain.wholeDomainEnded = false ∧
+    restartGroup w0cEndedGroup w0cEndedWitness = [.init 7, .init 7] := by
+  decide +kernel
+
+/-! ### `W0C2-SAF-01` (`EC6`) custom-platform contract-test evidence regressions -/
+
+/-- Custom-platform setup naming no contract-test evidence. -/
+private def customUnnamed (m : Mode) : Setup :=
+  { setup with mode := m, customPlatform := true, customEvidence := none }
+
+/-- Custom-platform setup naming concrete contract-test evidence. -/
+private def customNamed (m : Mode) : Setup :=
+  { setup with mode := m, customPlatform := true, customEvidence := some "plat-contract-v1" }
+
+-- Off exempts strict checks; Report records the finding without refusing; Enforce and Locked
+-- refuse missing or blank evidence and admit a named control; non-custom setups stay unchanged.
+#guard enters (customUnnamed .off) && (allFindings (customUnnamed .off)).isEmpty &&
+  (plannedKeys (customUnnamed .off)).isEmpty
+#guard
+  let s := customUnnamed .report
+  let key : CheckKey := (.setup, "req~ssr-strict-rule-custom-platform~1")
+  enters s && (plannedKeys s).contains key &&
+    (reportFor s).findings.contains customPlatformFinding &&
+    (reportFor s).checks.contains ⟨key, .failed, [customPlatformFinding]⟩ &&
+    (reportFor s).duties.contains "req~ssr-strict-report-duties-custom-platform~1" &&
+    (reportFor s).duties.contains
+      "req~ssr-strict-report-duties-custom-platform-contract-test~1" &&
+    rows (reportFor s) ≤ requiredCapacity s
+#guard [Mode.enforce, .locked].all fun m =>
+  let sNone := customUnnamed m
+  let sBlank := { sNone with customEvidence := some "" }
+  let sOk := customNamed m
+  let key : CheckKey := (.setup, "req~ssr-strict-rule-custom-platform~1")
+  let gBad : GroupCall := ⟨m, [⟨1, 1, 1, sNone⟩], [], 8192, setup.repository, setup.statuses⟩
+  let gOk : GroupCall := ⟨m, [⟨1, 1, 1, sOk⟩], [], 8192, setup.repository, setup.statuses⟩
+  (prepare sNone).errors == [(.setup, .policy customPlatformFinding)] &&
+    (prepare sBlank).errors == [(.setup, .policy customPlatformFinding)] &&
+    (prepare sNone).stored.any (fun r => r.findings.contains customPlatformFinding) &&
+    !(enterGroup gBad).success &&
+    enters sOk && (enterGroup gOk).success &&
+    (reportFor sOk).checks.contains ⟨key, .passed, []⟩ &&
+    (reportFor sOk).duties.contains "req~ssr-strict-report-duties-custom-platform~1" &&
+    (reportFor sOk).duties.contains
+      "req~ssr-strict-report-duties-custom-platform-contract-test~1"
+-- Non-custom setup invariance (`F-02`): `findingBound` and `requiredCapacity` unchanged.
+#guard modes.all fun m =>
+  let s := { setup with mode := m, customPlatform := false }
+  findingBound s == findingBound { s with customEvidence := some "ignored" } &&
+    requiredCapacity s == requiredCapacity { s with customEvidence := some "ignored" }
+-- Reverses `Deep22.customInput`: customPlatform now changes both `allFindings` and `setupErrors`.
+#guard allFindings { setup with customPlatform := true } ≠
+  allFindings { setup with customPlatform := false }
+#guard setupErrors { setup with customPlatform := true } ≠
+  setupErrors { setup with customPlatform := false }
+
+/-- Concrete witness theorem (`W0C2-SAF-01` / `EC6`): `Off` exempts, `Report` records without
+refusing, `Enforce` and `Locked` refuse missing/blank evidence and admit named evidence, and
+non-custom `findingBound`/`requiredCapacity` stay invariant. -/
+theorem w0c2_saf01_witnesses :
+    enters (customUnnamed .off) = true ∧
+    enters (customUnnamed .report) = true ∧
+    customPlatformFinding ∈ (reportFor (customUnnamed .report)).findings ∧
+    (prepare (customUnnamed .enforce)).errors = [(.setup, .policy customPlatformFinding)] ∧
+    (prepare (customUnnamed .locked)).errors = [(.setup, .policy customPlatformFinding)] ∧
+    (prepare { customUnnamed .locked with customEvidence := some "" }).errors =
+      [(.setup, .policy customPlatformFinding)] ∧
+    enters (customNamed .enforce) = true ∧
+    enters (customNamed .locked) = true ∧
+    findingBound setup = findingBound { setup with customEvidence := some "ignored" } ∧
+    requiredCapacity setup = requiredCapacity { setup with customEvidence := some "ignored" } := by
+  decide +kernel
+
+/-! ### `W0C2-SAF-03` (`D22-04`) clock-provider identity and diagnosis regressions -/
+
+/-- Unreadable wall-clock setup for provider `p` with matching provider check. -/
+private def unreadableProvider (m : Mode) (p : Nat)
+    (diag : ClockDiagnosis := .nonSetter) : Setup :=
+  { setup with mode := m, provider := p, utcNs := none,
+               check := ⟨p, setup.contract, true⟩, clockReadDiagnosis := diag }
+
+/-- Failed time-provider check setup for provider `p` with readable wall clock. -/
+private def failedProvider (m : Mode) (p : Nat)
+    (diag : ClockDiagnosis := .providerSetter) : Setup :=
+  { setup with mode := m, provider := p, check := ⟨p, setup.contract, false⟩,
+               providerCheckDiagnosis := diag }
+
+-- Reverses `Deep22.clockIdentity`: providers 4 vs 5 with `utcNs = none` produce distinct
+-- `coreErrors`, `prepare` errors, `attemptMember` errors, `enterGroup` outcomes, and `advance`
+-- diagnostics in all four modes, while staying distinct from provider-check failure.
+#guard modes.all fun m =>
+  let s4 := unreadableProvider m 4
+  let s5 := unreadableProvider m 5
+  let f4 := failedProvider m 4
+  let f5 := failedProvider m 5
+  let g4 : GroupCall := ⟨m, [⟨1, 0, 0, s4⟩], [], 4096, setup.repository, []⟩
+  let g5 : GroupCall := ⟨m, [⟨1, 0, 0, s5⟩], [], 4096, setup.repository, []⟩
+  coreErrors s4 == [(.transport, .clocks 4 .nonSetter)] &&
+    coreErrors s5 == [(.transport, .clocks 5 .nonSetter)] &&
+    coreErrors s4 != coreErrors s5 &&
+    (prepare s4).errors == [(.transport, .clocks 4 .nonSetter)] &&
+    (prepare s5).errors == [(.transport, .clocks 5 .nonSetter)] &&
+    (enterGroup g4).outcomes.map GroupOutcome.errors == [[(.transport, .clocks 4 .nonSetter)]] &&
+    (enterGroup g5).outcomes.map GroupOutcome.errors == [[(.transport, .clocks 5 .nonSetter)]] &&
+    (enterGroup g4).outcomes != (enterGroup g5).outcomes &&
+    (advance (.init 0) (.enter 0 s4)).2 != (advance (.init 0) (.enter 0 s5)).2 &&
+    coreErrors f4 == [(.transport, .providerFailed 4 .providerSetter)] &&
+    coreErrors f5 == [(.transport, .providerFailed 5 .providerSetter)] &&
+    coreErrors f4 != coreErrors f5 &&
+    coreErrors s4 != coreErrors f4
+-- Both sealed diagnosis alternatives (`.nonSetter` and `.providerSetter`) work cleanly.
+#guard
+  let sNon := unreadableProvider .locked 4 .nonSetter
+  let sSet := unreadableProvider .locked 4 .providerSetter
+  let fSet := failedProvider .locked 4 .providerSetter
+  let fNon := failedProvider .locked 4 .nonSetter
+  advance (.init 0) (.enter 0 sNon) ==
+      (.init 1, some ⟨.transport, .clocks 4 .nonSetter, some 4,
+        .nonSetter .clockUnreadable, []⟩) &&
+    advance (.init 0) (.enter 0 sSet) ==
+      (.init 1, some ⟨.transport, .clocks 4 .providerSetter, some 4,
+        .setter .clockProvider, []⟩) &&
+    advance (.init 0) (.enter 0 fSet) ==
+      (.init 1, some ⟨.transport, .providerFailed 4 .providerSetter, some 4,
+        .setter .clockProvider, []⟩) &&
+    advance (.init 0) (.enter 0 fNon) ==
+      (.init 1, some ⟨.transport, .providerFailed 4 .nonSetter, some 4,
+        .nonSetter .providerUnavailable, []⟩) &&
+    coreErrors sNon != coreErrors sSet && coreErrors fSet != coreErrors fNon
+
+/-- Concrete witness theorem (`W0C2-SAF-03` / `D22-04`): providers 4 and 5 produce distinct
+`coreErrors` and `advance` errors across modes, unreadability stays distinct from provider-check
+failure, and both setter and non-setter diagnosis alternatives are faithfully preserved. -/
+theorem w0c2_saf03_witnesses :
+    coreErrors (unreadableProvider .locked 4) = [(.transport, .clocks 4 .nonSetter)] ∧
+    coreErrors (unreadableProvider .locked 5) = [(.transport, .clocks 5 .nonSetter)] ∧
+    coreErrors (unreadableProvider .locked 4) ≠ coreErrors (unreadableProvider .locked 5) ∧
+    coreErrors (failedProvider .locked 4) = [(.transport, .providerFailed 4 .providerSetter)] ∧
+    coreErrors (failedProvider .locked 5) = [(.transport, .providerFailed 5 .providerSetter)] ∧
+    coreErrors (unreadableProvider .locked 4) ≠ coreErrors (failedProvider .locked 4) ∧
+    advance (.init 0) (.enter 0 (unreadableProvider .locked 5 .providerSetter)) =
+      (.init 1, some ⟨.transport, .clocks 5 .providerSetter, some 5,
+        .setter .clockProvider, []⟩) := by
+  decide +kernel
+
+/-! ### `W0C2-SAF-02` (`D22-03` / `Opus F-01` + `F-03`) seven-field `QoS` mismatch regressions -/
+
+/-- Route 12 differing from offered capability only on `QoS.depth`. -/
+private def mismatchDepth : Route :=
+  { route with requested := { qos with depth := 2 } }
+/-- Route 12 differing from offered capability only on `QoS.priority`. -/
+private def mismatchPriority : Route :=
+  { route with requested := { qos with priority := .cs5 } }
+/-- Route 12 differing from offered capability only on `QoS.reliable`. -/
+private def mismatchReliable : Route :=
+  { route with requested := { qos with reliable := false } }
+/-- Route 12 differing from offered capability only on `QoS.history`. -/
+private def mismatchHistory : Route :=
+  { route with requested := { qos with history := 1 } }
+/-- Route 12 differing from offered capability only on `QoS.dropOldest`. -/
+private def mismatchDropOldest : Route :=
+  { route with requested := { qos with dropOldest := true } }
+/-- Route 12 differing from offered capability only on `QoS.timing`. -/
+private def mismatchTiming : Route :=
+  { route with requested := { qos with timing := some { timing with deadline := 1025 } } }
+/-- Route 12 differing from offered capability only on `QoS.eventOnly` (both `timing := none`). -/
+private def mismatchEventOnly : Route :=
+  let base := { qos with timing := none }
+  { route with requested := { base with eventOnly := true },
+               offered := { base with eventOnly := false },
+               finite := none, detector := false }
+
+-- Seven distinct-cause guards (one per `QoS` field) across `ordinary`, `buildRoute`, `prepare`,
+-- `enterGroup`, and `advance` in all four modes (`F-01` + `F-03`, reverses
+-- `Deep22.settingCollision`).
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchDepth] }
+  ordinary mismatchDepth evidence == some (.qosMismatch [.depth]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.depth])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.depth], none, .setter (.qosSettings [.depth]), []⟩)
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchPriority] }
+  ordinary mismatchPriority evidence == some (.qosMismatch [.priority]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.priority])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.priority], none,
+        .setter (.qosSettings [.priority]), []⟩)
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchReliable] }
+  ordinary mismatchReliable evidence == some (.qosMismatch [.reliable]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.reliable])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.reliable], none,
+        .setter (.qosSettings [.reliable]), []⟩)
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchHistory] }
+  ordinary mismatchHistory evidence == some (.qosMismatch [.history]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.history])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.history], none,
+        .setter (.qosSettings [.history]), []⟩)
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchDropOldest] }
+  ordinary mismatchDropOldest evidence == some (.qosMismatch [.dropOldest]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.dropOldest])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.dropOldest], none,
+        .setter (.qosSettings [.dropOldest]), []⟩)
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchTiming] }
+  ordinary mismatchTiming evidence == some (.qosMismatch [.timing]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.timing])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.timing], none,
+        .setter (.qosSettings [.timing]), []⟩)
+#guard modes.all fun m =>
+  let s := { setup with mode := m, routes := [mismatchEventOnly] }
+  ordinary mismatchEventOnly evidence == some (.qosMismatch [.eventOnly]) &&
+    (prepare s).errors == [(.route 12, .qosMismatch [.eventOnly])] &&
+    advance (.init 0) (.enter 0 s) ==
+      (.init 1, some ⟨.route 12, .qosMismatch [.eventOnly], none,
+        .setter (.qosSettings [.eventOnly]), []⟩)
+-- All 7 single-field causes are pairwise distinct and distinct from `Cause.capability`; mixed-mode
+-- `enterGroup` still produces untouched nullary `some .capability`; multi-field mismatch lists all.
+#guard
+  let allSeven :=
+    [mismatchDepth, mismatchPriority, mismatchReliable, mismatchHistory,
+     mismatchDropOldest, mismatchTiming, mismatchEventOnly]
+  let causes := allSeven.filterMap fun r => ordinary r evidence
+  let setters := [QoSSetting.depth, .priority, .reliable, .history, .dropOldest, .timing,
+    .eventOnly].map QoSSetting.setter
+  let mixed : GroupCall :=
+    ⟨.locked, [⟨1, 0, 0, { setup with mode := .report }⟩], [], 4096, setup.repository, []⟩
+  causes.length == 7 && causes.eraseDups.length == 7 &&
+    !causes.contains .capability &&
+    setters.eraseDups.length == 7 &&
+    (enterGroup mixed).preflight == some .capability &&
+    ordinary { route with requested := { qos with depth := 2, priority := .cs5 } } evidence ==
+      some (.qosMismatch [.depth, .priority])
+
+/-- Concrete witness theorem (`W0C2-SAF-02` redesigned per Opus `F-01` + `F-03`): all seven `QoS`
+fields produce distinct named `Cause.qosMismatch` refusals through `ordinary`, `buildRoute`,
+`prepare`, and `advance`, while `enterGroup`'s mixed-mode branch keeps nullary `.capability`. -/
+theorem w0c2_saf02_witnesses :
+    let allSeven :=
+      [mismatchDepth, mismatchPriority, mismatchReliable, mismatchHistory,
+       mismatchDropOldest, mismatchTiming, mismatchEventOnly]
+    let causes := allSeven.filterMap fun r => ordinary r evidence
+    let mixed : GroupCall :=
+      ⟨.locked, [⟨1, 0, 0, { setup with mode := .report }⟩], [], 4096, setup.repository, []⟩
+    causes =
+      [.qosMismatch [.depth], .qosMismatch [.priority], .qosMismatch [.reliable],
+       .qosMismatch [.history], .qosMismatch [.dropOldest], .qosMismatch [.timing],
+       .qosMismatch [.eventOnly]] ∧
+    causes.eraseDups.length = 7 ∧
+    (enterGroup mixed).preflight = some .capability ∧
+    advance (.init 0) (.enter 0 { setup with routes := [mismatchDepth] }) =
+      (.init 1, some ⟨.route 12, .qosMismatch [.depth], none,
+        .setter (.qosSettings [.depth]), []⟩) := by
+  decide +kernel
+
+
+/-! ### `RTFIX-B` red-team regressions: every ungoverned Campaign 4 exploit is now blocked
+(`CL-4A`, `CL-4B`, `CL-4C`, `CL-4D`, `RT-04`, `RT-05`, `RT-11`, `RT-12`, `RT-13`) -/
+
+/-- `CL-4A` fixture: a strict-build image whose deployment data selects `Enforce`. -/
+private def rtLockEnf : Setup := { setup with locked := true, mode := .enforce }
+
+/-- Refused fixture (failed provider check) carrying owned resources. -/
+private def rtRefused (rs : List SetupResource) : Setup :=
+  { setup with check := { setup.check with passed := false }, ownedResources := rs }
+
+/-- `CL-4A` part 1 flipped: the strict-lock finding and SID are in the report, no check passes and
+no build runs, in `prepare` and in the report. -/
+theorem rtfix_cl4a_report_blocked :
+    let r := reportFor rtLockEnf
+    let a := prepare rtLockEnf
+    r.findings.contains strictLockFinding = true ∧
+    (r.items.map ItemStatus.sid).contains "req~ssr-strict-lock-deployment-data-refused~1" = true ∧
+    r.checks.all (fun c => c.outcome == .failed) = true ∧ r.checks ≠ [] ∧
+    a.builds = [] ∧ r.builds = [] ∧
+    a.errors.head? = some (.setup, .policy strictLockFinding) := by
+  decide +kernel
+
+/-- `CL-4A` part 2 flipped: a mixed-lock `Enforce` group and a uniformly locked `Enforce` group
+are both refused before any member runs. -/
+theorem rtfix_cl4a_group_blocked :
+    let m1 : GroupMember := ⟨1, 1, 1, { setup with locked := false, mode := .enforce }⟩
+    let m2 : GroupMember := ⟨2, 1, 1, { setup with locked := true, mode := .enforce }⟩
+    let mixed : GroupCall := ⟨.enforce, [m1, m2], [], 16384, setup.repository, setup.statuses⟩
+    let allLocked : GroupCall :=
+      ⟨.enforce, [m2, { m1 with setup := { m1.setup with locked := true } }], [], 16384,
+        setup.repository, setup.statuses⟩
+    (enterGroup mixed).outcomes.map GroupOutcome.phase = [.running [route], .init 2] ∧
+    enterGroupLocked mixed = ⟨[], false, some .capability, none⟩ ∧
+    enterGroupLocked allLocked = ⟨[], false, some (.policy strictLockFinding), none⟩ := by
+  decide +kernel
+
+/-- `RT-12` flipped: re-selecting `Off` on a locked setup keeps the lock and refuses entry; the
+image-bound constructor admits only the image's own state. -/
+theorem rtfix_rt12_withSelection_blocked :
+    let a := setup.withSelection .locked
+    let b := a.withSelection .off
+    b.locked = true ∧ b.mode = .off ∧
+    (prepare b).errors.head? = some (.setup, .policy strictLockFinding) ∧
+    (advance (.init 0) (.enter 0 b)).1 = .init 1 ∧
+    (prepare a).errors = [] := by
+  decide +kernel
+
+/-- `CL-4B`/`RT-13` flipped: whitespace-only evidence keeps the custom-platform finding and
+refuses `Enforce` and `Locked`; `Report` records it without refusing; a real name clears it. -/
+theorem rtfix_cl4b_whitespace_blocked :
+    let ws := fun (m : Mode) (ev : String) =>
+      { setup with mode := m, customPlatform := true, customEvidence := some ev }
+    customPlatformFindings (ws .locked "   ") = [customPlatformFinding] ∧
+    customPlatformFindings (ws .enforce "\t\n") = [customPlatformFinding] ∧
+    (prepare (ws .locked "   ")).errors ≠ [] ∧
+    (prepare (ws .enforce "\t\n")).errors ≠ [] ∧
+    (advance (.init 1) (.enter 1 (ws .locked "   "))).1 = .init 2 ∧
+    (reportFor (ws .report " ")).findings.contains customPlatformFinding = true ∧
+    customPlatformFindings (ws .enforce "plat-contract-v1") = [] ∧
+    customPlatformFindings (ws .off "   ") = [] := by
+  decide +kernel
+
+/-- `CL-4B` flipped for acknowledgements and authorities: whitespace provenance never completes
+an acknowledgement or names a releaser. -/
+theorem rtfix_cl4b_ack_authority_blocked :
+    let dev : Issue := ⟨.part 8 3, 42, 2, some 5, false, [1]⟩
+    let blankAck : Ack :=
+      { source := .part 8 3, id := 42, revision := 2,
+        reference := " ", approver := "\t", date := "\n" }
+    blankAck.complete = false ∧ current dev blankAck = false ∧
+    Authority.valid (.extension "   ") = false ∧
+    PackageRow.classify ⟨7, 2, some (.extension " \t"), [], [], [], []⟩ = .unauthorized := by
+  decide +kernel
+
+/-- `RT-04` flipped: a duplicated owned identity is destroyed once and fully accounted. -/
+theorem rtfix_rt04_double_destroy_blocked :
+    let r : SetupResource := ⟨7, .destroyed, true, false⟩
+    let s := rtRefused [r, r]
+    (prepare s).dispositions = [⟨7, .destroyed, true, false, false⟩] ∧
+    dispositionCount 7 (prepare s).dispositions = 1 ∧
+    unaccountedOwned s.ownedResources (prepare s).dispositions = [] ∧
+    (advance (.init 0) (.enter 0 s)).2.map AdvanceError.dispositions =
+      some [⟨7, .destroyed, true, false, false⟩] := by
+  decide +kernel
+
+/-- Conflicting duplicate statements execute nothing and are both reported unaccounted. -/
+theorem rtfix_rt04_conflicting_duplicate_visible :
+    let a : SetupResource := ⟨7, .destroyed, true, false⟩
+    let b : SetupResource := ⟨7, .returned, true, false⟩
+    let s := rtRefused [a, b]
+    (prepare s).dispositions = [] ∧
+    unaccountedOwned s.ownedResources (prepare s).dispositions = [a, b] ∧
+    inventoryValid s.ownedResources = false := by
+  decide +kernel
+
+/-- `RT-05` flipped: unlawful non-startup retention is never executed and is reported, while
+lawful startup-storage retention still executes. -/
+theorem rtfix_rt05_unlawful_retention_blocked :
+    let bad : SetupResource := ⟨8, .retained, true, false⟩
+    let ok : SetupResource := ⟨9, .retained, true, true⟩
+    bad.lawfulDisposition = false ∧
+    (prepare (rtRefused [bad])).dispositions = [] ∧
+    unaccountedOwned [bad] (prepare (rtRefused [bad])).dispositions = [bad] ∧
+    (prepare (rtRefused [bad, ok])).dispositions = [⟨9, .retained, true, false, false⟩] ∧
+    unaccountedOwned [bad, ok] (prepare (rtRefused [bad, ok])).dispositions = [bad] := by
+  decide +kernel
+
+/-- `CL-4C` part 3 flipped: the group ledger carries the refused member's dispositions that the
+governed `GroupOutcome` cannot hold, and a preflight refusal attempts nobody. -/
+theorem rtfix_cl4c_group_ledger :
+    let res : SetupResource := ⟨9, .destroyed, true, false⟩
+    let sFail := rtRefused [res]
+    let g : GroupCall := ⟨.locked, [⟨1, 1, 1, sFail⟩], [], 16384, setup.repository, []⟩
+    let gShort : GroupCall := { g with capacity := 0 }
+    (enterGroupDisposed g).2 = [(1, [⟨9, .destroyed, true, false, false⟩])] ∧
+    (enterGroupDisposed gShort).1 = ⟨[], false, some .storage, none⟩ ∧
+    (enterGroupDisposed gShort).2 = [] := by
+  decide +kernel
 
 end Regression
 
@@ -3918,5 +5950,1246 @@ theorem peer_inventory_use_status : (active.all fun m =>
     (prepare {s with mode := .off}).stored.isNone
 
 end AdmissionRegression
+
+/-! ## `HAMMER-FIX-B` `H2-11b` / `H2-11c`: adoption words, cited revisions and dual clock faults -/
+
+/-- (`H2-11c`, `req~ssr-mode-entry-provider-failed-error~1`): a failing time-provider setup check
+is named whether or not the wall clock is readable. -/
+theorem core_errors_provider_failed_any_clock (s : Setup)
+    (hBad : s.check ≠ ⟨s.provider, s.contract, true⟩) :
+    (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈ coreErrors s ∧
+    (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈
+      setupErrors s := by
+  have hCore :
+      (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈
+        coreErrors s := by
+    simp [coreErrors, hBad]
+  exact ⟨hCore, by simp [setupErrors, hCore]⟩
+
+/-- (`H2-11c`, `req~ssr-mode-entry-clock-unreadable-error~1`,
+`req~ssr-mode-entry-provider-failed-error~1`): when the wall clock is unreadable and the
+time-provider setup check fails at once, both independent faults are named; neither masks the
+other. -/
+theorem core_errors_dual_clock_faults (s : Setup) (hNone : s.utcNs = none)
+    (hBad : s.check ≠ ⟨s.provider, s.contract, true⟩) :
+    (Subject.transport, Cause.clocks s.provider s.clockReadDiagnosis) ∈ setupErrors s ∧
+    (Subject.transport, Cause.providerFailed s.provider s.providerCheckDiagnosis) ∈
+      setupErrors s :=
+  ⟨(core_errors_clock_unreadable_names_provider s hNone).2,
+    (core_errors_provider_failed_any_clock s hBad).2⟩
+
+/-- (`H2-11c` flipped, non-vacuous): the probe's dual-fault setup now carries both causes, in
+the order clock first, provider second; the single-fault controls are unchanged. -/
+theorem hammer_b_h2_11c_blocked :
+    let dual : Setup :=
+      { mode := .off, routes := [], evidence := {}, capacity := 64, provider := 7,
+        utcNs := none, releaseDay := 100, contract := .package 1 1,
+        check := ⟨7, .package 1 1, false⟩, placed := true }
+    coreErrors dual =
+      [(.transport, .clocks 7 .nonSetter), (.transport, .providerFailed 7 .providerSetter)] ∧
+    coreErrors { dual with utcNs := some (100 * 86400 * 10^9) } =
+      [(.transport, .providerFailed 7 .providerSetter)] ∧
+    coreErrors { dual with check := ⟨7, .package 1 1, true⟩ } =
+      [(.transport, .clocks 7 .nonSetter)] := by
+  decide
+
+/-- The reported adoption word is never blank. -/
+theorem adoptionWord_nonBlank (w : Option String) : nonBlank (adoptionWord w) = true := by
+  have draft : nonBlank "Draft" = true := by decide
+  cases w with
+  | none => exact draft
+  | some w => by_cases h : nonBlank w = true <;> simp [adoptionWord, h, draft]
+
+/-- A recorded non-blank adoption word is reported verbatim; a blank one is reported as Draft. -/
+theorem adoptionWord_some (w : String) :
+    adoptionWord (some w) = if nonBlank w then w else "Draft" := rfl
+
+/-- (`H2-11b`, `req~ssr-strict-report-status-words-adoption~1`): every reported status row,
+single-setup or group, carries a non-blank adoption word and is otherwise the governed
+`statusAt` row. -/
+theorem statusAtReported_word (repository : String) (statuses : List ItemStatus) (sid : String) :
+    let row := statusAtReported repository statuses sid
+    row = { statusAt repository statuses sid with
+      adoption := some (adoptionWord (statusAt repository statuses sid).adoption) } ∧
+    ∃ w, row.adoption = some w ∧ nonBlank w = true :=
+  ⟨rfl, _, rfl, adoptionWord_nonBlank _⟩
+
+/-- (`H2-11b` flipped, universal over the probe's shape): a single matching record with any
+adoption string `adopt` is reported verbatim exactly when `adopt` is non-blank, and as Draft
+otherwise (including `""` and whitespace-only strings). -/
+theorem statusAtReported_single (repo sid adopt : String) (rev : Nat)
+    (hrev : ((sid.splitOn "~").getLast?.bind String.toNat?).getD 0 = rev) :
+    (statusAtReported repo [⟨repo, sid, rev, some adopt⟩] sid).adoption =
+      some (if nonBlank adopt then adopt else "Draft") := by
+  simp [statusAtReported, statusAt, hrev, List.eraseDups, List.eraseDupsBy,
+    List.eraseDupsBy.loop, adoptionWord]
+
+/-- The governed lookup reports the revision parsed from the identifier, defaulting to `0`. -/
+theorem statusAt_revision (repository : String) (statuses : List ItemStatus) (sid : String) :
+    (statusAt repository statuses sid).revision =
+      ((sid.splitOn "~").getLast?.bind String.toNat?).getD 0 := by
+  unfold statusAt
+  dsimp only
+  split
+  · next row h =>
+    have mem : row ∈ [row] := List.mem_cons_self
+    rw [← h] at mem
+    have := (List.mem_filter.mp (List.mem_eraseDups.mp mem)).2
+    simp only [Bool.and_eq_true, beq_iff_eq] at this
+    exact this.2
+  · rfl
+
+/-- (`H2-11b`): a malformed cited identifier is refused by name, never given revision `0`. -/
+theorem statusAtChecked_malformed (repository : String) (statuses : List ItemStatus)
+    (sid : String) (bad : sidRevision? sid = none) :
+    statusAtChecked repository statuses sid = .error (.malformedSid sid) := by
+  simp [statusAtChecked, bad]
+
+/-- (`H2-11b`): every row the checked lookup returns has the strict, positive revision of its
+identifier, and is the reported row. -/
+theorem statusAtChecked_ok (repository : String) (statuses : List ItemStatus) (sid : String)
+    (row : ItemStatus) (ok : statusAtChecked repository statuses sid = .ok row) :
+    row = statusAtReported repository statuses sid ∧ sidRevision? sid = some row.revision ∧
+      0 < row.revision := by
+  unfold statusAtChecked at ok
+  split at ok
+  · contradiction
+  · next n hn =>
+    cases ok
+    have rev : (statusAtReported repository statuses sid).revision = n := by
+      show (statusAt repository statuses sid).revision = n
+      rw [statusAt_revision]
+      unfold sidRevision? at hn
+      split at hn
+      · next k nm r hs =>
+        split at hn
+        · simp only [Option.filter] at hn
+          split at hn
+          · next m hm =>
+            split at hn
+            · cases hn; simp [hs, hm]
+            · contradiction
+          · contradiction
+        · contradiction
+      · contradiction
+    have pos : 0 < n := by
+      unfold sidRevision? at hn
+      split at hn
+      · split at hn
+        · simp only [Option.filter] at hn
+          split at hn
+          · split at hn
+            · next hp => cases hn; exact of_decide_eq_true hp
+            · contradiction
+          · contradiction
+        · contradiction
+      · contradiction
+    exact ⟨rfl, rev ▸ hn, rev ▸ pos⟩
+
+/-- (`H2-11b` flipped, non-vacuous): for every identifier and repository, an empty or
+whitespace-only recorded adoption is reported as Draft (malformed identifiers:
+`statusAtChecked_malformed`, with the evaluated witnesses in `Examples.Safety`). -/
+theorem hammer_b_h2_11b_blocked (repo sid : String) (rev : Nat)
+    (hrev : ((sid.splitOn "~").getLast?.bind String.toNat?).getD 0 = rev) :
+    (statusAtReported repo [⟨repo, sid, rev, some ""⟩] sid).adoption = some "Draft" ∧
+    (statusAtReported repo [⟨repo, sid, rev, some "   "⟩] sid).adoption = some "Draft" := by
+  refine ⟨?_, ?_⟩ <;>
+    rw [statusAtReported_single _ _ _ _ hrev] <;> decide
+
+/-! ## `SPW-4-SAFETY`: universal laws driving every remaining `Startup` public `T1_CRITICAL`
+declaration (and `Setup.withSelection`) to `T4_WELL_PROVED` with zero unpinned error ctors -/
+
+/-- `reviewed` accepts two empty inventories for any review list. -/
+theorem reviewed_nil_true (reviews : List (Option Site × Option Site)) :
+    reviewed [] [] reviews = true := by
+  simp [reviewed]
+
+/-- `reviewed` accepts identical inventories whenever locations have no duplicates. -/
+theorem reviewed_same_nodup_true (xs : List Site)
+    (reviews : List (Option Site × Option Site))
+    (hnodup : (xs.map Site.location).Nodup) :
+    reviewed xs xs reviews = true := by
+  simp [reviewed, hnodup]
+
+/-- `reviewed` rejects any baseline inventory with duplicate locations. -/
+theorem reviewed_dup_old_false (old new : List Site)
+    (reviews : List (Option Site × Option Site))
+    (hdup : ¬ (old.map Site.location).Nodup) :
+    reviewed old new reviews = false := by
+  simp [reviewed, hdup]
+
+/-- `reviewed` rejects an unreviewed added site. -/
+theorem reviewed_unreviewed_addition_false (s : Site) :
+    reviewed [] [s] [] = false := by
+  simp [reviewed]
+
+/-- `reviewed` accepts an added site when `(none, some s)` appears in `reviews`. -/
+theorem reviewed_addition_with_review_true (s : Site) :
+    reviewed [] [s] [(none, some s)] = true := by
+  simp [reviewed]
+
+/-- `GuaranteeDecl.complete` is `true` when all seven dimensions are present and nonblank,
+with explicit `.notApplicable` failure causes. -/
+theorem guaranteeDecl_complete_true_notApplicable (d : GuaranteeDecl)
+    (k : ScopeKind) (c cl cx ph : Nat) (cs cls cxs phs : List Nat) (dom : Domain)
+    (hk : d.kind = some k) (hc : d.covered = some (c :: cs))
+    (hcl : d.closure = some (cl :: cls)) (hcx : d.contexts = some (cx :: cxs))
+    (hph : d.phases = some (ph :: phs)) (hdom : d.domain = some dom)
+    (hcau : d.causes = some .notApplicable) :
+    GuaranteeDecl.complete d = true := by
+  simp [GuaranteeDecl.complete, present, hk, hc, hcl, hcx, hph, hdom, hcau]
+
+/-- `GuaranteeDecl.complete` is `true` when all seven dimensions are present and nonblank,
+with a nonempty `.named` failure-cause list. -/
+theorem guaranteeDecl_complete_true_named (d : GuaranteeDecl)
+    (k : ScopeKind) (c cl cx ph fc : Nat) (cs cls cxs phs fcs : List Nat) (dom : Domain)
+    (hk : d.kind = some k) (hc : d.covered = some (c :: cs))
+    (hcl : d.closure = some (cl :: cls)) (hcx : d.contexts = some (cx :: cxs))
+    (hph : d.phases = some (ph :: phs)) (hdom : d.domain = some dom)
+    (hcau : d.causes = some (.named (fc :: fcs))) :
+    GuaranteeDecl.complete d = true := by
+  simp [GuaranteeDecl.complete, present, hk, hc, hcl, hcx, hph, hdom, hcau]
+
+/-- `GuaranteeDecl.complete` is `false` when `kind` is omitted. -/
+theorem guaranteeDecl_complete_false_no_kind (d : GuaranteeDecl) (h : d.kind = none) :
+    GuaranteeDecl.complete d = false := by
+  simp [GuaranteeDecl.complete, h]
+
+/-- `GuaranteeDecl.complete` is `false` when `covered` is explicitly blank (`some []`). -/
+theorem guaranteeDecl_complete_false_empty_covered (d : GuaranteeDecl)
+    (h : d.covered = some []) :
+    GuaranteeDecl.complete d = false := by
+  simp [GuaranteeDecl.complete, present, h]
+
+/-- `GuaranteeDecl.complete` is `false` when `causes` is an empty `.named []` list. -/
+theorem guaranteeDecl_complete_false_empty_causes (d : GuaranteeDecl)
+    (h : d.causes = some (.named [])) :
+    GuaranteeDecl.complete d = false := by
+  simp [GuaranteeDecl.complete, h]
+
+/-- `GuaranteeDecl.complete` is `false` when `domain` is omitted. -/
+theorem guaranteeDecl_complete_false_no_domain (d : GuaranteeDecl) (h : d.domain = none) :
+    GuaranteeDecl.complete d = false := by
+  simp [GuaranteeDecl.complete, h]
+
+/-- `Setup.withSelection` with a locked selection sets `locked = true` and `mode = .locked`. -/
+theorem setup_withSelection_locked_true (s : Setup) (sel : Selection true) :
+    (Setup.withSelection s sel).locked = true ∧
+      (Setup.withSelection s sel).mode = .locked := by
+  cases sel
+  simp [Setup.withSelection, Selection.mode]
+
+/-- `Setup.withSelection` never weakens an existing `s.locked = true` strict-build lock. -/
+theorem setup_withSelection_preserves_existing_lock (s : Setup) {locked : Bool}
+    (sel : Selection locked) (h : s.locked = true) :
+    (Setup.withSelection s sel).locked = true := by
+  simp [Setup.withSelection, h]
+
+/-- On an unlocked setup, `Setup.withSelection` with an unlocked selection keeps `locked = false`
+and installs `sel.mode`. -/
+theorem setup_withSelection_unlocked_mode (s : Setup) (sel : Selection false)
+    (h : s.locked = false) :
+    (Setup.withSelection s sel).locked = false ∧
+      (Setup.withSelection s sel).mode = sel.mode := by
+  simp [Setup.withSelection, h]
+
+/-- `PackageRow.classify` maps `some .supported` to `.supported`. -/
+theorem packageRow_classify_supported (p : PackageRow) (h : p.authority = some .supported) :
+    PackageRow.classify p = .supported := by
+  simp [PackageRow.classify, h]
+
+/-- `PackageRow.classify` maps a non-blank extension composer to `.extension c`. -/
+theorem packageRow_classify_extension_nonBlank (p : PackageRow) (c : String)
+    (h : p.authority = some (.extension c)) (hnb : nonBlank c = true) :
+    PackageRow.classify p = .extension c := by
+  simp [PackageRow.classify, h, hnb]
+
+/-- `PackageRow.classify` maps a blank extension composer to `.unauthorized`. -/
+theorem packageRow_classify_extension_blank (p : PackageRow) (c : String)
+    (h : p.authority = some (.extension c)) (hb : nonBlank c = false) :
+    PackageRow.classify p = .unauthorized := by
+  simp [PackageRow.classify, h, hb]
+
+/-- `PackageRow.classify` maps `some .gap` to `.gap`. -/
+theorem packageRow_classify_gap (p : PackageRow) (h : p.authority = some .gap) :
+    PackageRow.classify p = .gap := by
+  simp [PackageRow.classify, h]
+
+/-- `PackageRow.classify` maps absent authority (`none`) to `.unauthorized`. -/
+theorem packageRow_classify_none (p : PackageRow) (h : p.authority = none) :
+    PackageRow.classify p = .unauthorized := by
+  simp [PackageRow.classify, h]
+
+/-- `Attempt.written` is `true` when `stored = some rep`. -/
+theorem attempt_written_some (a : Attempt) (rep : Report) (h : a.stored = some rep) :
+    Attempt.written a = true := by
+  simp [Attempt.written, h]
+
+/-- `Attempt.written` is `false` when `stored = none`. -/
+theorem attempt_written_none (a : Attempt) (h : a.stored = none) :
+    Attempt.written a = false := by
+  simp [Attempt.written, h]
+
+/-- `Attempt.written a = true` iff `a.stored.isSome = true`. -/
+theorem attempt_written_eq_true_iff (a : Attempt) :
+    Attempt.written a = true ↔ a.stored.isSome = true := Iff.rfl
+
+/-- `Attempt.written a = false` iff `a.stored = none`. -/
+theorem attempt_written_eq_false_iff (a : Attempt) :
+    Attempt.written a = false ↔ a.stored = none := by
+  cases h : a.stored <;> simp [Attempt.written, h]
+
+/-- `selectedSite` is `true` for an explicitly selected `.helper`. -/
+theorem selectedSite_helper_true (u : UseSite) (hs : u.selected = true)
+    (hk : u.kind = .helper) :
+    selectedSite u = true := by
+  simp [selectedSite, hs, hk]
+
+/-- `selectedSite` is `true` for an explicitly selected `.adapter`. -/
+theorem selectedSite_adapter_true (u : UseSite) (hs : u.selected = true)
+    (hk : u.kind = .adapter) :
+    selectedSite u = true := by
+  simp [selectedSite, hs, hk]
+
+/-- `selectedSite` is `false` whenever `u.selected = false`. -/
+theorem selectedSite_unselected_false (u : UseSite) (hs : u.selected = false) :
+    selectedSite u = false := by
+  simp [selectedSite, hs]
+
+/-- `selectedSite` is `false` for `.component` uses regardless of `selected`. -/
+theorem selectedSite_component_false (u : UseSite) (hk : u.kind = .component) :
+    selectedSite u = false := by
+  simp [selectedSite, hk]
+
+/-- `selectedSite` is `false` for `.forbiddenCrate` uses regardless of `selected`. -/
+theorem selectedSite_forbiddenCrate_false (u : UseSite) (hk : u.kind = .forbiddenCrate) :
+    selectedSite u = false := by
+  simp [selectedSite, hk]
+
+/-- `participants` equals `roleConsumers s false UseSite.participates`. -/
+theorem participants_eq_roleConsumers (s : Setup) :
+    participants s = roleConsumers s false UseSite.participates := rfl
+
+/-- With no routes and no evidence uses, `participants` is empty. -/
+theorem participants_empty_uses (s : Setup) (hr : s.routes = []) (hu : s.evidence.uses = []) :
+    participants s = [] := by
+  simp [participants, roleConsumers, hr, hu]
+
+/-- With no routes and one participating evidence use `u`, `participants` yields
+`[(none, u.part)]`. -/
+theorem participants_no_routes_participating (s : Setup) (u : UseSite)
+    (hr : s.routes = []) (hu : s.evidence.uses = [u]) (hp : u.participates = true) :
+    participants s = [(none, u.part)] := by
+  simp [participants, roleConsumers, hr, hu, hp]
+
+/-- With no routes and one non-participating evidence use `u`, `participants` is empty. -/
+theorem participants_no_routes_nonparticipating (s : Setup) (u : UseSite)
+    (hr : s.routes = []) (hu : s.evidence.uses = [u]) (hp : u.participates = false) :
+    participants s = [] := by
+  simp [participants, roleConsumers, hr, hu, hp]
+
+/-- `supplierEdges` is empty whenever `contractDependencies` is empty. -/
+theorem supplierEdges_empty_when_no_contractDeps (s : Setup)
+    (hc : s.contractDependencies = []) :
+    supplierEdges s = [] := by
+  simp [supplierEdges, hc]
+
+/-- `supplierEdges` is empty whenever `packageDependencies` is empty. -/
+theorem supplierEdges_empty_when_no_packageDeps (s : Setup)
+    (hp : s.packageDependencies = []) :
+    supplierEdges s = [] := by
+  have hfilt : s.contractDependencies.filter s.packageDependencies.contains = [] := by
+    simp [hp]
+  simp [supplierEdges, hfilt]
+
+/-- A paired contract/package dependency matching an assured helper selection and its `choicesFor`
+appears in `supplierEdges`. -/
+theorem supplierEdges_admission_mem (s : Setup) (rid : Option Nat) (p cfg : Source)
+    (g : ResourceGuarantee)
+    (hc : (cfg, helperId p, g) ∈ s.contractDependencies)
+    (hp : (cfg, helperId p, g) ∈ s.packageDependencies)
+    (hsel : (rid, p) ∈ helperSelections s)
+    (hch : cfg ∈ choicesFor s (helperId p)) :
+    HelperEdge.mk rid (helperId p) (some p) g ∈ supplierEdges s := by
+  simp only [supplierEdges, List.mem_append, List.mem_flatMap, List.mem_filterMap,
+    List.mem_filter, List.contains_eq_mem, decide_eq_true_eq]
+  left
+  refine ⟨(rid, p), hsel, (cfg, helperId p, g), ⟨hc, hp⟩, ?_⟩
+  simp [hch]
+
+/-- A paired contract/package dependency matching a route's `claimConfigurations` produces its
+`explicitEdge` in `supplierEdges`. -/
+theorem supplierEdges_claim_mem (s : Setup) (r : Route) (cfg : Source) (id : Nat)
+    (g : ResourceGuarantee)
+    (hr : r ∈ s.routes)
+    (hc : (cfg, id, g) ∈ s.contractDependencies)
+    (hp : (cfg, id, g) ∈ s.packageDependencies)
+    (ht : cfg ∈ r.claimConfigurations) :
+    explicitEdge s (r.routeId, id, g) ∈ supplierEdges s := by
+  simp only [supplierEdges, List.mem_append, List.mem_flatMap, List.mem_filterMap,
+    List.mem_filter, List.contains_eq_mem, decide_eq_true_eq]
+  right
+  refine ⟨r, hr, (cfg, id, g), ⟨hc, hp⟩, ?_⟩
+  simp [ht]
+
+/-- `dependencyGap` returns `none` whenever `(sc, g)` is not a mandatory helper guarantee. -/
+theorem dependencyGap_not_mandatory (s : Setup) (sc : GuaranteeScope) (g : ResourceGuarantee)
+    (h : mandatoryHelper s sc g = false) :
+    dependencyGap s sc g = none := by
+  simp [dependencyGap, h]
+
+/-- `dependencyGap` always returns `none` on a `.route` scope. -/
+theorem dependencyGap_route_none (s : Setup) (id : Nat) (g : ResourceGuarantee) :
+    dependencyGap s (.route id) g = none := by
+  unfold dependencyGap
+  split <;> rfl
+
+/-- When a mandatory helper has no route-scoped missing edge and no contract dependency for its
+selected package, `dependencyGap` pins `some .contract`. -/
+theorem dependencyGap_missing_contract (s : Setup) (id : Nat) (g : ResourceGuarantee)
+    (hmand : mandatoryHelper s (.helper id) g = true)
+    (hnoroute : ∀ e ∈ helperEdges s, e.route = none)
+    (hnocfg : helperPackage s id = none) :
+    dependencyGap s (.helper id) g = some .contract := by
+  have hfind : ((helperEdges s).findSome? fun edge =>
+      edge.route.bind fun r =>
+        if edge.helper == id && edge.guarantee == g &&
+            (edge.part.isNone || !(s.routeDependencies.contains (r, id, g) ||
+              (helperPackage s id).any fun p => s.packageDependencies.contains (p, id, g)))
+        then some r else none) = none := by
+    rw [List.findSome?_eq_none_iff]
+    intro e he
+    simp [hnoroute e he]
+  simp only [dependencyGap, hmand, Bool.not_true, Bool.false_eq_true, ite_false]
+  rw [hfind]
+  simp [hnocfg]
+
+/-- When a mandatory helper has a contract dependency for its unique package `pkg`, no route
+missing edge, and lacks the matching package dependency, `dependencyGap` pins `some .package`. -/
+theorem dependencyGap_missing_package (s : Setup) (id : Nat) (g : ResourceGuarantee)
+    (pkg : Source)
+    (hmand : mandatoryHelper s (.helper id) g = true)
+    (hnoroute : ∀ e ∈ helperEdges s, e.route = none)
+    (hpkg : helperPackage s id = some pkg)
+    (hcon : (pkg, id, g) ∈ s.contractDependencies)
+    (hnp : (pkg, id, g) ∉ s.packageDependencies) :
+    dependencyGap s (.helper id) g = some .package := by
+  have hfind : ((helperEdges s).findSome? fun edge =>
+      edge.route.bind fun r =>
+        if edge.helper == id && edge.guarantee == g &&
+            (edge.part.isNone || !(s.routeDependencies.contains (r, id, g) ||
+              (helperPackage s id).any fun p => s.packageDependencies.contains (p, id, g)))
+        then some r else none) = none := by
+    rw [List.findSome?_eq_none_iff]
+    intro e he
+    simp [hnoroute e he]
+  simp only [dependencyGap, hmand, Bool.not_true, Bool.false_eq_true, ite_false]
+  rw [hfind]
+  simp [hpkg, hcon, hnp]
+
+/-- When a mandatory helper has a unique package `pkg` backed by both contract and package
+dependencies and no route missing edge, `dependencyGap` returns `none`. -/
+theorem dependencyGap_satisfied_none (s : Setup) (id : Nat) (g : ResourceGuarantee)
+    (pkg : Source)
+    (hmand : mandatoryHelper s (.helper id) g = true)
+    (hnoroute : ∀ e ∈ helperEdges s, e.route = none)
+    (hpkg : helperPackage s id = some pkg)
+    (hcon : (pkg, id, g) ∈ s.contractDependencies)
+    (hp : (pkg, id, g) ∈ s.packageDependencies) :
+    dependencyGap s (.helper id) g = none := by
+  have hfind : ((helperEdges s).findSome? fun edge =>
+      edge.route.bind fun r =>
+        if edge.helper == id && edge.guarantee == g &&
+            (edge.part.isNone || !(s.routeDependencies.contains (r, id, g) ||
+              (helperPackage s id).any fun p => s.packageDependencies.contains (p, id, g)))
+        then some r else none) = none := by
+    rw [List.findSome?_eq_none_iff]
+    intro e he
+    simp [hnoroute e he]
+  simp only [dependencyGap, hmand, Bool.not_true, Bool.false_eq_true, ite_false]
+  rw [hfind]
+  simp [hpkg, hcon, hp]
+
+/-- An unresolved route-scoped head edge in `helperEdges s` pins `some (.dependency r)`. -/
+theorem dependencyGap_unresolved_route_edge (s : Setup) (r id : Nat) (g : ResourceGuarantee)
+    (rest : List HelperEdge)
+    (hmand : mandatoryHelper s (.helper id) g = true)
+    (hedges : helperEdges s = ⟨some r, id, none, g⟩ :: rest) :
+    dependencyGap s (.helper id) g = some (.dependency r) := by
+  simp [dependencyGap, hmand, hedges]
+
+/-- `selectionParts` is always empty for a `.route` scope. -/
+theorem selectionParts_route_nil (s : Setup) (id : Nat) :
+    selectionParts s (.route id) = [] := by
+  simp [selectionParts]
+
+/-- `selectionParts` is empty whenever `participants s = []`. -/
+theorem selectionParts_empty_participants (s : Setup) (sc : GuaranteeScope)
+    (h : participants s = []) :
+    selectionParts s sc = [] := by
+  simp [selectionParts, h]
+
+/-- Membership in `selectionParts s (.helper id)` holds iff some participant has `helperId = id`. -/
+theorem selectionParts_mem_iff (s : Setup) (id : Nat) (src : Source) :
+    src ∈ selectionParts s (.helper id) ↔
+      ∃ rid, (rid, src) ∈ participants s ∧ helperId src = id := by
+  simp only [selectionParts, List.mem_filterMap, beq_iff_eq, GuaranteeScope.helper.injEq]
+  constructor
+  · rintro ⟨⟨rid, p⟩, hmem, heq⟩
+    split at heq
+    · next hid =>
+      cases heq
+      exact ⟨rid, hmem, hid.symm⟩
+    · cases heq
+  · rintro ⟨rid, hmem, hid⟩
+    exact ⟨(rid, src), hmem, by simp [hid]⟩
+
+/-- Every element of `selectionParts s (.helper id)` satisfies `helperId src = id`. -/
+theorem selectionParts_helperId_eq (s : Setup) (id : Nat) (src : Source)
+    (h : src ∈ selectionParts s (.helper id)) :
+    helperId src = id := by
+  obtain ⟨_, _, hid⟩ := (selectionParts_mem_iff s id src).mp h
+  exact hid
+
+/-- When `participants s` is a singleton matching `id`, `selectionParts` returns `[src]`. -/
+theorem selectionParts_singleton_match (s : Setup) (rid : Option Nat) (src : Source)
+    (h : participants s = [(rid, src)]) :
+    selectionParts s (.helper (helperId src)) = [src] := by
+  simp [selectionParts, h]
+
+/-- `operationBound` is `false` when `s.operations` is empty. -/
+theorem operationBound_nil_false (s : Setup) (d : GuaranteeDecl) (msg op : Nat)
+    (h : s.operations = []) :
+    operationBound s d msg op = false := by
+  simp [operationBound, h]
+
+/-- `operationBound` is `false` when `d.configuration` is omitted (`none`). -/
+theorem operationBound_none_config_false (s : Setup) (d : GuaranteeDecl) (msg op : Nat)
+    (h : d.configuration = none) :
+    operationBound s d msg op = false := by
+  simp [operationBound, h]
+
+/-- `operationBound` is `false` when `d.configuration` names a `.part` rather than a `.package`. -/
+theorem operationBound_part_config_false (s : Setup) (d : GuaranteeDecl)
+    (pid rev msg op : Nat) (h : d.configuration = some (.part pid rev)) :
+    operationBound s d msg op = false := by
+  unfold operationBound
+  simp only [List.any_eq_false]
+  intro w _
+  cases w.configuration with
+  | part _ _ => simp
+  | package _ _ => simp [h]
+
+/-- `operationBound` is `true` when an operation witness matches `d`, `msg`, `op`, and a uniquely
+resolved package with matching valid releaser. -/
+theorem operationBound_true_of_valid_witness (s : Setup) (d : GuaranteeDecl)
+    (w : OperationEvidence) (row : PackageRow) (id rev msg op : Nat)
+    (hw : w ∈ s.operations)
+    (hsc : w.scope = d.scope) (hg : w.guarantee = d.guarantee)
+    (hop : w.operation = op) (hmsg : w.message = msg)
+    (hcfg : w.configuration = .package id rev)
+    (hdcfg : d.configuration = some (.package id rev))
+    (hdev : d.evidence = some w.record)
+    (hres : resolvePackage s.evidence id rev = .unique row)
+    (hauth : row.authority = some w.releaser)
+    (hval : w.releaser.valid = true) :
+    operationBound s d msg op = true := by
+  unfold operationBound
+  rw [List.any_eq_true]
+  exact ⟨w, hw, by simp [hsc, hg, hop, hmsg, hcfg, hdcfg, hdev, hres, hauth, hval]⟩
+
+/-- `operationBound` is `false` when the sole witness has an invalid releaser. -/
+theorem operationBound_false_of_invalid_releaser (s : Setup) (d : GuaranteeDecl)
+    (w : OperationEvidence) (msg op : Nat)
+    (hs : s.operations = [w]) (hinv : w.releaser.valid = false) :
+    operationBound s d msg op = false := by
+  unfold operationBound
+  simp only [hs, List.any_cons, List.any_nil, Bool.or_false]
+  cases w.configuration with
+  | part _ _ => simp
+  | package id rev =>
+    cases hr : resolvePackage s.evidence id rev <;> simp [hr, hinv]
+
+/-- `coverageGap` pins `some .reachability` when no reachability analysis matches `(scope, g)`. -/
+theorem coverageGap_no_reachability (s : Setup) (d : GuaranteeDecl)
+    (h : s.reachability.filter (fun x => x.scope == d.scope && x.guarantee == d.guarantee) = []) :
+    coverageGap s d = some .reachability := by
+  simp [coverageGap, h]
+
+/-- `coverageGap` pins `some .competingAnalyses` when two or more reachability analyses match. -/
+theorem coverageGap_competingAnalyses (s : Setup) (d : GuaranteeDecl)
+    (x₁ x₂ : Reachability) (rest : List Reachability)
+    (h : s.reachability.filter (fun x => x.scope == d.scope && x.guarantee == d.guarantee) =
+      x₁ :: x₂ :: rest) :
+    coverageGap s d = some .competingAnalyses := by
+  simp [coverageGap, h]
+
+/-- `coverageGap` pins `some .roots` when the unique matching reachability has empty `roots`. -/
+theorem coverageGap_empty_roots (s : Setup) (d : GuaranteeDecl) (x : Reachability)
+    (h : s.reachability.filter (fun y => y.scope == d.scope && y.guarantee == d.guarantee) = [x])
+    (hr : x.roots = []) :
+    coverageGap s d = some .roots := by
+  simp [coverageGap, h, hr]
+
+/-- `coverageGap` pins `some (.message x.message d.message)` when roots are nonempty and the
+declared message differs from the analyzed message. -/
+theorem coverageGap_message_mismatch (s : Setup) (d : GuaranteeDecl) (x : Reachability)
+    (r₀ : Nat) (rs : List Nat)
+    (h : s.reachability.filter (fun y => y.scope == d.scope && y.guarantee == d.guarantee) = [x])
+    (hr : x.roots = r₀ :: rs) (hm : d.message ≠ some x.message) :
+    coverageGap s d = some (.message x.message d.message) := by
+  simp [coverageGap, h, hr, hm]
+
+/-- `coverageGap` returns `none` when the single-operation analysis matches `d` and is bound. -/
+theorem coverageGap_none_singleton (s : Setup) (d : GuaranteeDecl) (x : Reachability) (op : Nat)
+    (h : s.reachability.filter (fun y => y.scope == d.scope && y.guarantee == d.guarantee) = [x])
+    (hroots : x.roots = [op]) (hreached : x.reached = [op])
+    (hcov : d.covered = some [op]) (hclo : d.closure = some [op])
+    (hmsg : d.message = some x.message) (hb : operationBound s d x.message op = true) :
+    coverageGap s d = none := by
+  simp [coverageGap, h, hroots, hreached, hcov, hclo, hmsg, hb]
+
+/-- `evidenceGap` pins `some .record` when earlier checks pass and `evidence` or `configuration`
+is omitted. -/
+theorem evidenceGap_missing_record (s : Setup) (d : GuaranteeDecl)
+    (hch : choiceGap s d = none) (hdep : dependencyGap s d.scope d.guarantee = none)
+    (hcmp : componentGap s d = none)
+    (hmiss : d.evidence = none ∨ d.configuration = none) :
+    evidenceGap s d = some .record := by
+  rcases hmiss with hev | hcfg
+  · simp [evidenceGap, hch, hdep, hcmp, hev]
+  · simp [evidenceGap, hch, hdep, hcmp, hcfg]
+
+/-- `evidenceGap` pins `some .context` when earlier checks pass and runnable contexts are empty. -/
+theorem evidenceGap_missing_context (s : Setup) (d : GuaranteeDecl) (ev cfg : Source)
+    (hch : choiceGap s d = none) (hdep : dependencyGap s d.scope d.guarantee = none)
+    (hcmp : componentGap s d = none)
+    (hev : d.evidence = some ev) (hcfg : d.configuration = some cfg)
+    (hcov : coverageGap s d = none) (hctx : scopeContexts s d.scope = []) :
+    evidenceGap s d = some .context := by
+  simp [evidenceGap, hch, hdep, hcmp, hev, hcfg, hcov, hctx]
+
+/-- `evidenceGap` pins `some .compatibility` when contexts are covered but compatibility fails. -/
+theorem evidenceGap_missing_compatibility (s : Setup) (d : GuaranteeDecl) (ev cfg : Source)
+    (c : Nat) (cs : List Nat)
+    (hch : choiceGap s d = none) (hdep : dependencyGap s d.scope d.guarantee = none)
+    (hcmp : componentGap s d = none)
+    (hev : d.evidence = some ev) (hcfg : d.configuration = some cfg)
+    (hcov : coverageGap s d = none) (hctx : scopeContexts s d.scope = c :: cs)
+    (hall : (c :: cs).all (d.contexts.getD []).contains = true)
+    (hcompat : packageCompatCovered s.evidence cfg (scopeParts s d.scope)
+      ((c :: cs) ++ d.contexts.getD []) = false) :
+    evidenceGap s d = some .compatibility := by
+  simp only [List.cons_append] at hcompat
+  simp [evidenceGap, hch, hdep, hcmp, hev, hcfg, hcov, hctx, hall, hcompat]
+
+/-- `evidenceGap` returns `none` when all prerequisite, coverage, context, and compatibility
+checks succeed. -/
+theorem evidenceGap_none_when_complete (s : Setup) (d : GuaranteeDecl) (ev cfg : Source)
+    (c : Nat) (cs : List Nat)
+    (hch : choiceGap s d = none) (hdep : dependencyGap s d.scope d.guarantee = none)
+    (hcmp : componentGap s d = none)
+    (hev : d.evidence = some ev) (hcfg : d.configuration = some cfg)
+    (hcov : coverageGap s d = none) (hctx : scopeContexts s d.scope = c :: cs)
+    (hall : (c :: cs).all (d.contexts.getD []).contains = true)
+    (hcompat : packageCompatCovered s.evidence cfg (scopeParts s d.scope)
+      ((c :: cs) ++ d.contexts.getD []) = true) :
+    evidenceGap s d = none := by
+  simp only [List.cons_append] at hcompat
+  simp [evidenceGap, hch, hdep, hcmp, hev, hcfg, hcov, hctx, hall, hcompat]
+
+/-- Pair eta law for `PackageRequest`. -/
+theorem packageRequest_pair_eta : ∀ req : PackageRequest, (req.1, req.2) = req := fun _ => rfl
+
+/-- Helper-scoped `PackageRequest` values target `Subject.setup`. -/
+theorem packageRequest_helper_subject :
+    ∀ (id : Nat) (rev : Option (Nat × Nat)),
+      (packageTarget none ((.helper id, rev) : PackageRequest)).subject = .setup :=
+  fun _ _ => rfl
+
+/-- Route-scoped `PackageRequest` values target `Subject.route rid`. -/
+theorem packageRequest_route_subject :
+    ∀ (ep rid : Nat) (rev : Option (Nat × Nat)),
+      (packageTarget (some ep) ((.route rid, rev) : PackageRequest)).subject = .route rid :=
+  fun _ _ _ => rfl
+
+/-- An omitted-revision helper `PackageRequest` classifies as `.missing`. -/
+theorem packageRequest_helper_none_missing :
+    ∀ (e : Evidence) (id : Nat),
+      (classifyCombination e ((.helper id, none) : PackageRequest)).authority = .missing :=
+  fun _ _ => rfl
+
+/-- When a route cites no packages, `routeRequests` produces `[(.route r.routeId, none)]`. -/
+theorem routeRequests_empty_cited (r : Route) (h : citedPackages r = []) :
+    routeRequests r = [(.route r.routeId, none)] := by
+  simp [routeRequests, h]
+
+/-- When a route cites packages `p :: ps`, `routeRequests` maps each to
+`(.route r.routeId, some _)`. -/
+theorem routeRequests_nonempty_cited (r : Route) (p : Nat × Nat) (ps : List (Nat × Nat))
+    (h : citedPackages r = p :: ps) :
+    routeRequests r = (p :: ps).map fun x => (.route r.routeId, some x) := by
+  simp [routeRequests, h]
+
+/-- `routeRequests` is always nonempty for every route. -/
+theorem routeRequests_nonempty (r : Route) : routeRequests r ≠ [] := by
+  unfold routeRequests
+  cases citedPackages r <;> simp
+
+/-- Every request in `routeRequests r` has scope `.route r.routeId`. -/
+theorem routeRequests_scope_eq (r : Route) (req : PackageRequest) (h : req ∈ routeRequests r) :
+    req.1 = .route r.routeId := by
+  unfold routeRequests at h
+  cases hc : citedPackages r with
+  | nil =>
+    simp [hc] at h
+    rw [h]
+  | cons p ps =>
+    simp only [hc, List.mem_map] at h
+    rcases h with ⟨x, _, hx⟩
+    rw [← hx]
+
+/-- `combinations` is empty when both `s.routes` and `helperRequests s` are empty. -/
+theorem combinations_empty (s : Setup) (hr : s.routes = []) (hh : helperRequests s = []) :
+    combinations s = [] := by
+  simp [combinations, hr, hh]
+
+/-- Every request from any route in `s.routes` belongs to `combinations s`. -/
+theorem combinations_route_mem (s : Setup) (r : Route) (req : PackageRequest)
+    (hr : r ∈ s.routes) (hreq : req ∈ routeRequests r) :
+    req ∈ combinations s := by
+  simp only [combinations, List.mem_append, List.mem_eraseDups, List.mem_flatMap]
+  exact Or.inl ⟨r, hr, hreq⟩
+
+/-- Every helper request belongs to `combinations s`. -/
+theorem combinations_helper_mem (s : Setup) (req : PackageRequest)
+    (hreq : req ∈ helperRequests s) :
+    req ∈ combinations s := by
+  simp only [combinations, List.mem_append]
+  exact Or.inr hreq
+
+/-- With no routes, `combinations s` equals `helperRequests s`. -/
+theorem combinations_no_routes (s : Setup) (hr : s.routes = []) :
+    combinations s = helperRequests s := by
+  simp [combinations, hr]
+
+/-- `helperRecord` is `false` for a missing helper selection (`(.helper id, none)`). -/
+theorem helperRecord_missing_false (s : Setup) (id : Nat) :
+    helperRecord s (.helper id, none) = false := by
+  simp [helperRecord, classifyCombination]
+
+/-- `helperRecord` is `false` for a uniquely resolved `.gap` package. -/
+theorem helperRecord_gap_false (s : Setup) (sc : GuaranteeScope) (id rev : Nat)
+    (row : PackageRow)
+    (hres : resolvePackage s.evidence id rev = .unique row)
+    (hgap : row.authority = some .gap) :
+    helperRecord s (sc, some (id, rev)) = false := by
+  simp [helperRecord, classifyCombination, hres, PackageResolution.unoffered, hgap]
+
+/-- `helperRecord` is `true` for a uniquely resolved `.supported` package. -/
+theorem helperRecord_supported_true (s : Setup) (sc : GuaranteeScope) (id rev : Nat)
+    (row : PackageRow)
+    (hres : resolvePackage s.evidence id rev = .unique row)
+    (hsup : row.authority = some .supported) :
+    helperRecord s (sc, some (id, rev)) = true := by
+  simp [helperRecord, classifyCombination, hres, PackageResolution.unoffered,
+    PackageRow.classify, hsup]
+
+/-- `helperRecord` is `true` for an `.ambiguous` package resolution (which classifies as
+`.unauthorized`, distinct from `.gap` and `.missing`). -/
+theorem helperRecord_ambiguous_true (s : Setup) (sc : GuaranteeScope) (id rev : Nat)
+    (hres : resolvePackage s.evidence id rev = .ambiguous) :
+    helperRecord s (sc, some (id, rev)) = true := by
+  simp [helperRecord, classifyCombination, hres, PackageResolution.unoffered]
+
+/-- `ScopeField.ambiguousValue` is `true` on `.ambiguous`. -/
+theorem scopeField_ambiguousValue_ambiguous {α : Type} :
+    ScopeField.ambiguousValue (α := α) .ambiguous = true := rfl
+
+/-- `ScopeField.ambiguousValue` is `false` on `.missing`. -/
+theorem scopeField_ambiguousValue_missing {α : Type} :
+    ScopeField.ambiguousValue (α := α) .missing = false := rfl
+
+/-- `ScopeField.ambiguousValue` is `false` on every `.verbatim v`. -/
+theorem scopeField_ambiguousValue_verbatim {α : Type} (v : α) :
+    ScopeField.ambiguousValue (.verbatim v) = false := rfl
+
+/-- Exact characterization of `ScopeField.ambiguousValue f = true`. -/
+theorem scopeField_ambiguousValue_eq_true_iff {α : Type} (f : ScopeField α) :
+    ScopeField.ambiguousValue f = true ↔ f = .ambiguous := by
+  cases f <;> simp [ScopeField.ambiguousValue]
+
+/-- `ScopeField.missingValue` is `true` on `.missing` for any blankness predicate. -/
+theorem scopeField_missingValue_missing {α : Type} (blank : α → Bool) :
+    ScopeField.missingValue blank .missing = true := rfl
+
+/-- `ScopeField.missingValue` is `false` on `.ambiguous` for any blankness predicate. -/
+theorem scopeField_missingValue_ambiguous {α : Type} (blank : α → Bool) :
+    ScopeField.missingValue blank .ambiguous = false := rfl
+
+/-- `ScopeField.missingValue` is `true` on `.verbatim x` whenever `blank x = true`. -/
+theorem scopeField_missingValue_verbatim_blank {α : Type} (blank : α → Bool) (x : α)
+    (h : blank x = true) :
+    ScopeField.missingValue blank (.verbatim x) = true := by
+  simp [ScopeField.missingValue, h]
+
+/-- `ScopeField.missingValue` is `false` on `.verbatim x` whenever `blank x = false`. -/
+theorem scopeField_missingValue_verbatim_nonblank {α : Type} (blank : α → Bool) (x : α)
+    (h : blank x = false) :
+    ScopeField.missingValue blank (.verbatim x) = false := by
+  simp [ScopeField.missingValue, h]
+
+/-- `scopeRules` contains exactly two policy rules. -/
+theorem scopeRules_length : scopeRules.length = 2 := rfl
+
+/-- `scopeRules` contains the missing-dimension rule identifier. -/
+theorem scopeRules_missing_mem :
+    "req~ssr-strict-rule-policy-conflict~2" ∈ scopeRules := by
+  simp [scopeRules]
+
+/-- `scopeRules` contains the ambiguous-scope rule identifier. -/
+theorem scopeRules_ambiguous_mem :
+    "req~ssr-strict-rule-policy-conflict-ambiguous-scope-guarantee~2" ∈ scopeRules := by
+  simp [scopeRules]
+
+/-- `scopeRules` has no duplicate rule identifiers. -/
+theorem scopeRules_nodup : scopeRules.Nodup := by
+  simp [scopeRules]
+
+/-- Running an `AdmissionCheck` whose prerequisite returns `false` always returns `none`. -/
+theorem admissionCheck_run_false :
+    ∀ (k : CheckKey) (f : Unit → Option Finding),
+      runAdmission ((k, fun _ => false, f) : AdmissionCheck) = none :=
+  fun _ _ => rfl
+
+/-- Running an `AdmissionCheck` whose prerequisite returns `true` invokes its body. -/
+theorem admissionCheck_run_true :
+    ∀ (k : CheckKey) (f : Unit → Option Finding),
+      runAdmission ((k, fun _ => true, f) : AdmissionCheck) = f () :=
+  fun _ _ => rfl
+
+/-- Projecting `.1` from an `AdmissionCheck` returns its `CheckKey`. -/
+theorem admissionCheck_key_fst :
+    ∀ (k : CheckKey) (p : Unit → Bool) (f : Unit → Option Finding),
+      ((k, p, f) : AdmissionCheck).1 = k :=
+  fun _ _ _ => rfl
+
+/-- Any `AdmissionCheck` returning `some f` had its prerequisite return `true` and its body
+return `some f`. -/
+theorem admissionCheck_run_some_implies :
+    ∀ (t : AdmissionCheck) (f : Finding),
+      runAdmission t = some f → t.2.1 () = true ∧ t.2.2 () = some f := by
+  intro t f h
+  unfold runAdmission at h
+  cases hp : t.2.1 () with
+  | false => simp [hp] at h
+  | true =>
+    simp [hp] at h
+    exact ⟨rfl, h⟩
+
+/-- `evidenceReady` is `false` when no unique `helperPackage` is selected. -/
+theorem evidenceReady_none_false (s : Setup) (id : Nat) (h : helperPackage s id = none) :
+    evidenceReady s id = false := by
+  simp [evidenceReady, h]
+
+/-- `evidenceReady` is `false` when `helperPackage` selects a `.part` instead of a `.package`. -/
+theorem evidenceReady_part_false (s : Setup) (id pid rev : Nat)
+    (h : helperPackage s id = some (.part pid rev)) :
+    evidenceReady s id = false := by
+  simp [evidenceReady, h, releaserBound]
+
+/-- `evidenceReady` is `true` when `helperPackage` selects a uniquely resolved `.supported`
+package. -/
+theorem evidenceReady_supported_true (s : Setup) (id pid rev : Nat) (row : PackageRow)
+    (h : helperPackage s id = some (.package pid rev))
+    (hres : resolvePackage s.evidence pid rev = .unique row)
+    (hsup : row.authority = some .supported) :
+    evidenceReady s id = true := by
+  simp [evidenceReady, h, releaserBound, hres, hsup, Authority.valid]
+
+/-- `evidenceReady` is `false` when the selected package disclosure is `.missing`. -/
+theorem evidenceReady_missing_package_false (s : Setup) (id pid rev : Nat)
+    (h : helperPackage s id = some (.package pid rev))
+    (hres : resolvePackage s.evidence pid rev = .missing) :
+    evidenceReady s id = false := by
+  simp [evidenceReady, h, releaserBound, hres]
+
+/-- `namedRefusal` always preserves the subject of the error pair. -/
+theorem namedRefusal_preserves_subject (s : Setup) (err : Subject × Cause) :
+    (namedRefusal s err).1 = err.1 := by
+  rcases err with ⟨sub, c⟩
+  cases c with
+  | endingPath rid k =>
+    unfold namedRefusal
+    dsimp only
+    cases (buildFindings s).find? (fun f =>
+      f.rule == "req~ssr-strict-rule-ending-path~2" && dispatch s.mode f == some sub) <;> rfl
+  | _ => rfl
+
+/-- `namedRefusal` leaves any non-`endingPath` cause unchanged. -/
+theorem namedRefusal_non_endingPath (s : Setup) (sub : Subject) (c : Cause)
+    (h : ∀ rid k, c ≠ .endingPath rid k) :
+    namedRefusal s (sub, c) = (sub, c) := by
+  cases c with
+  | endingPath rid k => exact absurd rfl (h rid k)
+  | _ => rfl
+
+/-- In `Mode.off`, `namedRefusal` never replaces an `endingPath` refusal with a policy finding. -/
+theorem namedRefusal_endingPath_off_unchanged (s : Setup) (sub : Subject) (rid k : Nat)
+    (hoff : s.mode = .off) :
+    namedRefusal s (sub, .endingPath rid k) = (sub, .endingPath rid k) := by
+  have hfind : ((buildFindings s).find? fun f =>
+      f.rule == "req~ssr-strict-rule-ending-path~2" && dispatch s.mode f == some sub) = none := by
+    rw [List.find?_eq_none]
+    intro f _
+    simp [hoff, dispatch]
+  simp [namedRefusal, hfind]
+
+/-- When an enforcing `endingPath` finding matches `sub`, `namedRefusal` replaces `.endingPath`
+with `.policy f`. -/
+theorem namedRefusal_endingPath_replaces_with_policy (s : Setup) (sub : Subject) (rid k : Nat)
+    (f : Finding)
+    (hfind : (buildFindings s).find? (fun x =>
+      x.rule == "req~ssr-strict-rule-ending-path~2" && dispatch s.mode x == some sub) = some f) :
+    namedRefusal s (sub, .endingPath rid k) = (sub, .policy f) := by
+  simp [namedRefusal, hfind]
+
+/-- When no matching enforcing `endingPath` finding exists, `namedRefusal` retains `.endingPath`. -/
+theorem namedRefusal_endingPath_no_finding (s : Setup) (sub : Subject) (rid k : Nat)
+    (hfind : (buildFindings s).find? (fun x =>
+      x.rule == "req~ssr-strict-rule-ending-path~2" && dispatch s.mode x == some sub) = none) :
+    namedRefusal s (sub, .endingPath rid k) = (sub, .endingPath rid k) := by
+  simp [namedRefusal, hfind]
+
+/-- `boundaries` carries all 11 independent observation-limit entries. -/
+theorem boundaries_length : boundaries.length = 11 := rfl
+
+/-- All 11 boundary SIDs in `boundaries` are distinct. -/
+theorem boundaries_keys_nodup : (boundaries.map Prod.fst).Nodup := by
+  simp [boundaries]
+
+/-- Every boundary statement in `boundaries` is non-empty. -/
+theorem boundaries_nonempty_statements :
+    ∀ b ∈ boundaries, b.2 ≠ "" := by
+  intro b hb
+  simp only [boundaries, List.mem_cons, List.not_mem_nil, or_false] at hb
+  rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp
+
+/-- Every boundary citation in `boundaries` appears in `basicDuties`. -/
+theorem boundaries_in_basicDuties :
+    ∀ b ∈ boundaries, b.1 ∈ basicDuties := by
+  intro b hb
+  simp only [basicDuties, List.mem_append, List.mem_map]
+  exact Or.inr ⟨b, hb, rfl⟩
+
+/-- `packageRules` has exactly 3 package-validation rules. -/
+theorem packageRules_length : packageRules.length = 3 := rfl
+
+/-- `packageRules` contains the unoffered-package rule. -/
+theorem packageRules_unoffered_mem :
+    "req~ssr-strict-rule-package-unoffered~1" ∈ packageRules := by
+  simp [packageRules]
+
+/-- `packageRules` contains the missing-releaser rule. -/
+theorem packageRules_releaser_mem :
+    "req~ssr-strict-rule-package-releaser-missing~1" ∈ packageRules := by
+  simp [packageRules]
+
+/-- `packageRules` contains the missing-compatibility rule. -/
+theorem packageRules_compat_mem :
+    "req~ssr-strict-rule-package-compat-missing~1" ∈ packageRules := by
+  simp [packageRules]
+
+/-- Every route always includes the three core failure/deviation rules plus `membershipRule` and
+`useRule` in `routeRules`. -/
+theorem routeRules_base_mem (s : Setup) (r : Route) :
+    "req~ssr-strict-known-failure-refused~1" ∈ routeRules s r ∧
+      "req~ssr-strict-deviation-refused~2" ∈ routeRules s r ∧
+      "req~ssr-strict-known-failure-scope-no-unproved-exclusion~1" ∈ routeRules s r ∧
+      membershipRule ∈ routeRules s r ∧ useRule ∈ routeRules s r := by
+  cases hu : r.uses with
+  | nil => simp [routeRules, hu]
+  | cons u us => simp [routeRules, hu, siteRules]
+
+/-- A route with nonempty `uses` includes every rule in `siteRules`. -/
+theorem routeRules_nonempty_uses_siteRules (s : Setup) (r : Route) (u : UseSite)
+    (us : List UseSite) (hu : r.uses = u :: us) (rule : String) (hrule : rule ∈ siteRules) :
+    rule ∈ routeRules s r := by
+  simp only [routeRules, hu, List.isEmpty_cons, Bool.false_eq_true, ite_false, List.mem_append]
+  exact Or.inl (Or.inl (Or.inl (Or.inr hrule)))
+
+/-- An owned effective route includes `"req~ssr-strict-rule-ending-path~2"` in `routeRules`. -/
+theorem routeRules_owns_endingPath (s : Setup) (r : Route)
+    (howns : (effectiveRoute r s.evidence).owns = true) :
+    "req~ssr-strict-rule-ending-path~2" ∈ routeRules s r := by
+  simp [routeRules, howns]
+
+/-- A route with a declared `budget` includes `budgetRule s.mode` in `routeRules`. -/
+theorem routeRules_budget_mem (s : Setup) (r : Route) (b : Nat) (hb : r.budget = some b) :
+    budgetRule s.mode ∈ routeRules s r := by
+  simp [routeRules, hb]
+
+/-- On a non-QM transport with a non-detector route, `routeRules` includes the report-mode or
+refusal-mode neither-ASIL rule according to `s.mode`. -/
+theorem routeRules_non_qm_non_detector (s : Setup) (r : Route)
+    (hlev : transportLevel s.evidence.level ≠ .qm)
+    (hdet : isDetector s.routes r.routeId = false) :
+    (s.mode = .report → "req~ssr-qos-neither-asil-reported~2" ∈ routeRules s r) ∧
+      (s.mode ≠ .report → "req~ssr-qos-neither-asil-refused~2" ∈ routeRules s r) := by
+  refine ⟨fun hm => ?_, fun hm => ?_⟩
+  · simp [routeRules, hlev, hdet, hm]
+  · simp [routeRules, hlev, hdet, hm]
+
+/-- `packageTarget` on a route scope sets `subject = .route rid`. -/
+theorem packageTarget_route (ep : Option Nat) (rid : Nat) (rev : Option (Nat × Nat)) :
+    packageTarget ep (.route rid, rev) = ⟨.route rid, .package ep (.route rid) rev⟩ := rfl
+
+/-- `packageTarget` on a helper scope sets `subject = .setup`. -/
+theorem packageTarget_helper (ep : Option Nat) (hid : Nat) (rev : Option (Nat × Nat)) :
+    packageTarget ep (.helper hid, rev) = ⟨.setup, .package ep (.helper hid) rev⟩ := rfl
+
+/-- `packageTarget` projects `req.1.subject` as the `CheckTarget.subject`. -/
+theorem packageTarget_subject (ep : Option Nat) (req : PackageRequest) :
+    (packageTarget ep req).subject = req.1.subject := rfl
+
+/-- `packageTarget` projects `.package ep req.1 req.2` as the `CheckTarget.input`. -/
+theorem packageTarget_input (ep : Option Nat) (req : PackageRequest) :
+    (packageTarget ep req).input = .package ep req.1 req.2 := rfl
+
+/-- `packageTargets` is empty when both `helperRequests s` and `s.routes` are empty. -/
+theorem packageTargets_empty (s : Setup) (hh : helperRequests s = []) (hr : s.routes = []) :
+    packageTargets s = [] := by
+  simp [packageTargets, hh, hr]
+
+/-- Every helper request maps to a target in `packageTargets s`. -/
+theorem packageTargets_helper_mem (s : Setup) (req : PackageRequest)
+    (h : req ∈ helperRequests s) :
+    packageTarget none req ∈ packageTargets s := by
+  simp only [packageTargets, List.mem_append, List.mem_map]
+  exact Or.inl ⟨req, h, rfl⟩
+
+/-- Every request of an assured route in `s.routes` appears in `packageTargets s`. -/
+theorem packageTargets_route_assured_mem (s : Setup) (r : Route) (lv : SafetyLevel)
+    (req : PackageRequest) (hr : r ∈ s.routes) (ha : r.assurance = some lv)
+    (hreq : req ∈ routeRequests r) :
+    packageTarget (some r.key) req ∈ packageTargets s := by
+  simp only [packageTargets, List.mem_append, List.mem_flatMap]
+  right
+  refine ⟨r, hr, ?_⟩
+  simp only [ha, Option.isNone_some, Bool.false_and, Bool.false_eq_true, ite_false, List.mem_map]
+  exact ⟨req, hreq, rfl⟩
+
+/-- An unassured route with no cited packages contributes no entry to `packageTargets s`. -/
+theorem packageTargets_route_unassured_uncited_skipped (s : Setup) (r : Route)
+    (hh : helperRequests s = []) (hr : s.routes = [r])
+    (ha : r.assurance = none) (hc : citedPackages r = []) :
+    packageTargets s = [] := by
+  simp [packageTargets, hh, hr, ha, hc]
+
+/-- `packageInputs` is empty whenever `t` is not in `packageTargets s`. -/
+theorem packageInputs_not_in_targets (s : Setup) (t : CheckTarget)
+    (h : t ∉ packageTargets s) :
+    packageInputs s t = [] := by
+  simp [packageInputs, h]
+
+/-- `packageInputs` is always empty for a `.whole` check target. -/
+theorem packageInputs_whole_nil (s : Setup) (t : CheckTarget) (h : t.input = .whole) :
+    packageInputs s t = [] := by
+  unfold packageInputs
+  split
+  · rfl
+  · simp [h]
+
+/-- For a target `t ∈ packageTargets s` with `.package ep sc req`, `packageInputs` returns
+`[(sc, req)]`. -/
+theorem packageInputs_package_mem (s : Setup) (t : CheckTarget) (ep : Option Nat)
+    (sc : GuaranteeScope) (req : Option (Nat × Nat))
+    (hmem : t ∈ packageTargets s) (hin : t.input = .package ep sc req) :
+    packageInputs s t = [(sc, req)] := by
+  simp [packageInputs, hmem, hin]
+
+/-- `packageInputs` always has length at most `1`. -/
+theorem packageInputs_length_le_one (s : Setup) (t : CheckTarget) :
+    (packageInputs s t).length ≤ 1 := by
+  unfold packageInputs
+  split
+  · simp
+  · cases t.input <;> simp
+
+/-- `packageReady` is `true` for any rule outside `packageRules`. -/
+theorem packageReady_non_packageRule_true (s : Setup) (k : CheckKey)
+    (h : k.2 ∉ packageRules) :
+    packageReady s k = true := by
+  simp [packageReady, h]
+
+/-- `packageReady` is `false` for any package rule when `packageInputs s k.1 = []`. -/
+theorem packageReady_empty_inputs_false (s : Setup) (k : CheckKey)
+    (hrule : k.2 ∈ packageRules) (hin : packageInputs s k.1 = []) :
+    packageReady s k = false := by
+  simp [packageReady, hrule, hin]
+
+/-- For a route-scoped target in `packageTargets s`, the unoffered-package rule is ready. -/
+theorem packageReady_unoffered_route_true (s : Setup) (t : CheckTarget)
+    (ep : Option Nat) (rid : Nat) (sc : GuaranteeScope) (req : Option (Nat × Nat))
+    (hmem : t ∈ packageTargets s) (hsub : t.subject = .route rid)
+    (hin : t.input = .package ep sc req) :
+    packageReady s (t, "req~ssr-strict-rule-package-unoffered~1") = true := by
+  have hpi := packageInputs_package_mem s t ep sc req hmem hin
+  simp [packageReady, packageRules, hpi, hsub]
+
+/-- For the missing-releaser rule, an omitted package revision (`none`) makes `packageReady`
+false. -/
+theorem packageReady_missing_pkg_false (s : Setup) (t : CheckTarget)
+    (ep : Option Nat) (sc : GuaranteeScope)
+    (hmem : t ∈ packageTargets s) (hin : t.input = .package ep sc none) :
+    packageReady s (t, "req~ssr-strict-rule-package-releaser-missing~1") = false := by
+  have hpi := packageInputs_package_mem s t ep sc none hmem hin
+  simp [packageReady, packageRules, hpi]
+
+/-- For any package rule on a route target with a uniquely resolved package revision,
+`packageReady` is `true`. -/
+theorem packageReady_unique_route_true (s : Setup) (t : CheckTarget) (rule : String)
+    (ep : Option Nat) (rid id rev : Nat) (sc : GuaranteeScope) (row : PackageRow)
+    (hrule : rule ∈ packageRules) (hmem : t ∈ packageTargets s)
+    (hsub : t.subject = .route rid) (hin : t.input = .package ep sc (some (id, rev)))
+    (hres : resolvePackage s.evidence id rev = .unique row) :
+    packageReady s (t, rule) = true := by
+  have hpi := packageInputs_package_mem s t ep sc (some (id, rev)) hmem hin
+  simp [packageReady, hrule, hpi, hres, hsub]
+
+/-- `groupCitations` begins with `"req~ssr-strict-rule-setup-alive~3"`. -/
+theorem groupCitations_head :
+    groupCitations.head? = some "req~ssr-strict-rule-setup-alive~3" := rfl
+
+/-- `groupCitations` has length `basicDuties.length + 1`. -/
+theorem groupCitations_length :
+    groupCitations.length = basicDuties.length + 1 := rfl
+
+/-- `"req~ssr-strict-rule-setup-alive~3"` always belongs to `groupCitations`. -/
+theorem groupCitations_alive_mem :
+    "req~ssr-strict-rule-setup-alive~3" ∈ groupCitations := List.mem_cons_self
+
+/-- Every duty in `basicDuties` belongs to `groupCitations`. -/
+theorem groupCitations_basicDuties_subset (d : String) (h : d ∈ basicDuties) :
+    d ∈ groupCitations := List.mem_cons_of_mem _ h
+
+/-- `enterGroup` refuses duplicate return-inventory IDs with `preflight = some .duplicateKey`. -/
+theorem enterGroup_duplicateKey (g : GroupCall) (hoff : g.mode = .off)
+    (hdup : ¬ g.inventory.Nodup) :
+    enterGroup g = ⟨[], false, some .duplicateKey, none⟩ := by
+  simp [enterGroup, hoff, hdup]
+
+/-- In active modes, `enterGroup` refuses any group capacity strictly below
+`requiredGroupCapacity g` with `preflight = some .storage`. -/
+theorem enterGroup_storage_shortage (g : GroupCall) (hact : g.mode ≠ .off)
+    (hcap : g.capacity < requiredGroupCapacity g) :
+    enterGroup g = ⟨[], false, some .storage, none⟩ := by
+  simp [enterGroup, hact, hcap]
+
+/-- With unique inventory and sufficient capacity (e.g. `Mode.off`), any member whose mode
+differs from `g.mode` pins `enterGroup` preflight to `some .capability`. -/
+theorem enterGroup_mode_mismatch_capability (g : GroupCall) (m : GroupMember)
+    (hoff : g.mode = .off) (hnodup : g.inventory.Nodup)
+    (hm : m ∈ g.members) (hne : m.setup.mode ≠ g.mode) :
+    enterGroup g = ⟨[], false, some .capability, none⟩ := by
+  have hany : (g.members.any fun x => x.setup.mode != .off) = true := by
+    rw [List.any_eq_true]
+    exact ⟨m, hm, by simp [← hoff, hne]⟩
+  simp only [enterGroup, hoff, bne_self_eq_false, Bool.false_and, Bool.false_eq_true,
+    ite_false, hnodup, decide_true, Bool.not_true, hany, ite_true]
+
+/-- When all preflight checks pass in `Mode.off`, `enterGroup` runs `finalizeGroup`. -/
+theorem enterGroup_off_valid_finalizes (g : GroupCall) (hoff : g.mode = .off)
+    (hnodup : g.inventory.Nodup) (hall : ∀ m ∈ g.members, m.setup.mode = .off) :
+    enterGroup g = finalizeGroup g (runMembers true g.members) := by
+  have hany : (g.members.any fun x => x.setup.mode != .off) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    simp [hall x hx]
+  simp only [enterGroup, hoff, bne_self_eq_false, Bool.false_and, Bool.false_eq_true,
+    ite_false, hnodup, decide_true, Bool.not_true, hany]
+
+/-- `GroupCall.lockConflict` is `false` for a group with no members. -/
+theorem groupCall_lockConflict_nil_false (g : GroupCall) (h : g.members = []) :
+    GroupCall.lockConflict g = false := by
+  simp [GroupCall.lockConflict, h]
+
+/-- `GroupCall.lockConflict` is `true` whenever any member has `strictLockConflict`. -/
+theorem groupCall_lockConflict_true_of_member (g : GroupCall) (m : GroupMember)
+    (hm : m ∈ g.members) (hconf : strictLockConflict m.setup = true) :
+    GroupCall.lockConflict g = true := by
+  unfold GroupCall.lockConflict
+  rw [List.any_eq_true]
+  exact ⟨m, hm, hconf⟩
+
+/-- `GroupCall.lockConflict` is `false` when every member is unlocked (`locked = false`). -/
+theorem groupCall_lockConflict_false_of_all_unlocked (g : GroupCall)
+    (hall : ∀ m ∈ g.members, m.setup.locked = false) :
+    GroupCall.lockConflict g = false := by
+  unfold GroupCall.lockConflict
+  rw [List.any_eq_false]
+  intro m hm
+  simp [strictLockConflict, hall m hm]
+
+/-- `GroupCall.lockConflict` is `false` when every member selects `Mode.locked`. -/
+theorem groupCall_lockConflict_false_of_all_locked_mode (g : GroupCall)
+    (hall : ∀ m ∈ g.members, m.setup.mode = .locked) :
+    GroupCall.lockConflict g = false := by
+  unfold GroupCall.lockConflict
+  rw [List.any_eq_false]
+  intro m hm
+  simp [strictLockConflict, hall m hm, selectMode]
+
+/-- `groupDispositions` is empty when `r.outcomes` is empty. -/
+theorem groupDispositions_empty_outcomes (g : GroupCall) (r : GroupResult)
+    (h : r.outcomes = []) :
+    groupDispositions g r = [] := by
+  simp [groupDispositions, h]
+
+/-- `groupDispositions` is empty when no outcome in `r.outcomes` was attempted. -/
+theorem groupDispositions_unattempted_skipped (g : GroupCall) (r : GroupResult)
+    (h : ∀ o ∈ r.outcomes, o.attempted = false) :
+    groupDispositions g r = [] := by
+  unfold groupDispositions
+  rw [List.filterMap_eq_nil_iff]
+  intro o ho
+  simp [h o ho]
+
+/-- For a singleton attempted outcome matching the sole member `m`, `groupDispositions` records
+`[(m.id, memberDispositions m)]`. -/
+theorem groupDispositions_singleton_attempted (g : GroupCall) (r : GroupResult)
+    (m : GroupMember) (o : GroupOutcome)
+    (hm : g.members = [m]) (ho : r.outcomes = [o])
+    (hatt : o.attempted = true) (hid : o.id = m.id) :
+    groupDispositions g r = [(m.id, memberDispositions m)] := by
+  simp [groupDispositions, hm, ho, hatt, hid]
+
+/-- An outcome whose `id` is absent from `g.members` produces no disposition entry. -/
+theorem groupDispositions_missing_member_skipped (g : GroupCall) (r : GroupResult)
+    (o : GroupOutcome) (hm : g.members = []) (ho : r.outcomes = [o]) :
+    groupDispositions g r = [] := by
+  simp [groupDispositions, hm, ho]
+
+/-- The first projection of `enterGroupDisposed g` is always `enterGroupLocked g`. -/
+theorem enterGroupDisposed_fst (g : GroupCall) :
+    (enterGroupDisposed g).1 = enterGroupLocked g := rfl
+
+/-- The second projection of `enterGroupDisposed g` is
+`groupDispositions g (enterGroupLocked g)`. -/
+theorem enterGroupDisposed_snd (g : GroupCall) :
+    (enterGroupDisposed g).2 = groupDispositions g (enterGroupLocked g) := rfl
+
+/-- A non-uniformly locked group is refused with `some .capability` and empty dispositions. -/
+theorem enterGroupDisposed_nonuniform_refused (g : GroupCall) (h : g.lockUniform = false) :
+    enterGroupDisposed g = (⟨[], false, some .capability, none⟩, []) := by
+  simp [enterGroupDisposed, enterGroupLocked, h, groupDispositions]
+
+/-- A uniformly locked group with a lock conflict is refused with `some (.policy strictLockFinding)`
+and empty dispositions. -/
+theorem enterGroupDisposed_lockConflict_refused (g : GroupCall)
+    (hunif : g.lockUniform = true) (hconf : g.lockConflict = true) :
+    enterGroupDisposed g = (⟨[], false, some (.policy strictLockFinding), none⟩, []) := by
+  simp [enterGroupDisposed, enterGroupLocked, hunif, hconf, groupDispositions]
 
 end UPProtocol.Safety

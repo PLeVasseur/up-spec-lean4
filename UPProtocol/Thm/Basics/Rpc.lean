@@ -640,4 +640,179 @@ private def b09Status10 : UMessage := b04Msg (some b04V7) 5 (some 10)
 #guard advance 103 0 (classifyArrival canSend (.terminal true) 103 b09Status10) b04Active =
   .done (.failed 10 .absent)
 
+/-! ## Systemic property wave SPW-1: handler outcome vocabulary and timer start -/
+
+/-- Success is reported for exactly the two response contracts. -/
+theorem outcome_status_ok_iff (o : Outcome) :
+    o.status = .ok ↔ o = .empty ∨ ∃ n, o = .reading n := by
+  cases o <;> simp [Outcome.status]
+
+/-- `UNAVAILABLE` is reported for exactly an offline service, with or without detail. -/
+theorem outcome_status_unavailable_iff (o : Outcome) :
+    o.status = .unavailable ↔ ∃ detail, o = .offline detail := by
+  cases o <;> simp [Outcome.status]
+
+/-- `INVALID_ARGUMENT` is reported for exactly a violated precondition. -/
+theorem outcome_status_invalidArgument_iff (o : Outcome) :
+    o.status = .invalidArgument ↔ o = .invalidInput := by
+  cases o <;> simp [Outcome.status]
+
+/-- The handler vocabulary is closed: no fourth status code is reachable. -/
+theorem outcome_status_closed (o : Outcome) :
+    o.status = .ok ∨ o.status = .unavailable ∨ o.status = .invalidArgument := by
+  cases o <;> simp [Outcome.status]
+
+/-- Developer detail never changes the offline code. -/
+theorem outcome_status_offline (detail : Option (Option String × List Proto.Bytes)) :
+    (Outcome.offline detail).status = .unavailable := rfl
+
+/-- The reading value never changes the success code. -/
+theorem outcome_status_reading (n : Scalar32) : (Outcome.reading n).status = .ok := rfl
+
+/-- Absent bytes arise for exactly a detail-free offline failure or a violated precondition. -/
+theorem outcome_bytes_none_iff (o : Outcome) :
+    o.bytes = none ↔ o = .offline none ∨ o = .invalidInput := by
+  rcases o with _ | n | (_ | ⟨msg, details⟩) | _ <;> simp [Outcome.bytes]
+
+/-- A reading serializes as field 1 (`tag 8`) of its exact value. -/
+theorem outcome_bytes_reading (n : Scalar32) :
+    (Outcome.reading n).bytes = some (Proto.scalar 8 n.val) := rfl
+
+/-- Offline detail serializes as a `UStatus` carrying `UNAVAILABLE`, the message and details. -/
+theorem outcome_bytes_offline (msg : Option String) (details : List Proto.Bytes) :
+    (Outcome.offline (some (msg, details))).bytes =
+      some (Proto.status ⟨Proto.ofUCode .unavailable, msg, details⟩) := rfl
+
+/-- Every success has serialized bytes, so a response payload is never absent on `OK`. -/
+theorem outcome_bytes_of_ok (o : Outcome) (h : o.status = .ok) : o.bytes.isSome = true := by
+  cases o <;> simp_all [Outcome.status, Outcome.bytes]
+
+/-- Bytes on a failure are exactly developer-supplied offline detail. -/
+theorem outcome_bytes_of_failure (o : Outcome) (b : Proto.Bytes) (failed : o.status ≠ .ok)
+    (h : o.bytes = some b) :
+    ∃ msg details, o = .offline (some (msg, details)) ∧
+      b = Proto.status ⟨Proto.ofUCode .unavailable, msg, details⟩ := by
+  rcases o with _ | n | (_ | ⟨msg, details⟩) | _
+  · simp [Outcome.status] at failed
+  · simp [Outcome.status] at failed
+  · simp [Outcome.bytes] at h
+  · exact ⟨msg, details, rfl, by simpa [Outcome.bytes] using h.symm⟩
+  · simp [Outcome.bytes] at h
+
+/-- A violated precondition has no status payload. -/
+theorem outcome_bytes_invalidInput (o : Outcome) (h : o.status = .invalidArgument) :
+    o.bytes = none := by
+  cases o <;> simp_all [Outcome.status, Outcome.bytes]
+
+private theorem kind_beq_request (k : UMessageType) :
+    (k == .request) = true ↔ k = .request := by
+  cases k <;> simp <;> rfl
+
+/-- Normal form of the timer start: attributes, an ID and the combined send and kind check are
+required in that order, and the clock alone selects the creation reading. -/
+theorem start?_eq (m : UMessage) (clock : Clock) :
+    start? m clock =
+      match m.attributes with
+      | none => none
+      | some q =>
+        match q.id with
+        | none => none
+        | some i =>
+          if canSend m = true ∧ q.kind = .request then
+            some (.active q clock
+              ((match clock with
+                | .monotonic created => created
+                | .wall => i.timestamp) + q.ttl.val))
+          else none := by
+  cases ha : m.attributes with
+  | none => simp [start?, ha]
+  | some q =>
+    cases hi : q.id with
+    | none => simp [start?, ha, hi]
+    | some i =>
+      by_cases ok : canSend m = true <;> by_cases kind : q.kind = .request <;>
+        simp [start?, ha, hi, ok, kind, guard, failure, Alternative.failure,
+          kind_beq_request] <;> cases clock <;> rfl
+
+/-- A message without attributes starts no timer. -/
+theorem start?_no_attributes (m : UMessage) (clock : Clock) (h : m.attributes = none) :
+    start? m clock = none := by
+  simp [start?_eq, h]
+
+/-- A request without an ID starts no timer. -/
+theorem start?_no_id (m : UMessage) (clock : Clock) (q : UAttributes)
+    (attrs : m.attributes = some q) (h : q.id = none) : start? m clock = none := by
+  simp [start?_eq, attrs, h]
+
+/-- A message failing send validation starts no timer, whatever its kind. -/
+theorem start?_unsendable (m : UMessage) (clock : Clock) (h : canSend m = false) :
+    start? m clock = none := by
+  rw [start?_eq]
+  split
+  · rfl
+  · split
+    · rfl
+    · simp [h]
+
+/-- A sendable message of any non-request kind starts no timer. -/
+theorem start?_not_request (m : UMessage) (clock : Clock) (q : UAttributes)
+    (attrs : m.attributes = some q) (h : q.kind ≠ .request) : start? m clock = none := by
+  rw [start?_eq, attrs]
+  dsimp only
+  split
+  · rfl
+  · simp [h]
+
+/-- A monotonic clock fixes the deadline at the supplied creation reading plus the TTL. -/
+theorem start?_monotonic (m : UMessage) (q : UAttributes) (i : UUID) (created : MonotonicMs)
+    (attrs : m.attributes = some q) (id : q.id = some i) (ok : canSend m = true)
+    (kind : q.kind = .request) :
+    start? m (.monotonic created) =
+      some (.active q (.monotonic created) (created + q.ttl.val)) := by
+  simp [start?_eq, attrs, id, ok, kind]
+
+/-- A wall clock fixes the deadline at the request UUID creation time plus the TTL. -/
+theorem start?_wall (m : UMessage) (q : UAttributes) (i : UUID)
+    (attrs : m.attributes = some q) (id : q.id = some i) (ok : canSend m = true)
+    (kind : q.kind = .request) :
+    start? m .wall = some (.active q .wall (i.timestamp + q.ttl.val)) := by
+  simp [start?_eq, attrs, id, ok, kind]
+
+/-- Zero-TTL boundary: the monotonic deadline is exactly the creation reading. -/
+theorem start?_monotonic_zero_ttl (m : UMessage) (q : UAttributes) (i : UUID)
+    (created : MonotonicMs) (attrs : m.attributes = some q) (id : q.id = some i)
+    (ok : canSend m = true) (kind : q.kind = .request) (zero : q.ttl.val = 0) :
+    start? m (.monotonic created) = some (.active q (.monotonic created) created) := by
+  simp [start?_eq, attrs, id, ok, kind, zero]
+
+/-- A timer starts exactly for a sendable request that has an ID. -/
+theorem start?_isSome_iff (m : UMessage) (clock : Clock) :
+    (start? m clock).isSome = true ↔
+      ∃ q i, m.attributes = some q ∧ q.id = some i ∧ canSend m = true ∧ q.kind = .request := by
+  rw [start?_eq]
+  cases ha : m.attributes with
+  | none => simp
+  | some q =>
+    cases hi : q.id with
+    | none => simp [hi]
+    | some i =>
+      by_cases ok : canSend m = true <;> by_cases kind : q.kind = .request <;>
+        simp [hi, ok, kind]
+
+/-- A started call is always active with the request's own attributes and the chosen clock;
+`start?` never yields a completed call. -/
+theorem start?_active (m : UMessage) (clock : Clock) (c : Call) (h : start? m clock = some c) :
+    ∃ q deadline, m.attributes = some q ∧ c = .active q clock deadline := by
+  rw [start?_eq] at h
+  cases ha : m.attributes with
+  | none => simp [ha] at h
+  | some q =>
+    cases hi : q.id with
+    | none => simp [ha, hi] at h
+    | some i =>
+      simp only [ha, hi] at h
+      split at h
+      · exact ⟨q, _, rfl, (Option.some.inj h).symm⟩
+      · cases h
+
 end UPProtocol.Basics.Rpc

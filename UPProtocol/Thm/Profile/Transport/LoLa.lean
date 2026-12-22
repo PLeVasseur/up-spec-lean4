@@ -5,7 +5,8 @@ import UPProtocol.Spec.Profile.Transport.LoLa
 
 A single pull consumes at most the setup allowance. Each queue acquisition advances
 the generation once. A retained revisit consumes one inspection without allocating a
-second identity. Every live owner has a return credit until completion.
+second identity. Every live owner has a return credit until completion. A registered
+callable without a documented no-use point can never be freed, whatever the custody state.
 
 ## Main theorems
 
@@ -13,6 +14,10 @@ second identity. Every live owner has a return credit until completion.
 * `setup_enforces_return_covers_owners`, `pull_respects_owner_limit`,
   `pull_preserves_bounds`, `revisit_preserves_bounds`, `release_always_succeeds`,
   `complete_emits_observation_once`
+* `no_point_never_free`, `no_point_never_free_idle`, `mayFree_custody_independent`,
+  `documented_point_kept_until_reached`, `documented_point_reached_frees`
+* RTFIX-A `RT-06` published minimum validity: `minimum_kept_until_elapsed`,
+  `minimum_not_no_use_point`, `mayFree_iff`, `minimum_boundary`, `rt06_regression`
 -/
 
 namespace UPProtocol.Profile.Transport.LoLa
@@ -347,5 +352,92 @@ its refusal once and delivers the next queued sample precisely when credit remai
 #guard retainedTrace 1 1
 #guard retainedTrace 1 0
 #guard retainedTrace 2 0
+
+/-! ### Callable lifetime -/
+
+/-- Without a documented no-use point no receiver state permits freeing the callable or
+what it uses, whatever points LoLa has passed and however long it has been registered
+(`req~ssr-binding-lola-callback-no-point~1`,
+`req~ssr-binding-lola-callback-no-point-uses~1`). -/
+theorem no_point_never_free {cfg : ProfileSetup} (c : RegisteredCallable)
+    (noPoint : c.noUsePoint = none) (s : Receiver cfg) (reached : List Nat) (elapsed : Nat) :
+    mayFree s reached elapsed c = false := by
+  simp [mayFree, noPoint]
+
+/-- The drained receiver is no exception: with an empty queue and no pending, retained,
+held or forgotten sample, a callable without a documented no-use point still may not be
+freed. -/
+theorem no_point_never_free_idle {cfg : ProfileSetup} (c : RegisteredCallable)
+    (noPoint : c.noUsePoint = none) (reached : List Nat) (elapsed : Nat) :
+    mayFree ({ queue := [] } : Receiver cfg) reached elapsed c = false :=
+  no_point_never_free c noPoint _ reached elapsed
+
+/-- Custody never decides the free: every pair of receiver states gives the same answer.
+No transition of `Receiver`, including draining the last pending return, can make a callable
+freeable. -/
+theorem mayFree_custody_independent {cfg : ProfileSetup} (s s' : Receiver cfg)
+    (reached : List Nat) (elapsed : Nat) (c : RegisteredCallable) :
+    mayFree s reached elapsed c = mayFree s' reached elapsed c := rfl
+
+/-- A documented no-use point that LoLa has not yet passed keeps the callable and what it
+uses valid, whatever time has elapsed (`req~ssr-binding-lola-callback-documented-point~1`,
+`req~ssr-binding-lola-callback-documented-point-uses~1`). -/
+theorem documented_point_kept_until_reached {cfg : ProfileSetup} (c : RegisteredCallable)
+    (p : Nat) (point : c.noUsePoint = some p) (s : Receiver cfg) (reached : List Nat)
+    (elapsed : Nat) (pending : p ∉ reached) :
+    mayFree s reached elapsed c = false := by
+  simp [mayFree, point, pending]
+
+/-- Once LoLa has passed the documented no-use point and any published minimum validity has
+run out, the free is permitted. -/
+theorem documented_point_reached_frees {cfg : ProfileSetup} (c : RegisteredCallable)
+    (p : Nat) (point : c.noUsePoint = some p) (s : Receiver cfg) (reached : List Nat)
+    (elapsed : Nat) (passed : p ∈ reached) (kept : c.minimumElapsed elapsed = true) :
+    mayFree s reached elapsed c = true := by
+  simp [mayFree, point, passed, kept]
+
+/-- RTFIX-A `RT-06`: a passed no-use point does not free the callable, or what it uses, before
+its published minimum validity has run out (`req~ssr-binding-lola-callback-minimum-kept~3`,
+`req~ssr-binding-lola-callback-minimum-uses-kept~1`). -/
+theorem minimum_kept_until_elapsed {cfg : ProfileSetup} (c : RegisteredCallable) (m : Nat)
+    (minimum : c.minValidity = some m) (s : Receiver cfg) (reached : List Nat) (elapsed : Nat)
+    (early : elapsed < m) :
+    mayFree s reached elapsed c = false := by
+  have : c.minimumElapsed elapsed = false := by
+    simp [RegisteredCallable.minimumElapsed, minimum, Nat.not_le.mpr early]
+  cases h : c.noUsePoint <;> simp [mayFree, h, this]
+
+/-- A published minimum validity is never a no-use point: without a documented point it frees
+nothing, however long the minimum has run
+(`req~ssr-binding-lola-callback-minimum-not-no-use-point~1`). -/
+theorem minimum_not_no_use_point {cfg : ProfileSetup} (c : RegisteredCallable)
+    (noPoint : c.noUsePoint = none) (s : Receiver cfg) (reached : List Nat) (elapsed : Nat) :
+    mayFree s reached elapsed c = false :=
+  no_point_never_free c noPoint s reached elapsed
+
+/-- Exact free condition: a documented point that has been passed and a minimum that has run
+out, both required. -/
+theorem mayFree_iff {cfg : ProfileSetup} (s : Receiver cfg) (reached : List Nat)
+    (elapsed : Nat) (c : RegisteredCallable) :
+    mayFree s reached elapsed c = true ↔
+      (∃ p, c.noUsePoint = some p ∧ p ∈ reached) ∧ ∀ m, c.minValidity = some m → m ≤ elapsed := by
+  unfold mayFree RegisteredCallable.minimumElapsed
+  cases hp : c.noUsePoint <;> cases hm : c.minValidity <;> simp
+
+/-- Boundary pair: with the documented point passed, a minimum of `m + 1` still keeps the
+callable at elapsed `m` and frees it at elapsed `m + 1`. -/
+theorem minimum_boundary {cfg : ProfileSetup} (s : Receiver cfg) (id p m : Nat) :
+    mayFree s [p] m ⟨id, some p, some (m + 1)⟩ = false ∧
+      mayFree s [p] (m + 1) ⟨id, some p, some (m + 1)⟩ = true := by
+  simp [mayFree, RegisteredCallable.minimumElapsed]
+
+/-- The red-team `RT-06` case: no-use point 5 passed at 5 ms with a published 10 ms minimum
+keeps the callable at 5 and 9 ms and frees it at 10 ms; without the minimum it frees at 5. -/
+theorem rt06_regression {cfg : ProfileSetup} (s : Receiver cfg) :
+    mayFree s [5] 5 ⟨2, some 5, some 10⟩ = false ∧ mayFree s [5] 9 ⟨2, some 5, some 10⟩ = false ∧
+      mayFree s [5] 10 ⟨2, some 5, some 10⟩ = true ∧ mayFree s [5] 5 ⟨2, some 5, none⟩ = true ∧
+      mayFree s [] 10 ⟨2, some 5, some 10⟩ = false ∧
+      mayFree s [5] 100 ⟨2, none, some 10⟩ = false := by
+  simp [mayFree, RegisteredCallable.minimumElapsed]
 
 end UPProtocol.Profile.Transport.LoLa

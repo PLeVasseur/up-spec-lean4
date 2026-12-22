@@ -10,7 +10,9 @@ import UPProtocol.Spec.Transport.Message
 `hostNameOkFor`, `configure`, `substitutedAddresses`, `substitutionOk`, `mqttStringOk`,
 `mqttTarget`, `mqttRemainingLength`, `mqttPacketSize`, `mqttWireOk`, `mqttDomain`,
 `exceedsMqttPacketLimit`, `segments`, `topic`, `properties`, `mqttFilterAuthority`, `mqttFilterUri`,
-`mqttLocalFilters`, `mqttRemoteFilter`, `captureUnregister`, `PendingUnregister.blocked`.
+`mqttLocalFilters`, `mqttRemoteFilter`, `captureUnregister`, `PendingUnregister.blocked`,
+`resolveAuthority`, `authorityDenied`, `patternDenied`, `messageDenied`, `registerChecked`,
+`Service.drainingKey`, `arriveChecked`, `startUnregisterDraining`, `resumeUnregisterDraining`.
 
 ## Main theorems
 
@@ -32,6 +34,8 @@ See `UPProtocol.Thm.Transport.Classic` for proofs of the following results.
   * `dsn~utransport-send-handed-over~1`
   * `dsn~utransport-receive-least-recent~1`
   * `dsn~utransport-registerlistener-idempotent~2`
+  * `req~utransport-registerlistener-prevent-unauthorized-access~2`
+  * `req~utransport-registerlistener-permission-denied~1`
   * `dsn~utransport-unregisterlistener-error-notfound~2`
   * `dsn~utransport-unregisterlistener-error-invalid-parameter~2`
   * `dsn~utransport-unregisterlistener-no-self-wait~2`
@@ -338,17 +342,38 @@ def exceedsMqttPacketLimit (c : Config) (m : Message) : Bool :=
   | .mqttRemote, some lim => mqttPacketSize c.emissionName true m > lim
   | _, _ => false
 
+/-- Resolve an empty (local) authority to the checked host name `hostName` (the name substituted
+for an empty authority) before any allowlist or denylist is consulted. A non-empty authority is
+unchanged, and the optional omitted-sink matching name `localName` is never read. -/
+def resolveAuthority (c : Config) (a : String) : String :=
+  if a.isEmpty then c.hostName.getD "" else a
+
+/-- A filter authority is barred when it, or the local authority it resolves to, is denied. The
+wildcard `*` is barred whenever any authority is denied, since it would match that authority's
+traffic (`req~utransport-registerlistener-prevent-unauthorized-access~2`). -/
+def authorityDenied (c : Config) (a : String) : Bool :=
+  c.denied.contains a || c.denied.contains (resolveAuthority c a) ||
+    (a == "*" && !c.denied.isEmpty)
+
+/-- A message from or to a denied (resolved) authority, which no listener may consume. -/
+def messageDenied (c : Config) (m : Message) : Bool :=
+  let barred := fun a => c.denied.contains a || c.denied.contains (resolveAuthority c a)
+  barred m.source.authority || m.sink.any (fun u => barred u.authority)
+
 /-- Apply send validation, optional earlier contractual refusal, intrinsic mapping domain,
 authority check and negotiated limits (payload `maxBytes` and optional broker-negotiated MQTT
 `maxPacketBytes`) in Classic refusal order (`dsn~utransport-send-refusal-order~1`,
 `dsn~utransport-send-error-unrepresentable~1`). Emission uses the checked host resolver
-`hostName`, never the optional omitted-sink matching name. -/
+`hostName`, never the optional omitted-sink matching name. The authority check judges the
+resolved source authority (`resolveAuthority`), so an empty local authority is checked as the
+local host it denotes. -/
 def gate (c : Config) (m : Message) : Option Refusal :=
   if !m.valid then some .validation
   else if c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone then
     some .destination
   else if !image c.mapping m c.emissionName then some .domain
-  else if c.senders.any (fun names => !names.contains m.source.authority) then some .authority
+  else if c.senders.any (fun names => !names.contains (resolveAuthority c m.source.authority)) then
+    some .authority
   else if m.bytes.length > c.maxBytes || exceedsMqttPacketLimit c m then some .negotiated
   else none
 
@@ -467,6 +492,9 @@ structure Service where
   /-- Running invocations from within which `unregisterListener` for their own registration
   has been called (`dsn~utransport-unregisterlistener-no-self-wait~2`). -/
   unregistering : List Nat := []
+  /-- Registration generations whose unregistration has started and not yet completed. Checked
+  arrivals commit no new invocation to them (`startUnregisterDraining`). -/
+  draining : List (Registration × Nat) := []
   deriving DecidableEq
 
 /-- Current generation of a tuple; an inactive tuple has none. -/
@@ -548,6 +576,20 @@ def register (s : Service) (k : Registration) : UCode × Service :=
                       generations := (k, s.nextGeneration) :: s.generations
                       nextGeneration := s.nextGeneration + 1 })
 
+/-- A registration pattern whose source or sink filter authority is barred. -/
+def patternDenied (c : Config) (p : Pattern) : Bool :=
+  authorityDenied c p.source.authority || p.sink.any (fun u => authorityDenied c u.authority)
+
+/-- Checked registration over the held `register`. The authority check runs on resolved
+authorities, including the wildcard, and before capacity, so a barred filter is refused with
+`PermissionDenied` whatever the capacity and is never admitted as a repeat
+(`req~utransport-registerlistener-permission-denied~1`). Otherwise this is `register`. -/
+def registerChecked (s : Service) (k : Registration) : UCode × Service :=
+  if !s.config.push then (.unimplemented, s)
+  else if !k.pattern.valid then (.invalidArgument, s)
+  else if patternDenied s.config k.pattern then (.permissionDenied, s)
+  else register s k
+
 /-- Commit one invocation per matching registration and append to a supported pull queue. -/
 def arrive (s : Service) (pdu : Option Message) (now : Nat) : Service :=
   let c := s.config
@@ -568,13 +610,14 @@ def receive (s : Service) (p : Pattern) (now : Nat) : Except UCode Message × Se
     (m.elim (.error .notFound) Except.ok, { s with fifo := rest })
 
 /-- Recheck expiry at invocation time, even for previously committed work. Only work committed
-under the tuple's current generation can start. -/
+under the tuple's current generation can start, and never for a message from or to a denied
+authority (`messageDenied`), whichever registration committed it. -/
 def dispatch (s : Service) (now : Nat) : Option Invocation × Service :=
   match s.owed with
   | [] => (none, s)
   | call :: xs =>
     if s.listeners.contains call.key && generation s call.key == some call.generation &&
-        call.message.fresh now then
+        call.message.fresh now && !messageDenied s.config call.message then
       (some call, { s with owed := xs, running := call :: s.running })
     else (none, { s with owed := xs })
 
@@ -665,5 +708,40 @@ def unregister (s : Service) (k : Registration) (caller : Option Nat) : Option U
   match startUnregister s k caller with
   | (.done code, s') => (some code, s')
   | (.waiting _, s') => (none, s')
+
+/-- Whether the registration's current generation is draining. -/
+def Service.drainingKey (s : Service) (k : Registration) : Bool :=
+  s.draining.any fun (d, g) => d == k && generation s k == some g
+
+/-- Checked arrival over the held `arrive`. A registration whose current generation is draining
+is hidden from matching, and a message from or to a denied authority matches no registration,
+so neither gains a newly committed invocation. The pull queue is still fed as by `arrive`. -/
+def arriveChecked (s : Service) (pdu : Option Message) (now : Nat) : Service :=
+  let shown := if pdu.any (messageDenied s.config) then []
+    else s.listeners.filter fun k => !s.drainingKey k
+  { arrive { s with listeners := shown } pdu now with listeners := s.listeners }
+
+/-- Start unregistration as `startUnregister` does and, while it waits, record the ending
+generation as draining, so checked arrivals stop committing to it. Completion clears the mark.
+Under continuous traffic the barrier then only waits for invocations started before the start,
+never for fresh ones (`dsn~utransport-unregisterlistener-completes-after-inflight~2`,
+`dsn~utransport-unregisterlistener-stop-invoking-listeners~2`). -/
+def startUnregisterDraining (s : Service) (k : Registration) (caller : Option Nat) :
+    UnregisterResult × Service :=
+  match startUnregister s k caller with
+  | (.waiting p, t) =>
+    (.waiting p, { t with draining := (p.key, p.generation) :: t.draining.filter (·.1 != p.key) })
+  | (.done code, t) => (.done code, { t with draining := t.draining.filter (·.1 != k) })
+
+/-- Resume as `resumeUnregister` does, clearing the token's own draining mark
+`(p.key, p.generation)` once the call completes. A stale token completing with `NotFound` keeps
+a replacement generation's live mark, so arrivals still commit nothing to a generation that is
+draining. -/
+def resumeUnregisterDraining (s : Service) (p : PendingUnregister) :
+    UnregisterResult × Service :=
+  match resumeUnregister s p with
+  | (.waiting q, t) => (.waiting q, t)
+  | (.done code, t) =>
+    (.done code, { t with draining := t.draining.filter (· != (p.key, p.generation)) })
 
 end UPProtocol.Transport.Classic
