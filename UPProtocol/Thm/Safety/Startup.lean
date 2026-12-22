@@ -7305,4 +7305,63 @@ theorem prepare_image_bound (s : Setup) (i : Image) (allowed : imageMode i s.mod
     rw [same]
     exact ⟨rfl, rfl⟩
 
+/-! ### Build, release and route-rule guards (v0.8.0, HOLD-020 and HOLD-021) -/
+
+/-- An embedded panic check without abort fails the build gate. -/
+theorem buildGate_embedded_requires_abort (i : Image) (e : i.embedded = true)
+    (a : i.abort = false) : buildGate i = false := by
+  simp [buildGate, e, a]
+
+/-- An unreviewed element build inventory fails the build gate, whatever the panic settings. -/
+theorem buildGate_requires_element_review (i : Image)
+    (h : reviewed i.element.baseline i.element.compiled i.element.buildReviews = false) :
+    buildGate i = false := by
+  simp [buildGate, h]
+
+/-- The build gate holds exactly when an embedded check aborts and all three build
+inventories are reviewed. -/
+theorem buildGate_iff (i : Image) :
+    buildGate i = true ↔ (i.embedded = true → i.abort = true) ∧
+      reviewed i.element.baseline i.element.compiled i.element.buildReviews = true ∧
+      reviewed i.wire.baseline i.wire.compiled i.wire.buildReviews = true ∧
+      reviewed i.binding.baseline i.binding.compiled i.binding.buildReviews = true := by
+  cases he : i.embedded <;> cases ha : i.abort <;> simp [buildGate, he, ha]
+
+/-- Release requires overflow checking. -/
+theorem releaseGate_requires_overflow_checks (i : Image) (ds : List Source)
+    (h : i.overflowChecks = false) : releaseGate i ds = false := by
+  simp [releaseGate, h]
+
+/-- Release rejects a configured test hook. -/
+theorem releaseGate_rejects_test_configuration (i : Image) (ds : List Source)
+    (h : i.testConfigured = true) : releaseGate i ds = false := by
+  simp [releaseGate, h]
+
+/-- Release rejects an observed graph other than the declared one. -/
+theorem releaseGate_rejects_other_graph (i : Image) (ds : List Source) (h : i.linked ≠ ds) :
+    releaseGate i ds = false := by
+  simp [releaseGate, h]
+
+/-- Release requires the reviewed final wire inventory. -/
+theorem releaseGate_requires_wire_release_review (i : Image) (ds : List Source)
+    (h : reviewed i.wire.baseline i.wire.released i.wire.releaseReviews = false) :
+    releaseGate i ds = false := by
+  simp [releaseGate, h]
+
+/-- A QM transport adds neither neither-ASIL rule, whatever the detector role. -/
+theorem routeRules_qm_no_neither (s : Setup) (r : Route)
+    (hq : transportLevel s.evidence.level = .qm) :
+    "req~ssr-qos-neither-asil-refused~2" ∉ routeRules s r ∧
+      "req~ssr-qos-neither-asil-reported~2" ∉ routeRules s r := by
+  by_cases hu : r.uses = [] <;> by_cases hm : s.mode = .report <;>
+    simp [routeRules, hq, siteRules, membershipRule, useRule, budgetRule, hu, hm]
+
+/-- A detector route adds neither neither-ASIL rule, whatever the transport level. -/
+theorem routeRules_detector_no_neither (s : Setup) (r : Route)
+    (hd : isDetector s.routes r.routeId = true) :
+    "req~ssr-qos-neither-asil-refused~2" ∉ routeRules s r ∧
+      "req~ssr-qos-neither-asil-reported~2" ∉ routeRules s r := by
+  by_cases hu : r.uses = [] <;> by_cases hm : s.mode = .report <;>
+    simp [routeRules, hd, siteRules, membershipRule, useRule, budgetRule, hu, hm]
+
 end UPProtocol.Safety

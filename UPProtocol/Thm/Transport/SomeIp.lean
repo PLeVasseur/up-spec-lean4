@@ -3719,4 +3719,69 @@ theorem sdLateAckDecision_one_stop_when_unshared (key : SdKey) (policy : SdSelec
     exact hno u hu
   simp [sdLateAckDecision, ha, hexp, hsh, guard]
 
+/-! ### Translator admission guards (v0.8.0, HOLD-036 and HOLD-037) -/
+
+/-- A denied message is refused before any leg, leaving the service unchanged. -/
+theorem deliverChecked_denied (s : Service) (m : Message) (now : Nat)
+    (h : Classic.messageDenied s.classic.config m = true) :
+    deliverChecked s m now = (.refused, s) := by
+  simp [deliverChecked, h]
+
+/-- An invalid message is refused even when fresh, leaving the service unchanged. -/
+theorem deliverChecked_invalid (s : Service) (m : Message) (now : Nat) (h : m.valid = false) :
+    deliverChecked s m now = (.refused, s) := by
+  simp [deliverChecked, h]
+
+/-- An expired message is refused even when valid, leaving the service unchanged. -/
+theorem deliverChecked_stale (s : Service) (m : Message) (now : Nat)
+    (h : m.fresh now = false) : deliverChecked s m now = (.refused, s) := by
+  simp [deliverChecked, h]
+
+/-- A non-request message type is silently counted first. -/
+theorem judge_nonrequest_kind (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (hk : w.kind ≠ 0) : judge c s ctx w = .silent .unknownType := by
+  simp [judge, hk]
+
+/-- A request carrying a return code is silently counted. -/
+theorem judge_nonzero_code (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (hk : w.kind = 0) (hc : w.code ≠ 0) : judge c s ctx w = .silent .returnCode := by
+  simp [judge, hk, hc]
+
+/-- A request with session zero is silently counted. -/
+theorem judge_zero_session (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (hk : w.kind = 0) (hc : w.code = 0) (hs : w.session = 0) :
+    judge c s ctx w = .silent .session := by
+  simp [judge, hk, hc, hs]
+
+/-- A request reaching another server endpoint is silent, even for the right service. -/
+theorem judge_server_mismatch (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (ids : Image) (hk : w.kind = 0) (hc : w.code = 0) (hs : w.session ≠ 0)
+    (hd : wireDomain .method w.resource.toNat = true) (hi : image c = some ids)
+    (hsrv : c.server ≠ ctx.server) : judge c s ctx w = .silent .service := by
+  simp [judge, hk, hc, hs, hd, hi, hsrv]
+
+/-- A request naming another service is silent, even on the right server endpoint. -/
+theorem judge_service_mismatch (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (ids : Image) (hk : w.kind = 0) (hc : w.code = 0) (hs : w.session ≠ 0)
+    (hd : wireDomain .method w.resource.toNat = true) (hi : image c = some ids)
+    (hsvc : ids.service ≠ w.service) : judge c s ctx w = .silent .service := by
+  simp [judge, hk, hc, hs, hd, hi, hsvc]
+
+/-- With server and service matching, a wrong interface version gets reply code 8. -/
+theorem judge_major_mismatch (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (ids : Image) (hk : w.kind = 0) (hc : w.code = 0) (hs : w.session ≠ 0)
+    (hd : wireDomain .method w.resource.toNat = true) (hi : image c = some ids)
+    (hsrv : c.server = ctx.server) (hsvc : ids.service = w.service)
+    (hm : ids.major ≠ w.major) : judge c s ctx w = .reply 8 := by
+  simp [judge, hk, hc, hs, hd, hi, hsrv, hsvc, hm]
+
+/-- With server, service and version matching, a wrong method gets reply code 3. -/
+theorem judge_resource_mismatch (c : Contract) (s : Cache) (ctx : Context) (w : Wire)
+    (ids : Image) (hk : w.kind = 0) (hc : w.code = 0) (hs : w.session ≠ 0)
+    (hd : wireDomain .method w.resource.toNat = true) (hi : image c = some ids)
+    (hsrv : c.server = ctx.server) (hsvc : ids.service = w.service)
+    (hm : ids.major = w.major) (hr : ids.resource ≠ w.resource) :
+    judge c s ctx w = .reply 3 := by
+  simp [judge, hk, hc, hs, hd, hi, hsrv, hsvc, hm, hr]
+
 end UPProtocol.Transport.SomeIp

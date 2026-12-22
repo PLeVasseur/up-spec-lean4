@@ -634,9 +634,11 @@ theorem serialized_empty_metadata_admitted (r : Route) (d : Decoded)
     (src : d.attributes.source = r.source) (dst : d.attributes.sink = r.sink) :
     checkDecodedFor .receive r d 0 = .ok d := by
   have compat := serialized_receive_accepts_empty r d ser ext wire fam lay pres
-  unfold compatible at compat
-  simp only [checkDecodedFor, fmt, valid, compat, src, dst]
-  simp
+  have desc : descriptorsMatch r d = true := by
+    simp only [compatible, compatibleFor, Bool.and_eq_true] at compat
+    simp [descriptorsMatch, foldDescriptors, compat.1.1.1.1.1, compat.1.1.1.1.2, compat.1.1.1.2]
+  simp only [checkDecodedFor, fmt, valid, src, dst]
+  simp [desc]
 
 /-- On the decoding branch the neutral read projection agrees with transport. Earlier
 profile exits, notably a failed response, deliberately have their own result. -/
@@ -2156,12 +2158,7 @@ theorem receive_metadata_decision (r : Route) (d : Decoded) (n : Nat) (sm : Opti
       else if !descriptorsMatch r d then .error .route
       else if d.attributes.source != r.source || d.attributes.sink != r.sink then .error .filter
       else .ok d := by
-  have ok : (dir != .sendOnly) = true := by cases dir <;> first | rfl | contradiction
-  have desc (h : compatibleFor dir r d n sm = true) : descriptorsMatch r d = true := by
-    simp [compatibleFor] at h
-    simp [descriptorsMatch, foldDescriptors, h]
-  unfold checkDecodedFor
-  simp only [ok, Bool.true_and, ite_eq_right_iff.mpr (fun h => (desc h).symm)]
+  cases dir <;> first | rfl | contradiction
 
 /-- A successful write discharges the receiver's descriptor check for the same
 metadata. This works for both receive directions without another storage premise. -/
@@ -2177,6 +2174,7 @@ theorem receive_metadata_of_write (r : Route) (d : Decoded) (n : Nat) (sm : Opti
   · contradiction
   split at sent
   · contradiction
+  dsimp only at sent
   split at sent
   · contradiction
   split at sent
@@ -3036,5 +3034,46 @@ private def cycles (count : Nat) : TrackedPool :=
     p.completions.map (·.ticket.key.generation) == ((List.range 40).map (· + 1)).reverse &&
     p.completions.all fun e =>
       e.observations.element == e.ticket && e.observations.binding == some e.ticket
+
+/-! ### `routeMatchesRole`: every role branch (v0.8.0, HOLD-079) -/
+
+/-- A topic sink must select a whole authority: any other sink fails the topic role. -/
+theorem topic_sink_not_authority_only (r : Route) (u : Uri) (hs : r.sink = some u)
+    (hne : u ≠ authorityOnly u.authority) : routeMatchesRole .topic r = false := by
+  simp [routeMatchesRole, hs, hne]
+
+/-- A concrete topic source with a valid named authority-only sink fits the topic role. -/
+theorem topic_authority_sink (r : Route) (a : String) (hs : r.sink = some (authorityOnly a))
+    (src : r.source.concrete = true) (res : 32768 ≤ r.source.resource) (ha : host a = true)
+    (ne : a ≠ "") (nw : a ≠ "*") : routeMatchesRole .topic r = true := by
+  simp [routeMatchesRole, hs, src, res, authorityOnly, Uri.valid, ha, ne, nw]
+
+/-- A source resource below the topic range fits neither topic nor notification. -/
+theorem topic_low_source_resource (r : Route) (h : r.source.resource < 32768) :
+    routeMatchesRole .topic r = false ∧ routeMatchesRole .notification r = false := by
+  have : ¬ 32768 ≤ r.source.resource := by omega
+  simp [routeMatchesRole, this]
+
+/-- Without a sink there is no reply or method sink: notification and both RPC roles fail. -/
+theorem sinkless_route_roles (r : Route) (h : r.sink = none) :
+    routeMatchesRole .notification r = false ∧ routeMatchesRole .rpcResponse r = false ∧
+      routeMatchesRole .rpcRequest r = false := by
+  simp [routeMatchesRole, h]
+
+/-- An RPC request must originate at resource zero. -/
+theorem rpcRequest_requires_zero_source (r : Route) (h : r.source.resource ≠ 0) :
+    routeMatchesRole .rpcRequest r = false := by
+  simp [routeMatchesRole, h]
+
+/-- An RPC response cannot originate at resource zero. -/
+theorem rpcResponse_rejects_zero_source (r : Route) (h : r.source.resource = 0) :
+    routeMatchesRole .rpcResponse r = false := by
+  simp [routeMatchesRole, h]
+
+/-- An RPC response cannot originate in the topic range. -/
+theorem rpcResponse_rejects_topic_source (r : Route) (h : 32767 < r.source.resource) :
+    routeMatchesRole .rpcResponse r = false := by
+  have : ¬ r.source.resource ≤ 32767 := by omega
+  simp [routeMatchesRole, this]
 
 end UPProtocol.Profile.Transport.Routes

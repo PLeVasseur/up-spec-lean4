@@ -16,6 +16,8 @@ for `admissionFor` across all five `Failure` stages (`.decode`, `.required`, `.p
 * `admissionFor_parse_none`, `admissionFor_parse_some`, `admissionFor_bad_format`,
   `admissionFor_bad_fields`, `admissionFor_presence_mismatch`, `admissionFor_route_refused_send`,
   `admissionFor_route_refused_receive`, `admissionFor_filter_mismatch`, `admissionFor_ok`.
+* `descriptorsMatch_iff`, `descriptorsMatch_wire_mismatch`, `descriptorsMatch_family_mismatch`,
+  `descriptorsMatch_layout_mismatch`, `descriptorsMatch_of_compatibleFor`, `routeRefusal_decide`.
 
 ## up-spec References
 
@@ -159,6 +161,52 @@ theorem admissionFor_route_refused_send (r : Route) (parse : Bytes → Option De
     Bool.not_true, Bool.false_eq_true, ↓reduceIte, hFields, hNotPres, hIncomp]
   rfl
 
+/-! ### Step-four decision
+
+v0.8.0 moved the agreement proof out of the `routeRefusal` body, so `Spec` holds definitions
+only and every edit of `descriptorsMatch` elaborates there. -/
+
+/-- The descriptor comparison holds exactly when all three components equal the route's. -/
+theorem descriptorsMatch_iff (r : Route) (d : Decoded) :
+    descriptorsMatch r d = true ↔
+      d.wire = some r.wire ∧ d.family = some r.family ∧ d.layout = some r.metadataLayout := by
+  simp [descriptorsMatch, foldDescriptors, and_assoc]
+
+/-- A wire mismatch alone refuses the descriptors. -/
+theorem descriptorsMatch_wire_mismatch (r : Route) (d : Decoded) (h : d.wire ≠ some r.wire) :
+    descriptorsMatch r d = false := by
+  simp [descriptorsMatch, foldDescriptors, h]
+
+/-- A family mismatch alone refuses the descriptors. -/
+theorem descriptorsMatch_family_mismatch (r : Route) (d : Decoded)
+    (h : d.family ≠ some r.family) : descriptorsMatch r d = false := by
+  simp [descriptorsMatch, foldDescriptors, h]
+
+/-- A layout mismatch alone refuses the descriptors. -/
+theorem descriptorsMatch_layout_mismatch (r : Route) (d : Decoded)
+    (h : d.layout ≠ some r.metadataLayout) : descriptorsMatch r d = false := by
+  simp [descriptorsMatch, foldDescriptors, h]
+
+/-- Strict storage compatibility in either direction implies the descriptor match. -/
+theorem descriptorsMatch_of_compatibleFor (dir : Direction) (r : Route) (d : Decoded)
+    (n : Nat) (sm : Option Nat) (h : compatibleFor dir r d n sm = true) :
+    descriptorsMatch r d = true := by
+  simp only [compatibleFor, Bool.and_eq_true] at h
+  simp [descriptorsMatch, foldDescriptors, h.1.1.1.1.1, h.1.1.1.1.2, h.1.1.1.2]
+
+/-- The per-direction step-four decision agrees with the stored-or-descriptor formulation:
+receive needs no storage test because a compatible frame always matches its descriptors. -/
+theorem routeRefusal_decide (dir : Direction) (r : Route) (d : Decoded) (len : Nat)
+    (sm : Option Nat) :
+    (routeRefusal dir r d len sm).decide =
+      !(if compatibleFor dir r d len sm then true
+        else dir != .sendOnly && descriptorsMatch r d) := by
+  cases hc : compatibleFor dir r d len sm with
+  | false => cases dir <;> simp [hc]
+  | true =>
+    have hD := descriptorsMatch_of_compatibleFor dir r d len sm hc
+    cases dir <;> simp [hc, hD]
+
 private theorem ite_of_true {α : Type} {c : Prop} (d : Decidable c) {a b : α} (h : c) :
     @ite α c d a b = a := by
   cases d with
@@ -185,20 +233,7 @@ theorem admissionFor_route_refused_receive (r : Route) (parse : Bytes → Option
       | none => simp [he] at h
       | some _ => simp
     · simp [h]
-  have hNotComp : compatibleFor .receive r d t.length sm = false := by
-    cases hc : compatibleFor .receive r d t.length sm with
-    | false => rfl
-    | true =>
-      have hD : descriptorsMatch r d = true := by
-        simp only [compatibleFor, Bool.and_eq_true] at hc
-        simp [descriptorsMatch, foldDescriptors, hc.1.1.1.1.1, hc.1.1.1.1.2, hc.1.1.1.2]
-      rw [hD] at hDesc
-      cases hDesc
-  have hRoute :
-      (!(let stored := compatibleFor .receive r d t.length sm
-         if stored then true else Direction.receive != .sendOnly && descriptorsMatch r d)) =
-        true := by
-    simp [hNotComp, hDesc]
+  have hRoute : (!descriptorsMatch r d) = true := by simp [hDesc]
   simp only [admissionFor, hSome, checkDecodedFor, formatMatches, hFmt, beq_self_eq_true,
     Bool.not_true, Bool.false_eq_true, ↓reduceIte, hFields, hNotPres]
   exact ite_of_true (routeRefusal .receive r d t.length sm) hRoute
@@ -223,10 +258,8 @@ theorem admissionFor_filter_mismatch (dir : Direction) (r : Route)
     rcases hFilt with h | h
     · simp [bne_iff_ne.mpr h]
     · simp [bne_iff_ne.mpr h]
-  have hNotRoute :
-      ¬((!(let stored := compatibleFor dir r d t.length sm
-           if stored then true else dir != .sendOnly && descriptorsMatch r d)) = true) := by
-    simp [hComp]
+  have hNotRoute := @of_decide_eq_false _ (routeRefusal dir r d t.length sm)
+    (by rw [routeRefusal_decide]; simp [hComp])
   simp only [admissionFor, hSome, checkDecodedFor, formatMatches, hFmt, beq_self_eq_true,
     Bool.not_true, Bool.false_eq_true, ↓reduceIte, hFields, hNotPres]
   rw [ite_of_false (routeRefusal dir r d t.length sm) hNotRoute]
@@ -247,10 +280,8 @@ theorem admissionFor_ok (dir : Direction) (r : Route) (parse : Bytes → Option 
       | none => simp [he] at h
       | some _ => simp
     · simp [h]
-  have hNotRoute :
-      ¬((!(let stored := compatibleFor dir r d t.length sm
-           if stored then true else dir != .sendOnly && descriptorsMatch r d)) = true) := by
-    simp [hComp]
+  have hNotRoute := @of_decide_eq_false _ (routeRefusal dir r d t.length sm)
+    (by rw [routeRefusal_decide]; simp [hComp])
   simp only [admissionFor, hSome, checkDecodedFor, formatMatches, hFmt, beq_self_eq_true,
     Bool.not_true, Bool.false_eq_true, ↓reduceIte, hFields, hNotPres]
   rw [ite_of_false (routeRefusal dir r d t.length sm) hNotRoute]

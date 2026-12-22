@@ -2817,4 +2817,53 @@ theorem issued_completeness_regression :
        (h.leases v.acquired.key).any (fun l => l.owner == .held && l.bytes == []))) = true := by
   decide +kernel
 
+/-! ### `recordChecks`: remaining branches (v0.8.0, HOLD-076) -/
+
+/-- A union outside the Rust-only native domain is refused. -/
+theorem union_outside_domain (ctx : ProfileContext) (a : Agreement) (h : Nat)
+    (union : hasUnion a.expected.layout = true) (outside : ctx.domain = .outside) :
+    recordChecks ctx a h =
+      some (.domainExcluded (decide (a.expected.size = 0)) true) := by
+  simp [recordChecks, union, outside]
+
+/-- A protected route stating an identifier below the private-use range is refused. -/
+theorem identifier_out_of_range (ctx : ProfileContext) (a : Agreement) (h : Nat)
+    (prot : h ≠ 0) (dom : ctx.domain = .rustOnly) (name : ctx.record.profile = profileName)
+    (range : ctx.record.identifier < 0xf000) :
+    recordChecks ctx a h = some (.identifierRange ctx.record.identifier) := by
+  have : ¬ 0xf000 ≤ ctx.record.identifier := by omega
+  simp [recordChecks, dom, prot, name, this]
+
+/-- A protected route stating an identifier other than the native agreement's is refused. -/
+theorem identifier_mismatch (ctx : ProfileContext) (a : Agreement) (h : Nat)
+    (prot : h ≠ 0) (dom : ctx.domain = .rustOnly) (name : ctx.record.profile = profileName)
+    (range : 0xf000 ≤ ctx.record.identifier ∧ ctx.record.identifier ≤ 0xfffe)
+    (agrees : deploymentAgrees a ctx.record.identifier = true) (aux : ctx.record.agreed = none)
+    (ne : ctx.record.identifier ≠ a.encoding) :
+    recordChecks ctx a h = some (.identifierMismatch ctx.record.identifier a.encoding) := by
+  simp [recordChecks, dom, prot, name, range, agrees, aux, ne]
+
+/-- A stated level outside the declared levels is refused before any port policy. -/
+theorem level_undeclared_refused (ctx : ProfileContext) (a : Agreement) (l : Nat)
+    (dom : ctx.domain = .rustOnly) (levels : undeclaredLevel ctx = some l) :
+    recordChecks ctx a 0 = some (.levelUndeclared l) := by
+  simp [recordChecks, dom, levels]
+
+/-- A zero-copy demand is refused when the known effective writer is below the reader. -/
+theorem zero_copy_known_crossing_refused (ctx : ProfileContext) (a : Agreement)
+    (dom : ctx.domain = .rustOnly) (demand : ctx.ports.demandsZeroCopy = true)
+    (levels : undeclaredLevel ctx = none) (w : Nat) (eff : effectiveWriter ctx = some w)
+    (lt : w < ctx.ports.readerLevel) :
+    recordChecks ctx a 0 = some (.zeroCopyDemandRefused ctx.ports.readerLevel (some w)) := by
+  simp [recordChecks, dom, demand, levels, eff, lt]
+
+/-- A known effective writer at or above the reader is no crossing: a one-way route passes
+the record checks, with or without a zero-copy demand. -/
+theorem zero_copy_not_crossing_one_way (ctx : ProfileContext) (a : Agreement)
+    (dom : ctx.domain = .rustOnly) (levels : undeclaredLevel ctx = none) (w : Nat)
+    (eff : effectiveWriter ctx = some w) (ge : ctx.ports.readerLevel ≤ w)
+    (oneWay : twoWay ctx a = false) : recordChecks ctx a 0 = none := by
+  have : ¬ w < ctx.ports.readerLevel := Nat.not_lt.mpr ge
+  simp [recordChecks, dom, levels, eff, this, oneWay]
+
 end UPProtocol.Profile.Wires.Native

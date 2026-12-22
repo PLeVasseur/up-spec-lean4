@@ -1761,4 +1761,47 @@ theorem claimSupport_missing_none_timing (r : Route) (c : ClaimSupport) (e : Evi
     ClaimSupport.missing r .timing c e others = none := by
   simp [ClaimSupport.missing, hp, hr, hf, hrec, hsrc, hcfg, hcfgMem, hcert, Field.toOption]
 
+/-! ### `Finding.requirements`: every rule branch (v0.8.0, HOLD-018) -/
+
+/-- A refused neither-ASIL finding carries the refusal classification and both naming rules. -/
+theorem requirements_neither_refused (f : Finding)
+    (h : f.rule = "req~ssr-qos-neither-asil-refused~2") :
+    f.requirements = [f.rule, "req~ssr-qos-neither-asil-refusal-forbidden~1",
+      "req~ssr-qos-neither-asil-refusal-names-route~1",
+      "req~ssr-qos-neither-asil-refusal-names-endpoint~1"] := by
+  simp [Finding.requirements, h]
+
+/-- A reported neither-ASIL finding carries both naming rules and no refusal rule. -/
+theorem requirements_neither_reported (f : Finding)
+    (h : f.rule = "req~ssr-qos-neither-asil-reported~2") :
+    f.requirements = [f.rule, "req~ssr-qos-neither-asil-finding-names-route~1",
+      "req~ssr-qos-neither-asil-finding-names-endpoint~1"] := by
+  simp [Finding.requirements, h]
+
+/-- A report-mode detection-bound finding names its endpoint and is not refused. -/
+theorem requirements_budget_report (f : Finding) (h : f.rule = budgetRule .report) :
+    f.requirements = [f.rule, "req~ssr-detection-bound-finding-names-endpoint~2",
+      "req~ssr-detection-bound-finding-not-refused~2"] := by
+  simp [Finding.requirements, h, budgetRule]
+
+/-- A locked-mode detection-bound finding names its endpoint and carries nothing else. -/
+theorem requirements_budget_locked (f : Finding) (h : f.rule = budgetRule .locked) :
+    f.requirements = [f.rule, "req~ssr-detection-bound-finding-names-endpoint~2"] := by
+  simp [Finding.requirements, h, budgetRule]
+
+/-- An ending-path finding serves the declared-graph ending-path rule. -/
+theorem requirements_ending_path (f : Finding)
+    (h : f.rule = "req~ssr-strict-rule-ending-path~2") :
+    f.requirements = [f.rule, "req~ssr-strict-rules-declared-graph-ending-path~3"] := by
+  simp [Finding.requirements, h, budgetRule]
+
+/-- Any other rule serves only itself. -/
+theorem requirements_other (f : Finding)
+    (h1 : f.rule ≠ "req~ssr-qos-neither-asil-refused~2")
+    (h2 : f.rule ≠ "req~ssr-qos-neither-asil-reported~2")
+    (h3 : f.rule ≠ budgetRule .report) (h4 : f.rule ≠ budgetRule .locked)
+    (h5 : f.rule ≠ "req~ssr-strict-rule-ending-path~2") :
+    f.requirements = [f.rule] := by
+  simp [Finding.requirements, h1, h2, h3, h4, h5]
+
 end UPProtocol.Safety

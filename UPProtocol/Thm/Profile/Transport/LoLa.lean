@@ -518,4 +518,59 @@ theorem complete_frame {cfg : ProfileSetup} (s s' : Receiver cfg) (id : Nat)
     simp only [chargedOwners]
     omega
 
+/-! ### Current-match hint filtering (v0.8.0, HOLD-073) -/
+
+/-- Without current-match filtering a pull never retains a sample, whatever its source hint. -/
+theorem pullLoop_unfiltered_never_retains (cfg : ProfileSetup)
+    (parse : Bytes → Option Metadata.Decoded)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok) :
+    ∀ (n : Nat) (s : Receiver cfg) (h : n ≤ cfg.budget.workLimit),
+      (pullLoop cfg parse false allowed s n h).2.retained = s.retained := by
+  intro n
+  induction n with
+  | zero => intro s h; simp [pullLoop]
+  | succ n ih =>
+    intro s h
+    simp only [pullLoop]
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · rename_i heq
+          exfalso
+          revert heq
+          split <;> simp [bind, Except.bind, pure, Except.pure] <;> split <;> simp
+        · exact ih _ _
+
+/-- With filtering, a checked sample whose hint names another source is retained and spends
+one unit. -/
+theorem pullLoop_filter_retains (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok) (s : Receiver cfg)
+    (bs : Bytes) (tail : List Bytes) (f : Fields) (hq : s.queue = bs :: tail)
+    (room : chargedOwners s < cfg.budget.ownerLimit)
+    (hf : inspectChecked cfg.core.limits cfg.core.base bs = some f)
+    (other : hintUri ((bs.drop 24).take f.sourceHint) ≠ some cfg.core.handle.route.source)
+    (h : 1 ≤ cfg.budget.workLimit) :
+    pullLoop cfg parse true allowed s 1 h =
+      (.workLimit, { s with
+        queue := tail
+        next := s.next + 1
+        retained := (s.next, cfg.core.handle.route.number, bs) :: s.retained }) := by
+  simp [pullLoop, hq, Nat.not_le.mpr room, hf, other]
+  rfl
+
+/-- With filtering, a checked sample whose hint names the route source takes exactly the
+unfiltered path. -/
+theorem pullLoop_filter_match_unfiltered (cfg : ProfileSetup)
+    (parse : Bytes → Option Metadata.Decoded)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok) (s : Receiver cfg)
+    (bs : Bytes) (tail : List Bytes) (f : Fields) (hq : s.queue = bs :: tail)
+    (hf : inspectChecked cfg.core.limits cfg.core.base bs = some f)
+    (same : hintUri ((bs.drop 24).take f.sourceHint) = some cfg.core.handle.route.source)
+    (h : 1 ≤ cfg.budget.workLimit) :
+    pullLoop cfg parse true allowed s 1 h = pullLoop cfg parse false allowed s 1 h := by
+  simp [pullLoop, hq, hf, same]
+
 end UPProtocol.Profile.Transport.LoLa

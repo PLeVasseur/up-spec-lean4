@@ -5044,4 +5044,49 @@ theorem busy_drop_retry_regression :
 
 end CapacityDropTraces
 
+/-! ### `sameInput`: every serialized conjunct (v0.8.0, HOLD-077) -/
+
+section SameInputSerialized
+
+open UPProtocol.Profile.Wires.Sender (RequestInput)
+
+variable {α : Type} (src : UPProtocol.Wires.E2E.RawSource)
+  (route : UPProtocol.Wires.Serialized.Composition UPProtocol.Wires.Bytes)
+  (e : Nat) (bs : UPProtocol.Wires.Bytes) (available : Bool)
+  (d : UPProtocol.Wires.Serialized.Composition α) (a : UPProtocol.Wires.Replay.Arrival)
+  (enc : Nat) (present readOK : Bool)
+
+/-- A serialized observation matches only if all 18 conjuncts hold. -/
+theorem sameInput_serialized_sound
+    (h : sameInput src (.serialized route) (.serialized e bs available)
+      (.serialized d a enc present readOK) = true) :
+    present = true ∧ a.onTime = true ∧ a.formatOK = true ∧ (a.sender == src) = true ∧
+      (a.payload == bs) = true ∧ (d.outer == enc) = true ∧ (route.outer == enc) = true ∧
+      (e == enc) = true ∧ (d.inner.minimum == route.inner.minimum) = true ∧
+      (d.inner.maximum == route.inner.maximum) = true ∧
+      (d.inner.maxInput == route.inner.maxInput) = true ∧
+      (d.inner.grammarMax == route.inner.grammarMax) = true ∧
+      (d.inner.allocateRead == route.inner.allocateRead) = true ∧
+      (d.described == route.described) = true ∧ (d.kind == route.kind) = true ∧
+      (d.maxExtent == route.maxExtent) = true ∧ (d.routeBound == route.routeBound) = true ∧
+      (readOK == available) = true := by
+  simp only [sameInput, Payload.bytes, Payload.encoding, Bool.and_eq_true, and_assoc] at h
+  exact h
+
+/-- A differing inner input bound alone refuses the match, whatever the other fields. -/
+theorem sameInput_serialized_maxInput
+    (h : (d.inner.maxInput == route.inner.maxInput) = false) :
+    sameInput src (.serialized route) (.serialized e bs available)
+      (.serialized d a enc present readOK) = false := by
+  simp [sameInput, h]
+
+/-- A differing grammar bound alone refuses the match, whatever the other fields. -/
+theorem sameInput_serialized_grammarMax
+    (h : (d.inner.grammarMax == route.inner.grammarMax) = false) :
+    sameInput src (.serialized route) (.serialized e bs available)
+      (.serialized d a enc present readOK) = false := by
+  simp [sameInput, h]
+
+end SameInputSerialized
+
 end UPProtocol.Profile.Execution.Rpc

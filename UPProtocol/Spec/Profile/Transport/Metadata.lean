@@ -223,25 +223,21 @@ def compatibleFor (dir : Direction) (r : Route) (d : Decoded) (n : Nat)
 def compatible (r : Route) (d : Decoded) (n : Nat) : Bool :=
   compatibleFor .receive r d n
 
-/-- Decide whether step four refuses the frame. Strict storage compatibility suffices
-in either direction, so a successful write supplies the receiver's proof too.
+/-- Decide whether step four refuses the frame. Send refuses unless strict storage
+compatibility holds. Receive uses only `descriptorsMatch`, once, and never runs a storage test
+on ingress. The typed payload gate checks extent after the earlier exits.
 
-The proposition is erased. Its decision procedure selects the direction first.
-Receive uses only `descriptorsMatch` once. The evidence for `decidable_of_iff'` projects
-the descriptor prefix of a compatible write without running a storage test on ingress.
-The typed payload gate checks extent after the earlier exits. -/
+The proposition is erased and stated per direction, so this module holds no proof. Agreement
+with the stored-or-descriptor formulation (a compatible frame always matches its descriptors)
+is `routeRefusal_decide` in `UPProtocol.Thm.Profile.Transport.Metadata`. -/
 def routeRefusal (dir : Direction) (r : Route) (d : Decoded) (len : Nat)
     (sm : Option Nat) : Decidable
-      ((!(let stored := compatibleFor dir r d len sm
-          if stored then true else dir != .sendOnly && descriptorsMatch r d)) = true) :=
+      (match dir with
+       | .sendOnly => (!compatibleFor .sendOnly r d len sm) = true
+       | .receive | .bidirectional => (!descriptorsMatch r d) = true) :=
   match dir with
-  | .sendOnly => inferInstanceAs (Decidable
-      ((!(if compatibleFor .sendOnly r d len sm then true else false)) = true))
-  | .receive | .bidirectional =>
-    decidable_of_iff' ((!descriptorsMatch r d) = true)
-      (Iff.of_eq (congrArg (fun b => (!b) = true) (ite_eq_right_iff.mpr fun h =>
-        (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
-          (Bool.and_eq_true_iff.mp h).1).1).1.symm)))
+  | .sendOnly => inferInstance
+  | .receive | .bidirectional => inferInstance
 
 /-- The five ordered checks. The selected decision runs only after checks 1–3.
 The filter is reached only if step four succeeded. -/
