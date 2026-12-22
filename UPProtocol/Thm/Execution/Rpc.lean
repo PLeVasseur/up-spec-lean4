@@ -1,5 +1,5 @@
 import UPProtocol.Spec.Execution.Rpc
-import UPProtocol.Thm.Basics.Proto
+import UPProtocol.Thm.Basics.Status
 
 /-!
 # Caller decisions, registrations and per-owner conservation
@@ -60,34 +60,62 @@ theorem nonpositive (id t : Nat) (i : Invocation) (h : i.micros ≤ 0) :
   have he : i.micros.toNat = 0 := by omega
   simp [prepare, he]
 
-/-- Every provider success has a fresh response id, correlation and present result. -/
-theorem provider_result (r : Request) (k : ResultType) (b : Bytes) :
-    ∃ a, answer r k (.success b) = some a ∧ a.id ≠ r.id ∧ a.reqid = r.id ∧
+/-- Every provider success has a fresh response id, correlation and present result. A fieldless
+result is the registered codec's `encodeEmpty`. -/
+theorem provider_result (c : UPProtocol.Basics.StatusCodec) (r : Request) (k : ResultType)
+    (b : Bytes) :
+    ∃ a, answer c r k (.success b) = some a ∧ a.id ≠ r.id ∧ a.reqid = r.id ∧
       a.source = r.method ∧ a.sink = r.source ∧ a.ttl = r.ttl ∧ a.priority = r.priority ∧
-      a.body = some (if k == .empty then [] else b) := by
+      a.body = some (if k == .empty then c.encodeEmpty else b) := by
   simp [answer]
   omega
 
-/-- Checked provider diagnostics agree with the error code and survive consumer extraction. -/
-theorem diagnostics (r : Request) (k : ResultType) (d : Status) (bad : d.code ≠ .ok)
-    (bs : Bytes) (written : Proto.writeStatus? d = some bs) :
-    (answer r k (.failure d true)).map consume =
+/-- The selected codec, not a fixed length, governs a fieldless success: its body is exactly
+`c.encodeEmpty` whatever bytes the handler supplied. A record success keeps the handler bytes, so
+a contracted zero-length payload is present (`some []`) and distinct from absence. -/
+theorem fieldless_body_from_codec (c : UPProtocol.Basics.StatusCodec) (r : Request) (b : Bytes) :
+    (answer c r .empty (.success b)).map Response.body = some (some c.encodeEmpty) ∧
+    (answer c r .record (.success b)).map Response.body = some (some b) ∧
+    (answer c r .record (.success [])).map Response.body = some (some []) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Checked provider diagnostics agree with the error code and survive consumer extraction under
+every lawful registered status codec. -/
+theorem diagnostics (c : UPProtocol.Basics.StatusCodec) (hc : c.Lawful) (r : Request)
+    (k : ResultType) (d : Status) (bad : d.code ≠ .ok)
+    (bs : Bytes) (written : d.write? c = some bs) :
+    (answer c r k (.failure d true)).map consume =
       some ⟨RawCode.ofUCode d.code, some bs, some d.toReceived, none, none, none⟩ ∧
-    UPProtocol.Basics.Proto.status? bs = some d.toReceived.toBasics := by
+    c.read? bs = some d.toReceived.toBasics := by
   have hnz : RawCode.ofUCode d.code ≠ 0 := by
     cases h : d.code <;> simp [h] at bad <;> decide
-  refine ⟨?_, UPProtocol.Basics.Proto.writeStatus_round_trip _ _ written⟩
+  refine ⟨?_, UPProtocol.Basics.StatusCodec.write?_sound c hc _ _ written⟩
   simp [answer, bad, written, consume, hnz, Status.toReceived]
 
-/-- Received signed statuses always retain their raw serializer, even outside writer policy. -/
-theorem received_status_raw (s : ReceivedStatus) :
-    Proto.receivedStatus s = UPProtocol.Basics.Proto.status s.toBasics := rfl
+/-- Received signed statuses always retain their raw representation, even outside writer
+policy: the projection to the wire-agnostic `UPProtocol.Basics.UStatus` is lossless. -/
+theorem received_status_raw (s : ReceivedStatus) : ReceivedStatus.ofBasics s.toBasics = s := by
+  cases s; rfl
 
-/-- A malformed detail prevents diagnostic production, but never changes the raw receive path. -/
-theorem malformed_diagnostic_rejected (r : Request) (k : ResultType) :
-    answer r k (.failure { code := .internal, details := [[0]] } true) = none ∧
-    Proto.receivedStatus { code := -1, details := [[0]] } ≠ [] := by
-  exact ⟨rfl, by decide⟩
+/-- A detail the registered codec cannot represent prevents diagnostic production, but never
+changes the raw receive path. -/
+theorem malformed_diagnostic_rejected (c : UPProtocol.Basics.StatusCodec) (r : Request)
+    (k : ResultType)
+    (hrep : c.representable ⟨RawCode.ofUCode .internal, none, [[0]]⟩ = false) :
+    answer c r k (.failure { code := .internal, details := [[0]] } true) = none ∧
+    ReceivedStatus.ofBasics (ReceivedStatus.toBasics { code := -1, details := [[0]] }) =
+      { code := -1, details := [[0]] } := by
+  refine ⟨?_, rfl⟩
+  simp [answer, Status.write?, UPProtocol.Basics.StatusCodec.write?, Status.toReceived,
+    ReceivedStatus.toBasics, hrep]
+
+/-- With no registered status codec, a handler cannot attach a diagnostic detail. -/
+theorem unsupported_diagnostic_refused (r : Request) (k : ResultType) (d : Status) :
+    answer .unsupported r k (.failure d true) = none := by
+  by_cases h : d.code = .ok
+  · simp [answer, h]
+  · simp [answer, h, Status.write?, UPProtocol.Basics.StatusCodec.write?,
+      UPProtocol.Basics.StatusCodec.unsupported]
 
 /-- Absent commstatus is normalized to OK (`0`), retaining optional bytes. -/
 theorem absent_status (a : Response) (h : a.code = none) :
@@ -100,7 +128,7 @@ theorem timely (s : Slot) (r : Request) (a : Arrival)
     (progress s r (some a)).outcome = some (.delivered (consume a.packet.response)) := by
   simp [progress, live, req, Nat.not_lt.mpr tie, admitted, finish]
 
-/-- Decoded non-OK diagnostics survive any legal protobuf field order, including unknown codes. -/
+/-- Decoded non-OK diagnostics survive any legal wire field order, including unknown codes. -/
 theorem decoded_error (a : Response) (d : ReceivedStatus) (b : Bytes) (parsed : a.parsed = some d)
     (body : a.body = some b) (code : a.code = some d.code) (bad : d.code ≠ 0) :
     consume a = ⟨d.code, some b, some d, none, none, none⟩ := by
@@ -1450,13 +1478,27 @@ private def diagnosticBody := diagnosticFrame.drop 48
 private def diagnosticError : Status := { code := .aborted }
 private def diagnosticRequest := { namedRequest with payload := some [7] }
 
-private def diagnosticQueue : System :=
+/-- Fixture status codec: a single-entry registration in the private-use range `0xF000`
+(`basics/payload_encoding_registry.adoc`). It represents only the aborted status, its writer is
+the constant `[8, 10]` and its reader accepts exactly those octets, so the conjuncts stated
+against it fix the frame body and nothing more. The neutral model is codec-parametric: the
+same trace under the real Protobuf registration is the single statement
+`UPProtocol.Profile.Execution.Protobuf.queued_diagnostic_protobuf`, and the octets themselves are
+`UPProtocol.Wires.Protobuf.aborted_status_vector`. -/
+private def diagnosticCodec : UPProtocol.Basics.StatusCodec :=
+  ⟨0xF000, fun s => s == diagnosticError.toReceived.toBasics, fun _ => [8, 10],
+    fun bs => if bs == [8, 10] then some diagnosticError.toReceived.toBasics else none, []⟩
+
+private def diagnosticQueueWith (c : UPProtocol.Basics.StatusCodec) : System :=
   let i : Invocation := {
     method := namedServer, source := namedClient, micros := 100000, payload := some [7]
     protectedRoute := true, localAuthority := namedServer.host }
   let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
-  run [(0, .register namedServer .record), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
+  runFrom { statusCodec := c }
+    [(0, .register namedServer .record), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
     (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.failure diagnosticError true) .ok 20)]
+
+private def diagnosticQueue : System := diagnosticQueueWith diagnosticCodec
 
 private def diagnosticCopy (code : RawCode) (parsed : Option ReceivedStatus := none)
     (serial : Nat := 5) : Arrival :=
@@ -1486,15 +1528,17 @@ private def pendingDiagnostic (m : System) (why : RefusalCause) : Bool :=
 #guard readAt (deliverDiagnostic (diagnosticCopy 10)) 40 ==
   some { code := 10, bytes := some [8, 10] }
 
-/-- The checked writer produces the exact frame body. The absence of a receiver decode
-does not mask an outer mismatch or a failed raw membership check. Each ingress counts
+/-- The fixture codec's checked writer yields the frame body `[8, 10]` and its reader accepts it
+(true by construction of `diagnosticCodec`; the real-codec statement is
+`UPProtocol.Profile.Execution.Protobuf.queued_diagnostic_protobuf`). The absence of a receiver
+decode does not mask an outer mismatch or a failed raw membership check. Each ingress counts
 one refusal and names it on strict expiry at 101 or failed clock at 41. -/
 theorem queued_diagnostic_refusals :
     let x := diagnosticCopy 0
     let y := diagnosticRaw
     let sent := (diagnosticCopy 10 (some diagnosticError.toReceived)).packet.response
-    Proto.writeStatus? diagnosticError = some diagnosticBody ∧
-    Basics.Proto.status? diagnosticBody = some diagnosticError.toReceived.toBasics ∧
+    diagnosticError.write? diagnosticCodec = some diagnosticBody ∧
+    diagnosticCodec.read? diagnosticBody = some diagnosticError.toReceived.toBasics ∧
     diagnosticQueue.replies = [⟨sent, 20, .aborted⟩] ∧
     pendingDiagnostic (deliverDiagnostic x) .statusMismatch ∧
     pendingDiagnostic (at40 diagnosticQueue x) .statusMismatch ∧
@@ -1533,6 +1577,83 @@ theorem queued_diagnostic_controls :
     (deliverDiagnostic stale).slots false = (closeAllDue diagnosticQueue 40).slots false ∧
     pendingDiagnostic (deliverDiagnostic forged) .inconsistentEvidence := by decide +kernel
 
+
+/-- Every observation of `queued_diagnostic_refusals` and `queued_diagnostic_delivery`, with the
+provider's status codec `c` in place of the fixture codec. It is `true` for the fixture
+(`queued_diagnostic_holds_fixture`); a wire binding instantiates `c` with its registration. -/
+def queuedDiagnosticHolds (c : UPProtocol.Basics.StatusCodec) : Bool :=
+  let q := diagnosticQueueWith c
+  let deliver := fun (x : Arrival) => step q 40 (.deliver false 0 1 x)
+  let x := diagnosticCopy 0
+  let y := diagnosticRaw
+  let z := diagnosticCopy 10
+  let sent := (diagnosticCopy 10 (some diagnosticError.toReceived)).packet.response
+  let bytesOnly : Delivery := { code := 10, bytes := some [8, 10] }
+  let prior := deliver (diagnosticCopy 0)
+  let retry := diagnosticCopy 10 (some diagnosticError.toReceived) 6
+  diagnosticError.write? c == some diagnosticBody &&
+    c.read? diagnosticBody == some diagnosticError.toReceived.toBasics &&
+    q.replies == [⟨sent, 20, .aborted⟩] &&
+    pendingDiagnostic (deliver x) .statusMismatch &&
+    pendingDiagnostic (at40 q x) .statusMismatch &&
+    pendingDiagnostic (deliver y) .undeclaredSource &&
+    pendingDiagnostic (at40 q y) .undeclaredSource &&
+    readAt (deliver z) 40 == some bytesOnly &&
+    readAt (at40 q z) 40 == some bytesOnly &&
+    decide ((at40 prior z).slots false = prior.slots false) &&
+    readAt (at40 prior retry) 40 ==
+      some { bytesOnly with details := some diagnosticError.toReceived }
+
+/-- The packaged observations hold for the fixture codec. -/
+theorem queued_diagnostic_holds_fixture : queuedDiagnosticHolds diagnosticCodec = true := by
+  decide +kernel
+
+/-! ## Fieldless responses follow the registered codec (`OPT1B-R2-1`) -/
+
+/-- Fixture fieldless serialization: an eight-octet frame, nonempty as in formats whose empty
+message still carries a header. -/
+private def framedEmpty : Bytes := [0, 9, 0, 0, 0, 0, 0, 0]
+
+/-- Fixture registration in the private-use range `0xF001` (`basics/payload_encoding_registry.adoc`)
+representing no status detail, whose fieldless message is `framedEmpty`. -/
+private def framedCodec : UPProtocol.Basics.StatusCodec :=
+  { UPProtocol.Basics.StatusCodec.unsupported with encoding := 0xF001, encodeEmpty := framedEmpty }
+
+/-- A fieldless method served under codec `c`: register `.empty`, invoke, submit, receive,
+dispatch and complete with handler bytes `[99]`, which the codec's `encodeEmpty` replaces. -/
+private def fieldlessQueue (c : UPProtocol.Basics.StatusCodec) : System :=
+  let i : Invocation := {
+    method := namedServer, source := namedClient, micros := 100000, payload := some [7]
+    protectedRoute := true, localAuthority := namedServer.host }
+  let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
+  runFrom { statusCodec := c }
+    [(0, .register namedServer .empty), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
+    (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.success [99]) .ok 20)]
+
+/-- A successful copy of the fieldless reply carrying `body`. -/
+private def fieldlessCopy (body : Option Bytes) : Arrival :=
+  let a : Response :=
+    ⟨1, 0, namedServer, namedClient, 100, .cs4, some (RawCode.ofUCode .ok), body, none⟩
+  let c : ResponseCopy := ⟨5, a, .header, some 20, some 40⟩
+  ⟨c, ⟨diagnosticRequest, 0, 40, c, passes, .ordinary .ok⟩⟩
+
+/-- Observable result of the fieldless trace under codec `c` when a copy carrying `body` arrives:
+the queued reply bodies, the caller's delivery at 40 and the counted refusals. -/
+def fieldlessObserved (c : UPProtocol.Basics.StatusCodec) (body : Option Bytes) :
+    List (Option Bytes) × Option Delivery × List UCode :=
+  let q := fieldlessQueue c
+  let m := step q 40 (.deliver false 0 1 (fieldlessCopy body))
+  (q.replies.map (·.response.body), readAt m 40, m.refusals)
+
+/-- `OPT1B-R2-1`. A codec whose fieldless message is nonempty is respected end to end: the
+provider queues exactly `framedEmpty`, the caller receives it as a present OK payload, and the
+zero-length body or an absent body is refused as a substitution of the queued reply. -/
+theorem fieldless_framed_codec_delivered :
+    fieldlessObserved framedCodec (some framedEmpty) =
+      ([some framedEmpty], some { code := 0, bytes := some framedEmpty }, []) ∧
+    fieldlessObserved framedCodec (some []) = ([some framedEmpty], none, [.failedPrecondition]) ∧
+    fieldlessObserved framedCodec none = ([some framedEmpty], none, [.failedPrecondition]) := by
+  decide +kernel
 
 /-! ## W0C-HAMMERFIX-A1 `H1-07`: a held handle keeps its slot -/
 
@@ -1605,5 +1726,13 @@ theorem h1_07_dropped_reuse_control :
   decide +kernel
 
 end HammerFixA1
+
+/-- `run` is `runFrom` the empty system. -/
+theorem run_eq_runFrom (es : List (Nat × Event)) : run es = runFrom {} es := rfl
+
+/-- Running a concatenated trace from `m` runs the suffix from the prefix's final system. -/
+theorem runFrom_append (m : System) (xs ys : List (Nat × Event)) :
+    runFrom m (xs ++ ys) = runFrom (runFrom m xs) ys := by
+  simp only [runFrom, List.foldl_append]
 
 end UPProtocol.Execution.Rpc

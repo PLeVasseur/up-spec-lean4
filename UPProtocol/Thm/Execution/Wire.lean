@@ -83,4 +83,16 @@ theorem RawCode.toUCode?_eq_some_iff (c : RawCode) (u : UCode) :
     rw [h]
     exact RawCode.toUCode?_ofUCode u
 
+/-- The `Uri` schema value carries the five `UUri` fields once each, in order. -/
+theorem Uri.fields_tags (u : Uri) : u.fields.map UPProtocol.Basics.Field.tag = [1, 2, 3, 4, 5] :=
+  rfl
+
+/-- The `Status` schema value carries the code (field 1), then field 2 per present message and
+field 3 per detail. -/
+theorem Status.fields_tags (s : Status) :
+    s.fields.map UPProtocol.Basics.Field.tag =
+      1 :: (s.message.toList.map fun _ => 2) ++ s.details.map fun _ => 3 := by
+  simp [Status.fields, UPProtocol.Basics.statusFields, UPProtocol.Basics.Field.tag,
+    Function.comp_def]
+
 end UPProtocol.Execution

@@ -1554,7 +1554,7 @@ private def comp (k : Kind) : Serialized.Composition UPProtocol.Wires.Bytes :=
   let s : E2E.Sender := ⟨.ofNat 32 id, 10, 11, 1, true⟩
   let bs := (Native.emitValue (ag direct) s true [42]).2.toOption.getD []
   let f := frame bs caller
-  let input := fun x => RequestInput.native c3 (ag cp) x (fun _ => true) .stable
+  let input := fun x => RequestInput.native c3 (ag cp) x (fun _ => true) .stable []
   let atSize := fun n => acquireShared n ⟨0,4⟩ ⟨4,12⟩ true true
     (fun src => ⟨{f with records := src, exclusive := false}, rfl⟩)
   let echo := fun b => field b 0 4 == r.derivedID && field b 24 4 == id && stamp b == stamp bs
@@ -2031,8 +2031,9 @@ private def rt3Ctx : UPProtocol.Profile.Wires.Native.ProfileContext :=
     peerWriter := some ⟨rt3Ident, 0, none⟩ }
 
 private theorem rt3SetupOk : Native.setup rt3Agr 48 = none := by
-  simp [Native.setup, rt3Agr, rt3Ident, Native.supportedHeader, Native.eligiblePath,
-    Native.extent, Native.offset, Native.flatten, Native.complete, Native.Trust.eligible,
+  simp [Native.setup, Native.setupFor, rt3Agr, rt3Ident, Native.supportedHeader,
+    Native.eligiblePath, Native.extent, Native.offset, Native.flatten, Native.completeFor,
+    Native.NativeProfile.v1, Native.NativeProfile.ceiling, Native.wireU32Max, Native.Trust.eligible,
     UPProtocol.Wires.Rpc.Deployment.valid, UPProtocol.Wires.Rpc.privateGrammarsConsistent,
     UPProtocol.Wires.Rpc.deploymentGrammars, Native.width, Native.ordered, Native.positions,
     Native.readable, guard, Option.bind, List.range']

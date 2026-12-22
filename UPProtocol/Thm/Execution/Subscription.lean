@@ -61,7 +61,7 @@ theorem invalid_status_witness :
 
 /-- No v3 request contains the subscriber field, even when attributes are present. -/
 theorem v3_reserved (u : Uri) (k : Kind) (o : Options) :
-    (fields .v3 u k o).map Prod.fst =
+    (fields .v3 u k o).map UPProtocol.Basics.Field.tag =
       if k == .start && (o.expiry.isSome || o.period.isSome) then [1, 3] else [1] := by
   cases k <;> cases o with
   | mk expiry period => cases expiry <;> cases period <;> rfl
@@ -595,14 +595,14 @@ theorem dual_role :
 /-- A valid subscription cannot put subscriber identity in either v3 request payload. -/
 theorem subscriber_comment_witness :
     let u := v3.topic
-    (fields .v3 u .start {}).map Prod.fst = [1] ∧
-    (fields .v3 u .stop {}).map Prod.fst = [1] ∧
+    (fields .v3 u .start {}).map UPProtocol.Basics.Field.tag = [1] ∧
+    (fields .v3 u .stop {}).map UPProtocol.Basics.Field.tag = [1] ∧
     (relay .v3 "a" 1 2 u .start {}).map Relay.source = some ⟨"a", 0, 1, 3, 0⟩ := by
   decide
 
 /-- Exact tags for every v4 method and combination of optional arguments. -/
 theorem v4_fields (u : Uri) (k : Kind) (o : Options) :
-    (fields .v4 u k o).map Prod.fst =
+    (fields .v4 u k o).map UPProtocol.Basics.Field.tag =
       if k == .stop then [1] else
         [1] ++ (if o.expiry.isSome then [2] else []) ++
           (if o.period.isSome then [3] else []) := by
@@ -656,10 +656,10 @@ theorem identity_is_source (u : Uri) (k : Kind) (o : Options) (x y : Relay)
     (a b dst : UInt16) (distinct : a ≠ b)
     (first : relay .v3 "a" a dst u k o = some x)
     (second : relay .v3 "a" b dst u k o = some y) :
-    x.source ≠ y.source ∧ x.bytes = y.bytes := by
+    x.source ≠ y.source ∧ x.body = y.body := by
   obtain ⟨hx, _, bx, _⟩ := relay_exact _ _ _ _ _ _ _ _ _ first
   obtain ⟨hy, _, by', _⟩ := relay_exact _ _ _ _ _ _ _ _ _ second
-  simp [hx, hy, distinct, Relay.bytes, bx, by']
+  simp [hx, hy, distinct, bx, by']
 
 /-- The retained older episode is inert on ordered peers and in v3. Covers the whole
 state, including retry eligibility, and does not require membership in live calls. -/
@@ -1611,7 +1611,7 @@ private def timedCall (ms : Nat) : Bool :=
   match s.log.reverse with
   | .subscribed _ .pending :: .transmitted 0 r :: .sent c :: _ =>
     r.ttl == ms && c.rpcDue == 20 + ms && c.due == 300020 &&
-      r.bytes == (fields .v4 p.topic .start {}).flatMap Prod.snd
+      r.body == fields .v4 p.topic .start {}
   | _ => false
 
 /-- Check both ends of the uint32 interval, the v3 fallback and an independent override. -/

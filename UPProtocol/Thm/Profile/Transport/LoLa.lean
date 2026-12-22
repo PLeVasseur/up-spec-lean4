@@ -13,7 +13,7 @@ callable without a documented no-use point can never be freed, whatever the cust
 * `fields_first`, `refusal_hides_payload`, `rust_length`, `discard_once`
 * `setup_enforces_return_covers_owners`, `pull_respects_owner_limit`,
   `pull_preserves_bounds`, `revisit_preserves_bounds`, `release_always_succeeds`,
-  `complete_emits_observation_once`
+  `complete_emits_observation_once`, `complete_future_refused`, `complete_frame`
 * `no_point_never_free`, `no_point_never_free_idle`, `mayFree_custody_independent`,
   `documented_point_kept_until_reached`, `documented_point_reached_frees`
 * RTFIX-A `RT-06` published minimum validity: `minimum_kept_until_elapsed`,
@@ -301,6 +301,54 @@ private def trial (fuel : Nat) (delivery := Delivery.pull)
     { storage := .zeroCopy, methods }
   rustSetup ph { metadata := 8, payload := 32, alignment := 8 } 64 [] ⟨2, fuel, 2⟩
 
+/-- Every admitted profile inherits the positive base requirement from neutral setup. -/
+theorem profileSupported_positive (h : ProfileHandle) (r : Limits) (base : Nat)
+    (others : List Nat) (p : ProfileKind) (b : LoLaBudget)
+    (ok : profileSupported h r base others p b) : 0 < base := by
+  have maps := ok.1
+  simp only [supported, setupMaps, Bool.and_eq_true, decide_eq_true_eq] at maps
+  exact maps.2.1.1
+
+/-- Any envelope rejected by checked inspection costs one acquisition and one unit,
+even when hint matching is requested. No metadata parser can turn it into a frame. -/
+theorem pullLoop_checked_refusal (cfg : ProfileSetup) (bs : Bytes)
+    (parse : Bytes → Option Metadata.Decoded) (noMatch : Bool)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok)
+    (bad : inspectChecked cfg.core.limits cfg.core.base bs = none)
+    (one : 1 ≤ cfg.budget.workLimit) :
+    pullLoop cfg parse noMatch allowed { queue := [bs] } 1 one =
+      (.workLimit, { queue := [], next := 1, pending := [(0, bs)],
+                     counts := [(cfg.core.handle.route.number, .envelope)] }) := by
+  have room := cfg.profileChecked.2.2.2.2.1
+  simp [pullLoop, chargedOwners, Nat.not_le.mpr room, bad]
+  rfl
+
+/-- With exactly one work unit, the same checked refusal on revisit moves the original
+charge to pending without issuing another acquisition or exposing a payload. -/
+theorem revisit_checked_refusal (cfg : ProfileSetup) (bs : Bytes)
+    (parse : Bytes → Option Metadata.Decoded)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok)
+    (bad : inspectChecked cfg.core.limits cfg.core.base bs = none)
+    (one : cfg.budget.workLimit = 1) :
+    let r := cfg.core.handle.route.number
+    revisit cfg parse { queue := [], next := 1, retained := [(0, r, bs)] } 0 =
+      some (.workLimit, { queue := [], next := 1, pending := [(0, bs)],
+                          counts := [(r, .envelope)] }) := by
+  have zero : cfg.budget.workLimit - 1 = 0 := by omega
+  simp [revisit, allowed, bad, zero, pullLoop, guard]
+
+-- A wildcard source is syntactically valid but cannot pass checked inspection.
+#guard
+    ((trial 1).any fun cfg =>
+      let bs := rawSample { fixture.source with authority := "*" } 1
+      let s : Receiver cfg := { queue := [bs] }
+      let held : Receiver cfg := { queue := [], next := 1, retained := [(0, 11, bs)] }
+      let expected : Receiver cfg :=
+        { queue := [], next := 1, pending := [(0, bs)], counts := [(11, .envelope)] }
+      (inspect cfg.limits 64 bs).isSome && (inspectChecked cfg.limits 64 bs).isNone &&
+        pull cfg parseSample true s == (.workLimit, expected) &&
+        revisit cfg parseSample held 0 == some (.workLimit, expected))
+
 /- A send-only admission, an explicit metadata opt-out and a zero work limit all fail. -/
 #guard
   let cap : Capability := { storage := .zeroCopy }
@@ -439,5 +487,35 @@ theorem rt06_regression {cfg : ProfileSetup} (s : Receiver cfg) :
       mayFree s [] 10 ⟨2, some 5, some 10⟩ = false ∧
       mayFree s [5] 100 ⟨2, none, some 10⟩ = false := by
   simp [mayFree, RegisteredCallable.minimumElapsed]
+
+/-! ## v0.7.0: completion frame and issued-generation bound -/
+
+/-- A generation that has not been issued yet can never complete, whatever the pending ledger
+holds. -/
+theorem complete_future_refused {cfg : ProfileSetup} (s : Receiver cfg) (id : Nat)
+    (future : s.next ≤ id) : complete s id = none := by
+  simp [complete, guard, Nat.not_lt.mpr future]
+
+/-- Completion settles exactly one pending return and nothing else: the queue, retained, held
+and forgotten samples and the issued generation are unchanged, the completed generation leaves
+the pending ledger, and the live owner charge strictly drops. -/
+theorem complete_frame {cfg : ProfileSetup} (s s' : Receiver cfg) (id : Nat)
+    (ok : complete s id = some s') :
+    s'.queue = s.queue ∧ s'.retained = s.retained ∧ s'.held = s.held ∧
+      s'.forgotten = s.forgotten ∧ s'.next = s.next ∧
+      s'.pending = s.pending.filter (·.1 != id) ∧ chargedOwners s' < chargedOwners s := by
+  unfold complete at ok
+  simp only [Bind.bind, Option.bind, guard, pure] at ok
+  split at ok; · contradiction
+  split at ok; · contradiction
+  rename_i present
+  cases ok
+  cases hlk : s.pending.lookup id with
+  | none => simp [hlk] at present
+  | some bs =>
+    have hlt := filter_lookup_some_lt s.pending id bs hlk
+    refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+    simp only [chargedOwners]
+    omega
 
 end UPProtocol.Profile.Transport.LoLa

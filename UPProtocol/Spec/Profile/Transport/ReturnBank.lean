@@ -908,8 +908,8 @@ def outcome (b : Bank) (v : Event) : Outcome :=
 `UCode`, never an empty, Busy or other fabricated result
 (`req~ssr-binding-iceoryx2-genuine-h-exhaustion-refused~2`). -/
 inductive PullOutcome where
-  /-- The first admitted sample of the call. -/
-  | delivered (m : Message)
+  /-- The admitted message and the exact cell, tenure, sample ID and lease. -/
+  | delivered (cell tenure sample : Nat) (lease : Lease) (m : Message)
   /-- No active or draining queue had any sample for the route. -/
   | empty
   /-- The setup-data work bound was consumed by refusals; later samples stay queued
@@ -1021,9 +1021,25 @@ def eligible (r : Nat) (e : Endpoint) : Bool :=
   (e.membership == .active || e.membership == .retiredOpen) &&
     e.incoming.any (fun p => p.2 == some r)
 
-/-- Inspect at most S slots of at most Q tags each. The selected route's FIFO is preserved. -/
+/-- Minimum arrival candidate, retaining the first candidate on equal stamps. -/
+def minCandidate : List (Nat × Nat × Nat) → Option (Nat × Nat × Nat)
+  | [] => none
+  | x :: xs =>
+    match minCandidate xs with
+    | none => some x
+    | some y => if x.1 ≤ y.1 then some x else some y
+
+/-- The first matching tag of each live or draining endpoint is its oldest for this route.
+Arrival appends a fresh monotone stamp. Pop erases only the first matching tag. -/
+def routeHeads (es : List Endpoint) (r : Nat) : List (Nat × Nat × Nat) :=
+  es.zipIdx.filterMap fun (e, j) =>
+    if eligible r e then
+      (e.incoming.find? (fun q => q.2 == some r)).map fun q => (q.1, j, e.incarnation)
+    else none
+
+/-- Compare arrival stamps across the bounded queues, independently of endpoint index. -/
 def selectRoute (b : Bank) (r : Nat) : Option Lease :=
-  (b.endpoints.zipIdx.find? fun p => eligible r p.1).map fun (e, j) => ⟨j, e.incarnation⟩
+  (minCandidate (routeHeads b.endpoints r)).map fun x => ⟨x.2.1, x.2.2⟩
 
 /-- Acquire n only after selection and revalidate the slot and generation at the pin. -/
 def acquireOwner (reserved : Bank) (i : Nat) (l : Lease) : Option Bank :=
@@ -1083,7 +1099,12 @@ def examine (ticket : PullTicket) (fetch : Nat → Frame) (b : Bank) : PullTrace
           | some pinned =>
             match receiveHead pinned i l r fetch with
             | none => ⟨.failed, b0, 1⟩
-            | some (some m, a) => ⟨.delivered m, a, 1⟩
+            | some (some m, a) =>
+              let owner := a.cells[i]?.bind fun d => d.custody.map (d.tenure, ·)
+              let stop := match owner with
+                | some (n, id) => PullOutcome.delivered i n id l m
+                | none => .failed
+              ⟨stop, a, 1⟩
             | some (none, a) => ⟨.workLimit, a, 1⟩
 
 /-- Only a refused prefix can consume the next examination. Terminal results are absorbing. -/
@@ -1105,14 +1126,21 @@ def PullOutcome.publicResult (o : PullOutcome) : Except UCode (Option Message) :
   match o.code with
   | some code => .error code
   | none => match o with
-    | .delivered m => .ok (some m)
+    | .delivered _ _ _ _ m => .ok (some m)
     | _ => .ok none
+
+/-- Owner-bearing result of one public, route-wide pull. The owner cell and endpoint lease
+remain attached to a delivered sample until the caller performs its return protocol. -/
+def pullCallOwned (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame) :
+    PullOutcome × PullReceiver :=
+  let out := pullTrace rx r fetch
+  (out.stop, { rx with bank := out.bank })
 
 /-- One public, route-wide pull. Neither the binding, the connection nor the examination
 limit is selectable by the caller. -/
 def pullCall (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame) :
     Except UCode (Option Message) × PullReceiver :=
-  let out := pullTrace rx r fetch
-  (out.stop.publicResult, { rx with bank := out.bank })
+  let (owned, after) := pullCallOwned rx r fetch
+  (owned.publicResult, after)
 
 end UPProtocol.Profile.Transport.ReturnBank

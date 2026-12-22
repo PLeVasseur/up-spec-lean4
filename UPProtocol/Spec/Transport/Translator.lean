@@ -48,20 +48,27 @@ See `UPProtocol.Thm.Transport.SomeIp` for proofs of the following results.
 
 namespace UPProtocol.Transport.SomeIp
 
-/-- Atomic all-listener commit, bounded pull retention or an externally settled leg. -/
-def deliver (s : Service) (m : Message) (now : Nat) : Transfer × Service :=
+/-- Denied messages cannot enter any leg. A matching drain blocks the whole push until
+removal completes. Capacity is checked against the entire batch before committing any debt. -/
+def deliverChecked (s : Service) (m : Message) (now : Nat) : Transfer × Service :=
   let a := s.classic
-  if !m.valid || !m.fresh now then (.refused,s)
+  if Classic.messageDenied a.config m || !m.valid || !m.fresh now then (.refused,s)
   else match s.mechanism with
     | .leg result => (result,s)
     | .pull =>
       if !a.config.pull || a.fifo.length ≥ s.bound then (.refused,s)
       else (.accepted,{ s with classic := { a with fifo := a.fifo ++ [some m] } })
     | .push =>
-      let b := Classic.arrive a (some m) now
-      if !a.config.push || b.owed.length == a.owed.length || b.owed.length > s.bound then
+      let blocked := a.listeners.any fun k =>
+        a.drainingKey k && k.pattern.accepts a.config.localName m
+      let b := Classic.arriveChecked a (some m) now
+      if blocked || !a.config.push || b.owed.length == a.owed.length || b.owed.length > s.bound then
         (.refused,s)
       else (.accepted,{ s with classic := { b with fifo := a.fifo } })
+
+/-- The compatibility entry uses the identical admission and atomic commit. -/
+def deliver (s : Service) (m : Message) (now : Nat) : Transfer × Service :=
+  deliverChecked s m now
 
 /-- Dispatch one owed push callback (starting it if fresh, or discharging it if expired). -/
 def dispatchPush (s : Service) (now : Nat) : Option Classic.Invocation × Service :=
@@ -146,18 +153,6 @@ def resumeUnregisterPush (s : Service) (p : Classic.PendingUnregister) :
                             generations := a.generations.filter (·.1 != p.key) }
     (.done .ok,{ s with classic := cleaned })
 
-/-- Checked delivery over the held `deliver`. A registration whose current generation is
-draining (`startUnregisterPushDraining`) is hidden from push matching, as is every registration
-for a message from or to a denied authority, so push acceptance owes no new invocation to an
-ending generation. A message that only such registrations match is refused, never accepted.
-Pull retention and external legs are those of `deliver`. -/
-def deliverChecked (s : Service) (m : Message) (now : Nat) : Transfer × Service :=
-  let a := s.classic
-  let shown := if Classic.messageDenied a.config m then []
-    else a.listeners.filter fun k => !a.drainingKey k
-  let (t, u) := deliver { s with classic := { a with listeners := shown } } m now
-  (t, { u with classic := { u.classic with listeners := a.listeners } })
-
 /-- Begin a resumable push removal as `startUnregisterPush` does and, while it waits, mark the
 ending generation as draining, so `deliverChecked` commits nothing new to it. The barrier then
 waits only for invocations owed or running at the start, which all start or expire, so
@@ -203,7 +198,7 @@ def offer (c : Contract) (s : Service) (n now : Nat) : Service :=
     | .forwardOffer answer =>
       if now > e.deadline then { s with cache := expire c s.cache n now }
       else
-        let (result,t) := deliver s answer now
+        let (result,t) := deliverChecked s answer now
         -- A forward offer never produces a generated wire reply; the last argument is inert.
         let c1 := (endOffer c t.cache n now result .accepted).2
         let c2 := if result == .refused then
@@ -322,7 +317,7 @@ def receiveRequest (c : Contract) (s : Service) (r : Runtime) (w : Wire)
   match byTenure a n with
   | none => { s with cache := a }
   | some e =>
-    let (result,t) := deliver { s with cache := a } e.draft.request r.now
+    let (result,t) := deliverChecked { s with cache := a } e.draft.request r.now
     { t with cache := (settle c t.cache n r.now result generatedResult).2 }
 
 /-- Reverse lookup excludes prepared, released, expired and already claimed occurrences. -/
@@ -484,7 +479,7 @@ def receiveEvent (c : Contract) (s : Service) (r : Runtime) (w : Wire)
   | none => { s with cache := count s.cache .eventRefused }
   | some m =>
     let a := { s with cache := { s.cache with next := s.cache.next + 1 } }
-    let (result,b) := deliver a m r.now
+    let (result,b) := deliverChecked a m r.now
     let noListener := !s.classic.listeners.any fun k =>
       k.pattern.accepts s.classic.config.localName m
     if result == .accepted || (s.mechanism == .push && noListener) then b
@@ -542,7 +537,7 @@ def offerTimeout (s : Service) (n now : Nat) : Service :=
   match b.due.lookup n with
   | none => s
   | some m =>
-    let (result,a) := deliver s m now
+    let (result,a) := deliverChecked s m now
     let done := { b with due := b.due.filter (·.1 != n), timeouts := m :: b.timeouts,
                           outcomes := (n,result) :: b.outcomes }
     { a with cache := if result == .accepted then done else count done .timeoutFailed }

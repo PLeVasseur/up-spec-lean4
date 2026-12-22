@@ -6,7 +6,7 @@ a clock sample or a policy. The [specifications](../UPProtocol/Spec/Execution.le
 [proofs](../UPProtocol/Thm/Execution.lean) use the namespace `UPProtocol.Execution`.
 The [profile examples](../UPProtocol/Examples/Profile.lean) have their own imports.
 
-This v0.6.0 Lean suite targets the sealed Stage 5 up-spec tree
+This v0.7.0 Lean suite targets the sealed Stage 5 up-spec tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. The rule IDs below refer to that tree, and file
 paths in the rule references are relative to it. These finite models carry zero SDK credit.
 
@@ -82,7 +82,7 @@ A frame arriving on its own does not commit anything.
 | Acceptance, then cancellation | Delivered, with the handle subsequently dropped |
 | Required deadline-clock read fails before acceptance | DeadlineExceeded |
 
-Run the [equal-time traces](../UPProtocol/Examples/Execution.lean#L755-L785).
+Run the [equal-time traces](../UPProtocol/Examples/Execution.lean#L813-L861).
 At 111, `Rpc.drive` applies strict expiry before abandonment, and `Rpc.step` applies
 `Rpc.closeAllDue` across both slots before the next system event. A failed required
 clock read also expires a pending call. Both paths snapshot the latest admitted advisory,
@@ -127,32 +127,32 @@ at 111 expires it if it is still pending.
 `stepInstant_append` allows batch splitting **in the same order**.
 `equal_time_success_at_deadline_wins` assumes an open slot, a sent request, no peer or
 incarnation constraints and a checked success. The success permutations in
-[`deadline_equality_all_orders`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L2399-L2427)
+[`deadline_equality_all_orders`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L2781-L2809)
 concern timers and delivery. Changing the position of cancellation can change the result.
 `empty_instant_closes` includes the failed-read case with the other slot empty.
 
 ### Response route setup
 
-[`setupResponseRoute`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L784-L797) runs before
+[`setupResponseRoute`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L809-L822) runs before
 any request can leave. On a protected call it first validates the response plan with
 `Profile.Wires.Identity.validateReceiving` under the receiving role bound in
 `Protection.role` (`"client"` by default), before comparing the plan with the invocation. A
 refusal is observed as
-[`LocalFailure.receivingRole`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L634-L656). The
+[`LocalFailure.receivingRole`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L670-L672). The
 issue names the receiving role, the origin (receiver or a named sending relation), any
 sending role, the offending sender, every affected sender and the cause.
-[`validation_failure_named`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L1485-L1503) states
+[`validation_failure_named`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L1498-L1516) states
 this for every plan problem, including an authority mismatch, with no premise on the
 invocation tuple. An internally valid plan bound to another method, message kind, route
 resource or a fixed sink fails
-[`tupleMismatch`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L763-L765) and is refused with
-the named [`tupleIssue`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L771-L773): the
+[`tupleMismatch`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L788-L790) and is refused with
+the named [`tupleIssue`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L796-L798): the
 receiving role, the receiver origin, the first declared sender, every affected declared sender
 and `routeMismatch`
-([`tuple_mismatch_named`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L1511-L1520)).
+([`tuple_mismatch_named`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L1524-L1533)).
 `receiving_role_setup_diagnostics` runs a relation without a locality, one receiver fault
 shared by two senders and a canonical locality conflict.
-[`misbound_receiving_setup_diagnostics`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L3974-L3986)
+[`misbound_receiving_setup_diagnostics`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L4423-L4435)
 runs, under the role `clientA`, a receiver declaration bound to resource 2 beside a sender
 relation for resource 1 (`routeMismatch` naming the sending role and its sender), an illegal
 response sink over two senders (`invalidTuple` naming both), and an internally valid
@@ -164,7 +164,7 @@ contradicts is still `.authorityMismatch`.
 
 A native response composition then runs its full profile setup on the exact context,
 agreement and 48-byte header.
-[`Composition.setupIssue`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L208-L215) equals
+[`Composition.setupIssue`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L209-L216) equals
 `setupNativeProfile` (`setupIssue_eq_setupNativeProfile`), and a failure is observed as
 `LocalFailure.nativeSetup` with its typed cause (`native_setup_refused`).
 `native_response_setup_refused` covers a direct writer at level 0 or 1 below a reader at
@@ -174,55 +174,55 @@ request, no handoff, no return charge and no ingress debit. `context19` still su
 ### What the bridge checks
 
 The response verdict is computed from the retained copy. It is never a caller input.
-[`RefusalKind`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L106-L121) is closed: seven
+[`RefusalKind`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L107-L122) is closed: seven
 constructors for byte-32 values 1–7, and `RefusalKind.ofNat?` returns `none` for every other
 value, 999 included.
-[`ResponseVerdict`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L405-L416) is `refused`,
+[`ResponseVerdict`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L414-L425) is `refused`,
 `unprotected`, `terminal`, `final k` or `advisory k`, with `k` a `RefusalKind`.
 
-[`checkProtected`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L541-L549) returns
+[`checkProtected`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L560-L568) returns
 `unprotected` for an absent outer payload, an absent packet or an encoding other than the
 selected wire's. It reads no header field first. Otherwise
-[`verifyResponse`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L496-L525) checks that
+[`verifyResponse`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L512-L544) checks that
 exact image.
 
 - **Serialized.**
-  [`verifySerialized`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L474-L493) runs
+  [`verifySerialized`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L487-L505) runs
   `Serialized.checkReply` for setup, the physical ceiling, integrity, the numerical ID, the
   request echo, the status and the reader, in that order. A crossed setup cannot supply a
   substitute ID.
 - **Native.** The packet's raw sender and status must match the response. Then
-  [`nativePreflight`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L293-L301) checks
+  [`nativePreflight`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L301-L309) checks
   access, extent and, on a Value, alignment and writer agreement. CRC integrity over the
   meaningful spans, source binding, `classifyID`, `Wires.Rpc.checkEcho` and Value evidence
   follow.
 
 Each row then reaches
-[`checkedBody`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L464-L469), which compares the
+[`checkedBody`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L473-L478), which compares the
 response's projected body and parsed diagnostic with the checked value or the selected
 control-detail grammar. Any difference is `refused .wireCorrupt`. This holds for final and
 advisory rows as well as for success and ordinary failure. Last,
-[`checkedRow`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L528-L537) consumes the neutral
+[`checkedRow`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L547-L556) consumes the neutral
 `wireClass` on the same copy. An undefined kind becomes `wireCorrupt`, never a control.
 Matching numeric status alone is not enough
 (`up-l1/wires/e2e-profile-v1/refusals-and-responses.adoc` at lines 905–911,
 `req~wire-e2e-client-response-status-agreement~3`).
 
-The [paired control traces](../UPProtocol/Examples/Profile.lean#L743-L760) deliver a
+The [paired control traces](../UPProtocol/Examples/Profile.lean#L744-L761) deliver a
 header-only `Aborted` row with kind 3 to `sysA14_1` at wall 102. With no projected body, the
 final row (result 2) completes with code 10 and `finalRefusalKind = some 3`, and the
 advisory row (result 3) records advisory 3 and stays pending. With a projected body `[17]`,
 both rows are refused with one `wireCorrupt` debit, no advisory and no terminal result.
 
-[`ResponseVerdict.toNeutral`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L419-L432) is
+[`ResponseVerdict.toNeutral`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L428-L441) is
 only a **tag projection**.
-[`profile_verdict_projects_to_neutral`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L318-L323)
+[`profile_verdict_projects_to_neutral`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L321-L326)
 quantifies over `k : RefusalKind` and proves four tag equations: `final k` projects to
 `finalRefusal k.toNat`, `advisory k` to `advisory k.toNat`, `unprotected` to
 `refused .unprotected` and `terminal` to `terminal`. These equations establish neither
 admission nor trace refinement. A refinement proof would need to relate admitted histories
 and observable results in both systems. Compare the
-[neutral refusal checks](../UPProtocol/Examples/Execution.lean#L806-L820) and
+[neutral refusal checks](../UPProtocol/Examples/Execution.lean#L863-L877) and
 `up-l2/api.adoc` at lines 949–960 (`req~rpc-client-prewire-branches~1`).
 
 `deliverIngress` checks tenure, submission, correlation and configured peer constraints. On
@@ -238,7 +238,7 @@ relaxes only that rule. Send validation keeps the positive request TTL. The rout
 then runs the tie and applicable membership, and stops a zero-TTL request once as
 `ReadEvent.zeroTtl`, before any clock read or decode (`zero_ttl_read_never_decodes`,
 `zero_ttl_request_receive_order`). The
-[composed receive traces](../UPProtocol/Examples/Profile.lean#L904-L1015) hand the server a
+[composed receive traces](../UPProtocol/Examples/Profile.lean#L905-L1016) hand the server a
 projection of that same frame: its request identity, endpoints, creation time, TTL (zero when
 elided), priority, payload presence, encoding and bytes. A plain route answers
 `InvalidArgument`, and a protected route stays silent with its replay state unchanged. A
@@ -246,17 +246,17 @@ zero-TTL frame never dispatches. The positive controls dispatch the frame's own 
 protected one carries its actual 49-byte packet on a 64-byte route. An earlier filter or
 membership refusal keeps its own cause and reaches no server check.
 
-[`screenServer`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L1905-L1916) first applies an
+[`screenServer`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L1996-L2007) first applies an
 installed protected receiver's raw declared-sender membership, `Receiver.admitsSource`. It
 triggers on an empty source authority or an empty fixed-sink authority and derives no ID. An
 undeclared caller is counted once as `undeclaredSource`, silently, with no TTL check or TTL
 cause (`server_admit_undeclared_source_first`). Then
-[`requestTimeCheck`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L1871-L1878) refuses zero
+[`requestTimeCheck`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L1943-L1950) refuses zero
 TTL, an unreadable wall clock or strict expiry, in that order (`server_admit_zero_ttl`).
 `server_admit_rejects_expired_request` claims expiry only after that membership passes.
 Payload admission, preflight, the wire verdict and decode follow.
 
-[`serverAdmit_refusal_exact`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L1968-L2003)
+[`serverAdmit_refusal_exact`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L2342-L2377)
 assumes a registered method, a matching request method and a screened decision with a
 counted cause. It places no condition on the handler, which may be occupied, or on earlier
 dispatch, so it covers repeated copies too. The refusal posts one count and one route fault,
@@ -265,11 +265,11 @@ decision adds no answer. Payload presence alone cannot establish valid protected
 `serverComplete` records the answer and handoff outcome for an active handler.
 
 Every server answer goes through
-[`addAnswer`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L2048-L2051), which assigns the
+[`addAnswer`](../UPProtocol/Spec/Profile/Execution/Rpc.lean#L2142-L2145), which assigns the
 issuer's next fresh response ID and advances `answerNext`. This covers success, ordinary
 error, `InvalidArgument` and control answers. The `reqid` echo, tag and wire disposition are
 unchanged. Requests issued by the same system use even IDs, and answers use odd IDs.
-[`runProfile_answer_ids_unique`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L2285-L2287)
+[`runProfile_answer_ids_unique`](../UPProtocol/Thm/Profile/Execution/Rpc.lean#L2667-L2669)
 proves that every trace gives distinct emissions distinct IDs (`dsn~up-attributes-id~3`).
 The examples check a completion followed by a repeated copy's advisory (IDs 1 and 3, both
 echoing request 0) and two independent `InvalidArgument` refusals (IDs 1 and 3).
@@ -309,7 +309,7 @@ The profile rules are under `safety/requirements/up-rust/` in
 
 [Carrier](../UPProtocol/Spec/Execution/Carrier.lean) defines frame checks and transfer plans.
 [Streamer](../UPProtocol/Spec/Execution/Streamer.lean) records what the worker does with
-each occurrence. Follow the [route examples](../UPProtocol/Examples/Execution.lean#L192-L328)
+each occurrence. Follow the [route examples](../UPProtocol/Examples/Execution.lean#L192-L374)
 and [proofs](../UPProtocol/Thm/Execution/Streamer.lean) in the `Streamer` namespace.
 
 ### Checks before submission (04:STR-01)
@@ -403,11 +403,11 @@ V3 observer registration remains topic-specific.
   At that instant a current start reply processed first can activate the client.
   Timer first ends that attempt's current status and leaves the client pending.
   The timer itself neither sends nor expires the RPC. The service checks continued
-  need again at resend. See [both orders](../UPProtocol/Examples/Execution.lean#L342-L348)
+  need again at resend. See [both orders](../UPProtocol/Examples/Execution.lean#L388-L393)
   and `Subscription.timer_orders`.
 * **Stop retries** share one logical command. The first eligible confirmation settles
   the stop exactly once and ends further retries. In the
-  [two-attempt trace](../UPProtocol/Examples/Execution.lean#L843-L866), the service sends
+  [two-attempt trace](../UPProtocol/Examples/Execution.lean#L900-L923), the service sends
   retry `U2` at 300,000 ms. If the original attempt `U1` confirms at its deadline `D`
   (360,000 ms), `U2` can still reach the peer. Its later attributable `OK` counts as a
   duplicate. At `D + 1` (360,001 ms), `U1` can no longer settle the stop.
@@ -467,7 +467,7 @@ and `up-core-api/uprotocol/core/usubscription/v4/usubscription.proto`.
 
 Use [Discovery](../UPProtocol/Spec/Execution/Discovery.lean) with its
 [proofs](../UPProtocol/Thm/Execution/Discovery.lean). The
-[lookup traces](../UPProtocol/Examples/Execution.lean#L459-L555) show the difference between
+[lookup traces](../UPProtocol/Examples/Execution.lean#L544-L580) show the difference between
 a local input error, a server decision and the result observed by the RPC caller.
 
 ### Keys, visibility and time
@@ -540,7 +540,7 @@ Only valid, live branch topics enter `upwardCandidates`. A parent cache can serv
 local query without becoming an upward winner. `Registry.commit` compares canonical
 keys and queues changes. Explicit loss of a live winner can require a removal when
 the parent may hold it. Expiry alone or a never-advertised key does not create that
-obligation. See the [history controls](../UPProtocol/Examples/Execution.lean#L654-L691).
+obligation. See the [history controls](../UPProtocol/Examples/Execution.lean#L711-L747).
 
 `Link.transmit` recomputes the winner at source expiry even with empty work lists.
 A suppressed or failed send cannot confirm a push. `Link.pull` tracks the actual
@@ -575,7 +575,7 @@ in the [cache proofs](../UPProtocol/Thm/Execution/Twin.lean).
 
 `Twin.batch` checks every `Uri.topic` before deduplication, permissions and lookups.
 A method, wildcard, zero instance or invalid host rejects the entire batch.
-The [private 74-byte fixture](../UPProtocol/Examples/Execution.lean#L628-L635)
+The [private 74-byte fixture](../UPProtocol/Examples/Wires.lean#L2346-L2355)
 includes a present, empty payload. `Twin.field_round_trip` covers the modeled record
 projection. See `up-core-api/uprotocol/core/utwin/v2/utwin.proto` at lines 32–75 and
 `up-l3/utwin/v2/README.adoc` under `req~utwin-interface~1`,

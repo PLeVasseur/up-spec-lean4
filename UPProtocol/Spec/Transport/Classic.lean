@@ -471,6 +471,19 @@ structure Invocation where
   number : Nat
   deriving DecidableEq
 
+/-- A waiting `unregisterListener` invocation bound to the exact registration generation it started
+removing (`dsn~utransport-unregisterlistener-error-notfound~2`,
+`dsn~utransport-unregisterlistener-completes-after-inflight~2`,
+`dsn~utransport-unregisterlistener-no-self-wait~2`). -/
+structure PendingUnregister where
+  /-- Targeted registration tuple. -/
+  key : Registration
+  /-- Registration generation captured when unregistration began. -/
+  generation : Nat
+  /-- Validated inside identity at start. Outside and unmatched callers retain `none`. -/
+  caller : Option Nat
+  deriving DecidableEq
+
 /-- Listener obligations and asynchronous work are distinct from the pull FIFO. -/
 structure Service where
   /-- Immutable transport settings. -/
@@ -495,6 +508,8 @@ structure Service where
   /-- Registration generations whose unregistration has started and not yet completed. Checked
   arrivals commit no new invocation to them (`startUnregisterDraining`). -/
   draining : List (Registration × Nat) := []
+  /-- Exact waiting token retained by the compatibility `unregister` wrapper. -/
+  pendingUnregister : List PendingUnregister := []
   deriving DecidableEq
 
 /-- Current generation of a tuple; an inactive tuple has none. -/
@@ -560,6 +575,10 @@ def Config.supportsPattern (c : Config) (p : Pattern) : Bool :=
   | .mqttRemote => (mqttRemoteFilter c.emissionName).isSome
   | _ => true
 
+/-- A registration pattern whose source or sink filter authority is barred. -/
+def patternDenied (c : Config) (p : Pattern) : Bool :=
+  authorityDenied c p.source.authority || p.sink.any (fun u => authorityDenied c u.authority)
+
 /-- Repeats are idempotent. Refuse a new unsupported MQTT projection atomically, after
 the ordinary validity, capacity and access checks, before allocating a generation. -/
 def register (s : Service) (k : Registration) : UCode × Service :=
@@ -569,44 +588,37 @@ def register (s : Service) (k : Registration) : UCode × Service :=
   else if !k.pattern.valid then (.invalidArgument, s)
   else if s.listeners.contains k then (.ok, s)
   else if s.listeners.length ≥ c.limit || used.length ≥ c.perPattern then (.resourceExhausted, s)
-  else if c.denied.contains k.pattern.source.authority ||
-      k.pattern.sink.any (fun u => c.denied.contains u.authority) then (.permissionDenied, s)
+  else if patternDenied c k.pattern then (.permissionDenied, s)
   else if !c.supportsPattern k.pattern then (.outOfRange, s)
   else (.ok, { s with listeners := k :: s.listeners
                       generations := (k, s.nextGeneration) :: s.generations
                       nextGeneration := s.nextGeneration + 1 })
 
-/-- A registration pattern whose source or sink filter authority is barred. -/
-def patternDenied (c : Config) (p : Pattern) : Bool :=
-  authorityDenied c p.source.authority || p.sink.any (fun u => authorityDenied c u.authority)
-
-/-- Checked registration over the held `register`. The authority check runs on resolved
-authorities, including the wildcard, and before capacity, so a barred filter is refused with
-`PermissionDenied` whatever the capacity and is never admitted as a repeat
-(`req~utransport-registerlistener-permission-denied~1`). Otherwise this is `register`. -/
+/-- Both entry points use the same order. For a new valid tuple either capacity ceiling
+takes priority over resolved-authority denial, including wildcard and empty-local aliases. -/
 def registerChecked (s : Service) (k : Registration) : UCode × Service :=
-  if !s.config.push then (.unimplemented, s)
-  else if !k.pattern.valid then (.invalidArgument, s)
-  else if patternDenied s.config k.pattern then (.permissionDenied, s)
-  else register s k
+  register s k
 
 /-- Commit one invocation per matching registration and append to a supported pull queue. -/
 def arrive (s : Service) (pdu : Option Message) (now : Nat) : Service :=
   let c := s.config
+  let denied := pdu.any (messageDenied c)
   let listeners := s.listeners.filter fun k => pdu.any fun m =>
-    m.valid && m.fresh now && k.pattern.accepts c.localName m
+    !denied && m.valid && m.fresh now && k.pattern.accepts c.localName m
   let calls := listeners.zipIdx s.next |>.filterMap fun (k,i) =>
     pdu.map (⟨k, ((generation s k).getD 0), ·, i⟩)
   { s with
     owed := s.owed ++ calls
     next := s.next + calls.length
-    fifo := if c.pull then s.fifo ++ [pdu] else s.fifo }
+    fifo := if c.pull && !denied then s.fifo ++ [pdu] else s.fifo }
 
-/-- A pull that runs out of candidates reports NotFound. -/
+/-- Purge denied entries even from a pre-existing FIFO before matching in arrival order.
+A pull that runs out of candidates reports NotFound. -/
 def receive (s : Service) (p : Pattern) (now : Nat) : Except UCode Message × Service :=
   if !s.config.pull then (.error .unimplemented, s)
   else
-    let (m, rest) := scan p s.config.localName now s.fifo
+    let clean := s.fifo.filter fun pdu => !pdu.any (messageDenied s.config)
+    let (m, rest) := scan p s.config.localName now clean
     (m.elim (.error .notFound) Except.ok, { s with fifo := rest })
 
 /-- Recheck expiry at invocation time, even for previously committed work. Only work committed
@@ -625,19 +637,6 @@ def dispatch (s : Service) (now : Nat) : Option Invocation × Service :=
 def returned (s : Service) (i : Nat) : Service :=
   { s with running := s.running.filter (·.number != i)
            unregistering := s.unregistering.filter (· != i) }
-
-/-- A waiting `unregisterListener` invocation bound to the exact registration generation it started
-removing (`dsn~utransport-unregisterlistener-error-notfound~2`,
-`dsn~utransport-unregisterlistener-completes-after-inflight~2`,
-`dsn~utransport-unregisterlistener-no-self-wait~2`). -/
-structure PendingUnregister where
-  /-- Targeted registration tuple. -/
-  key : Registration
-  /-- Registration generation captured when unregistration began. -/
-  generation : Nat
-  /-- Validated inside identity at start. Outside and unmatched callers retain `none`. -/
-  caller : Option Nat
-  deriving DecidableEq
 
 /-- Outcome of starting or resuming a generation-bound `unregisterListener` call. -/
 inductive UnregisterResult where
@@ -700,25 +699,29 @@ ending generation is cancelled at the first call. Outside callers wait for every
 that generation, including marked ones
 (`dsn~utransport-unregisterlistener-completes-after-inflight~2`). Inside callers exclude self and
 already-marked peers (`dsn~utransport-unregisterlistener-no-self-wait~2`). This compatibility
-wrapper discards the waiting token on `none`. Asynchronous callers must begin with
-`startUnregister` and pass the exact returned token to `resumeUnregister`. Starting again targets
-the then-current generation, which may be a replacement. `NotFound` applies to
+wrapper retains every waiting token in the successor. Use `resumePending` with that token
+to finish the original generation even after a replacement. `NotFound` applies to
 valid filter pairs only (`dsn~utransport-unregisterlistener-error-notfound~2`). -/
 def unregister (s : Service) (k : Registration) (caller : Option Nat) : Option UCode × Service :=
   match startUnregister s k caller with
   | (.done code, s') => (some code, s')
-  | (.waiting _, s') => (none, s')
+  | (.waiting p, t) => (none, { t with pendingUnregister := p :: t.pendingUnregister })
+
+/-- Resume one saved call. An unknown token leaves all registrations and other waits intact. -/
+def resumePending (s : Service) (p : PendingUnregister) : Option UCode × Service :=
+  if !s.pendingUnregister.contains p then (some .notFound, s)
+  else match resumeUnregister s p with
+    | (.waiting _, t) => (none, t)
+    | (.done code, t) => (some code, { t with pendingUnregister := t.pendingUnregister.erase p })
 
 /-- Whether the registration's current generation is draining. -/
 def Service.drainingKey (s : Service) (k : Registration) : Bool :=
   s.draining.any fun (d, g) => d == k && generation s k == some g
 
-/-- Checked arrival over the held `arrive`. A registration whose current generation is draining
-is hidden from matching, and a message from or to a denied authority matches no registration,
-so neither gains a newly committed invocation. The pull queue is still fed as by `arrive`. -/
+/-- Exclude draining registrations. The underlying arrival rejects denied traffic for
+both callback commitments and FIFO retention. -/
 def arriveChecked (s : Service) (pdu : Option Message) (now : Nat) : Service :=
-  let shown := if pdu.any (messageDenied s.config) then []
-    else s.listeners.filter fun k => !s.drainingKey k
+  let shown := s.listeners.filter fun k => !s.drainingKey k
   { arrive { s with listeners := shown } pdu now with listeners := s.listeners }
 
 /-- Start unregistration as `startUnregister` does and, while it waits, record the ending

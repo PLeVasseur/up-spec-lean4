@@ -247,14 +247,14 @@ theorem encode_zero_metadata_rejected_when_required (cfg : Setup) (a : Acquisiti
   have hMeta : (header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
       cfg.limits.alignment).metadata = 0 := by
     simp [header, partsOf, empty]
-  have hBad : fits (header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
-      cfg.limits.alignment) cfg.limits cfg.base
+  have hBadChecked : fitsChecked (header (partsOf (ZeroCopy.materialize a.slot) a.metadata)
+      cfg.base cfg.limits.alignment) cfg.limits cfg.base
       ((header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
         cfg.limits.alignment).offset +
        (header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base
-        cfg.limits.alignment).payload) = false :=
-    fits_zero_metadata_rejected_when_required _ _ _ _ req hMeta
-  simp [hBad, guard]
+        cfg.limits.alignment).payload) = false := by
+    simp [fitsChecked, fits, req, hMeta]
+  simp [hBadChecked, guard]
 
 /-- Regression for `CA-04-B02` (`def~up-transport-lola-receive-envelope~1`,
 `dsn~up-transport-lola-envelope-layout~1`): verifies `supported`, `fits`, `acquire`, and
@@ -597,5 +597,63 @@ theorem checkEnvelopeChecked_null_base (r : Limits) (bs : Bytes) :
 theorem checkEnvelopeChecked_bad_alignment (r : Limits) (base : Nat) (bs : Bytes)
     (h : alignmentOk r.alignment = false) : checkEnvelopeChecked r base bs = none := by
   simp [checkEnvelopeChecked, inspectChecked, h, guard, failure]
+
+/-- No local or remote null mapping can be prepared, even when all residues agree. -/
+theorem setupMaps_nonnull (r : Limits) (base : Nat) (others : List Nat)
+    (ok : setupMaps r base others = true) : 0 < base ∧ ∀ b ∈ others, 0 < b := by
+  simp only [setupMaps, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+  exact ⟨ok.1.1, fun b hb => (ok.2 b hb).1⟩
+
+/-- A successful emission has checked local geometry and fits every other mapping
+including the case where the last payload byte equals the address ceiling. -/
+theorem encode_checked_geometry {cfg : Setup} (a : Acquisition cfg) (bs : Bytes)
+    (ok : encode a = some bs) :
+    let f := header (partsOf (ZeroCopy.materialize a.slot) a.metadata) cfg.base cfg.limits.alignment
+    fitsChecked f cfg.limits cfg.base bs.length = true ∧
+      ∀ b ∈ cfg.others, b + bs.length ≤ cfg.limits.addressMax + 1 := by
+  simp only [encode, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ok
+  obtain ⟨_, _, _, _, _, geom, _, others, rfl⟩ := ok
+  unfold guard at geom others
+  split at geom <;> try contradiction
+  rename_i geomOk
+  split at others <;> try contradiction
+  rename_i othersOk
+  simp only [Bool.and_eq_true] at geomOk
+  simp only [List.all_eq_true, decide_eq_true_eq] at othersOk
+  simp only [assembled_extent]
+  exact ⟨geomOk.2, fun b mem => by simpa only [Nat.add_assoc] using othersOk b mem⟩
+
+/-- The setup refuses a zero address at either end, despite congruent offsets. -/
+theorem setupMaps_zero_regression :
+    let r : Limits := { metadata := 12, payload := 64, alignment := 8 }
+    setupMaps r 0 [8] = false ∧ setupMaps r 8 [0] = false ∧
+      setupMaps r 8 [64] = true := by decide
+
+-- End-to-end sender and receiver at the inclusive ceiling, with a second mapping.
+-- Decreasing the ceiling by one byte makes the same emission impossible.
+#guard
+    let src : Uri := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩
+    let rt : Route := { number := 23, source := src, storage := .zeroCopy, encoding := 9 }
+    let h : Handle := ⟨rt, { storage := .zeroCopy }, by decide⟩
+    let m : Message :=
+      { id := ⟨0x03E87000,0x8000000000000001⟩, source := src,
+        kind := .publish, encoding := some 9, payload := some [2,4,6] }
+    let p := partsOf m [3,4]
+    let f := header p 64 8
+    let top := 64 + f.offset + f.payload - 1
+    let run : Nat → Nat → Nat → Option Bytes := fun base other ceiling => do
+      let r : Limits := { metadata := 12, payload := 64, alignment := 8, addressMax := ceiling }
+      if ok : supported h r base [other] then
+        let cfg : Setup := ⟨h,r,base,[other],ok⟩
+        let a ← acquire cfg m (some 3) [3,4]
+        let b ← edit a (.write m.bytes)
+        let c ← edit b .initializeTail
+        let e ← edit c (.length (some 3))
+        encode e
+      else none
+    let r : Limits := { metadata := 12, payload := 64, alignment := 8, addressMax := top }
+    run 64 8 top == some (assemble p f) && run 8 64 top == some (assemble p f) &&
+      run 64 8 (top - 1) == none && run 8 64 (top - 1) == none &&
+      checkEnvelopeChecked r 64 (assemble p f) == some p
 
 end UPProtocol.Transport.LoLa

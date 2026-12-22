@@ -200,7 +200,7 @@ inductive SetupCause where
   | identifier
   /-- Unsupported wire header family. -/
   | header
-  /-- Possible Value exceeds 8192 bytes. -/
+  /-- Possible Value exceeds the profile ceiling (8192 bytes for `NativeProfile.v1`). -/
   | extent
   /-- Missing or inconsistent release. -/
   | spans
@@ -234,10 +234,35 @@ def ordered (size next : Nat) : List Span → Bool
     decide (next ≤ s.offset ∧ 0 < s.size ∧ s.offset + s.size ≤ size) &&
       ordered size (s.offset + s.size + 1) ss
 
-/-- The released coverage agrees exactly with the checked leaves in increasing offset order. -/
-def complete (a : Agreement) (r : Release) (fs : List Leaf) : Bool :=
-  decide (r.identity = a.expected ∧ r.encoding = a.encoding ∧ r.profile = "e2e-native-v1") &&
+/-- A native E2E profile names the released span format and caps the protected outer extent `E`.
+The cap is data, so the setup predicate below is generic over every profile. A profile other than
+`NativeProfile.v1` needs its own normative wire and residual-error record before deployment. -/
+structure NativeProfile where
+  /-- Normative profile name that a release must carry. -/
+  name : String
+  /-- Largest protected outer extent `E` in bytes that the profile admits. -/
+  maxProtectedExtent : Nat
+  deriving DecidableEq, Repr
+
+/-- Largest value of the unsigned 32-bit native `Length` field, independent of any profile. -/
+def wireU32Max : Nat := 2^32 - 1
+
+/-- Stage-5 `e2e-native-v1`: the protected outer extent is at most 8192 bytes. -/
+def NativeProfile.v1 : NativeProfile := ⟨"e2e-native-v1", 8192⟩
+
+/-- Effective protected ceiling: the profile cap clamped to the 32-bit wire field, so no caller
+profile can admit an extent that the native `Length` field cannot represent. -/
+def NativeProfile.ceiling (p : NativeProfile) : Nat := min p.maxProtectedExtent wireU32Max
+
+/-- The released coverage agrees exactly with the checked leaves in increasing offset order, and
+the release names profile `p`. -/
+def completeFor (p : NativeProfile) (a : Agreement) (r : Release) (fs : List Leaf) : Bool :=
+  decide (r.identity = a.expected ∧ r.encoding = a.encoding ∧ r.profile = p.name) &&
     ordered a.expected.size 0 r.spans && decide (r.spans.flatMap positions = readable fs)
+
+/-- `completeFor` at the Stage-5 profile `NativeProfile.v1`. -/
+def complete (a : Agreement) (r : Release) (fs : List Leaf) : Bool :=
+  completeFor NativeProfile.v1 a r fs
 
 /-- The plain, protected topic and protected method header families. -/
 def supportedHeader (h : Nat) : Bool := decide (h = 0 ∨ h = 32 ∨ h = 48)
@@ -255,15 +280,17 @@ def eligiblePath (a : Agreement) (h : Nat) : Bool :=
     reserved && safe && a.copyService.all (fun p => p.1 == p.2) &&
       decide (addr ≠ 0 ∧ addr % a.expected.alignment = 0 ∧ extent a h ≤ cap)
 
-/-- Zero denotes a plain contract, with no E2E span requirement or 8192 ceiling. -/
-def setup (a : Agreement) (h : Nat) : Option SetupIssue :=
+/-- Setup under native profile `p`. Zero denotes a plain contract, with no E2E span requirement
+and no profile ceiling. A protected extent above `p.ceiling` (the profile cap clamped to the
+32-bit `Length` field) is refused. -/
+def setupFor (p : NativeProfile) (a : Agreement) (h : Nat) : Option SetupIssue :=
   let bad := fun why => some (SetupIssue.mk a.route a.expected.typeID why)
   if !supportedHeader h then bad .header
   else if a.expected ≠ a.built ∨ a.expected.alignment = 0 then bad .layout
   else if (h = 0 ∧ ¬(0xf000 ≤ a.encoding ∧ a.encoding ≤ 0xfffe ∨ a.encoding = 0)) ∨
       (h ≠ 0 ∧ (¬a.deployment.valid ∨ a.deployment.native ≠ some a.encoding)) then
     bad .identifier
-  else if h ≠ 0 ∧ extent a h > 8192 then bad .extent
+  else if h ≠ 0 ∧ extent a h > p.ceiling then bad .extent
   else if !eligiblePath a h then bad .path
   else match flatten [] 0 a.expected.size a.expected.layout with
     | none => bad .layout
@@ -271,7 +298,10 @@ def setup (a : Agreement) (h : Nat) : Option SetupIssue :=
       if h = 0 then none
       else match a.release with
         | none => bad .spans
-        | some r => if complete a r fs then none else bad .spans
+        | some r => if completeFor p a r fs then none else bad .spans
+
+/-- Stage-5 setup: `setupFor` at `NativeProfile.v1` (protected extent at most 8192 bytes). -/
+def setup (a : Agreement) (h : Nat) : Option SetupIssue := setupFor NativeProfile.v1 a h
 
 /-- The observed peer identity must belong to this generation of the agreed writer. -/
 structure Writer where
@@ -758,6 +788,29 @@ def timedReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
         | none => .error .storage
     {r with
       client := some (Rpc.step c now (.arrival token decision)),
+      completion := decision.toOption}
+
+/-- The timed reply transition with the arrival claim taken atomically and threaded through:
+`Rpc.acquireClaim` publishes the reservation (a concurrent arrival on the returned state is refused
+as a failed tie), the frame is screened and judged under that held claim, and `Rpc.commitHeld`
+consumes the held token on the claimed state, releasing the reservation on every exit. The
+screened mode names the observed call; the claimed state differs from it only in the published
+reservation bit. -/
+def timedReplyClaimed (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none) : Report :=
+  match Rpc.acquireClaim c tie with
+  | none => {reject .tie with client := some {call := c}}
+  | some ⟨held, token⟩ =>
+    let v := fun (_ : Unit) => Rpc.timeVerdict held.deadline ⟨now, created, ttl, operation ()⟩
+    let r := screened (.reply c tie) a f held.plan (fun _ => v () == .onTime)
+      (fun _ => lateRefusal (v ()))
+    let decision : Except Rpc.Failure (Rpc.Outcome Shape) := match r.outcome with
+      | .error why => .error (callCause why)
+      | .ok shape => match r.admission with
+        | some (_, image) => .ok (Rpc.outcome {f.packet with bytes := image} shape none)
+        | none => .error .storage
+    {r with
+      client := some (Rpc.commitHeld held now (.arrival token decision)),
       completion := decision.toOption}
 
 /-- Receive with only the wall bound, when no separate operation bound is applicable. -/

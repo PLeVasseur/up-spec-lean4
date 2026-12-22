@@ -1886,7 +1886,9 @@ theorem serverCheck_table (w : Nat) (req : ServerRequest) :
         ⟨.wireRefused .undeclaredDataId, some .wireUndeclaredId, .invalidArgument⟩
       | .refused cls k => ⟨.wireRefused (.refused cls k), some (.wireKind k), .wireRefusal cls k⟩) ∧
     (∀ d id bs available, protectedDecode (.serialized d) (.serialized id bs available) =
-      match d.inner.decode (bs.drop (UPProtocol.Wires.E2E.headerSize d.kind)) with
+      if bs.length > d.branchMax d.inner.effectiveMaxInput then
+        ⟨.decodeFailed, some .invalidInput, .invalidArgument⟩
+      else match d.inner.decode (bs.drop (UPProtocol.Wires.E2E.headerSize d.kind)) with
       | none => ⟨.decodeFailed, some .invalidInput, .invalidArgument⟩
       | some _ => if d.inner.allocateRead && !available then
           ⟨.decodeFailed, some .allocationFailed, .invalidArgument⟩
@@ -1915,10 +1917,15 @@ theorem serverCheck_table (w : Nat) (req : ServerRequest) :
     unfold serverWireCheck
     cases requestWire x p <;> rfl
   · intro d id bs available
-    simp only [protectedDecode, UPProtocol.Wires.Serialized.decodeBody]
-    cases d.inner.decode (bs.drop (UPProtocol.Wires.E2E.headerSize d.kind)) with
-    | none => rfl
-    | some _ => simp only; split <;> rfl
+    simp only [protectedDecode, UPProtocol.Wires.Serialized.decodeChecked,
+      UPProtocol.Wires.Serialized.decodeBody]
+    by_cases hb : bs.length > d.branchMax d.inner.effectiveMaxInput
+    · simp only [hb, ↓reduceIte]
+      rfl
+    · simp only [hb, ↓reduceIte]
+      cases d.inner.decode (bs.drop (UPProtocol.Wires.E2E.headerSize d.kind)) with
+      | none => rfl
+      | some _ => simp only; split <;> rfl
   · intro h
     simp [serverPayloadCheck, h]
     cases req.payload.filter Payload.present <;> rfl
@@ -1989,6 +1996,16 @@ theorem crossed_reader_rejected (r : BoundResponder) (t : RustTable) (input : Re
     rw [hi] at hi'
     cases hi'
     exact (ne eq).elim
+
+/-- (`W0D-R3-3`, Seat 3 `N1` scope boundary) The execution-level responder holds no native copy
+custody of its own, so every native observation it reconstructs carries the explicit empty
+live-destination ledger, and copy-destination exclusion is not exercised at this layer. A Rust
+responder that holds copy leases must pass its real live ledger in `RequestInput.native`
+(screened by `Sender.screenRequest`) or receive through `Native.receiveCopyIssued`. -/
+theorem composition_input_ledger_empty (c : Composition) :
+    ∀ src p i, c.input src p = some i → RequestInput.ledger i = [] := by
+  intro src p i h
+  cases c <;> cases p <;> simp [Composition.input] at h <;> subst h <;> rfl
 
 end CheckedResponder
 
@@ -3006,7 +3023,7 @@ theorem protected_out_of_range_rejected :
   decide +kernel
 
 private def diagnostic (d : ReceivedStatus) : ArrivalEvidence :=
-  let bs := Proto.receivedStatus d
+  let bs := UPProtocol.Wires.Protobuf.status d.toBasics
   pEv { pAns with code := some 3, body := some bs, parsed := some d }
     (pReply 1 3 0 (bs.map UInt8.toBitVec))
 
@@ -3027,9 +3044,9 @@ theorem protected_diagnostics_bound_to_response :
     let wrong := sendTo base { empty with outer := some (.serialized 1 (pReply 1 3 0 []) true) }
     pOutcome rejected = none ∧ rejected.ingress.wireCorrupt = 1 ∧
     pOutcome (sendTo details (diagnostic d3)) = some (.delivered
-      ⟨3,some (Proto.receivedStatus d3),some d3,none,none⟩) ∧
+      ⟨3,some (UPProtocol.Wires.Protobuf.status d3.toBasics),some d3,none,none⟩) ∧
     pOutcome (sendTo details (diagnostic d7)) = some (.delivered
-      ⟨3,some (Proto.receivedStatus d7),none,some d7,none⟩) ∧
+      ⟨3,some (UPProtocol.Wires.Protobuf.status d7.toBasics),none,some d7,none⟩) ∧
     pOutcome (sendTo base empty) = some (.delivered { code := 3 }) ∧
     pOutcome (sendTo base forged) = none ∧ absent.ingress.unprotectedResponses = 1 ∧
     wrong.ingress.unprotectedResponses = 1 ∧ pOutcome wrong = none ∧ pOutcome absent = none ∧
@@ -3293,8 +3310,9 @@ private def agreement : Native.Agreement :=
     peerGeneration := 7, deployment := ⟨some 0xf002,[]⟩
     path := .direct ⟨some 2,2,false,2⟩, copyService := none }
 private theorem agreement_ok : Native.setup agreement 48 = none := by
-  simp (disch := decide) [Native.setup, agreement, layout, Native.extent, Native.offset,
-    Native.flatten, guard, Native.complete, Native.width, Native.readable,
+  simp (disch := decide) [Native.setup, Native.setupFor, agreement, layout, Native.extent,
+    Native.offset, Native.flatten, guard, Native.completeFor, Native.NativeProfile.v1,
+    Native.width, Native.readable,
     List.mergeSort_of_pairwise, ite_eq_left, Native.supportedHeader, Native.eligiblePath,
     Native.Trust.eligible] <;> decide
 
@@ -3520,7 +3538,8 @@ theorem handler_results_preserved :
     let bad := serverComplete start (.failure err true)
     ok.serverAnswers = [⟨⟨1,0,pMeth,pSrc,24,.cs5,some 0,some [7,9],none⟩,
       some rTag,none,true,none⟩] ∧
-    bad.serverAnswers = [⟨⟨1,0,pMeth,pSrc,24,.cs5,some 3,Proto.writeStatus? err,
+    bad.serverAnswers = [⟨⟨1,0,pMeth,pSrc,24,.cs5,some 3,
+      err.write? UPProtocol.Wires.Protobuf.statusCodec,
       some err.toReceived⟩,some rTag,none,true,none⟩] := by decide +kernel
 
 open UPProtocol.Profile.Wires.Sender in
@@ -3556,18 +3575,18 @@ private def activeNative : Receiver :=
 open UPProtocol.Profile.Wires.Native UPProtocol.Profile.Wires.Sender in
 private theorem native_ok :
     let p := Payload.native goodFrame completeChecks
-    let input := RequestInput.native context19 agreement goodFrame (fun _ => true) .stable
+    let input := RequestInput.native context19 agreement goodFrame (fun _ => true) .stable []
     screenRequest activeNative.current input = some (p.bytes,none) := by
   have enabled : setupNativeProfile context19 agreement 48 = none := by
     rw [setupNativeProfile,agreement_ok]
     decide +kernel
   have kind : activeNative.current.table.plan.key.kind = .request := by decide +kernel
   let p := Payload.native goodFrame completeChecks
-  let input := RequestInput.native context19 agreement goodFrame (fun _ => true) .stable
+  let input := RequestInput.native context19 agreement goodFrame (fun _ => true) .stable []
   have ok : (match screenRequest activeNative.current input with
       | some (bs,none) => bs == p.bytes
       | _ => false) = true := by
-    simp only [input,screenRequest,transition,admitFrame,precheck,ProfileMode.core,
+    simp only [input,screenRequest,transitionChecked,admitFrameChecked,precheck,ProfileMode.core,
       UPProtocol.Wires.Native.header,kind,ite_true,enabled]
     decide +kernel
   split at ok
@@ -3948,7 +3967,7 @@ private def readerRefusal (body : UPProtocol.Wires.Bytes) (available : Bool)
   let first := acceptAt m req
   let retry := acceptAt first {srv with id := 17} 106
   m.receiver.any fun rx =>
-    let j := UPProtocol.Profile.Wires.Serialized.receiveValueBounded d rx.current
+    let j := UPProtocol.Profile.Wires.Serialized.receiveValueBoundedChecked d rx.current
       ⟨rawFields pSrc,bs,true,true⟩ d.outer true available
     let q := screenServer (some 105) m.receiver m.plain req
     (match j.readback with | some (.error e) => e == why | _ => false) &&
@@ -3965,7 +3984,8 @@ private def readerRefusal (body : UPProtocol.Wires.Bytes) (available : Bool)
     retry.serverAnswers.map ServerAnswer.wireRefusal == [none,some (.advisory,.repeated)]
 
 /-- At a fresh stamp, a malformed input wins even if the storage site is unavailable.
-Every run agrees with the bounded receipt, returns one owner and refuses a retry as repeated. -/
+Every run agrees with the checked bounded receipt, returns one owner and refuses a retry as
+repeated. -/
 theorem checked_reader_debits :
     readerRefusal [42,43] true .invalidInput .invalidInput = true ∧
     readerRefusal [42] false .allocationFailed .allocationFailed = true ∧
@@ -3989,23 +4009,51 @@ private def snapshotRead (body : UPProtocol.Wires.Bytes) (available : Bool)
     let actual := acceptAt m req
     requestWire x p == .ok && serverCheck (some 105) req == expected &&
     q.decision == expected && check d == some (saveReply req) &&
-    (if expected.verdict == .admitted then actual.dispatched == [0]
+    (if expected.verdict == .admitted then actual.dispatched == [0] &&
+       (check {d with inner.decode := fun _ => none}).isNone
      else actual.dispatched.isEmpty && actual.ingress.serverInvalidInput == 1 &&
        (check (rpcBytes .request 64 128)).isNone &&
-       (check {d with inner.decode := fun _ => some [1]}).isNone)
+       check {d with inner.decode := fun _ => some [1]} == check d)
 
 /-- Storage availability cannot override a type limit or reject a nonallocating read.
-Neither an unbounded nor a relabeled, always-successful decoder can authorize this image. -/
+An unbounded decoder cannot authorize the over-bound image. Beyond the inner input bound the
+checked receive never consults a decoder, so a relabeled, always-successful decoder reaches
+exactly the installed `.invalidInput` refusal and cannot authorize it either. On the in-bound
+image a relabeled decoder that disagrees with the installed reader is refused by the snapshot
+guard. -/
 theorem snapshot_checked_reader :
     snapshotRead [1,2] true ⟨.decodeFailed,some .invalidInput,.invalidArgument⟩ = true ∧
     snapshotRead [1] false ⟨.admitted,none,.silent⟩ = true ∧
     serverCheck (some 105) {plainSrv with payload := some (.serialized 0 [1] false)} =
       ⟨.decodeFailed,some .decode,.invalidArgument⟩ := by decide +kernel
 
-/-- Equal descriptor fields and equal InvalidArgument rows still leave distinct causes.
-The corroborating reader accepts the bytes and then lacks storage. The installed reader
-rejects them before allocation. -/
+/-- Equal descriptor fields and equal InvalidArgument rows still leave distinct causes on an
+in-bound image. The installed reader accepts the octet and then lacks storage. A relabeled reader
+rejects it before allocation, so the snapshot guard refuses the relabeled observation. -/
 theorem crossed_reader_same_row :
+    let d := oneOctet true
+    let other := {d with inner.decode := fun _ => none}
+    let bs := requestBytes rId [1]
+    let p := Payload.serialized d.outer bs false
+    let src := rawFields pSrc
+    let obs := fun (k : Serialized.Composition UPProtocol.Wires.Bytes) =>
+      UPProtocol.Profile.Wires.Sender.RequestInput.serialized k
+        ⟨src,bs,true,true⟩ d.outer true false
+    ((server .record (.serialized d)).receiver.any fun rx =>
+      let x := rx.snapshot ⟨rId,[rId,altId]⟩
+      let req := {srv with protection := some x, payload := some p}
+      let check := fun k => checkedReplyState rx.responder rx.current (obs k) req (some 105)
+      sameInput src x.wire p (obs other) &&
+      boundedRead rx.current (obs d) ==
+        some ⟨.decodeFailed,some .allocationFailed,.invalidArgument⟩ &&
+      boundedRead rx.current (obs other) ==
+        some ⟨.decodeFailed,some .invalidInput,.invalidArgument⟩ &&
+      check d == some (saveReply req) && (check other).isNone) = true := by decide +kernel
+
+/-- PP2-W1 companion: beyond the inner input bound the installed reader and a relabeled,
+always-successful reader read back the same `.invalidInput` refusal, so the snapshot guard
+admits both observations with the same saved reply and neither decoder is consulted. -/
+theorem crossed_reader_over_bound_same_refusal :
     let d := oneOctet true
     let other := {d with inner.decode := fun _ => some [1]}
     let bs := requestBytes rId [1,2]
@@ -4020,9 +4068,39 @@ theorem crossed_reader_same_row :
       let check := fun k => checkedReplyState rx.responder rx.current (obs k) req (some 105)
       sameInput src x.wire p (obs other) &&
       boundedRead rx.current (obs d) == some ⟨.decodeFailed,some .invalidInput,.invalidArgument⟩ &&
-      boundedRead rx.current (obs other) ==
-        some ⟨.decodeFailed,some .allocationFailed,.invalidArgument⟩ &&
-      check d == some (saveReply req) && (check other).isNone) = true := by decide +kernel
+      boundedRead rx.current (obs other) == boundedRead rx.current (obs d) &&
+      check d == some (saveReply req) && check other == check d) = true := by decide +kernel
+
+/-- PP2-W1 companion, universal form: beyond the inner input bound the reply-boundary readback
+of a serialized request is that of the decoder-parametric checked receive at every decoder
+`dec`, and it is either absent (no accepted replay) or the `.invalidInput` refusal. -/
+theorem boundedRead_over_bound_decoder_free {α : Type}
+    (t : UPProtocol.Profile.Wires.Rpc.RustTable) (d : Serialized.Composition α)
+    (a : UPProtocol.Wires.Replay.Arrival) (enc : Nat) (present available : Bool)
+    (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput)
+    (dec : UPProtocol.Wires.Bytes → Except UPProtocol.Wires.Rpc.Failure α) :
+    let A := { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
+    let r := boundedRead t (.serialized d a enc present available)
+    r = (UPProtocol.Wires.Serialized.receiveValueCheckedWith dec d t.table A enc
+        present).readback.map serverReadDecision ∧
+      (r = none ∨ r = some ⟨.decodeFailed, some .invalidInput, .invalidArgument⟩) := by
+  have hb' : ({ a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) } :
+      UPProtocol.Wires.Replay.Arrival).payload.length > d.branchMax d.inner.effectiveMaxInput := hb
+  simp only [boundedRead, UPProtocol.Profile.Wires.Serialized.receiveValueBoundedChecked,
+    UPProtocol.Wires.Serialized.receiveValueChecked,
+    UPProtocol.Wires.Serialized.receiveValueCheckedWith, hb', ↓reduceIte]
+  split
+  · split <;> simp [serverReadDecision]
+  · simp
+
+/-- PP2-W1 companion: the protected decode refuses a retained image beyond the inner input bound
+as `.invalidInput` before the inner decoder runs. -/
+theorem protectedDecode_over_bound (d : Serialized.Composition UPProtocol.Wires.Bytes)
+    (id : Nat) (bs : UPProtocol.Wires.Bytes) (available : Bool)
+    (hb : bs.length > d.branchMax d.inner.effectiveMaxInput) :
+    protectedDecode (.serialized d) (.serialized id bs available) =
+      ⟨.decodeFailed, some .invalidInput, .invalidArgument⟩ := by
+  simp [protectedDecode, UPProtocol.Wires.Serialized.decodeChecked, hb, serverReadDecision]
 
 private def sameRoute (m : ProfileSystem) (ev : ArrivalEvidence) (c : ClientRefusalCause) :
     Bool :=

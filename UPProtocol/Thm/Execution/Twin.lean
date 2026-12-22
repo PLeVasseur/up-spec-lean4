@@ -310,4 +310,10 @@ theorem findResult_skips_nonmatching (k : Uri) (r : Response) (rs : List Respons
   have hBeq : (r.topic == k) = false := beq_eq_false_iff_ne.mpr hNe
   simp [findResult, List.find?, hBeq]
 
+/-- A publication renders one header message (field 1), then one field-2 body when a payload is
+present. -/
+theorem publicationFields_tags (p : Publication) :
+    (publicationFields p).map Basics.Field.tag = 1 :: p.data.toList.map (fun _ => 2) := by
+  simp [publicationFields, Basics.Field.tag, Function.comp_def]
+
 end UPProtocol.Execution.Twin

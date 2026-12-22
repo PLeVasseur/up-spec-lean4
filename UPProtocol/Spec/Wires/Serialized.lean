@@ -713,6 +713,40 @@ def receiveReplyClocked (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
       | .ok _ => none
     ⟨Rpc.step c k.wall (.arrival token result),some result,charge,q.trace⟩
 
+/-- Serialized reply reception with the arrival claim taken atomically and threaded through:
+`Rpc.acquireClaim` publishes the reservation, raw admission, the time gate and the codec run under
+the held claim, and `Rpc.commitHeld` consumes the held token on the claimed state, releasing the
+reservation on every exit. Its observable result is that of `receiveReplyClocked`. -/
+def receiveReplyClaimed (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (pkt : Rpc.Packet) (k : Rpc.Clocks) (available : Bool) : Response α :=
+  match Rpc.acquireClaim c tie with
+  | none => ⟨{call := c},none,none,[]⟩
+  | some ⟨held, token⟩ =>
+    let v := fun (_ : Unit) => Rpc.timeVerdict held.deadline k
+    let q := Rpc.screen held.plan pkt.sender (fun _ => v () == .onTime)
+      (fun _ => pkt.present && pkt.encoding == d.outer)
+      (fun _ => checkReply c d pkt available)
+    let result := match q with
+      | .missing => .error .membership
+      | .expired => .error (v ()).failure
+      | .unprotected => .error .unprotected
+      | .checked result => result
+    let charge := match result with
+      | .error why => if why.chargesFrame then some (Rpc.debit held.plan.key why) else none
+      | .ok _ => none
+    ⟨Rpc.commitHeld held k.wall (.arrival token result),some result,charge,q.trace⟩
+
+/-- Shared post-commit body check for a receipt already judged and committed: a body beyond the
+inner input bound (`d.branchMax d.inner.effectiveMaxInput`) is refused as `.invalidInput` without
+entering the decoder; otherwise the inner contract decodes the body once. It adds no replay
+update and no debit of its own, so a caller decoding an already judged receipt reuses it
+(`req~wire-serialized-invalid-input-refused~1`,
+`req~wire-serialized-decode-reservation-bounded~1`). -/
+def decodeChecked (d : Composition α) (payload : Bytes) (available : Bool) :
+    Except Rpc.Failure α :=
+  if payload.length > d.branchMax d.inner.effectiveMaxInput then .error .invalidInput
+  else decodeBody d.inner (payload.drop (headerSize d.kind)) available
+
 /-- Receive with only a readable wall bound and no separate response-age or operation check. -/
 def receiveReply (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
     (pkt : Rpc.Packet) (now : Nat) (available : Bool) : Response α :=

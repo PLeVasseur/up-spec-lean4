@@ -1,6 +1,7 @@
 import UPProtocol.Spec.Wires.Lease
 import UPProtocol.Spec.Wires.Native
 import UPProtocol.Spec.Wires.Serialized
+import UPProtocol.Thm.Wires.Protobuf
 
 /-!
 # Wire examples and frozen vector checks
@@ -15,6 +16,8 @@ Proofs live under UPProtocol.Thm.Wires. The checks below exercise concrete outco
 * up-l1/wires/e2e-profile-v1-frame-vectors.json (PC, CS, WV, NV and SB records)
 * up-l1/wires/e2e-profile-v1-data-id-vectors.json (ID and RJ records)
 * up-l1/wires/e2e-profile-v1/native-profile-v1.adoc (req~wire-e2e-native-profile-v1~2)
+* basics/uri.adoc, basics/error_model.adoc, basics/uattributes.adoc and basics/umessage.adoc
+  (Protobuf byte vectors, relocated from `UPProtocol.Examples.Basics`)
 -/
 
 namespace UPProtocol.Wires.Examples
@@ -2121,3 +2124,234 @@ private def t1bNoClkResp := Serialized.receiveReplyClocked t1bClient ⟨257, 1, 
 end NativeWaitFailed
 
 end UPProtocol.Wires.Examples
+
+/-! ## Protobuf wire format
+
+Byte-level examples for the Protobuf registration (`UPProtocol.Wires.Protobuf`, payload
+encoding `2`), relocated from `UPProtocol.Examples.Basics` (sections `Encoding` and `Messaging`
+and the byte-boundary checks of `Checks`). The wire-agnostic halves of those checks remain in
+`UPProtocol.Examples.Basics` under codec-independent registrations. -/
+
+namespace UPProtocol.Wires.Protobuf.Examples
+open UPProtocol.Basics
+
+private def localMethod : UUri := ⟨"", 0xC0, 1, 3, 0xF1⟩
+private def first : V7 := ⟨1000, 0, 42⟩
+
+section Encoding
+
+#guard uuid ⟨0, 0⟩ = []
+#guard uuid ⟨0x102, 0⟩ = [9, 2, 1, 0, 0, 0, 0, 0, 0]
+#guard uuid? [17, 3, 0, 0, 0, 0, 0, 0, 0] = some ⟨0, 3⟩
+#guard uuid? [9, 1] = none
+#guard uuid? [8, 1] = none
+#guard uri? .current [10, 0, 16, 1, 24, 1, 32, 1, 40, 251, 195, 2] =
+  some ⟨"", 1, 1, 1, 0xa1fb⟩
+#guard uri? .current [16, 128, 128, 4] = none
+#guard uri? .current [10, 2, 97] = none
+#guard uri? .current [10, 1, 255] = none
+#guard uri? .current [16, 1, 24, 1, 32, 1] = some ⟨"", 1, 1, 1, 0⟩
+#guard uri? .packedAdapter [16, 1, 24, 1, 32, 1] = none
+#guard uri? .packedAdapter [10, 0, 16, 1, 24, 1, 32, 1] = some ⟨"", 1, 0, 1, 1⟩
+#guard uri? .packedAdapter [24, 1] = none
+#guard uri? .packedAdapter [16, 129, 128, 4, 24, 0] = none
+#guard uri? .packedAdapter [16, 129, 128, 4, 32, 0] = none
+#guard uri? .packedAdapter [10, 0, 16, 129, 128, 4, 24, 0, 32, 0] = some ⟨"", 1, 1, 0, 0⟩
+#guard uri? .current [16, 1, 16, 2] = some ⟨"", 2, 0, 0, 0⟩
+#guard [(16, 65536), (24, 65536), (32, 256), (40, 65536)].all fun pair =>
+  let wide := scalar pair.1 pair.2
+  let good := scalar pair.1 1
+  (uri? .current (wide ++ good)).isNone && (uri? .current (good ++ wide)).isNone
+private def uris : List UUri := [⟨"vcu.my_vin", 257, 420, 1, 32768⟩, UUri.all, localMethod]
+#guard batch? .current (batch uris).length (batch uris) = some uris
+#guard batch? .current 1 [10, 2, 0] = none
+private def detail : UStatus := ⟨ofUCode .unavailable, some "offline", [[10, 1, 97]]⟩
+#guard status? (status detail) = some detail
+#guard status? [8, 14] = some { code := ofUCode .unavailable }
+#guard status? [8] = none
+-- The single byte 0x80 has no complete field key, so it is not an Any envelope.
+#guard status? [8, 14, 26, 1, 128] = none
+#guard !anyValid [128] && anyValid [10, 1, 97] && anyValid []
+#guard status? [8, 17] = some { code := 17 } && (UStatus.mk 17 none []).ucode? == none
+
+-- Round trips preserve optional defaults and unknown signed enums before kind validation.
+private def nested : DecodedAttributes :=
+  { id := some first.pack, kind := -1, source := some localMethod, sink := some localMethod,
+    priority := -2, permissionLevel := some 0, commstatus := some (-17), requestId := some ⟨0, 0⟩,
+    token := some "", traceparent := some "", encoding := some 0 }
+#guard (writeAttributes? nested).bind (uattributes? .current) = some nested
+#guard [none, some []].all fun payload =>
+  let m : WireMessage := ⟨nested, payload⟩
+  (writeMessage? m).any fun bs =>
+    umessage? .current bs == some m && sendBytes .current bs none true none == some .invalid
+#guard writeMessage? ⟨nested, none⟩ ≠ writeMessage? ⟨nested, some []⟩
+#guard (writeStatus? detail).bind status? = some detail
+#guard (writeStatus? { detail with details := [[128]] }).isNone
+
+end Encoding
+
+
+
+section Messaging
+open UPProtocol.Basics.Rpc
+
+private def client : UUri := ⟨"", 1, 1, 1, 0⟩
+private def request : UAttributes :=
+  { kind := .request, id := some first.pack, source := some client, sink := some localMethod,
+    priority := 5, ttl := 10 }
+private def call : UMessage := ⟨some request, none⟩
+private def responseId := (V7.mk 1005 0 7).pack
+private def answer := reply rpcCodec request responseId .empty
+private def alter (f : UAttributes → UAttributes) (m : UMessage) : UMessage :=
+  { m with attributes := m.attributes.map f }
+
+#guard scalar 48 0 = []
+#guard (writeMessage? ⟨{ toDecoded request with kind := -1 }, none⟩).any fun bs =>
+  sendBytes .current bs none true none == some .invalid
+private def badJson : UMessage :=
+  { alter (fun a => { a with encoding := some 3 }) answer with payload := some [255] }
+private def offline := Outcome.offline (some (none, []))
+private def unavailable := reply rpcCodec request responseId offline
+private def unknown := alter (fun a => { a with commstatus := some 99 }) answer
+private def missing := alter (fun a => { a with commstatus := none }) answer
+private def wrongId := alter (fun a => { a with requestId := some responseId }) answer
+
+#guard canSend badJson && !conforms rpcCodec request .empty badJson
+#guard conforms rpcCodec request .empty answer && answer.payload == some []
+#guard answer.attributes.bind (·.encoding) = some 2
+#guard unavailable.payload = some [8, 14]
+#guard conforms rpcCodec request offline unavailable
+#guard !conforms rpcCodec request offline { unavailable with payload := some [8, 3] }
+#guard !conforms rpcCodec request (.reading 42) { answer with payload := some [8, 41] }
+#guard (reply rpcCodec request responseId (.reading 42)).payload = some [8, 42]
+#guard conforms rpcCodec request (.offline none) (reply rpcCodec request responseId (.offline none))
+#guard consume statusCodec request unavailable true =
+  some (.failed 14 (.matched { code := ofUCode .unavailable }))
+#guard consume statusCodec request unavailable false = some (.failed 14 .absent)
+#guard consume statusCodec request unknown true = some (.failed 99 (.diagnosticOnly { code := 0 }))
+#guard consume statusCodec request { unavailable with payload := some [8, 3] } true =
+  some (.failed 14 (.diagnosticOnly { code := 3 }))
+#guard consume statusCodec request { unavailable with payload := some [8] } true =
+  some (.failed 14 .absent)
+#guard consume statusCodec request { unknown with payload := some [8, 99] } true =
+  some (.failed 99 (.matched { code := 99 }))
+#guard (produce? rpcCodec call offline [] 0 1005 7).any fun (out, _) =>
+  out == unavailable && out.payload.bind status? == some { code := 14 }
+#guard consume statusCodec request missing true = some (.success (some []))
+#guard consume statusCodec request wrongId true = none
+#guard canSend (alter (fun a => { a with ttl := 0, priority := 0 }) answer)
+#guard !canSend (alter (fun a => { a with priority := 8 }) answer)
+-- Priority and TTL copies are provider duties, not part of the client key.
+#guard consume statusCodec request (alter (fun a => { a with priority := 6 }) answer) true =
+  some (.success (some []))
+#guard consume statusCodec request (alter (fun a => { a with ttl := 0 }) answer) true =
+  some (.success (some []))
+#guard !conforms rpcCodec request .empty (alter (fun a => { a with ttl := 0 }) answer)
+#guard !canSend (alter (fun a => { a with token := some "" }) answer)
+#guard !canSend (alter (fun a => { a with requestId := none }) answer)
+#guard !canSend (alter (fun a => { a with requestId := some ⟨0, 0⟩ }) answer)
+#guard (produce? rpcCodec call .empty [] 0 1005 7).isSome
+#guard (produce? rpcCodec call .empty [] 0 1000 42).isNone
+#guard (produce? rpcCodec call .empty [⟨1005, 0, 7⟩] 0 1005 7).isNone
+
+
+end Messaging
+
+section Checks
+open UPProtocol.Basics.Rpc
+
+/-- The sealed client-correlation example: a CS4 request at 1,000 ms with TTL 500. -/
+private def q : UAttributes :=
+  { kind := .request, id := some (V7.mk 1000 0 1).pack,
+    source := some ⟨"app.example", 0x8002, 1, 1, 0⟩,
+    sink := some ⟨"hvac.example", 0x8000, 1, 1, 1⟩, priority := 5, ttl := 500 }
+/-- Receiver input with omitted status. The receiver defaults it to Ok. -/
+private def r : UAttributes :=
+  { kind := .response, id := some (V7.mk 1001 0 2).pack,
+    source := q.sink, sink := q.source, requestId := q.id, priority := 5, ttl := 500 }
+/-- A message without payload. -/
+private def msg (a : UAttributes) : UMessage := ⟨some a, none⟩
+
+/-- The provider sends explicit Ok and a present empty Protobuf body. Removing only the
+status breaks conformance while leaving the client's observed success unchanged. -/
+theorem clientKey_providerOk :
+    let ok := reply rpcCodec q (V7.mk 1001 0 2).pack .empty
+    let omitted : UMessage := ⟨some { r with encoding := some 2 }, some []⟩
+    ok.attributes = some { r with commstatus := some 0, encoding := some 2 } ∧
+    ok.payload = some [] ∧ conforms rpcCodec q .empty ok ∧
+    conforms rpcCodec q .empty omitted = false ∧
+    consume statusCodec q ok true = some (.success (some [])) ∧
+    consume statusCodec q omitted true = some (.success (some [])) ∧
+    conforms rpcCodec q .empty (msg r) = false := by decide +kernel
+
+
+/-- Key `2^32` names field `2^29`, one above the protobuf limit. -/
+def badKey : UPProtocol.Basics.Bytes := [128, 128, 128, 128, 16, 0]
+/-- A ten-byte varint whose tenth byte overflows `2^64`. -/
+def bigVar : UPProtocol.Basics.Bytes := [128, 128, 128, 128, 128, 128, 128, 128, 128, 2]
+
+/-- an out-of-range field number and a 64-bit overflow make the envelope malformed, so
+status decoding and the provider gate refuse it. -/
+theorem protoAny_overflows :
+    readVar 5 badKey = some (2^32, [0]) ∧ anyValid badKey = false ∧
+    readU64 bigVar = none ∧ anyValid (24 :: bigVar) = false ∧
+    (status? (block 26 badKey)).isNone ∧
+    (produce? rpcCodec (msg q) (.offline (some (none, [badKey]))) [] 0 1002 1).isNone := by
+  decide +kernel
+
+/--  positive controls: an unknown type URL, the largest field number and the largest
+unsigned 64-bit value are accepted, and the producer admits a valid envelope. -/
+theorem protoAny_controls :
+    anyValid [10, 1, 97] ∧ anyValid [248, 255, 255, 255, 15, 0] ∧
+    anyValid (24 :: [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]) ∧
+    anyValid [0] = false ∧
+    (produce? rpcCodec (msg q) (.offline (some (none, [[10, 1, 97]]))) [] 0 1002 1).isSome ∧
+    (produce? rpcCodec (msg q) (.offline (some (none, [[128]]))) [] 0 1002 1).isNone := by
+  decide +kernel
+
+
+/-- One eight-byte list with an explicitly present empty authority. -/
+def sameBytes : UPProtocol.Basics.Bytes := [10, 0, 16, 1, 24, 1, 32, 1]
+
+/-- the same bytes decode to two distinct UUris; the six-byte form fails the adapter. -/
+theorem m10_twoMeanings :
+    uri? .current sameBytes = some ⟨"", 1, 1, 1, 0⟩ ∧
+    uri? .packedAdapter sameBytes = some ⟨"", 1, 0, 1, 1⟩ ∧
+    uri? .current sameBytes ≠ uri? .packedAdapter sameBytes ∧
+    uri? .packedAdapter [16, 1, 24, 1, 32, 1] = none := by decide +kernel
+
+
+/-- The same tag-12 overflow in serialized bytes rejects the enclosing read before validation
+(the byte half of `UPProtocol.Basics.Examples.Checks.m11_mergeBoundary`). -/
+theorem m11_mergeBoundary_bytes :
+    sendBytes .current [10, 4, 96, 128, 128, 4, 10, 2, 96, 1] none true none = none := by
+  decide +kernel
+
+-- Real byte fragments exercise enclosing rejection before validation. Both endpoint tags
+-- carry the same overflowing major, even though a later fragment supplies a valid major.
+#guard [26, 34].all fun tag =>
+  let fragment := fun n => block 10 (block tag (scalar 32 n))
+  let bad := fragment 256
+  let good := fragment 1
+  (sendBytes .current (bad ++ good) none true none).isNone &&
+    (sendBytes .current (good ++ bad) none true none).isNone
+#guard sendBytes .current [10, 1] none true none = none
+#guard [none, some []].all fun payload =>
+  let a := { q with encoding := payload.map fun _ => 0 }
+  (writeMessage? ⟨toDecoded a, payload⟩).any fun bs =>
+    sendBytes .current bs none true none == some (.handed ⟨some a, payload⟩)
+
+end Checks
+
+-- uTwin GetLastMessages response octets for the schema fields checked in
+-- `UPProtocol.Examples.Execution` (relocated from that module's byte vector).
+#guard renderFields
+  [.message 2 [.message 1 (uriFields "hub" 7 1 1 32768), .message 2 (statusFields 0 none []),
+    .message 3 [.message 1 [.message 1 [.fixed64 1 28672, .fixed64 2 9223372036854775808],
+      .scalar 2 1, .message 3 (uriFields "hub" 7 1 1 32768), .scalar 5 2, .scalar 6 0,
+      .scalar 12 7], .bytes 2 []]]] =
+  [18,72,10,15,10,3,104,117,98,16,7,24,1,32,1,40,128,128,2,
+   18,2,8,0,26,49,10,45,10,18,9,0,112,0,0,0,0,0,0,17,0,0,0,0,0,0,0,128,
+   16,1,26,15,10,3,104,117,98,16,7,24,1,32,1,40,128,128,2,40,2,48,0,96,7,18,0]
+
+end UPProtocol.Wires.Protobuf.Examples

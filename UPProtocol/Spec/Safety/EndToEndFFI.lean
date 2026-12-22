@@ -357,13 +357,17 @@ def installImageBound (b : Boundaries) (p actual : Package) (s : Setup) (serial 
     Except InstallError (Receiver p) :=
   installChecked b p actual { s with locked := p.image.locked } serial
 
-/-- Typed checked reinstallation preserving non-quiescent recovery causes. -/
+/-- Typed checked reinstallation preserving non-quiescent recovery causes. The new installation
+is image-bound: the setup's strict-build lock is taken from the package image before setup
+preparation runs, so a non-`Locked` deployment state on a locked image is refused by name and
+no route build runs under it (`req~ssr-strict-lock~1`,
+`req~ssr-strict-lock-deployment-data-refused~1`). -/
 def reinstallChecked (b : Boundaries) (p actual : Package) (s : Setup) (prior : Receiver p) :
     Except InstallError (Receiver p) :=
   if prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
       !(List.range p.slots).all (fun i => (prior.cells i).stage == .free) then
     .error (.reinstallNotQuiescent prior.binding.queued.isSome)
-  else installChecked b p actual s (prior.instanceId + 1)
+  else installImageBound b p actual s (prior.instanceId + 1)
 
 /-- Same-backing restart waits for the queue, owners and all reports. Each queue
 acquisition must have advanced the monitor once before the new installation starts. -/
@@ -724,7 +728,8 @@ point or a later offer therefore made every timely report of an earlier occurren
 and blocked quiescence (`monitor.serial = binding.acquired`) forever. The wrappers below
 additionally accept a fresh report whose stamps are ordered against the last recorded emission
 (the monitor origin), record it at its own emission tick and keep the monitor clock monotone
-(`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). -/
+(`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). `runDraining` dispatches
+every already emitted report before an input that checks the open gap. -/
 
 /-- Fresh pull report acceptance: everything the governed `reportOK` accepts, plus a fresh
 report whose emission is not before the last recorded emission (`s.monitor.origin`) and not
@@ -773,6 +778,30 @@ def stepTimely (p : Package) (s : Receiver p) (e : Input) : Step p :=
 /-- `run` over `stepTimely`. -/
 def runTimely (p : Package) (s : Receiver p) (xs : List Input) : Receiver p :=
   xs.foldl (fun state e => (stepTimely p state e).next) s
+
+/-- The tick at which an input checks the open gap: a probe, an ordered service point or a
+completed receive. No other input can charge a miss. -/
+def Input.checkStamp : Input → Option Nat
+  | .observe (.probe x) => some x.stamp
+  | .observe (.service stamp) => some stamp
+  | .received _ stamp _ _ => some stamp
+  | _ => none
+
+/-- Dispatch order for one input when the binding has already emitted `emitted` pull reports.
+Before an input that checks the open gap, every report emitted at or before its check tick is
+dispatched first, in the order given, so a recorded arrival closes its gap before that gap can
+be charged. A report emitted later waits for its own dispatch
+(`req~ssr-qos-arrival-pull~2`, `req~ssr-qos-no-miss-under-threshold~1`). -/
+def drainedInputs (emitted : List QueueReport) (e : Input) : List Input :=
+  match e.checkStamp with
+  | some stamp => (emitted.filter fun a => decide (a.recorded ≤ stamp)).map Input.report ++ [e]
+  | none => [e]
+
+/-- `runTimely` with pre-check report draining: each input is paired with the reports the
+binding has emitted so far, and every step is the timely step. -/
+def runDraining (p : Package) (s : Receiver p) (xs : List (List QueueReport × Input)) :
+    Receiver p :=
+  runTimely p s (xs.flatMap fun x => drainedInputs x.1 x.2)
 
 /-- A scheduled check, publication, read and reaction, with arbitrary competing probes. -/
 def scheduledInputs (xs : List Probe) (serial : Nat) (path : Service) : List Input :=

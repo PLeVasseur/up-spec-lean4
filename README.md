@@ -1,4 +1,4 @@
-# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.6.0`)
+# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.7.0`)
 
 This project models Eclipse uProtocol in Lean 4.36.0. The [root module](UPProtocol.lean)
 imports the executable definitions, proofs, counterexamples and walkthroughs for the sealed
@@ -65,16 +65,16 @@ closure in a fresh kernel environment. The `Lean.collectAxioms` audit covers eve
 defined in the project modules. Its only permitted dependencies on axioms are `propext`,
 `Classical.choice` and `Quot.sound`.
 
-## Verified v0.6.0 counts
+## Verified v0.7.0 counts
 
 | Pinned check | Result |
 | --- | --- |
-| Source and elaborated graph | 150 modules, 397 project edges, acyclic, exact parity |
-| Source | 3,432 theorems and 4,208 `#guard` commands, excluding `#guard_msgs` |
-| Snapshot | 9,878 distinct SIDs, 3,590 citations, 0 stale, 0 missing |
-| Kernel declarations | 48,099 total, including compiler-generated declarations |
-| Theorem constants and definitions | 19,978 theorems and 24,262 definitions |
-| Other kernel declarations | 836 inductives, 2,187 constructors and 836 recursors |
+| Source and elaborated graph | 160 modules, 430 project edges, acyclic, exact parity |
+| Source | 5,449 theorems and 4,429 `#guard` commands, excluding `#guard_msgs` |
+| Snapshot | 9,878 distinct SIDs, 4,486 citations, 0 stale, 0 missing |
+| Kernel declarations | 53,771 total, including compiler-generated declarations |
+| Theorem constants and definitions | 23,962 theorems and 25,775 definitions |
+| Other kernel declarations | 877 inductives, 2,279 constructors and 878 recursors |
 | Trust audit | 0 project axioms, 0 opaque declarations, 0 disallowed dependencies |
 
 ## Scope

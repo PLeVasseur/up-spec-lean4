@@ -1701,7 +1701,7 @@ private def denialAt (t : Nat) (peer := true) : Rpc.Action :=
     match slot.request with
     | none => .poll
     | some request =>
-      match Rpc.answer request .record (.failure { code := handler } false) with
+      match Rpc.answer .unsupported request .record (.failure { code := handler } false) with
       | none => .poll
       | some response =>
         let packet : Rpc.ResponseCopy := ⟨1, response, .absent, some 1, some t⟩
@@ -2987,7 +2987,7 @@ private def canonicalDenial : Rpc.Action :=
     match s.request with
     | none => .poll
     | some r =>
-      match Rpc.answer r .record (.failure {code := .permissionDenied} false) with
+      match Rpc.answer .unsupported r .record (.failure {code := .permissionDenied} false) with
       | none => .poll
       | some resp =>
         let packet : Rpc.ResponseCopy :=
@@ -5096,5 +5096,71 @@ theorem resync_runs_on_refetch (changed : Bool) (q : Sync) (now : Nat) (s : Regi
       reconcile q now
         { s with next := fun i => if i == q.child then now + s.frequency else s.next i } r := by
   simp [resync, href]
+
+/-! ## W0D BM-07: event order separated from the deadline clock -/
+
+/-- A forward or equal reading is exactly `visit`. -/
+theorem visitClocked_forward (clock : SearchClock) (s : Search) (now : Nat) (e : Hop)
+    (fwd : s.now ≤ now) : visitClocked clock s (some now) e = visit s now e := by
+  have nb : ¬ now < s.now := by omega
+  cases hr : s.result with
+  | none => simp [visitClocked, hr, nb]
+  | some r => simp [visitClocked, visit, hr]
+
+/-- A failed read expires the pending search exactly as `visitTimed` does. -/
+theorem visitClocked_unreadable (clock : SearchClock) (s : Search) (e : Hop) :
+    visitClocked clock s none e = visitTimed s none e := rfl
+
+/-- A lawful backward step of a wall deadline clock processes the current event at the last
+accepted instant; time in the search never moves backward. -/
+theorem visitClocked_wall_backward (s : Search) (now : Nat) (e : Hop) (pending : s.result = none)
+    (back : now < s.now) : visitClocked .wall s (some now) e = visit s s.now e := by
+  simp [visitClocked, pending, back]
+
+/-- A backward step of a receipt-anchored monotonic clock is a detected rollback, a failed
+required time reading: the pending search expires with `DeadlineExceeded`. -/
+theorem visitClocked_monotonic_rollback (s : Search) (now : Nat) (e : Hop)
+    (pending : s.result = none) (back : now < s.now) :
+    (visitClocked .monotonic s (some now) e).result = some (.error .deadlineExceeded) := by
+  simp [visitClocked, pending, back, Search.stop]
+
+/-- BM-07 regression: a current non-timeout parent failure arriving with a lawful backward wall
+step (a pending branch, live parent grant, deadline not passed) is dropped by `visitTimed`,
+which leaves the search unchanged, but finishes the search as `Unavailable` under
+`visitClocked .wall`. -/
+theorem visitClocked_wall_failure_not_dropped (s : Search) (now : Nat)
+    (pending : s.result = none) (back : now < s.now) (branch : s.complete = false)
+    (live : ¬ s.deadline < s.now) (grant : s.parentExpired s.now = false) :
+    visitTimed s (some now) (.failure false) = s ∧
+      (visitClocked .wall s (some now) (.failure false)).result = some (.error .unavailable) := by
+  constructor
+  · simp [visitTimed, visit, back]
+  · simp [visitClocked, visit, pending, back, branch, live, grant, Search.stop]
+
+/-- A remaining duration below one millisecond grants nothing: the dispatch is omitted. -/
+theorem issueFine_sub_ms_omitted (q : Query) (site : Site) (nowFine deadlineFine unit : Nat)
+    (short : deadlineFine - nowFine < unit) :
+    issueFine q site nowFine deadlineFine unit = none := by
+  have : (deadlineFine - nowFine) / unit = 0 := Nat.div_eq_of_lt short
+  simp [issueFine, this]
+
+/-- On whole-millisecond samples the pre-floor grant is the held `issue`. -/
+theorem issueFine_whole_ms (q : Query) (site : Site) (now deadline unit : Nat) (pos : 0 < unit) :
+    issueFine q site (now * unit) (deadline * unit) unit = issue q site now deadline := by
+  have h1 : (deadline * unit - now * unit) / unit = deadline - now := by
+    rw [← Nat.sub_mul, Nat.mul_div_cancel _ pos]
+  have h2 : now * unit / unit = now := Nat.mul_div_cancel _ pos
+  simp [issueFine, issue, h1, h2, pos, Nat.sub_pos_iff_lt]
+
+/-- BM-07 pre-floor regression (`D = 10.0 ms`, creation at `9.6 ms`): subtracting the floored
+timestamps grants one whole millisecond, while the grant computed before flooring omits the
+dispatch. -/
+theorem issueFine_prefloor_regression (q : Query) (site : Site) (p : Host)
+    (up : ascends q = true) (parent : site.parent = some p) :
+    issue q site 9 10 = some ⟨site.host, p, q.method, q.pattern, 9, 1⟩ ∧
+      issueFine q site 9600 10000 1000 = none := by
+  constructor
+  · simp [issue, up, parent]
+  · exact issueFine_sub_ms_omitted q site 9600 10000 1000 (by decide)
 
 end UPProtocol.Execution.Discovery

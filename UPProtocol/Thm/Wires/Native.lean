@@ -49,15 +49,78 @@ theorem tie_value (bs : Bytes) (p : bs.length = 48) :
     selectResponse 48 bs = some .value ↔ field bs 29 1 = 0 ∧ field bs 30 2 = 0 := by
   simp [selectResponse,p]
 
+/-- The Stage-5 effective ceiling is exactly 8192 bytes. -/
+theorem NativeProfile.v1_ceiling : NativeProfile.v1.ceiling = 8192 := by decide
+
+/-- Zero regression to Stage-5: `setup` is, by definition, `setupFor` at `NativeProfile.v1`. -/
+theorem setupFor_v1_eq_setup (a : Agreement) (h : Nat) :
+    setupFor NativeProfile.v1 a h = setup a h := rfl
+
+/-- Zero regression to Stage-5: `complete` is, by definition, `completeFor` at `v1`. -/
+theorem completeFor_v1_eq_complete (a : Agreement) (r : Release) (fs : List Leaf) :
+    completeFor NativeProfile.v1 a r fs = complete a r fs := rfl
+
+/-- No profile ceiling exceeds the 32-bit wire `Length` field. -/
+theorem NativeProfile.ceiling_le_wire (p : NativeProfile) : p.ceiling ≤ wireU32Max :=
+  Nat.min_le_right _ _
+
+/-- No profile ceiling exceeds the profile's own cap. -/
+theorem NativeProfile.ceiling_le_cap (p : NativeProfile) :
+    p.ceiling ≤ p.maxProtectedExtent :=
+  Nat.min_le_left _ _
+
+/-- A profile cap above the 32-bit wire field is clamped to `wireU32Max`. -/
+theorem NativeProfile.ceiling_clamped (p : NativeProfile)
+    (big : p.maxProtectedExtent > wireU32Max) : p.ceiling = wireU32Max :=
+  Nat.min_eq_right (Nat.le_of_lt big)
+
+/-- A profile whose cap exceeds `wireU32Max` sets up exactly like the same-named profile capped at
+`wireU32Max`: the clamp, not the caller's number, decides every extent refusal. -/
+theorem setupFor_clamps_above_u32_max (p : NativeProfile)
+    (big : p.maxProtectedExtent > wireU32Max) (a : Agreement) (h : Nat) :
+    setupFor p a h = setupFor ⟨p.name, wireU32Max⟩ a h := by
+  have same : p.ceiling = NativeProfile.ceiling ⟨p.name, wireU32Max⟩ := by
+    rw [NativeProfile.ceiling_clamped p big]
+    simp [NativeProfile.ceiling]
+  unfold setupFor completeFor
+  rw [same]
+
+/-- Every accepted protected route fits both the selected profile cap and the 32-bit wire
+`Length` field, for an arbitrary caller profile. -/
+theorem setupFor_extent_bounded (p : NativeProfile) (a : Agreement) (h : Nat) (prot : h ≠ 0)
+    (ok : setupFor p a h = none) :
+    extent a h ≤ p.maxProtectedExtent ∧ extent a h ≤ wireU32Max := by
+  unfold setupFor at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i fits
+  have le : extent a h ≤ p.ceiling := Nat.le_of_not_lt fun lt => fits ⟨prot, lt⟩
+  exact ⟨Nat.le_trans le p.ceiling_le_cap, Nat.le_trans le p.ceiling_le_wire⟩
+
+/-- Generic form of the extent refusal: above the profile ceiling, setup names `.extent`. -/
+theorem setupFor_extent_refused (p : NativeProfile) (a : Agreement) (h : Nat)
+    (family : h = 32 ∨ h = 48) (layout : a.expected = a.built)
+    (align : a.expected.alignment ≠ 0) (registry : a.deployment.valid = true)
+    (encoding : a.deployment.native = some a.encoding) (large : p.ceiling < extent a h) :
+    setupFor p a h = some ⟨a.route, a.expected.typeID, .extent⟩ := by
+  rcases family with rfl | rfl <;>
+    simp [setupFor, supportedHeader, ← layout, align, registry, encoding, large]
+
 /-- Unsupported geometry is rejected before checking layouts or constructing byte lists. -/
 theorem setup_header_refused (a : Agreement) (h : Nat) (bad : supportedHeader h = false) :
     setup a h = some ⟨a.route, a.expected.typeID, .header⟩ := by
-  simp [setup, bad]
+  simp [setup, setupFor, bad]
 
 /-- Fixed path constraints, header family and alignment hold on every accepted route. -/
 theorem setup_boundaries (a : Agreement) (h : Nat) (ok : setup a h = none) :
     (h = 0 ∨ h = 32 ∨ h = 48) ∧ a.expected.alignment ≠ 0 ∧ eligiblePath a h = true := by
-  unfold setup at ok
+  unfold setup setupFor at ok
   split at ok
   · contradiction
   split at ok
@@ -86,8 +149,8 @@ theorem protected_extent_refused (a : Agreement) (h : Nat) (family : h = 32 ∨ 
     (registry : a.deployment.valid = true) (encoding : a.deployment.native = some a.encoding)
     (large : 8192 < extent a h) :
     setup a h = some ⟨a.route, a.expected.typeID, .extent⟩ := by
-  rcases family with rfl | rfl <;>
-    simp [setup, supportedHeader, ← layout, align, registry, encoding, large]
+  exact setupFor_extent_refused _ a h family layout align registry encoding
+    (NativeProfile.v1_ceiling ▸ large)
 
 /-- Setup proves exact alignment of the released CRC positions with checked field positions. -/
 theorem span_correspondence (a : Agreement) (h : Nat) (protectedRoute : h ≠ 0)
@@ -95,7 +158,8 @@ theorem span_correspondence (a : Agreement) (h : Nat) (protectedRoute : h ≠ 0)
     ∃ r fs, a.release = some r ∧ flatten [] 0 a.expected.size a.expected.layout = some fs ∧
       a.built = r.identity ∧ r.encoding = a.encoding ∧ r.spans.flatMap positions = readable fs ∧
       r.profile = "e2e-native-v1" ∧ extent a h ≤ 8192 := by
-  unfold setup at ok
+  unfold setup setupFor at ok
+  rw [NativeProfile.v1_ceiling] at ok
   split at ok
   · contradiction
   split at ok
@@ -114,7 +178,7 @@ theorem span_correspondence (a : Agreement) (h : Nat) (protectedRoute : h ≠ 0)
   rename_i r hr
   split at ok
   · rename_i good
-    simp [complete] at good
+    simp [completeFor, NativeProfile.v1] at good
     refine ⟨r,fs,hr,hf,?_⟩
     grind
   · contradiction
@@ -182,7 +246,8 @@ theorem profile_geometries :
     extent pair 48 = 128 ∧ 40 + (meaningful pair 48 (List.replicate 128 0)).length = 49 := by
   refine ⟨?_,?_,by decide⟩
   all_goals
-    simp (disch := decide) [setup,geometry,extent,offset,flatten,guard,complete,width,
+    simp (disch := decide) [setup,setupFor,geometry,extent,offset,flatten,guard,completeFor,
+      NativeProfile.v1,width,
       readable, List.mergeSort_of_pairwise, ite_eq_left, supportedHeader, eligiblePath,
       Trust.eligible] <;> decide
 
@@ -198,6 +263,50 @@ theorem excluded_gap_control :
       integrity .response bs (meaningful a 48 bs) true = true ∧
       integrity .response changed (meaningful a 48 changed) true = true := by
   exact ⟨profile_geometries.2.1, by decide +kernel⟩
+
+/-- A sparse two-field Value of `size` bytes at `align`, released under profile name `name`. -/
+private def sparseFrame (size align : Nat) (name : String) : Agreement :=
+  let layout := Layout.pair (.field "flag" 0 1 1 (.scalar .u8 1 1))
+    (.field "word" 8 8 8 (.scalar .u64 1 8))
+  let i := Identity.mk "Frame" size align layout "le64" true
+  ⟨"Camera",i,i,0xf0e2,some ⟨i,0xf0e2,[⟨0,1⟩,⟨8,8⟩],name⟩,1,⟨some 0xf0e2,[]⟩,
+    .direct ⟨some 2,2,true,2⟩,none,none⟩
+
+/-- Illustrative 64 KiB automotive camera/lidar profile (not a Stage-5 profile). -/
+private def camera64k : NativeProfile := ⟨"e2e-native-camera-64k", 65536⟩
+
+/-- Illustrative caller profile whose cap (2^40) exceeds the 32-bit wire field. -/
+private def huge40 : NativeProfile := ⟨"e2e-native-huge", 2^40⟩
+
+/-- Custom-profile witness. A 65536-byte protected extent is accepted under a 64 KiB profile and
+refused by Stage-5 `setup`. The release must name the selected profile: a `v1` release is refused
+under the 64 KiB profile. On a `2^40` profile the clamp still accepts `E = wireU32Max` and refuses
+`E = wireU32Max + 1`. -/
+theorem setupFor_custom_profile_witness :
+    extent (sparseFrame 65472 64 camera64k.name) 48 = 65536 ∧
+    setupFor camera64k (sparseFrame 65472 64 camera64k.name) 48 = none ∧
+    setup (sparseFrame 65472 64 camera64k.name) 48 = some ⟨"Camera", "Frame", .extent⟩ ∧
+    setup (sparseFrame 65472 64 "e2e-native-v1") 48 = some ⟨"Camera", "Frame", .extent⟩ ∧
+    setupFor camera64k (sparseFrame 65472 64 "e2e-native-v1") 48 =
+      some ⟨"Camera", "Frame", .spans⟩ ∧
+    extent (sparseFrame (wireU32Max - 48) 1 huge40.name) 48 = wireU32Max ∧
+    setupFor huge40 (sparseFrame (wireU32Max - 48) 1 huge40.name) 48 = none ∧
+    extent (sparseFrame (wireU32Max - 47) 1 huge40.name) 48 = wireU32Max + 1 ∧
+    setupFor huge40 (sparseFrame (wireU32Max - 47) 1 huge40.name) 48 =
+      some ⟨"Camera", "Frame", .extent⟩ := by
+  refine ⟨by decide, ?_, ?_, ?_, ?_, by decide, ?_, by decide, ?_⟩
+  · simp (disch := decide) [setupFor, sparseFrame, camera64k, extent, offset, flatten, guard,
+      completeFor, width, readable, List.mergeSort_of_pairwise, ite_eq_left, supportedHeader,
+      eligiblePath, Trust.eligible, NativeProfile.ceiling, wireU32Max] <;> decide
+  · exact setupFor_extent_refused _ _ 48 (by decide) rfl (by decide) (by decide) rfl (by decide)
+  · exact setupFor_extent_refused _ _ 48 (by decide) rfl (by decide) (by decide) rfl (by decide)
+  · simp (disch := decide) [setupFor, sparseFrame, camera64k, extent, offset, flatten, guard,
+      completeFor, width, readable, List.mergeSort_of_pairwise, ite_eq_left, supportedHeader,
+      eligiblePath, Trust.eligible, NativeProfile.ceiling, wireU32Max] <;> decide
+  · simp (disch := decide) [setupFor, sparseFrame, huge40, extent, offset, flatten, guard,
+      completeFor, width, readable, List.mergeSort_of_pairwise, ite_eq_left, supportedHeader,
+      eligiblePath, Trust.eligible, NativeProfile.ceiling, wireU32Max] <;> decide
+  · exact setupFor_extent_refused _ _ 48 (by decide) rfl (by decide) (by decide) rfl (by decide)
 
 /-- Membership failure does not evaluate time, identifiers or native admission. -/
 theorem screened_missing (m : Mode) (a : Agreement) (f : Frame) (p : Plan)
@@ -1314,5 +1423,44 @@ theorem timedReply_completes (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
     simp only [hadm, Option.map_some, Option.some.injEq] at img
     subst img
     simp [timedReply, tied, h, hadm, Except.toOption]
+
+/-! ## W0D P4-X1: the claim-threaded timed reply -/
+
+/-- The claim-threaded timed reply is observationally the timed reply: acquiring the claim,
+judging under it and committing the held token on the claimed state yield exactly the report,
+client update and completion of `timedReply`. -/
+theorem timedReplyClaimed_eq (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
+    (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat) :
+    timedReplyClaimed c tie a f now op created ttl = timedReply c tie a f now op created ttl := by
+  cases h : Rpc.correlate c tie with
+  | none => simp [timedReplyClaimed, timedReply, Rpc.acquireClaim, h]
+  | some token =>
+    simp only [timedReplyClaimed, timedReply, Rpc.acquireClaim_eq h, h,
+      Rpc.commitHeld_refines_step]
+    rfl
+
+/-- The claim-threaded reply returns a released claim on every tied arrival. -/
+theorem timedReplyClaimed_releases (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
+    (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token) :
+    ((timedReplyClaimed c tie a f now op created ttl).client.map (·.call.claimed)) =
+      some false := by
+  simp only [timedReplyClaimed, Rpc.acquireClaim_eq tied]
+  simp [Rpc.commitHeld_arrival_releases]
+
+/-- A tied arrival refused at storage on the claim-threaded path commits `.storage` on the
+claimed state, exactly as the held timed reply steps it. -/
+theorem timedReplyClaimed_storage_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
+    (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token)
+    (h : (screened (.reply c tie) a f c.plan
+      (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
+      (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).outcome =
+        .error .storage) :
+    (timedReplyClaimed c tie a f now op created ttl).client =
+      some (Rpc.commitHeld (Rpc.claimed token) now (.arrival token.held
+        (.error .storage : Except Rpc.Failure (Rpc.Outcome Shape)))) := by
+  rw [timedReplyClaimed_eq, Rpc.commitHeld_refines_step]
+  exact timedReply_storage_refused c tie a f now op created ttl token tied h
 
 end UPProtocol.Wires.Native

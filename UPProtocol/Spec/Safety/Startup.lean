@@ -1931,7 +1931,10 @@ def findingBound (s : Setup) : Nat :=
 /-- Capacity preflight: the complete-report capacity `C` required for this setup
 configuration, computed from setup data alone before any route-build or transition policy check
 runs. It covers every section, finding, named refusal, prerequisite skip and refusal path,
-enumerating the deduplicated `guaranteeScopes` union in both row and refusal terms. -/
+enumerating the deduplicated `guaranteeScopes` union in both row and refusal terms. The
+strict-lock row is charged whenever the setup carries the lock or runs the `Locked` state, which
+only a locked image offers, so a setup whose lock flag drifted from its image is sized exactly
+like the image-bound setup (`req~ssr-strict-lock~1`). -/
 def requiredCapacity (s : Setup) : Nat :=
   let routes := s.routes.length
   let issues := s.evidence.issues.length
@@ -1941,7 +1944,8 @@ def requiredCapacity (s : Setup) : Nat :=
     2 * (2 * (plannedKeys s).length + (checklist s).length) +
     7 * findingBound s +
     (2 * issues + s.evidence.acks.length) * (1 + routes) + 7 * routes +
-    (3 * routes * routes + 4 + (if s.locked then 1 else 0) + 5 * routes + findingBound s +
+    (3 * routes * routes + 4 + (if s.locked || s.mode == .locked then 1 else 0) + 5 * routes +
+      findingBound s +
       4 * gScopes + (helperRequests s).length)
 
 /-- Refusal-path dispositions completed when `errors` is non-empty, or empty on admission

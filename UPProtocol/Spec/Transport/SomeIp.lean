@@ -590,6 +590,14 @@ def sdResult (stack : SdStack) (bs : Bytes) : Option (List SdObservation) := do
 def declaredLength? (bs : Bytes) : Option Nat :=
   if 8 ≤ bs.length then some (number bs 4 4) else none
 
+/-- Validate the full mathematical length before narrowing the reassembled header.
+The segmented no-return variant is subject to the same representability check. -/
+def finishReassembly (w : Wire) (body : Bytes) : Stage :=
+  if 8 + body.length < 2^32 then
+    let x := { w with kind := w.kind - 32, body, length := UInt32.ofNat (8 + body.length) }
+    if x.kind == 1 then .noReturn else .dispatch x
+  else .reassemblyFailed
+
 /-- IN1–4, including control demultiplexing before application dispatch. Once the 8-byte header
 prefix holding Length is present, a Length below 8 is discarded immediately before withholding
 (`dsn~up-transport-someip-in1-short-length-ignored~2`), and an overlong unit whose length exceeds
@@ -614,8 +622,7 @@ def inbound (c : Contract) (ctx : Context) (bs : Bytes) (more : Bool)
     else match reassembly with
       | .pending => .withheld
       | .failed => .reassemblyFailed
-      | .assembled body =>
-        joint { w with kind := w.kind - 32, body, length := UInt32.ofNat (8 + body.length) }
+      | .assembled body => finishReassembly w body
 
 /-- Local attempt record retained through the deployment's duplicate-delivery window. -/
 structure SdAttempt where

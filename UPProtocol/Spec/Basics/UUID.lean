@@ -18,7 +18,7 @@ basics/uattributes.adoc:302–307,342–350, `dsn~up-attributes-id~3`,
 
 namespace UPProtocol.Basics
 
-/-- Protobuf can carry two unsigned 64-bit words even when the UUID is not v7. -/
+/-- A serialized wire format can carry two unsigned 64-bit words even when the UUID is not v7. -/
 structure UUID where
   /-- Most significant word. -/
   msb : Fin (2^64)

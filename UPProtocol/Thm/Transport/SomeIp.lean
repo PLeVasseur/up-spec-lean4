@@ -356,7 +356,7 @@ theorem timeout_not_retried (s : Service) (n now later : Nat) :
   cases issued : s.cache.due.lookup n with
   | none => simp [offerTimeout,issued]
   | some m =>
-    cases result : (deliver s m now).1 <;> simp [offerTimeout,issued,result,count,gone]
+    cases result : (deliverChecked s m now).1 <;> simp [offerTimeout,issued,result,count,gone]
 
 /-- Settlement past the deadline makes one real offer, also when the FIFO is full. -/
 theorem late_settlement :
@@ -1190,6 +1190,36 @@ theorem in1_overlong_unit_discarded_even_when_more (c : Contract) (ctx : Context
     · have hNotLt : ¬(bs.length < w.length.toNat + 8) := by omega
       simp [hNotLt]
 
+/-- The first overflowing reassembly and every larger one fail before conversion. -/
+theorem reassembly_overflow (w : Wire) (body : Bytes) (overflow : 2^32 ≤ 8 + body.length) :
+    finishReassembly w body = .reassemblyFailed := by
+  simp [finishReassembly, Nat.not_lt.mpr overflow]
+
+/-- Every dispatched reassembly has the exact positive mathematical length. -/
+theorem reassembly_exact_length (w x : Wire) (body : Bytes)
+    (sent : finishReassembly w body = .dispatch x) :
+    x.length.toNat = 8 + body.length ∧ 0 < x.length.toNat := by
+  unfold finishReassembly at sent
+  split at sent
+  · rename_i fits
+    dsimp only at sent
+    split at sent
+    · contradiction
+    · cases sent
+      have exactLen : (UInt32.ofNat (8 + body.length)).toNat = 8 + body.length :=
+        Nat.mod_eq_of_lt fits
+      exact ⟨exactLen, by dsimp only; rw [exactLen]; omega⟩
+  · contradiction
+
+/-- A well-framed segmented request at the first wrapping length is refused by IN4.
+The symbolic body avoids constructing a four-gigabyte fixture. -/
+theorem inbound_wrapping_length_regression (body : Bytes) (size : body.length = 2^32 - 8) :
+    inbound { method with segment := true } (runtime 1000).ctx
+      ((answerBytes 1).set 14 32) false (.assembled body) = .reassemblyFailed := by
+  exact reassembly_overflow
+    { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 32 }
+    body (by omega)
+
 section FramingStage5Guards
 -- 8-byte and 12-byte partial headers with Length < 8 are discarded even when `more = true`.
 #guard inbound method (runtime 1000).ctx [0,3,0,7,0,0,0,7] true == .discarded
@@ -1411,6 +1441,17 @@ theorem fw10_offer_past_deadline_releases (c : Contract) (s : Service) (n now : 
   simp only [offer, hTen, hPhase, hPast, ↓reduceIte, expire, hNotLe, count]
   exact byTenure_release_none_of_unique s.cache n now e hTen hUnique
 
+/-- Delivery only updates Classic state, leaving the correlation journal untouched. -/
+theorem deliverChecked_cache (s : Service) (m : Message) (now : Nat) :
+    (deliverChecked s m now).2.cache = s.cache := by
+  simp only [deliverChecked]
+  split
+  · rfl
+  · split
+    · rfl
+    · split <;> rfl
+    · split <;> rfl
+
 /-- `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`: an `offer` step on a uniquely-tenured
 claimed forward entry either releases it (FW7/FW9/FW10) or leaves `journal` identical (FW8, while
 advancing `reoffers`). -/
@@ -1422,24 +1463,10 @@ private theorem offer_releases_or_preserves_journal (c : Contract) (s : Service)
   by_cases hPast : t > e.deadline
   · exact Or.inl (fw10_offer_past_deadline_releases c s n t e ans hTen hPhase hPast hUnique)
   · simp only [offer, hTen, hPhase, hPast, ↓reduceIte]
-    have hDelCache : (deliver s ans t).2.cache = s.cache := by
-      unfold deliver
-      by_cases hv : (!ans.valid || !ans.fresh t) = true
-      · simp [hv]
-      · simp only [hv]
-        cases s.mechanism with
-        | leg _ => rfl
-        | pull =>
-          by_cases hp : (!s.classic.config.pull || s.classic.fifo.length ≥ s.bound) = true <;>
-            simp [hp]
-        | push =>
-          dsimp only
-          by_cases hp : (!s.classic.config.push ||
-              (Classic.arrive s.classic (some ans) t).owed.length == s.classic.owed.length ||
-              (Classic.arrive s.classic (some ans) t).owed.length > s.bound) = true <;> simp [hp]
+    have hDelCache := deliverChecked_cache s ans t
     rw [hDelCache]
     simp only [endOffer, hTen, hPhase, hPast, ↓reduceIte]
-    cases (deliver s ans t).1 with
+    cases (deliverChecked s ans t).1 with
     | accepted =>
       exact Or.inl (byTenure_release_none_of_unique s.cache n t e hTen hUnique)
     | refused => exact Or.inr (by simp [scheduleReoffer])
@@ -2571,8 +2598,19 @@ end EventTraces
 theorem deliverChecked_denied_push (s : Service) (m : Message) (now : Nat)
     (hm : s.mechanism = .push) (hd : Classic.messageDenied s.classic.config m = true) :
     deliverChecked s m now = (.refused, s) := by
-  simp [deliverChecked, deliver, hd, hm, Classic.arrive]
-  rw [← hm]
+  simp only [deliverChecked, hm]
+  simp [hd]
+
+/-- A single draining match blocks the whole push, regardless of spare capacity or
+the presence of another active match. The refusal preserves every prior obligation. -/
+theorem deliverChecked_draining_atomic (s : Service) (m : Message) (now : Nat)
+    (push : s.mechanism = .push) (k : Classic.Registration) (registered : k ∈ s.classic.listeners)
+    (draining : s.classic.drainingKey k) (hit : k.pattern.accepts s.classic.config.localName m) :
+    deliverChecked s m now = (.refused, s) := by
+  have blocked : s.classic.listeners.any (fun j => s.classic.drainingKey j &&
+      j.pattern.accepts s.classic.config.localName m) = true :=
+    List.any_eq_true.mpr ⟨k, registered, by simp [draining, hit]⟩
+  simp only [deliverChecked, push, blocked, Bool.true_or, ↓reduceIte, ite_self]
 
 /-- A still-private draft whose scope is quarantined never activates: the settlement reports
 `Unavailable` and drops the draft as refused, keeping the cursor
@@ -2621,6 +2659,31 @@ private def msg (n : Nat) : Message :=
   { id := ⟨UInt64.ofNat (1000 * 65536 + 0x7000 + n), 0x8000000000000001⟩
     source := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩, kind := .publish, priority := .cs1, ttl := some 50 }
 private def reg : Classic.Registration := ⟨⟨(msg 0).source, none⟩, 42⟩
+
+/-- A matching drain cannot produce a partial commitment, even with ample space.
+After the drain, capacity for just one still refuses the entire two-listener batch. -/
+theorem checked_push_atomic_regression :
+    let other := { reg with listener := 43 }
+    let a := (Classic.register (Classic.register { config := pushCfg } reg).2 other).2
+    let s : Service := { classic := a, mechanism := .push, bound := 2 }
+    let d := { s with classic := { a with draining := [(reg, 0)] } }
+    let small := { s with bound := 1 }
+    deliverChecked d (msg 0) 1000 = (.refused, d) ∧
+      deliverChecked small (msg 0) 1000 = (.refused, small) ∧
+      (deliverChecked s (msg 0) 1000).2.classic.owed.map (·.key) = [other, reg] := by
+  decide +kernel
+
+/-- Requests, events, forward answers and timeouts cannot enter a barred pull FIFO.
+The corresponding permitted deliveries each append one message. -/
+theorem checked_ingress_regression :
+    let s := (rpc 4).service
+    let barred := { s with classic.config.denied := ["client", "service", "device1"] }
+    let sizes := fun (x : Service) =>
+      [(receiveRequest method x (runtime 1000) { ansWire with kind := 0 } .accepted),
+       (receiveEvent pubCfg x (runtime 1000) { ansWire with kind := 2, resource := 0x8001 } none),
+       (receiveAnswer method { x with cache := openFwd } (runtime 1050) ansWire),
+       (offerTimeout { x with cache.due := [(0, msg 0)] } 0 1000)].map (·.classic.fifo.length)
+    sizes s = [1,1,1,1] ∧ sizes barred = [0,0,0,0] := by decide +kernel
 
 /-- `H3-04` translator regression on the Hammer-3 fixture: the post-start delivery is refused, no
 fresh callback starts, and the push unregistration completes after the in-flight return. -/
@@ -2840,13 +2903,8 @@ private theorem classic_arriveChecked_commits_shown (a : Classic.Service) (m : M
     have hmem := List.fst_mem_of_mem_zipIdx hk
     simp only [Option.map_some, Option.some.injEq] at he
     subst he
-    simp only [List.mem_filter] at hmem
-    obtain ⟨hshown, _⟩ := hmem
-    by_cases hd : Classic.messageDenied a.config m = true
-    · simp [hd] at hshown
-    · simp only [Option.any_some, hd, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
-        Bool.not_eq_true'] at hshown
-      exact ⟨hshown.1, hshown.2⟩
+    simp only [List.mem_filter, Bool.not_eq_true'] at hmem
+    exact hmem.1
 
 /-- `S1-1` (stale completion): an unblocked stale push token completes with `NotFound` and
 changes nothing but its own, already dead, draining mark. -/
@@ -2900,10 +2958,9 @@ theorem deliverChecked_commits_shown (s : Service) (m : Message) (now : Nat) :
       (i.key ∈ s.classic.listeners ∧ s.classic.drainingKey i.key = false) := by
   intro i hi
   have harr := classic_arriveChecked_commits_shown s.classic m now i
-  simp only [Classic.arriveChecked, Option.any_some] at harr
-  simp only [deliverChecked, deliver] at hi
+  simp only [deliverChecked] at hi
   repeat' (split at hi)
-  all_goals first | exact Or.inl hi | exact harr hi | (apply harr; simp_all)
+  all_goals first | exact Or.inl hi | exact harr hi
 
 /-- `S1-1` (stale completion): while registration `k`'s current generation drains, a stale push
 token's resume leaves the queue as it was and the next checked delivery owes nothing to `k`. -/

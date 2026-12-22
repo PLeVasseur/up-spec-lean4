@@ -5,7 +5,9 @@ import UPProtocol.Spec.Execution.Wire
 
 ## Main definitions
 The cache represents arrival order. `keepNewest` is a separate consumer policy.
-`encode` projects to protobuf records. `bytes` serializes the modeled Publish profile.
+`encode` projects to response records. `payload` and `publicationFields` give the modeled
+Publish profile as format-neutral schema fields (`UPProtocol.Basics.Field`); the serialized
+wire format that renders them is chosen by the binding, not here.
 
 ## up-spec References
 * up-l3/utwin/v2/README.adoc:146-157,224-226,256-280,331-359,387-398,452-506
@@ -192,22 +194,22 @@ structure Field where
 def encode (rs : List Response) : List Field :=
   rs.map fun r => ⟨2, r.topic, r.status, r.message⟩
 
-/-- Decode at the protobuf record boundary, rejecting accidental field 1. -/
+/-- Decode at the record boundary, rejecting accidental field 1. -/
 def decode (fs : List Field) : Option (List Response) :=
   fs.mapM fun f => if f.tag = 2 then some ⟨f.key, f.status, f.value⟩ else none
 
-/-- Serialize Publish with explicit attributes, UUID halves and optional payload. -/
-def publicationBytes (p : Publication) : Bytes :=
-  let id := Proto.fixed 1 p.id.high ++ Proto.fixed 2 p.id.low
-  let header := Proto.blob 1 id ++ Proto.scalar 2 1 ++ Proto.blob 3 (Proto.uri p.topic) ++
-    Proto.scalar 5 p.priority.rank ++ Proto.scalar 6 p.ttl.toNat ++
-    p.data.toList.flatMap (fun b => Proto.scalar 12 b.1.toNat)
-  Proto.blob 1 header ++ p.data.toList.flatMap (fun b => Proto.blob 2 b.2)
+/-- Publish schema fields with explicit attributes, UUID halves and optional payload. -/
+def publicationFields (p : Publication) : List Basics.Field :=
+  let id : List Basics.Field := [.fixed64 1 p.id.high, .fixed64 2 p.id.low]
+  let header : List Basics.Field := [.message 1 id, .scalar 2 1, .message 3 p.topic.fields,
+    .scalar 5 p.priority.rank, .scalar 6 p.ttl.toNat] ++
+    p.data.toList.map (fun b => .scalar 12 b.1.toNat)
+  .message 1 header :: p.data.toList.map (fun b => .bytes 2 b.2)
 
-/-- Serialize the projected response, with one outer length-delimited field per entry. -/
-def bytes (rs : List Response) : Bytes :=
-  (encode rs).flatMap fun f =>
-    Proto.blob f.tag (Proto.blob 1 (Proto.uri f.key) ++ Proto.blob 2 (Proto.status f.status) ++
-      f.value.toList.flatMap (fun p => Proto.blob 3 (publicationBytes p)))
+/-- The projected response as schema fields, with one outer nested field per entry. -/
+def payload (rs : List Response) : List Basics.Field :=
+  (encode rs).map fun f =>
+    .message f.tag ([.message 1 f.key.fields, .message 2 f.status.fields] ++
+      f.value.toList.map (fun p => .message 3 (publicationFields p)))
 
 end UPProtocol.Execution.Twin

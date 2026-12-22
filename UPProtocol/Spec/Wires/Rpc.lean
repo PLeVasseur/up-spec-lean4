@@ -579,6 +579,92 @@ timeout reports. Expiry strictly after `D` or on a failed read also revokes a pr
 claim; at `t = D` the call stays pending. -/
 def expire (c : Client) (now : Nat) : Update := step (α := Unit) c (some now) .timer
 
+/-! ### Atomic arrival claim threaded through the reply pipelines
+
+`Claim c` is evidence over the *free* pre-state, so it cannot be handed to a later transition on
+the claimed state. `HeldClaim c` is the matching evidence over the claimed state itself: the
+reservation is published (`claimed = true`) for exactly the tied tenure. `acquireClaim` takes
+the claim in one exclusive step and returns the claimed state with its `HeldClaim` token; a
+concurrent arrival correlating against that state is refused (`correlate` needs
+`claimed = false`). `commitHeld` consumes the token on the claimed state and releases the
+reservation on every exit, so the one serialized decision order
+(`dsn~communication-layer-rpc-client-terminal-event~2`) is carried by the state itself
+(`req~rpc-claim-correlation-key~1`, `req~rpc-mismatch-claim~1`). A split
+implementation re-validates the current state with `HeldClaim.check` before committing. -/
+
+/-- A published arrival claim on the claimed state, for exactly the tied tenure. -/
+structure HeldClaim (c : Client) where
+  /-- Observed tie. -/
+  observed : Tenure
+  /-- Exactly this generation. -/
+  same : observed = c.tenure
+  /-- Method-specific declaration. -/
+  method : c.plan.key.resource = c.tenure.method
+  /-- Response route evidence. -/
+  response : c.plan.key.kind = .response
+  /-- Call is still pending. -/
+  pending : c.openCall = true
+  /-- The reservation is published: this arrival owns the claim. -/
+  busy : c.claimed = true
+
+/-- Hand a free-state claim to the claimed state it publishes. -/
+def Claim.held {c : Client} (token : Claim c) : HeldClaim (claimed token) :=
+  ⟨token.observed, token.same, token.method, token.response, token.pending, rfl⟩
+
+/-- Take the arrival claim in one exclusive step: the claimed state and its held token. -/
+def acquireClaim (c : Client) (t : Tenure) : Option ((c' : Client) × HeldClaim c') :=
+  (correlate c t).map fun token => ⟨claimed token, token.held⟩
+
+/-- Re-validate a held claim against the current state, for a split lowering that commits in a
+later step: the call is still pending, still claimed and still the observed tenure. -/
+def HeldClaim.check (c : Client) (t : Tenure) : Option (HeldClaim c) :=
+  if h : t = c.tenure ∧ c.plan.key.resource = c.tenure.method ∧
+      c.plan.key.kind = .response ∧ c.openCall = true ∧ c.claimed = true then
+    match h with
+    | ⟨same,method,kind,live,busy⟩ => some ⟨t,same,method,kind,live,busy⟩
+  else none
+
+/-- Release a held claim with a frame refusal, keeping the call's tenure. -/
+def HeldClaim.refuse {c : Client} (_held : HeldClaim c) (why : Failure) : Client :=
+  {c with claimed := false, last := some why}
+
+/-- Release a held claim on acceptance. Advice is the only accepted nonterminal case. -/
+def HeldClaim.accept {α : Type} {c : Client} (_held : HeldClaim c) : Outcome α → Client
+  | .advisory k => {c with claimed := false, advisory := some k}
+  | _ => {c with claimed := false, openCall := false}
+
+/-- An event on the claimed state: the idle timer, or the checked arrival holding the claim. -/
+inductive HeldClaimEvent (c : Client) (α : Type) where
+  /-- No arrival competes at this instant. -/
+  | timer
+  /-- The arrival that holds the published claim, with its decision. -/
+  | arrival (held : HeldClaim c) (decision : Except Failure (Outcome α))
+
+/-- Commit a decision on the claimed state. It follows `step` exactly, but its input is the state
+with the reservation published, and every exit (refusal, advisory, terminal, expiry) releases the
+reservation. An expiring timer revokes the claim and closes the call once. -/
+def commitHeld {α : Type} (c : Client) (now : Option Nat) (event : HeldClaimEvent c α) : Update :=
+  let stop := fun x : Client => Update.mk {x with openCall := false} (some (timeoutName x))
+  match event with
+  | .timer =>
+    if c.openCall && now.all (fun t => c.deadline < t) then stop {c with claimed := false}
+    else {call := c}
+  | .arrival _ (.error .ttl) => stop {c with claimed := false}
+  | .arrival _ (.error .clockFailure) => stop {c with claimed := false}
+  | .arrival held (.error why) =>
+    if now.any (fun t => t ≤ c.deadline) then {call := held.refuse why}
+    else stop (held.refuse why)
+  | .arrival held (.ok result) =>
+    if now.any (fun t => t ≤ c.deadline) then {call := held.accept result}
+    else stop {c with claimed := false}
+
+/-- Due-first commit: a call strictly past `D`, or with a failed wall read, expires by the timer
+alone before the held arrival acts; otherwise the held arrival commits. -/
+def commitHeldDueFirst {α : Type} (c : Client) (now : Option Nat) (event : HeldClaimEvent c α) :
+    Update :=
+  if c.openCall && now.all (fun t => c.deadline < t) then commitHeld (α := Unit) c now .timer
+  else commitHeld c now event
+
 /-- Server-side wire disposition, separate from the client's numerical validation. -/
 inductive Answer where
   /-- Send nothing. -/

@@ -1,4 +1,4 @@
-import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Basics.Status
 import UPProtocol.Spec.Execution.Discovery
 import UPProtocol.Spec.Execution.Rpc
 import UPProtocol.Spec.Execution.Subscription
@@ -503,14 +503,19 @@ private def ent2 : Entry := fromParent 0 0 10 (.service svcUriA) .localAuth 2 1 
 #guard (agrees ent1 ent2) == false
 end UPProtocol.Execution.Discovery.M9_256.CISRW256
 
-/-! ### SRW-010 (M1, impact HIGH): `UPProtocol.Basics.Proto.UStatus.ucode?`. Mutant at
-`UPProtocol/Spec/Basics/Proto.lean:343` replaces `if 0 ≤ s.code.toInt then` with
+/-! ### SRW-010 (M1, impact HIGH): `UPProtocol.Basics.UStatus.ucode?` (relocated by Option 1B
+from `UPProtocol.Basics.Proto.UStatus.ucode?`; mutant site formerly
+`UPProtocol/Spec/Basics/Proto.lean:343`, now `UPProtocol/Spec/Basics/Status.lean:45`). The
+mutant replaces `if 0 ≤ s.code.toInt then` with
 `if 0 < s.code.toInt then`. Guard SHA-256
 `dc737f6be5da86de35391f50be0f62657faa99c7829e2a3689d665b1f9ccb86b` from M1-RESULTS.json
-(`regression_guard`); import hoisted; wrapped in namespace X.CISRW010. Wave 0A v2 live replay:
+(`regression_guard`) is provenance of the pre-relocation guard unit: its hashed text includes the
+former `import UPProtocol.Spec.Basics.Proto` and `open UPProtocol.Basics.Proto` lines, so it does
+not hash the relocated unit. Only those two lines changed; the `#guard` command below is
+byte-identical. Import hoisted; wrapped in namespace X.CISRW010. Wave 0A v2 live replay:
 passes at 7dc6a17 and fails on the mutant. -/
 namespace UPProtocol.CIM1.M1_010.CISRW010
-open UPProtocol.Basics.Proto
+open UPProtocol.Basics
 #guard (show Bool from
   decide (UStatus.ucode? {code := 0} = some .ok))
 end UPProtocol.CIM1.M1_010.CISRW010

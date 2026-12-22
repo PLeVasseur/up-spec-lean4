@@ -85,7 +85,8 @@ structure Limits where
 
 /-- All configured mappings must have one congruent payload offset. -/
 def setupMaps (r : Limits) (base : Nat) (receivers : List Nat) : Bool :=
-  alignmentOk r.alignment && receivers.all (fun b => b % r.alignment == base % r.alignment)
+  0 < base && alignmentOk r.alignment &&
+    receivers.all (fun b => 0 < b && b % r.alignment == base % r.alignment)
 
 /-- No length or pointer from the header becomes a bound until checked against real storage. -/
 def fits (h : Fields) (r : Limits) (base size : Nat) : Bool :=
@@ -227,8 +228,8 @@ def encode {cfg : Setup} (a : Acquisition cfg) : Option Bytes := do
   guard (ready route (ZeroCopy.physical w) .send)
   let p := partsOf m a.metadata
   let f := header p cfg.base r.alignment
-  guard (widths f && fits f r cfg.base (f.offset + f.payload))
-  guard (cfg.others.all fun b => b + f.offset + f.payload ≤ r.addressMax)
+  guard (widths f && fitsChecked f r cfg.base (f.offset + f.payload))
+  guard (cfg.others.all fun b => b + f.offset + f.payload ≤ r.addressMax + 1)
   return assemble p f
 
 end UPProtocol.Transport.LoLa

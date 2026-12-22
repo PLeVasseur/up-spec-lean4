@@ -13,7 +13,8 @@ and arbitrated serialized reply reception (`req~ssr-e2e-client-refusal-named~3`)
 
 ## Main definitions
 
-`profileDeclaredMaxLength`, `profileSetupCheck`, `receiveValueBounded`, `receiveReplyArbitrated`.
+`profileDeclaredMaxLength`, `profileSetupCheck`, `receiveValueBounded`,
+`receiveValueBoundedChecked`, `receiveReplyArbitrated`, `receiveReplyArbitratedClaimed`.
 
 ## Main theorems
 
@@ -66,6 +67,19 @@ def receiveValueBounded {α : Type} (d : Composition α) (t : RustTable) (a : Ar
     { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
   receiveValue d t.table boundedArrival outer present available
 
+/-- Checked bounded serialized receive (S1-2): the format-flagged bounded arrival of
+`receiveValueBounded` received through the checked receive `receiveValueChecked`. A committed,
+refusal-free frame beyond the inner input bound (`d.branchMax d.inner.effectiveMaxInput`) is
+refused as `.invalidInput` and charged once to the element without entering the inner decoder,
+so no relabeled or permissive decoder can widen the admitted input; every other frame is received
+exactly as by `receiveValueBounded` (`req~ssr-e2e-max-length-stated~3`,
+`req~wire-serialized-invalid-input-refused~1`). -/
+def receiveValueBoundedChecked {α : Type} (d : Composition α) (t : RustTable) (a : Arrival)
+    (outer : Nat) (present available : Bool) : Delivery α :=
+  let boundedArrival :=
+    { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
+  receiveValueChecked d t.table boundedArrival outer present available
+
 /-- A failed outer tie has one execution debit and no wire charge. -/
 structure ArbitratedResponse (α : Type) extends Response α where
   /-- Consume with `postTie` only, before the frame gates. -/
@@ -104,5 +118,37 @@ def receiveReplyArbitrated {α : Type} (c : UPProtocol.Wires.Rpc.Client)
         if why.chargesFrame then some (UPProtocol.Wires.Rpc.debit c.plan.key why) else none
       | .ok _ => none
     ⟨⟨arbitrateStep c k.wall (.arrival token result), some result, charge, q.trace⟩, none⟩
+
+/-- Arbitrated serialized reply reception with the arrival claim threaded through: the tie
+decided by `decideTenure` publishes the reservation (`UPProtocol.Wires.Rpc.claimed`) and hands
+the held token to the claimed state; the frame is screened and judged under that held claim, and
+the due-first commit (`UPProtocol.Wires.Rpc.commitHeldDueFirst`) consumes the token on the claimed
+state, releasing the reservation on every exit. A due call still expires first with the one
+execution debit `late`. Its observable result is that of `receiveReplyArbitrated`. -/
+def receiveReplyArbitratedClaimed {α : Type} (c : UPProtocol.Wires.Rpc.Client)
+    (tie : ResponseTie) (d : Composition α)
+    (pkt : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks) (available : Bool) :
+    ArbitratedResponse α :=
+  if callDue c k.wall then
+    ⟨⟨UPProtocol.Wires.Rpc.step (α := Unit) c k.wall .timer, none, none, []⟩, some .late⟩
+  else match decideTenure c tie with
+  | .error why => ⟨⟨{ call := c }, none, none, []⟩, some why⟩
+  | .ok token =>
+    let held := UPProtocol.Wires.Rpc.claimed token
+    let v := fun (_ : Unit) => profileTime held.deadline k
+    let q := UPProtocol.Wires.Rpc.screen held.plan pkt.sender (fun _ => v () == .onTime)
+      (fun _ => pkt.present && pkt.encoding == d.outer)
+      (fun _ => checkReply c d pkt available)
+    let result := match q with
+      | .missing => .error .membership
+      | .expired => .error (v ()).failure
+      | .unprotected => .error .unprotected
+      | .checked r => r
+    let charge := match result with
+      | .error why =>
+        if why.chargesFrame then some (UPProtocol.Wires.Rpc.debit held.plan.key why) else none
+      | .ok _ => none
+    ⟨⟨UPProtocol.Wires.Rpc.commitHeldDueFirst held k.wall (.arrival token.held result), some result,
+      charge, q.trace⟩, none⟩
 
 end UPProtocol.Profile.Wires.Serialized

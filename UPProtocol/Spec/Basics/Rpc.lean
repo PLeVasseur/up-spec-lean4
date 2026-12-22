@@ -4,6 +4,10 @@ import UPProtocol.Spec.Basics.UAttributes
 # Request context, provider bytes and deadline provenance
 
 ## Main definitions
+`Codec` is the wire-format hook of the example method contracts: a serialized format registers
+its payload encoding identifier, the success-response writer and a `StatusCodec` for failure
+details and fieldless responses. This module names no concrete format; instances live under
+`UPProtocol.Wires`.
 `reply` constructs a service result. `providerCopies` and `providerReply` state the provider copy
 duties. `clientKey` is the separate client correlation key. `ErrorDetail` separates matched
 extracted `UStatus` details from strictly diagnostic mismatches. `Admission`, `neutralAdmission`,
@@ -38,13 +42,19 @@ up-l2/execution/operation-kinds-and-waits.adoc (wait outcomes).
 
 namespace UPProtocol.Basics.Rpc
 
-open Proto
+/-- Wire-format hook for the example method contracts: the `UStatus` failure-detail codec,
+including the announced payload encoding identifier and the fieldless-message serialization
+`encodeEmpty`, plus the writer of the `reading` success response holding one unsigned 32-bit
+field. -/
+structure Codec extends StatusCodec where
+  /-- Serialize the `reading` success response. -/
+  reading : Scalar32 → Bytes
 
-/-- Two example Protobuf method contracts and two concrete handler failure causes. -/
+/-- Two example method contracts and two concrete handler failure causes. -/
 inductive Outcome where
-  /-- SetTemperatureResponse has no fields. -/
+  /-- SetTemperatureResponse has no fields. Its payload is the codec's `encodeEmpty`. -/
   | empty
-  /-- Response with uint32 field 1. -/
+  /-- Response with one unsigned 32-bit field. -/
   | reading (value : Scalar32)
   /-- Service offline, optionally with developer message and serialized Any details. -/
   | offline (detail : Option (Option String × List Bytes))
@@ -57,17 +67,19 @@ def Outcome.status : Outcome → UCode
   | .offline _ => .unavailable
   | .invalidInput => .invalidArgument
 
-/-- Serialize the actual outcome. Failure details are optional and carry the matching code. -/
-def Outcome.bytes : Outcome → Option Bytes
-  | .empty => some []
-  | .reading n => some (scalar 8 n.val)
-  | .offline (some (msg, details)) => some (Proto.status ⟨ofUCode .unavailable, msg, details⟩)
+/-- Serialize the actual outcome under `c`. A fieldless response is present and is exactly the
+codec's serialization of an empty field list. Failure details are optional and carry the
+matching code. -/
+def Outcome.bytes (c : Codec) : Outcome → Option Bytes
+  | .empty => some c.encodeEmpty
+  | .reading n => some (c.reading n)
+  | .offline (some (msg, details)) => some (c.write ⟨ofUCode .unavailable, msg, details⟩)
   | .offline none | .invalidInput => none
 
-/-- Checked handler outcome: an optional offline `UStatus` detail satisfies shared
-`Proto.statusRepresentable` (UTF-8 message and every valid `Any` detail `< 2^31` bytes). -/
-def Outcome.wellFormed : Outcome → Bool
-  | .offline (some (msg, details)) => statusRepresentable ⟨ofUCode .unavailable, msg, details⟩
+/-- Checked handler outcome: an optional offline `UStatus` detail is representable under the
+codec's shared `representable` predicate. -/
+def Outcome.wellFormed (c : Codec) : Outcome → Bool
+  | .offline (some (msg, details)) => c.representable ⟨ofUCode .unavailable, msg, details⟩
   | _ => true
 
 /-- Provider copy duties (`dsn~up-attributes-response-correlation-id~2`, `-priority~2`, `-ttl~2`):
@@ -89,28 +101,30 @@ def clientKey (q r : UAttributes) : Bool :=
   decide (r.kind = .response ∧ r.requestId.isSome ∧ r.requestId = q.id ∧ r.source = q.sink ∧
     r.sink = q.source)
 
-/-- Independent response builder with a supplied newly issued UUID. -/
-def reply (q : UAttributes) (id : UUID) (result : Outcome) : UMessage :=
+/-- Independent response builder with a supplied newly issued UUID. A present payload announces
+the codec's registered encoding identifier. -/
+def reply (c : Codec) (q : UAttributes) (id : UUID) (result : Outcome) : UMessage :=
   let a : UAttributes :=
     { kind := .response, id := some id, requestId := q.id, source := q.sink, sink := q.source,
       priority := q.priority, ttl := q.ttl, commstatus := some (Int32.ofNat result.status.toNat),
-      encoding := result.bytes.map (fun _ => 2) }
-  ⟨some a, result.bytes⟩
+      encoding := (result.bytes c).map (fun _ => c.encoding) }
+  ⟨some a, result.bytes c⟩
 
 /-- Compare actual bytes and encoding against the handler contract, separately from transport. -/
-def conforms (q : UAttributes) (result : Outcome) (m : UMessage) : Bool :=
-  result.wellFormed && canSend m && decide (m.payload = result.bytes) && m.attributes.any fun r =>
+def conforms (c : Codec) (q : UAttributes) (result : Outcome) (m : UMessage) : Bool :=
+  result.wellFormed c && canSend m && decide (m.payload = result.bytes c) &&
+    m.attributes.any fun r =>
     providerReply q r && decide (r.commstatus = some (Int32.ofNat result.status.toNat) ∧
-      r.encoding = m.payload.map (fun _ => 2))
+      r.encoding = m.payload.map (fun _ => c.encoding))
 
 /-- Production checks a valid request and excludes collisions with the request and prior issues. -/
-def produce? (request : UMessage) (result : Outcome) (log : History) (rev now bits : Nat) :
-    Option (UMessage × History) := do
+def produce? (c : Codec) (request : UMessage) (result : Outcome) (log : History)
+    (rev now bits : Nat) : Option (UMessage × History) := do
   let q ← request.attributes
-  guard (canSend request && q.kind == .request && result.wellFormed)
+  guard (canSend request && q.kind == .request && result.wellFormed c)
   let x ← issue? log rev now bits
   guard (decide (some x.pack ≠ q.id ∧ x.pack ∉ log.map V7.pack))
-  return (reply q x.pack result, x :: log)
+  return (reply c q x.pack result, x :: log)
 
 /-- Classification of an extracted payload `UStatus` on a failed RPC response
 (`dsn~service-error-model-failed-rpc-status~2`,
@@ -146,13 +160,16 @@ inductive Result where
   deriving DecidableEq, BEq
 
 /-- Nonzero always fails. A consumer following the recommendation attempts detail extraction and
-classifies any extracted `UStatus` against the exact outer `Int32` failure code. -/
-def interpret (raw : Option Int32) (encoding : Option Id16) (payload : Option Bytes)
-    (extract : Bool) : Result :=
+classifies any extracted `UStatus` against the exact outer `Int32` failure code. Extraction runs
+only when the announced encoding is the one registered by the consumer's status codec `c`
+(`basics/error_model.adoc:289–312`); no encoding identifier is hardcoded here. -/
+def interpret (c : StatusCodec) (raw : Option Int32) (encoding : Option Id16)
+    (payload : Option Bytes) (extract : Bool) : Result :=
   let code := raw.getD 0
   if code = 0 then .success payload
   else .failed code
-    (classifyDetail code (if extract && encoding == some 2 then payload.bind status? else none))
+    (classifyDetail code (if extract && encoding == some c.encoding then payload.bind c.read?
+      else none))
 
 /-- Receive-side admission predicate, parameterized separately from send-side `canSend`
 validation (`dsn~communication-layer-rpc-client-terminal-event~2`). A transport or profile may
@@ -167,18 +184,19 @@ def neutralAdmission : Admission := fun _ => true
 /-- Consume a correlated terminal response under an explicit receive-admission predicate `policy`,
 separate from send-side `canSend`. Provider copy duties and transport expiry are checked
 independently and do not affect correlation. -/
-def consumeWith (policy : Admission) (q : UAttributes) (m : UMessage) (extract : Bool) :
-    Option Result := do
+def consumeWith (c : StatusCodec) (policy : Admission) (q : UAttributes) (m : UMessage)
+    (extract : Bool) : Option Result := do
   let r ← m.attributes
   guard (policy m && clientKey q r)
-  return interpret r.commstatus r.encoding m.payload extract
+  return interpret c r.commstatus r.encoding m.payload extract
 
 /-- Restrict the status default to responses correlated by the client key
 (`dsn~up-attributes-client-response-match~2`), without imposing send-side `canSend` validation.
 Callers modeling strict Classic send-validation admission pass `canSend` to `consumeWith` or
 `advanceWith`. -/
-def consume (q : UAttributes) (m : UMessage) (extract : Bool) : Option Result :=
-  consumeWith neutralAdmission q m extract
+def consume (c : StatusCodec) (q : UAttributes) (m : UMessage) (extract : Bool) :
+    Option Result :=
+  consumeWith c neutralAdmission q m extract
 
 /-- A receiver or retry path rechecks the message's own wall-clock expiry
 (`dsn~up-attributes-ttl~2`, `dsn~up-attributes-ttl-timeout~3`). Zero TTL never expires and
@@ -282,7 +300,8 @@ def classifyArrival (policy : Admission) (kind : Arrival) (wall : Nat) (m : UMes
 (`dsn~communication-layer-rpc-client-terminal-event~2`). Expiry wins strictly past the invocation
 deadline, or on a failed required clock read while pending. An earlier commit survives every event.
 Non-terminal arrivals and uncorrelated candidates keep the call pending. -/
-def advanceWith (policy : Admission) (wall mono : Nat) (e : Event) : Call → Call
+def advanceWith (c : StatusCodec) (policy : Admission) (wall mono : Nat) (e : Event) :
+    Call → Call
   | .done r => .done r
   | .active q clk deadline =>
     let now := match clk with
@@ -295,15 +314,15 @@ def advanceWith (policy : Admission) (wall mono : Nat) (e : Event) : Call → Ca
     | .observe | .held _ _ => gate (.active q clk deadline)
     | .stop c => gate (.done (.stopped c.code))
     | .received m =>
-      let accepted := (deliver? m wall).bind fun msg => consumeWith policy q msg true
+      let accepted := (deliver? m wall).bind fun msg => consumeWith c policy q msg true
       gate ((accepted.map Call.done).getD (.active q clk deadline))
 
 /-- Neutral call transition: `.received m` denotes caller acceptance of an already-admitted
 terminal response, checking message-TTL eligibility (`deliver?`) and client correlation
 (`clientKey`) without imposing send-side `canSend` validation. Arrivals refused by an applicable
 admission check are modeled with `.held m .refused` or `classifyArrival`. -/
-def advance (wall mono : Nat) (e : Event) (c : Call) : Call :=
-  advanceWith neutralAdmission wall mono e c
+def advance (c : StatusCodec) (wall mono : Nat) (e : Event) (call : Call) : Call :=
+  advanceWith c neutralAdmission wall mono e call
 
 /-- Generic waits use their own documented outcome and keep results already committed. -/
 def waitResult {α : Type} (deadline now : Nat) (passed : α) (committed offered : Option α) :

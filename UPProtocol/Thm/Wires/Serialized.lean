@@ -1448,4 +1448,69 @@ theorem h2_07a_predecode_boundary_regression :
 
 end HammerFixA1
 
+/-! ## W0D P4-X1 and S1-2: the claim-threaded reply and the shared checked body -/
+
+/-- The claim-threaded serialized reply is observationally `receiveReplyClocked`. -/
+theorem receiveReplyClaimed_eq (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (pkt : Rpc.Packet) (k : Rpc.Clocks) (available : Bool) :
+    receiveReplyClaimed c tie d pkt k available = receiveReplyClocked c tie d pkt k available := by
+  cases h : Rpc.correlate c tie with
+  | none => simp [receiveReplyClaimed, receiveReplyClocked, Rpc.acquireClaim, h]
+  | some token =>
+    simp only [receiveReplyClaimed, receiveReplyClocked, Rpc.acquireClaim_eq h, h,
+      Rpc.commitHeld_refines_step]
+    rfl
+
+/-- The claim-threaded serialized reply releases the claim on every tied arrival. -/
+theorem receiveReplyClaimed_releases (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
+    (pkt : Rpc.Packet) (k : Rpc.Clocks) (available : Bool) (token : Rpc.Claim c)
+    (tied : Rpc.correlate c tie = some token) :
+    (receiveReplyClaimed c tie d pkt k available).update.call.claimed = false := by
+  simp only [receiveReplyClaimed, Rpc.acquireClaim_eq tied]
+  exact Rpc.commitHeld_arrival_releases _ _ _
+
+/-- The shared checked body never enters the decoder beyond the inner input bound. -/
+theorem decodeChecked_over (d : Composition α) (payload : Bytes) (available : Bool)
+    (over : payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    decodeChecked d payload available = .error .invalidInput := by
+  simp [decodeChecked, over]
+
+/-- Within the bound the shared checked body is the inner decoder on the body. -/
+theorem decodeChecked_within (d : Composition α) (payload : Bytes) (available : Bool)
+    (within : ¬ payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    decodeChecked d payload available =
+      decodeBody d.inner (payload.drop (headerSize d.kind)) available := by
+  simp [decodeChecked, within]
+
+/-- The checked receive decodes a committed, refusal-free arrival exactly through the shared
+checked body, so a caller decoding an already judged receipt with `decodeChecked` reproduces
+its readback without a second replay update or debit. -/
+theorem receiveValueChecked_readback_decodeChecked (d : Composition α) (t : Replay.Table)
+    (a : Replay.Arrival) (outer : Nat) (present available : Bool) (j : Replay.Result)
+    (hc : (receiveValueChecked d t a outer present available).receipt.stage = .committed j)
+    (hr : j.refusal = none) :
+    (receiveValueChecked d t a outer present available).readback =
+      some (decodeChecked d a.payload available) := by
+  simp only [receiveValueChecked, receiveValueCheckedWith] at hc ⊢
+  rw [hc]
+  simp only [hr, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, decodeChecked]
+  split <;> rfl
+
+/-- On the claim-threaded serialized reply an undeclared sender is refused as `.membership` and
+a missing or foreign outer encoding as `.unprotected`, both committed on the claimed state. -/
+theorem receiveReplyClaimed_screen_refusals (c : Rpc.Client) (tie : Rpc.Tenure)
+    (d : Composition α) (pkt : Rpc.Packet) (k : Rpc.Clocks) (available : Bool)
+    (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token) :
+    (member c.plan pkt.sender = false →
+      (receiveReplyClaimed c tie d pkt k available).result = some (.error .membership)) ∧
+    (member c.plan pkt.sender = true →
+      Rpc.timeVerdict c.deadline k = .onTime →
+      (pkt.present && pkt.encoding == d.outer) = false →
+      (receiveReplyClaimed c tie d pkt k available).result = some (.error .unprotected)) := by
+  constructor
+  · intro nm
+    simp [receiveReplyClaimed, Rpc.acquireClaim_eq tied, Rpc.screen, Rpc.claimed, nm]
+  · intro m ot np
+    simp [receiveReplyClaimed, Rpc.acquireClaim_eq tied, Rpc.screen, Rpc.claimed, m, ot, np]
+
 end UPProtocol.Wires.Serialized

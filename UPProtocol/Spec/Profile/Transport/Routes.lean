@@ -364,13 +364,20 @@ def protectedHeaderBytes : RouteRole → Nat
 def roundUp (n align : Nat) : Nat :=
   if align == 0 then n else ((n + align - 1) / align) * align
 
-/-- Check the potential Value extent even on an H-only response. Arithmetic is unbounded
-in the model, so a machine overflow can be diagnosed with the exact mathematical extent. -/
-def checkedProtectedExtent (route h align size : Nat) : Except ProfileDiagnosis Nat :=
+/-- Check the potential Value extent under native profile `p`, even on an H-only response.
+Arithmetic is unbounded in the model, so a machine overflow can be diagnosed with the exact
+mathematical extent. The ceiling is `p.ceiling`: the profile cap clamped to the 32-bit wire
+`Length` field. -/
+def checkedProtectedExtentFor (p : UPProtocol.Wires.Native.NativeProfile)
+    (route h align size : Nat) : Except ProfileDiagnosis Nat :=
   let e := roundUp h align + size
-  if h + align ≥ 2^64 || e ≥ 2^64 || e > 8192 then
+  if h + align ≥ 2^64 || e ≥ 2^64 || e > p.ceiling then
     .error ⟨route, .invalidArgument, .protectedExtent e⟩
   else .ok e
+
+/-- Stage-5 check: `checkedProtectedExtentFor` at `NativeProfile.v1` (at most 8192 bytes). -/
+def checkedProtectedExtent (route h align size : Nat) : Except ProfileDiagnosis Nat :=
+  checkedProtectedExtentFor UPProtocol.Wires.Native.NativeProfile.v1 route h align size
 
 /-- Check that a route's source/sink URI shape is compatible with its declared `RouteRole`,
 matching the protocol message-shape rules (`Message.shape`). -/

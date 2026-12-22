@@ -36,6 +36,59 @@ import UPProtocol.Spec.Transport.ZeroCopy
 
 namespace UPProtocol.Transport.ZeroCopy
 
+/-- The checked observer never changes the legacy state transition. -/
+theorem stepChecked_state (h : Handle) (p : Pool) (e : Event) :
+    (stepChecked h p e).2 = step h p e := by
+  cases e with
+  | grant n m =>
+    cases hg : grant h p n m <;> simp [stepChecked, step, hg, Except.toOption, Option.getD]
+  | edit k op =>
+    cases he : edit h p k op <;> simp [stepChecked, step, he]
+  | send k route event =>
+    simp [stepChecked, step]
+  | giveBack k =>
+    cases hb : giveBack h p k <;> simp [stepChecked, step, hb]
+  | receive i push event =>
+    cases hr : takeNext h p.port i push event <;>
+      simp [stepChecked, step, hr, Except.toOption, Option.getD]
+  | drop t =>
+    cases hd : drop h p.port t <;> simp [stepChecked, step, hd]
+  | complete t =>
+    cases hc : cleanup p.port t <;> simp [stepChecked, step, hc]
+  | control cmd caller =>
+    cases hc : control h p.port .library cmd caller with
+    | mk code port =>
+      cases code <;> simp [stepChecked, step, hc]
+  | returned =>
+    rfl
+
+/-- Even a send which consumes a grant on error exposes its exact status and successor. -/
+theorem stepChecked_send (h : Handle) (p : Pool) (k : Key) (r : Nat) (ev : Signal) :
+    stepChecked h p (.send k r ev) =
+      (.code (submit h p k r ev).1, (submit h p k r ev).2) := rfl
+
+/-- A successful receive returns the precise ticket selected by the port. -/
+theorem stepChecked_receive (h : Handle) (p : Pool) (i : Nat) (push : Bool) (ev : Signal)
+    (t : Option Ticket) (q : Port) (ok : takeNext h p.port i push ev = .ok (t, q)) :
+    stepChecked h p (.receive i push ev) = (.received t, { p with port := q }) := by
+  simp [stepChecked, ok]
+
+/-- Grant failure retains the original pool and reports the cause. -/
+theorem stepChecked_grant_refused (h : Handle) (p : Pool) (n : Nat) (m : Message) (c : UCode)
+    (bad : grant h p n m = .error c) : stepChecked h p (.grant n m) = (.code c, p) := by
+  simp [stepChecked, bad]
+
+/-- An outstanding barrier returns its operation and caller, even on an unchanged port. -/
+theorem stepChecked_wait (h : Handle) (p : Pool) (cmd : Control) (caller : Option Callback)
+    (q : Port) (wait : control h p.port .library cmd caller = (none, q)) :
+    stepChecked h p (.control cmd caller) = (.waiting cmd caller, reconcile p q) := by
+  simp [stepChecked, wait]
+
+/-- The grant observation and its pool refer to the very same allocation. -/
+theorem stepChecked_grant (h : Handle) (p q : Pool) (n : Nat) (m : Message) (k : Key)
+    (ok : grant h p n m = .ok (k, q)) : stepChecked h p (.grant n m) = (.granted k, q) := by
+  simp [stepChecked, ok]
+
 /-- Distinct slots cannot alias when their rounded stride is positive. -/
 theorem regions_separate (r : Route) (i j : Nat) (lt : i < j) (pos : 0 < r.stride) :
     0 < offset r i ∧ offset r i + r.stride ≤ offset r j := by
@@ -1215,6 +1268,26 @@ theorem native_write_once_history_regression :
     (match lookup sh sp2 sk with
       | some (.writer w) => !w.nativeWritten && w.sample.message.payload == some [3, 4, 5]
       | _ => false) = true := by
+  decide +kernel
+
+/-- Grant status distinguishes a fresh tenure, over-size refusal and a depleted pool.
+A failed send consumes its writer and a stale retry reports a different failure. -/
+theorem checked_step_regression :
+    let src : Uri := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩
+    let r : Route := { number := 32, source := src, storage := .zeroCopy, maxBytes := 4,
+                       alignment := 4, slots := 1, encoding := 9 }
+    let c : Capability := { storage := .zeroCopy, maxBytes := 4, alignment := 4, slots := 1 }
+    let h : Handle := ⟨r, c, by decide⟩
+    let m : Message := { id := ⟨0x03E87000,0x8000000000000001⟩, source := src, kind := .publish }
+    let p : Pool := { bound := (r, c), cells := [{}] }
+    let k : Key := ⟨32, 0, 1⟩
+    let grantOne := stepChecked h p (.grant 4 m)
+    let failed := stepChecked h grantOne.2 (.send k 33 .normal)
+    grantOne.1 = .granted k ∧
+      stepChecked h p (.grant 5 m) = (.code .invalidArgument, p) ∧
+      (stepChecked h grantOne.2 (.grant 4 m)).1 = .code .resourceExhausted ∧
+      failed.1 = .code .invalidArgument ∧ failed.2.returns = 1 ∧
+      stepChecked h failed.2 (.send k 32 .normal) = (.code .failedPrecondition, failed.2) := by
   decide +kernel
 
 end UPProtocol.Transport.ZeroCopy

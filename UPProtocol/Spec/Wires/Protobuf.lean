@@ -1,8 +1,15 @@
-import UPProtocol.Spec.Basics.UUID
-import UPProtocol.Spec.Basics.UUri
+import UPProtocol.Spec.Basics.Fields
+import UPProtocol.Spec.Basics.Rpc
 
 /-!
-# Protobuf wire language, explicit descriptor selection and submessage merging
+# Protobuf wire format: descriptors, submessage merging, codecs and registrations
+
+Protobuf is one serialized wire format among peers (`UPProtocol.Wires.Xcdr`,
+`UPProtocol.Wires.Native`, `UPProtocol.Wires.E2E`). It is registered under payload encoding
+identifier `2` (`basics/payload_encoding_registry.adoc`). The wire-format-agnostic domain it
+encodes (`UPProtocol.Basics.UStatus`, `UUID`, `UUri`, `UAttributes`, `UMessage`) and the hooks it
+instantiates (`UPProtocol.Basics.StatusCodec`, `UPProtocol.Basics.Rpc.Codec`,
+`UPProtocol.Basics.Field`) live in `UPProtocol.Basics` and never name this module.
 
 ## Supported wire language
 Every decoder in this module parses a closed protobuf wire language:
@@ -22,18 +29,28 @@ Every decoder in this module parses a closed protobuf wire language:
 `uuid?`, `uri?`, `mergeUUri?`, `batch?`, `status?`, `uattributes?` and `umessage?` decode the
 modeled protobuf messages; `writeStatus?`, `uattributes`, `writeAttributes?`, `umessage` and
 `writeMessage?` provide current-descriptor encoding with shared representability predicates.
+`rawOfDecoded`, `toDecoded`, `sendWireWith` and `sendBytesWith` connect `DecodedAttributes` and
+`WireMessage` losslessly to the wire-agnostic checked submission `UPProtocol.Basics.sendRawWith`.
+`statusCodec` and `rpcCodec` register this format with the `UStatus` and example-RPC hooks.
+`renderField` and `renderFields` render format-neutral `UPProtocol.Basics.Field` schema values
+with explicit defaults, for the service contracts in `UPProtocol.Execution`.
 
 ## Main theorems
-See `UPProtocol.Thm.Basics.Proto` for universal proofs of `little_inverse`, `uuid_round_trip`,
+See `UPProtocol.Thm.Wires.Protobuf` for universal proofs of `little_inverse`, `uuid_round_trip`,
 `uri_round_trip`, `status_round_trip`, `writeStatus_round_trip`, `uattributes_round_trip`,
 `umessage_round_trip`, `width_at_cursor`, `mergeUUri_rejects_bad_fragment`,
-`umessage_rejects_overwidth_encoding` and `umessage_rejects_overwidth_endpoint`, plus the finite
+`umessage_rejects_overwidth_encoding` and `umessage_rejects_overwidth_endpoint`, the lawful
+registrations `statusCodec_lawful` and `rpcCodec_lawful`, the explicit-default decode
+equivalences `uriFields_decode_equiv` and `statusFields_decode_equiv`, plus the finite
 regression vectors `unknown_fields_and_groups_skipped` and `umessage_fragment_width_rejected`.
 
 ## up-spec References
 basics/uuid.adoc:133–148, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
 basics/uri.adoc:104–162,220–222,273–330, `req~uri-data-model-proto-read-width-type-id~2`,
-`dsn~uri-schema-generation-no-trial~1`, `dsn~uri-schema-generation-adapter-explicit~1`,
+`req~uri-data-model-proto-read-width-instance-id~2`,
+`req~uri-data-model-proto-read-width-version-major~2`,
+`req~uri-data-model-proto-read-width-resource-id~2`, `dsn~uri-schema-generation-no-trial~1`,
+`dsn~uri-schema-generation-adapter-explicit~1`,
 `dsn~uri-schema-generation-no-default~3`.
 basics/uri.adoc:107–109,116–118, `req~uri-data-model-proto-write~1`,
 `req~uri-data-model-proto-read~1`.
@@ -43,14 +60,14 @@ basics/uattributes.adoc:63–85, `req~uattributes-data-model-proto-write~2`,
 `req~uattributes-data-model-proto-read~2`, `req~uattributes-data-model-proto-read-width~2`.
 basics/umessage.adoc:57–98, `req~umessage-data-model-proto-read~1`,
 `req~umessage-data-model-proto-write~1`.
+basics/payload_encoding_registry.adoc:100–217 (Protobuf registered as encoding `2`).
 up-core-api/uprotocol/v1/uri.proto:25–58, uuid.proto:24–27, ustatus.proto:27–41,
 uattributes.proto:29–73, umessage.proto:27–35.
 -/
 
-namespace UPProtocol.Basics.Proto
+namespace UPProtocol.Wires.Protobuf
 
-/-- Byte strings, including empty strings. -/
-abbrev Bytes := List UInt8
+open UPProtocol.Basics
 
 /-- Low-order octets first for protobuf fixed64. -/
 def little : Nat → Nat → Bytes
@@ -213,9 +230,12 @@ def knownUriNumeric (widths : Option Descriptor) (field : Nat) : Bool :=
 
 /-- A missing width table is for comparing the merge-first interpretation only. With a selected
 descriptor, every occurrence of a known repeated scalar is width-checked before last-value-wins
-merging (`req~uri-data-model-proto-read-width-type-id~2` and its three siblings,
-basics/uri.adoc:121–162). Well-formed unknown fields and balanced groups are skipped by wire type;
-known fields with mismatched wire types fail. -/
+merging (`req~uri-data-model-proto-read-width-type-id~2`,
+`req~uri-data-model-proto-read-width-instance-id~2`,
+`req~uri-data-model-proto-read-width-version-major~2`,
+`req~uri-data-model-proto-read-width-resource-id~2`, basics/uri.adoc:121–162). Well-formed unknown
+fields and balanced groups are skipped by wire type; known fields with mismatched wire types
+fail. -/
 def fields? (widths : Option Descriptor) : Nat → Fields → Bytes → Option Fields
   | _, f, [] => some f
   | 0, _, _ :: _ => none
@@ -327,25 +347,6 @@ def int32? (n : Nat) : Option Int32 :=
 /-- Encode a protobuf `int32` varint. Negative values use the ten-byte sign-extended form. -/
 def int32Bytes (v : Int32) : Bytes :=
   varint 10 (if 0 ≤ v.toInt then v.toInt.toNat else (2^64 + v.toInt).toNat)
-
-/-- UStatus with serialized google.protobuf.Any elements kept opaque
-(`req~ustatus-data-model-impl~4`). -/
-structure UStatus where
-  /-- Mandatory code as its signed 32-bit number. Values `0` through `16` are the canonical
-  codes. Any other value is a retained unrecognized failure number, never `Ok` or `Unknown`. -/
-  code : Int32
-  /-- Optional English developer message. -/
-  message : Option String := none
-  /-- Serialized Any envelopes in application order. -/
-  details : List Bytes := []
-  deriving DecidableEq, BEq
-
-/-- The canonical code, or `none` for a retained unrecognized number. -/
-def UStatus.ucode? (s : UStatus) : Option UCode :=
-  if 0 ≤ s.code.toInt then UCode.ofNat? s.code.toInt.toNat else none
-
-/-- Numeric form of a canonical code. -/
-def ofUCode (c : UCode) : Int32 := Int32.ofNat c.toNat
 
 /-- Serialize all three UStatus fields, including present empty messages. Implicit presence elides
 a zero code. -/
@@ -622,4 +623,73 @@ def messageRepresentable (m : WireMessage) : Bool :=
 def writeMessage? (m : WireMessage) : Option Bytes :=
   if messageRepresentable m then some (umessage m) else none
 
-end UPProtocol.Basics.Proto
+/-! ## Bridges from decoded protobuf records to wire-agnostic checked submission -/
+
+/-- Lossless adapter from byte-decoded `DecodedAttributes` to `UPProtocol.Basics.Raw`, preserving
+open enums, optional defaults and narrow payload encoding IDs
+(`req~uattributes-data-model-proto-read~2`). -/
+def rawOfDecoded (a : DecodedAttributes) : Raw :=
+  ⟨a.kind, a.id, a.source, a.sink, a.priority, a.ttl, a.permissionLevel, a.token, a.requestId,
+    a.commstatus, a.traceparent, a.encoding.map fun e => [Fin.ofNat _ e.val]⟩
+
+/-- Convert typed `UAttributes` to `DecodedAttributes` for protobuf writing. -/
+def toDecoded (a : UAttributes) : DecodedAttributes :=
+  ⟨a.id, (descriptor a.kind).1, a.source, a.sink, a.priority, a.ttl, a.permissionLevel,
+    a.commstatus, a.requestId, a.token, a.traceparent, a.encoding⟩
+
+/-- Checked submission of a decoded `WireMessage` under an explicit traceparent policy. -/
+def sendWireWith (policy : TraceExtensionPolicy) (m : WireMessage)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Decision :=
+  sendRawWith policy (rawOfDecoded m.attributes) m.payload early inside failure
+
+/-- Checked submission of a decoded `WireMessage` under `knownPrefixPolicy`. -/
+def sendWire (m : WireMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Decision :=
+  sendWireWith knownPrefixPolicy m early inside failure
+
+/-- Decode `UMessage` bytes under `d` and run checked submission only on success; malformed bytes
+return `none` before send validation runs (`req~umessage-data-model-proto-read~1`). -/
+def sendBytesWith (d : Descriptor) (policy : TraceExtensionPolicy) (bs : Bytes)
+    (early : Option (RefusalCode × Nat)) (inside : Bool)
+    (failure : Option (RefusalCode × Nat)) : Option Decision :=
+  (umessage? d bs).map fun m => sendWireWith policy m early inside failure
+
+/-- Decode `UMessage` bytes under `d` and run checked submission under `knownPrefixPolicy`. -/
+def sendBytes (d : Descriptor) (bs : Bytes) (early : Option (RefusalCode × Nat))
+    (inside : Bool) (failure : Option (RefusalCode × Nat)) : Option Decision :=
+  sendBytesWith d knownPrefixPolicy bs early inside failure
+
+/-! ## Registrations with the wire-agnostic hooks -/
+
+/-- Protobuf payload encoding identifier (`basics/payload_encoding_registry.adoc`). -/
+def encodingId : Id16 := 2
+
+/-- Protobuf registration of the `UStatus` payload hook. A protobuf message with no fields
+serializes to zero octets, so `encodeEmpty` is `[]`. -/
+def statusCodec : StatusCodec := ⟨encodingId, statusRepresentable, status, status?, []⟩
+
+/-- Protobuf registration of the example method contracts: `reading` is one `uint32` field 1. -/
+def rpcCodec : UPProtocol.Basics.Rpc.Codec :=
+  { statusCodec with reading := fun n => scalar 8 n.val }
+
+/-! ## Explicit-default rendering of format-neutral schema fields -/
+
+mutual
+/-- Render one schema field with an explicit key, emitting defaults (including zero and empty)
+with up to ten varint groups. -/
+def renderField : Field → Bytes
+  | .scalar t v => varint 10 (8 * t) ++ varint 10 v
+  | .bytes t b => varint 10 (8 * t + 2) ++ varint 10 b.length ++ b
+  | .fixed64 t v =>
+    varint 10 (8 * t + 1) ++ (List.range 8).map fun i => (v.toNat / 256^i).toUInt8
+  | .message t fs =>
+    varint 10 (8 * t + 2) ++ varint 10 (renderFields fs).length ++ renderFields fs
+
+/-- Render schema fields in order. -/
+def renderFields : List Field → Bytes
+  | [] => []
+  | f :: fs => renderField f ++ renderFields fs
+end
+
+end UPProtocol.Wires.Protobuf

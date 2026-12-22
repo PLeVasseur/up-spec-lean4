@@ -1025,7 +1025,8 @@ width, and which pass `checkLimitsForHandle` (`req~ssr-binding-iceoryx2-release-
 arithmetic: a layout that passes it at any address width does not by itself stand for the
 claim. -/
 def profileClaim (e : ReleaseEvidence) (r : Limits) (h : Handle) : Bool :=
-  e.abiBits == 64 && e.recorded && r.addressMax == 2^64 - 1 && r.signedDisplacements &&
+  e.abiBits == 64 && e.label == "0.9.3" && e.recorded &&
+    r.addressMax == 2^64 - 1 && r.signedDisplacements &&
     r.coherent && (checkLimitsForHandle r h).isNone
 
 /-- Transfer the exact neutral receiver transition on a covered pool. Profile writers use the

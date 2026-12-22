@@ -1,6 +1,6 @@
 # Transport from validation to release
 
-This chapter of the v0.6.0 model targets the sealed Stage 5 `up-spec` tree
+This chapter of the v0.7.0 model targets the sealed Stage 5 `up-spec` tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Start with the
 [executable rules](../UPProtocol/Spec/Transport.lean),
 [proofs](../UPProtocol/Thm/Transport.lean),
@@ -24,7 +24,7 @@ unrecognized kinds. The example rejects kind 5 even with valid priority 2.
 
 ### Which MQTT error wins?
 
-[Classic.gate](../UPProtocol/Spec/Transport/Classic.lean#L346) applies the Classic refusal
+[Classic.gate](../UPProtocol/Spec/Transport/Classic.lean#L370) applies the Classic refusal
 order (`dsn~utransport-send-refusal-order~1`). Compare the same field under two mappings
 in the [authority checks](../UPProtocol/Examples/Transport.lean#L268).
 
@@ -46,10 +46,10 @@ in the [authority checks](../UPProtocol/Examples/Transport.lean#L268).
    gives `.negotiated`. Remaining Length 127 and 128 produce packets of 129 and 131
    bytes respectively because the length field grows.
 
-[emitted_forbidden_authority_refused](../UPProtocol/Thm/Transport/Classic.lean#L924)
+[emitted_forbidden_authority_refused](../UPProtocol/Thm/Transport/Classic.lean#L923)
 uses validation, the chosen mapping, no earlier refusal and a forbidden character
-in a member of [mqttAuthorities](../UPProtocol/Spec/Transport/Classic.lean#L212).
-[forbidden_authority_refused](../UPProtocol/Thm/Transport/Classic.lean#L910) assumes
+in a member of [mqttAuthorities](../UPProtocol/Spec/Transport/Classic.lean#L216).
+[forbidden_authority_refused](../UPProtocol/Thm/Transport/Classic.lean#L909) assumes
 `mqttDomain c.emissionName false m = false` for a valid local message.
 
 The intrinsic domain also covers the whole PUBLISH
@@ -178,9 +178,9 @@ embedding must allocate disjoint arenas and avoid reusing a live identity. A sta
 fails lookup. An unknown receiver on an open route gives `InvalidArgument`.
 Pending cleanup and each remaining receiver ticket keep backing pinned through close.
 
-[raw_history_pins](../UPProtocol/Thm/Transport/ZeroCopy.lean#L420) preserves the borrowed
+[raw_history_pins](../UPProtocol/Thm/Transport/ZeroCopy.lean#L473) preserves the borrowed
 callback invariant through raw events.
-[callback_progress](../UPProtocol/Thm/Transport/ZeroCopy.lean#L205)
+[callback_progress](../UPProtocol/Thm/Transport/ZeroCopy.lean#L258)
 shows that a running borrowed return on a consistent pool moves its ticket to pending.
 `step_consistent` and `step_evolves` show that the raw `step` keeps the full ledger from a
 consistent pool. There `history_consistent` equates checked `advance` histories with raw ones and
@@ -202,7 +202,7 @@ sender membership and freshness before the payload and wire checks. The
 [read examples](../UPProtocol/Thm/Profile/Transport/Routes.lean#L723) call the decoder
 once for matching present-empty bytes and skip it for absence or an encoding mismatch.
 
-[ProfileHandle](../UPProtocol/Spec/Profile/Transport/Routes.lean#L673) binds its core to
+[ProfileHandle](../UPProtocol/Spec/Profile/Transport/Routes.lean#L680) binds its core to
 the normalized route. An outer sender minimum and one inside the wire declaration must
 agree if both are supplied. Either alone survives into `sendFloor` and `encodeProfile`.
 The sending minimum covers writes even on a bidirectional route. A serialized receiver
@@ -211,7 +211,7 @@ can accept an empty value. `acceptsForward` checks direction, route and floor.
 The external encoder contract is `EncoderRespectsMin`. The runtime length checks
 also apply to an encoder that violates that contract.
 Single-route admission is separate from the QoS, overflow and capacity checks of
-[setupTransportProfile](../UPProtocol/Spec/Profile/Transport/Routes.lean#L1422).
+[setupTransportProfile](../UPProtocol/Spec/Profile/Transport/Routes.lean#L1443).
 
 For a protected native value, `E = roundUp(H, A) + N` counts the header, alignment
 padding and native object. Setup checks arithmetic and the 8,192-byte ceiling on
@@ -229,13 +229,13 @@ UTF-8 URI hints. The variable route permits a shorter recorded length. With
 works at setup, acquisition and envelope validation. A source hint remains mandatory.
 Keep `metadataRequired := true` for the Rust profile. The
 [profile setup example](../UPProtocol/Examples/Profile.lean#L157) checks the owner limit
-and completion of a refused sample. [rust_length](../UPProtocol/Thm/Profile/Transport/LoLa.lean#L41)
+and completion of a refused sample. [rust_length](../UPProtocol/Thm/Profile/Transport/LoLa.lean#L43)
 ties successful fixed-size emission to the original request, including presence.
 
 Retention belongs to the profile receiver. Follow
-[pull](../UPProtocol/Spec/Profile/Transport/LoLa.lean#L248) into `pullLoop`. A hint can
+[pull](../UPProtocol/Spec/Profile/Transport/LoLa.lean#L253) into `pullLoop`. A hint can
 steer the entire sample into retained storage under its ID and holding route. The
-sample remains charged. [revisit](../UPProtocol/Spec/Profile/Transport/LoLa.lean#L256)
+sample remains charged. [revisit](../UPProtocol/Spec/Profile/Transport/LoLa.lean#L261)
 looks up that ID under the same setup and rechecks the envelope and metadata.
 Only successful admission can yield a frame. Metadata determines the delivered
 addresses. For a pull, charge each refused sample one unit of the setup work bound.
@@ -245,9 +245,9 @@ An isolated revisit describes just one candidate.
 
 The binding must keep the sample for a later receive or count its loss on the holding
 route (`dsn~up-transport-lola-retained-sample-accounted~1`).
-[discard_once](../UPProtocol/Thm/Profile/Transport/LoLa.lean#L57) uses a retained entry
+[discard_once](../UPProtocol/Thm/Profile/Transport/LoLa.lean#L59) uses a retained entry
 and return space to show one loss and failure of a second discard.
-[revisit_preserves_bounds](../UPProtocol/Thm/Profile/Transport/LoLa.lean#L174) bounds
+[revisit_preserves_bounds](../UPProtocol/Thm/Profile/Transport/LoLa.lean#L176) bounds
 charged owners and pending returns after a transition. Its conclusion gives no
 guarantee of delivery. Setup reserves `ownerLimit ≤ returnLimit`.
 
@@ -263,7 +263,7 @@ trailing storage must fit the actual region and any explicit `enclosingMax`.
 metadata and caps the enclosing size at `M + P + A - 1` for metadata and payload
 ceilings `M` and `P` and alignment `A`.
 
-Use one [BoundChannel](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L184) for the
+Use one [BoundChannel](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L187) for the
 admitted Zero-Copy route, limits and decoder. Check direction and delivery eligibility
 before consuming a sample. A transmit grant resolves the route first: a closed, unbound or
 non-Zero-Copy pool answers `NotFound` before any direction, size or layout check. Then check
@@ -272,7 +272,7 @@ the physical grant and final logical length. Shortening cannot enlarge the grant
 A fixed absent or present-empty target requires a zero request. Initialize all `L` bytes
 and write the final logical length in the header.
 
-[published_frame_self_admits](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L734)
+[published_frame_self_admits](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L790)
 starts from a successful grant, write and submission with the same decoder. It recovers
 the materialized message through `receive` under the grant's limits. The write checks
 the codec round trip, token span, attributes, format and sender floor. A preflight
@@ -293,7 +293,7 @@ Independently reserved sender storage needs separate capacity evidence. A call t
 `receiveBudgeted` examines at most one head. Pending returns and forgotten owners
 still count against receiver capacity. Reserve
 `receiverLimit ≤ returnLimit`. In the
-[shared-slot example](../UPProtocol/Thm/Profile/Transport/Routes.lean#L2795) two
+[shared-slot example](../UPProtocol/Thm/Profile/Transport/Routes.lean#L2829) two
 `stepTracked` completions increment the element and binding counts once per
 ticket, with one physical reclaim. A request or repeated observation adds no completion.
 
@@ -309,8 +309,8 @@ is a separate setup path. Retired membership is bounded by `E` independently of
 physical occupancy (`raw_retired_limit_history`).
 
 For a route-wide pull, use the following requirements to read the
-[receiveHead](../UPProtocol/Spec/Profile/Transport/ReturnBank.lean#L1036) and
-[pullCall](../UPProtocol/Spec/Profile/Transport/ReturnBank.lean#L1113) transitions.
+[receiveHead](../UPProtocol/Spec/Profile/Transport/ReturnBank.lean#L1052) and
+[pullCall](../UPProtocol/Spec/Profile/Transport/ReturnBank.lean#L1141) transitions.
 
 1. Bind the route, channel and setup work bound `B`. Select eligible samples across
    active and retired-open connections. An empty connection alone cannot establish
@@ -384,7 +384,7 @@ Activation fixes the deadline and contract. Reverse responses check that contrac
 Incoming expiry uses its expiry code. A lost connection vetoes a claim under
 association reuse. The translator checks matchability before identity or answer slots.
 
-[startUnregisterPush](../UPProtocol/Spec/Transport/Translator.lean#L129) preserves each
+[startUnregisterPush](../UPProtocol/Spec/Transport/Translator.lean#L138) preserves each
 committed push until it starts or expires at dispatch. Pass the original waiting
 token to `resumeUnregisterPush`. An inside call exempts itself and marked peers.
 An outside continuation drains every running invocation of its original generation.
@@ -398,9 +398,9 @@ sequence state. An FW8 refusal is re-offered on its own schedule, without backda
 due time until a terminal outcome or the deadline
 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`, `fw8_reoffer_stops_on_terminal`,
 `fw8_reoffer_schedule_terminates`, `ingest_tick_reoffers`). FW11 makes a single offer.
-[settleRequest](../UPProtocol/Spec/Transport/Translator.lean#L521) and `tick` drain
+[settleRequest](../UPProtocol/Spec/Transport/Translator.lean#L562) and `tick` drain
 pending FW11 offers through actual delivery. A full FIFO gives one counted failure.
-[timeout_not_retried](../UPProtocol/Thm/Transport/SomeIp.lean#L349) proves a second
+[timeout_not_retried](../UPProtocol/Thm/Transport/SomeIp.lean#L350) proves a second
 offer for that tenure leaves the resulting service unchanged.
 
 ## Binding edge cases and specification dispositions
@@ -414,7 +414,7 @@ source files. The selected anchors below point to individual declarations.
   [both cases](../UPProtocol/Thm/Transport/Classic.lean#L234-L245).
 - **MQTT 5 string presence** distinguishes absent `token` and `traceparent` from
   empty and nonempty strings. See the
-  [property round trip](../UPProtocol/Thm/Transport/Classic.lean#L802).
+  [property round trip](../UPProtocol/Thm/Transport/Classic.lean#L801).
 - **SOME/IP connection loss** under cycle or bound D permits a passing answer
   exposed by the stack on the old or a new connection to claim through the original
   deadline, including equality (`dsn~up-transport-someip-reconnection-claim-permitted~1`,

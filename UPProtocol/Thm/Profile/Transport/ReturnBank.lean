@@ -2628,8 +2628,7 @@ sample refusal. The caller keeps the same receiver including its table. -/
 theorem denied_unchanged (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame) (code : UCode)
     (denied : rx.resolve r = .error code) :
     pullCall rx r fetch = (.error code, rx) := by
-  simp only [pullCall, pullTrace, denied]
-  rfl
+  simp [pullCall, pullCallOwned, pullTrace, denied, PullOutcome.publicResult, PullOutcome.code]
 
 /-- Failure after a successful pin discards every speculative update. -/
 theorem failed_pin_rollback (t : PullTicket) (fetch : Nat → Frame)
@@ -2699,14 +2698,160 @@ theorem pullCall_refusal_advances (t : PullTicket) (fetch : Nat → Frame)
   · rw [log, pf, rf, df]
 
 
+/-- A nonempty candidate list yields one of its members with the least arrival stamp. -/
+theorem minCandidate_spec (xs : List (Nat × Nat × Nat)) :
+    match minCandidate xs with
+    | none => xs = []
+    | some y => y ∈ xs ∧ ∀ x ∈ xs, y.1 ≤ x.1 := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    cases h : minCandidate xs with
+    | none =>
+      simp only [h] at ih
+      subst xs
+      simp [minCandidate]
+    | some y =>
+      simp only [h] at ih
+      by_cases le : x.1 ≤ y.1
+      · simp only [minCandidate, h, le, ↓reduceIte]
+        refine ⟨.head _, ?_⟩
+        intro z hz
+        rcases List.mem_cons.mp hz with rfl | mem
+        · exact Nat.le_refl _
+        · exact Nat.le_trans le (ih.2 z mem)
+      · simp only [minCandidate, h, le, ↓reduceIte]
+        refine ⟨.tail _ ih.1, ?_⟩
+        intro z hz
+        rcases List.mem_cons.mp hz with rfl | mem
+        · exact Nat.le_of_not_ge le
+        · exact ih.2 z mem
+
+/-- Selection witnesses an actual endpoint head no newer than any other eligible head. -/
+theorem selectRoute_oldest (b : Bank) (r : Nat) (l : Lease) (sel : selectRoute b r = some l) :
+    ∃ stamp, (stamp, l.endpoint, l.incarnation) ∈ routeHeads b.endpoints r ∧
+      ∀ x ∈ routeHeads b.endpoints r, stamp ≤ x.1 := by
+  obtain ⟨⟨stamp,j,g⟩, hit, rfl⟩ := Option.map_eq_some_iff.mp sel
+  have least := minCandidate_spec (routeHeads b.endpoints r)
+  rw [hit] at least
+  exact ⟨stamp, least⟩
+
+/-- Any eligible route head, at any index and in either membership state, bounds the
+chosen arrival. Ties are harmless because actual arrivals have distinct stamps. -/
+theorem selectRoute_fifo (b : Bank) (r : Nat) (l : Lease) (sel : selectRoute b r = some l) :
+    ∃ stamp, (stamp, l.endpoint, l.incarnation) ∈ routeHeads b.endpoints r ∧
+      ∀ (i : Nat) (e : Endpoint) (q : Nat × Option Nat), b.endpoints[i]? = some e →
+        eligible r e = true → e.incoming.find? (fun x => x.2 == some r) = some q →
+        stamp ≤ q.1 := by
+  obtain ⟨stamp, hit, least⟩ := selectRoute_oldest b r l sel
+  refine ⟨stamp, hit, ?_⟩
+  intro i e q row ok head
+  have pair : (e, i) ∈ b.endpoints.zipIdx := by
+    rw [List.mem_zipIdx_iff_getElem?]
+    simpa using row
+  exact least (q.1, i, e.incarnation)
+    (List.mem_filterMap.mpr ⟨(e, i), pair, by simp [ok, head]⟩)
+
 /-- A failed route selection rules out every eligible active or retired-open connection. -/
 theorem selectRoute_empty (b : Bank) (r : Nat) (empty : selectRoute b r = none) :
     ∀ e ∈ b.endpoints, eligible r e = false := by
-  simp only [selectRoute, Option.map_eq_none_iff, List.find?_eq_none] at empty
+  simp only [selectRoute, Option.map_eq_none_iff] at empty
+  have no := minCandidate_spec (routeHeads b.endpoints r)
+  simp only [empty] at no
   intro e mem
   obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp mem
-  have no := empty (e, i) (by rw [List.mem_zipIdx_iff_getElem?]; simpa using hi)
-  exact Bool.eq_false_iff.mpr no
+  have row : (e, i) ∈ b.endpoints.zipIdx := by
+    rw [List.mem_zipIdx_iff_getElem?]
+    simpa using hi
+  cases ok : eligible r e with
+  | false => rfl
+  | true =>
+    cases head : e.incoming.find? (fun q => q.2 == some r) with
+    | none =>
+      simp only [eligible, Bool.and_eq_true] at ok
+      obtain ⟨q, hq, eq⟩ := List.any_eq_true.mp ok.2
+      exact False.elim (List.find?_eq_none.mp head q hq eq)
+    | some q =>
+      have hit : (q.1, i, e.incarnation) ∈ routeHeads b.endpoints r :=
+        List.mem_filterMap.mpr ⟨(e, i), row, by simp [ok, head]⟩
+      simp [no] at hit
+
+/-- An older retiring publisher wins even against a lower index with two newer arrivals.
+An older tag on a different route and an even older sealed endpoint are ineligible. -/
+theorem selectRoute_handoff_regression :
+    let b := { provision 2 3 ⟨3,3,3⟩ with endpoints :=
+      [{ incoming := [(4, some 7), (5, some 7)] },
+       { membership := .retiredOpen, incarnation := 9, incoming := [(1, some 8), (2, some 7)] },
+       { membership := .sealed, incoming := [(0, some 7)] }] }
+    selectRoute b 7 = some ⟨1, 9⟩ ∧ selectRoute b 8 = some ⟨1, 9⟩ ∧
+      selectRoute b 6 = none := by decide
+
+/-- The public projection preserves the successor and the exact error or delivered message. -/
+theorem pullCallOwned_projection (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame) :
+    (pullCallOwned rx r fetch).2 = (pullCall rx r fetch).2 ∧
+      (pullCallOwned rx r fetch).1.publicResult = (pullCall rx r fetch).1 := ⟨rfl, rfl⟩
+
+private def liveDelivery (r : Nat) (stop : PullOutcome) (bank : Bank) : Prop :=
+  match stop with
+  | .delivered i n sample l _ =>
+    ∃ d, bank.cells[i]? = some d ∧ d.phase = .live ∧ d.tenure = n ∧
+      d.custody = some sample ∧ d.lease = some l ∧ d.identity = some (sample, l, some r)
+  | _ => True
+
+private theorem examine_live (t : PullTicket) (fetch : Nat → Frame) (b : Bank) :
+    let q := examine t fetch b
+    liveDelivery t.entry.channel.handle.route.number q.stop q.bank := by
+  simp only [examine]
+  split
+  · trivial
+  split
+  · trivial
+  split
+  · trivial
+  split
+  · trivial
+  split
+  · trivial
+  split
+  · trivial
+  split
+  · trivial
+  · rename_i _ _ run
+    obtain ⟨_, _, _, d, _, _, cell, _, lease, ident, _, body, phase, _⟩ :=
+      receiveHead_effect _ _ _ _ _ _ _ run
+    simp only [cell, Option.bind_some, body, Option.map_some]
+    exact ⟨d, cell, phase, rfl, body, lease, ident⟩
+  · trivial
+
+/-- Delivery returns the exact live cell in the successor, including its debit tenure,
+sample, endpoint generation and route. This also covers any number of prior refusals. -/
+theorem pullCallOwned_live (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame)
+    (i n sample : Nat) (l : Lease) (m : Message)
+    (ok : (pullCallOwned rx r fetch).1 = .delivered i n sample l m) :
+    ∃ d, (pullCallOwned rx r fetch).2.bank.cells[i]? = some d ∧ d.phase = .live ∧
+      d.tenure = n ∧ d.custody = some sample ∧ d.lease = some l ∧
+      d.identity = some (sample, l, some r) := by
+  have inv : liveDelivery r (pullTrace rx r fetch).stop (pullTrace rx r fetch).bank := by
+    unfold pullTrace
+    cases run : rx.resolve r with
+    | error => trivial
+    | ok t =>
+      obtain ⟨_, _, _, _, route⟩ := resolved_binding rx.bank r t run
+      dsimp only
+      generalize t.work = k
+      induction k with
+      | zero => trivial
+      | succ k ih =>
+        rw [Nat.repeat.eq_2]
+        generalize Nat.repeat (advance t fetch) k _ = a at ih ⊢
+        unfold advance
+        split
+        · rw [← route]
+          exact examine_live t fetch a.bank
+        · exact ih
+  change (pullTrace rx r fetch).stop = _ at ok
+  rw [ok] at inv
+  exact inv
 
 private def traceOK (r n : Nat) (q : PullTrace) : Prop :=
   valid q.bank ∧ q.examined ≤ n ∧
@@ -2742,7 +2887,9 @@ private theorem examine_ok (t : PullTicket) (fetch : Nat → Frame) (b : Bank)
             · split
               · simp [traceOK, v]
               · rename_i _ _ run
-                simp [traceOK, receiveHead_valid _ _ _ _ _ _ _ run]
+                obtain ⟨_, _, _, _, _, _, cell, _, _, _, _, body, _⟩ :=
+                  receiveHead_effect _ _ _ _ _ _ _ run
+                simp [traceOK, receiveHead_valid _ _ _ _ _ _ _ run, cell, body]
               · rename_i _ run
                 simp [traceOK, receiveHead_valid _ _ _ _ _ _ _ run]
 
@@ -2834,7 +2981,8 @@ theorem pullCall_entry_exhaustion (rx : PullReceiver) (r : Nat) (fetch : Nat →
     obtain ⟨n, hn⟩ := Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt work)
     rw [hn]
     exact stop_first _ _ _ _ _ (by simp [examine, full]) (by simp)
-  exact ⟨trace, by simp only [pullCall, trace]; rfl⟩
+  exact ⟨trace, by
+    simp [pullCall, pullCallOwned, trace, PullOutcome.publicResult, PullOutcome.code]⟩
 
 /-- Route pressure remains distinct from aggregate pressure. -/
 theorem pullCall_route_exhaustion (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame)
@@ -3146,6 +3294,18 @@ private def errorIs (k : UCode) : Except UCode (Option Message) → Bool
 
 private def queuedIds (b : Bank) (i : Nat := 0) : List Nat :=
   (b.endpoints[i]?.map (fun e => e.incoming.map Prod.fst)).getD []
+
+/-- Identical bytes in two successive calls still yield two distinct outstanding owners. -/
+theorem pullCallOwned_identical_frames :
+    ((queued 2 1 [(7, 2)] 2).any fun rx =>
+      let (one, a) := pullCallOwned rx 7 (pullFetch 0)
+      let (two, b) := pullCallOwned a 7 (pullFetch 0)
+      match one, two with
+      | .delivered i n first l m, .delivered j k second u v =>
+        m == v && i != j && n != k && l == u && first == 0 && second == 1 &&
+          b.bank.cells[i]?.any (fun x => x.tenure == n && x.lease == some l) &&
+          b.bank.cells[j]?.any (fun x => x.tenure == k && x.lease == some u)
+      | _, _ => false) = true := by decide +kernel
 
 private def worker (i tenure : Nat) (action : Action) : Event :=
   { actor := .worker i tenure, action, cell := i }

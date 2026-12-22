@@ -186,15 +186,15 @@ theorem v3Fields_eq_nil_iff (a : V3Attributes) :
   cases exp <;> cases det <;> cases per <;> simp [v3Fields]
 
 /-- Whenever any attribute is present (including explicit zero expiry or period), `v3Fields`
-emits the exact single field-3 blob wrapping expiry, details and period. -/
+emits the exact single nested field 3 wrapping expiry, details and period. -/
 theorem v3Fields_nonempty_exact (a : V3Attributes)
     (hAny : a.options.expiry.isSome = true ∨ a.details.isEmpty = false ∨
       a.options.period.isSome = true) :
     v3Fields a =
-      [(3, Proto.blob 3
-        (a.options.expiry.toList.flatMap (fun t => Proto.blob 1 (timestamp t)) ++
-          a.details.flatMap (Proto.blob 2) ++
-          a.options.period.toList.flatMap (fun p => Proto.scalar 3 p.toNat)))] := by
+      [.message 3
+        ((a.options.expiry.toList.map fun t => .message 1 (timestamp t)) ++
+          a.details.map (.bytes 2) ++
+          a.options.period.toList.map (fun p => .scalar 3 p.toNat))] := by
   have hCond :
       (a.options.expiry.isSome || !a.details.isEmpty || a.options.period.isSome) = true := by
     rcases hAny with h | h | h <;> simp [h]
@@ -202,17 +202,23 @@ theorem v3Fields_nonempty_exact (a : V3Attributes)
 
 /-- A present `expiry` (including `some 0`) always emits field tag `[3]`. -/
 theorem v3Fields_with_expiry_tag (t : Nat) (details : List Bytes) (period : Option UInt32) :
-    (v3Fields ⟨⟨some t, period⟩, details⟩).map Prod.fst = [3] := by
-  simp [v3Fields]
+    (v3Fields ⟨⟨some t, period⟩, details⟩).map UPProtocol.Basics.Field.tag = [3] := by
+  simp [v3Fields, UPProtocol.Basics.Field.tag]
 
 /-- Any non-empty `details` list always emits field tag `[3]`. -/
 theorem v3Fields_with_details_tag (o : Options) (d : Bytes) (ds : List Bytes) :
-    (v3Fields ⟨o, d :: ds⟩).map Prod.fst = [3] := by
-  simp [v3Fields]
+    (v3Fields ⟨o, d :: ds⟩).map UPProtocol.Basics.Field.tag = [3] := by
+  simp [v3Fields, UPProtocol.Basics.Field.tag]
 
 /-- A present `period` (including `some 0`) always emits field tag `[3]`. -/
 theorem v3Fields_with_period_tag (expiry : Option Nat) (details : List Bytes) (p : UInt32) :
-    (v3Fields ⟨⟨expiry, some p⟩, details⟩).map Prod.fst = [3] := by
-  simp [v3Fields]
+    (v3Fields ⟨⟨expiry, some p⟩, details⟩).map UPProtocol.Basics.Field.tag = [3] := by
+  simp [v3Fields, UPProtocol.Basics.Field.tag]
+
+/-- Version 3 nests the Subscribe status in field 1. Version 4 carries it as scalar field 2. -/
+theorem statusField_versions (r : Relation) :
+    statusField .v3 r = .message 1 [.scalar 1 (tag .v3 r)] ∧
+      statusField .v4 r = .scalar 2 (tag .v4 r) :=
+  ⟨rfl, rfl⟩
 
 end UPProtocol.Execution.Subscription

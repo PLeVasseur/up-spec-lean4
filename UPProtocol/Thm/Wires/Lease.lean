@@ -11,7 +11,9 @@ bytes. `advance` and `settleNested` judge acceptance events and distinct nested 
 ## Main theorems
 `no_copy_on_precheck_failure`, `direct_read_from_arrival`, `copy_origin_bound` and
 `retained_read_source_independent` bind every view to the judged arrival and every private image
-to its admitted source; `reachable_forwarding_aligned` lands protected forwarding at `A`.
+to its admitted source; `issueJudged_spec` gates every held lease issued outside `borrow` on the
+neutral Value judgement of its image; `reachable_forwarding_aligned` lands protected forwarding
+at `A`.
 `released_unreadable`, `exact_tie`, `nested_wait_enclosing_immutable`,
 `aged_reply_no_view_call_pending`, `read_field_padding_invariant`,
 `read_in_store_padding_invariant`, `rejected_setup_no_write`, `rejected_setup_no_prepare`,
@@ -1534,5 +1536,302 @@ theorem forwarding_plain_scope (a : Agreement) (addr align : Nat) (rf : Bool) :
     forwardingOK a 0 (.forwarding addr align rf) =
       (rf && decide (addr > 0 ∧ align > 0 ∧ addr % align = 0)) := by
   simp [forwardingOK]
+
+/-! ## W0D P4-X7: padding-independent, header-exact readable comparison -/
+
+/-- `sameReadable` is exactly: equal wire header bytes, a flattenable layout and agreement on
+every readable field span (`SameFields`, which includes equal length). -/
+theorem sameReadable_iff (m : Mode) (a : Agreement) (b₁ b₂ : Bytes) :
+    sameReadable m a b₁ b₂ = true ↔
+      b₁.take (header m) = b₂.take (header m) ∧
+      (flatten [] 0 a.expected.size a.expected.layout).isSome = true ∧
+      SameFields m a b₁ b₂ := by
+  unfold sameReadable SameFields
+  cases hf : flatten [] 0 a.expected.size a.expected.layout with
+  | none => simp
+  | some fields =>
+    simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Option.isSome_some,
+      Option.some.injEq, true_and]
+    constructor
+    · rintro ⟨⟨hl, hh⟩, hall⟩
+      exact ⟨hh, hl, fun fs leaf hfs hleaf => by subst hfs; exact hall leaf hleaf⟩
+    · rintro ⟨hh, hl, hall⟩
+      exact ⟨⟨hl, hh⟩, fun leaf hleaf => hall fields leaf rfl hleaf⟩
+
+/-- Header bytes are never dropped from the comparison: any difference in `[0, header m)`
+refuses the binding. -/
+theorem sameReadable_header_exact (m : Mode) (a : Agreement) (b₁ b₂ : Bytes)
+    (diff : b₁.take (header m) ≠ b₂.take (header m)) : sameReadable m a b₁ b₂ = false := by
+  cases h : sameReadable m a b₁ b₂ with
+  | false => rfl
+  | true => exact absurd ((sameReadable_iff m a b₁ b₂).mp h).1 diff
+
+/-- Padding-only variation never changes the comparison: images with equal headers that agree
+on every readable span compare equal. -/
+theorem sameReadable_padding_independent (m : Mode) (a : Agreement) (b₁ b₂ : Bytes)
+    (flat : (flatten [] 0 a.expected.size a.expected.layout).isSome = true)
+    (hdr : b₁.take (header m) = b₂.take (header m)) (same : SameFields m a b₁ b₂) :
+    sameReadable m a b₁ b₂ = true :=
+  (sameReadable_iff m a b₁ b₂).mpr ⟨hdr, flat, same⟩
+
+/-- An unflattenable layout fails closed. -/
+theorem sameReadable_unflattenable (m : Mode) (a : Agreement) (b₁ b₂ : Bytes)
+    (bad : flatten [] 0 a.expected.size a.expected.layout = none) :
+    sameReadable m a b₁ b₂ = false := by
+  simp [sameReadable, bad]
+
+namespace W0DPadding
+
+/-- A 32-bit `reading` at offset 4 of an 8-byte value: bytes 0 to 3 are padding. -/
+private def padIdent : Identity :=
+  ⟨"Pad", 8, 4, .field "reading" 4 4 4 (.scalar .u32 1 4), "abi", true⟩
+private def padAgr : Agreement :=
+  ⟨"pad", padIdent, padIdent, 0xf0e2, none, 1, ⟨some 0xf0e2, []⟩, .copy 1024 64 true true,
+    none, none⟩
+
+/-- NP1 regression: two images differing only in their four padding bytes compare equal,
+although their raw bytes differ; a change to the readable field or the length compares
+unequal. -/
+theorem padding_only_regression :
+    sameReadable .plain padAgr [9, 0, 0, 0, 1, 2, 3, 4] [0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4] =
+      true ∧
+    ([9, 0, 0, 0, 1, 2, 3, 4] : Bytes) ≠ [0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4] ∧
+    sameReadable .plain padAgr [9, 0, 0, 0, 1, 2, 3, 4] [9, 0, 0, 0, 1, 2, 3, 5] = false ∧
+    sameReadable .plain padAgr [9, 0, 0, 0, 1, 2, 3, 4] [9, 0, 0, 0, 1, 2, 3, 4, 0] = false := by
+  decide +kernel
+
+end W0DPadding
+
+/-! ## W0D P4-X6: exclusive custody of writable copy destinations -/
+
+/-- Interval overlap is symmetric. -/
+theorem rangesOverlap_comm (x y : Nat × Nat) : rangesOverlap x y = rangesOverlap y x := by
+  simp [rangesOverlap, and_comm]
+
+/-- A nonempty interval overlaps itself. -/
+theorem rangesOverlap_self (x : Nat × Nat) (pos : 0 < x.2) : rangesOverlap x x = true := by
+  simp [rangesOverlap]
+  omega
+
+/-- Once a live copy lease is recorded at a vacant key, no lease whose destination overlaps it
+is admitted. -/
+theorem addLive_blocks_overlap {store : LeaseStore} {live : DestinationLedger} {l l₂ : Lease}
+    {r r₂ : Nat × Nat} (vacant : store l.identity = none) (lv : l.live = true)
+    (hd : l.destination = some r) (hd₂ : l₂.destination = some r₂)
+    (ov : rangesOverlap r r₂ = true) :
+    admitsDestination (addLive store live l) l₂ = false := by
+  simp [admitsDestination, addLive, vacant, hd, lv, hd₂, destinationFree, ov]
+
+/-- Exclusive installation refuses a lease whose destination overlaps a live one. -/
+theorem installExclusive_refuses {store : LeaseStore} {live : DestinationLedger} {l : Lease}
+    (held : admitsDestination live l = false) : installExclusive store live l = none := by
+  simp [installExclusive, held]
+
+/-- A direct lease reserves no writable destination and is always admitted. -/
+theorem admitsDestination_direct (live : DestinationLedger) (l : Lease) (t : Trust)
+    (direct : l.path = .direct t) : admitsDestination live l = true := by
+  simp [admitsDestination, Lease.destination, direct]
+
+/-- Two leases on one copy route (for example consecutive source generations, or distinct
+source keys with the same setup-fixed destination) share their destination, so after the first
+is recorded live the second is refused. -/
+theorem same_copy_route_second_refused {store : LeaseStore} {live : DestinationLedger}
+    {l₁ l₂ : Lease} {d cap : Nat} {res₁ st₁ res₂ st₂ : Bool}
+    (p₁ : l₁.path = .copy d cap res₁ st₁) (p₂ : l₂.path = .copy d cap res₂ st₂)
+    (pos : 0 < cap) (vacant : store l₁.identity = none) (lv : l₁.live = true) :
+    admitsDestination (addLive store live l₁) l₂ = false :=
+  addLive_blocks_overlap vacant lv (by simp [Lease.destination, p₁])
+    (by simp [Lease.destination, p₂]) (rangesOverlap_self (d, cap) pos)
+
+/-- The empty destination ledger holds no live destination: every interval is free. -/
+theorem destinationFree_empty (r : Nat × Nat) : destinationFree ([] : DestinationLedger) r = true :=
+  rfl
+
+/-- A released immediate return frees exactly the destinations recorded for its key. -/
+theorem dropLive_immediate (live : DestinationLedger) (k : Key) :
+    dropLive live k true = live.filter (fun e => e.1 != k) := rfl
+
+/-- (`W0D-R4-1`, judged issuance) A lease issued outside `borrow` is issued only after the neutral
+Value judgement of its image: on a copy route whose destination backs the identity, from an
+admitted extent selecting the Value branch on that image, under matching writer evidence and an
+`A`-aligned inner offset, with the neutral wire stage accepting the packet as a Value shape. The
+lease is then the held lease of exactly that identity, path, image, layout and route header.
+Issuance returns a lease and no copy trace, so it adds no copy pass to the acquiring transition's
+own single pass. -/
+theorem issueJudged_spec (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) (l : Lease)
+    (h : issueJudged m a k control writer image = some l) :
+    (∃ dest cap res st, a.path = .copy dest cap res st ∧ k.backing = dest ∧
+      (admittedExtent m a image.length).any (fun x => decide (x.branch image = .value)) = true ∧
+      writer.any (matchesWriter a) = true ∧
+      (dest + offset a (header m)) % a.expected.alignment = 0 ∧
+      ∃ s, (wireCheck m a {control with bytes := image}).outcome = .ok s ∧ s.value = true) ∧
+    l.identity = k ∧ l.path = a.path ∧ l.bytes = image ∧ l.owner = .held ∧
+      l.layout = a.expected ∧ l.headerLen = header m ∧ l.destination.isSome = true := by
+  simp only [issueJudged, Option.map_eq_some_iff] at h
+  obtain ⟨s, hs, rfl⟩ := h
+  cases hp : a.path with
+  | direct d => simp [privateValue, hp] at hs
+  | copy dest cap res st =>
+    simp only [privateValue, hp] at hs
+    split at hs
+    next g =>
+      split at hs
+      next s' hw =>
+        split at hs
+        next hv =>
+          refine ⟨⟨dest, cap, res, st, rfl, g.2.2.1, g.2.2.2.2.1, g.2.2.2.2.2.1,
+            g.2.2.2.2.2.2, s', hw, hv⟩, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+          simp [Lease.destination]
+        next => cases hs
+      next => cases hs
+    next => cases hs
+
+/-- (`W0D-R5-1`, `S2-R4-1`) A judged lease rests on a fully set-up copy route whose destination
+holds its image. The neutral setup of the agreement passed (`setup a (header m) = none`), so the
+destination is reserved, race-free, non-null and `A`-aligned for a nonzero `A` and its capacity
+holds the full extent `E`. On the unprotected route the control data carried a present payload
+with the agreed identifier. The identity is backed by that destination, and the held image fits
+the writable interval `(dest, cap)` that the lease records for custody. -/
+theorem issueJudged_destination (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) (l : Lease)
+    (h : issueJudged m a k control writer image = some l) :
+    setup a (header m) = none ∧
+      (header m ≠ 0 ∨ (control.present = true ∧ control.encoding = a.encoding)) ∧
+      ∃ dest cap res st, a.path = .copy dest cap res st ∧ res = true ∧ st = true ∧
+        l.destination = some (dest, cap) ∧ k.backing = dest ∧ dest ≠ 0 ∧
+        a.expected.alignment ≠ 0 ∧ dest % a.expected.alignment = 0 ∧
+        extent a (header m) ≤ cap ∧ l.bytes.length ≤ cap := by
+  simp only [issueJudged, Option.map_eq_some_iff] at h
+  obtain ⟨s, hs, rfl⟩ := h
+  cases hp : a.path with
+  | direct d => simp [privateValue, hp] at hs
+  | copy dest cap res st =>
+    simp only [privateValue, hp] at hs
+    split at hs
+    next g =>
+      have su : setup a (header m) = none := Option.isNone_iff_eq_none.mp g.1
+      obtain ⟨r, t, -, d0, da, ext⟩ := setup_copy_capacity a (header m) dest cap res st hp su
+      exact ⟨su, g.2.1, dest, cap, res, st, rfl, r, t, by simp [Lease.destination],
+        g.2.2.1, d0, (setup_boundaries a _ su).2.1, da, ext, g.2.2.2.1⟩
+    next => cases hs
+
+/-- (`W0D-R5-1`, `S2-R4-1`) A judged lease never holds more bytes than the capacity of the
+destination interval it records for custody, so a zero-capacity or undersized destination never
+holds a nonempty image. -/
+theorem issueJudged_fits (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) (l : Lease)
+    (h : issueJudged m a k control writer image = some l) :
+    ∃ dest cap, l.destination = some (dest, cap) ∧ l.bytes.length ≤ cap ∧
+      (l.bytes ≠ [] → 0 < cap) := by
+  obtain ⟨-, -, dest, cap, -, -, -, -, -, hd, -, -, -, -, -, fit⟩ :=
+    issueJudged_destination m a k control writer image l h
+  refine ⟨dest, cap, hd, fit, fun ne => ?_⟩
+  have pos : l.bytes.length ≠ 0 := fun z => ne (List.eq_nil_of_length_eq_zero z)
+  omega
+
+/-- (`W0D-R5-1`, failed setup) An agreement that fails neutral setup issues no lease. -/
+theorem issueJudged_setup_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) {issue : SetupIssue}
+    (bad : setup a (header m) = some issue) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    have su := (issueJudged_destination m a k control writer image l h).1
+    rw [bad] at su
+    cases su
+
+/-- (`W0D-R5-1`, `S2-R4-1`, undersized destination) An image longer than the capacity of the
+route's destination issues no lease, so neither a zero-capacity destination nor one smaller than
+the image receives a held lease of it. -/
+theorem issueJudged_capacity_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) {dest cap : Nat} {res st : Bool}
+    (hp : a.path = .copy dest cap res st) (bad : cap < image.length) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    obtain ⟨-, -, d, c, r, t, hp', -, -, -, -, -, -, -, -, fit⟩ :=
+      issueJudged_destination m a k control writer image l h
+    have hb := (issueJudged_spec m a k control writer image l h).2.2.2.1
+    rw [hp] at hp'
+    cases hp'
+    rw [hb] at fit
+    omega
+
+/-- (`W0D-R5-1`, plain metadata) On the unprotected route, control data with an absent payload
+or a foreign identifier issues no lease. -/
+theorem issueJudged_plain_metadata_refused (m : Mode) (a : Agreement) (k : Key)
+    (control : Rpc.Packet) (writer : Option Writer) (image : Bytes) (plain : header m = 0)
+    (bad : control.present = false ∨ control.encoding ≠ a.encoding) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    obtain ⟨-, hmeta, -⟩ := issueJudged_destination m a k control writer image l h
+    rcases hmeta with np | ⟨pr, enc⟩
+    · exact absurd plain np
+    · rcases bad with b | b
+      · rw [pr] at b; cases b
+      · exact absurd enc b
+
+/-- A direct route issues no judged lease. -/
+theorem issueJudged_direct (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) {d : Trust} (hp : a.path = .direct d) :
+    issueJudged m a k control writer image = none := by
+  simp [issueJudged, privateValue, hp]
+
+/-- (`W0D-R4-1`, invalid extent) An image whose length is not an admitted extent of the route
+issues no lease, whatever identity, control data and writer evidence accompany it. -/
+theorem issueJudged_extent_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) (bad : admittedExtent m a image.length = none) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    obtain ⟨⟨_, _, _, _, _, _, ext, -⟩, -⟩ := issueJudged_spec m a k control writer image l h
+    rw [bad] at ext
+    cases ext
+
+/-- (`W0D-R4-1`, foreign destination) An identity not backed by the route's setup-fixed private
+destination issues no lease. -/
+theorem issueJudged_backing_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) {dest cap : Nat} {res st : Bool}
+    (hp : a.path = .copy dest cap res st) (bad : k.backing ≠ dest) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    obtain ⟨⟨d, _, _, _, hp', hb, -⟩, -⟩ := issueJudged_spec m a k control writer image l h
+    rw [hp] at hp'
+    cases hp'
+    exact absurd hb bad
+
+/-- (`W0D-R4-1`, refused writer) Writer evidence that does not match the agreement issues no
+lease. -/
+theorem issueJudged_writer_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) (bad : writer.any (matchesWriter a) = false) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    obtain ⟨⟨_, _, _, _, _, _, _, hw, -⟩, -⟩ := issueJudged_spec m a k control writer image l h
+    rw [bad] at hw
+    cases hw
+
+/-- (`W0D-R4-1`, wire refusal) An image whose packet the neutral wire stage refuses issues no
+lease. -/
+theorem issueJudged_wire_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) {why : Refusal}
+    (bad : (wireCheck m a {control with bytes := image}).outcome = .error why) :
+    issueJudged m a k control writer image = none := by
+  cases h : issueJudged m a k control writer image with
+  | none => rfl
+  | some l =>
+    obtain ⟨⟨_, _, _, _, _, _, _, _, _, s, hw, -⟩, -⟩ :=
+      issueJudged_spec m a k control writer image l h
+    rw [bad] at hw
+    cases hw
 
 end UPProtocol.Wires.Native

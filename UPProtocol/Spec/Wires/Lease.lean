@@ -9,7 +9,9 @@ padding bytes. `advance` and `settleNested` judge acceptance events and distinct
 `borrow` threads response age inputs (`created`, `ttl`) into reply assessment and judges the
 arrival frame itself. A direct view reads the arrival. On a copy route the screened transaction
 supplies one image to verification, the lease and its `CopyWitness`. The witness binds the image
-to the original source, generation, encoding and admitted extent.
+to the original source, generation, encoding and admitted extent. Outside `borrow`, a held copy
+lease is issued only by `issueJudged`, after the neutral Value judgement `privateValue` of the
+private image; no public operation turns unjudged bytes into a held lease.
 `forwardingOK`, `prepareRoute`, `ProducerWitness`, `PreparedTxStep`, and `PreparedTxReachable`
 bind transmit slots to setup-checked prepared routes and producer witnesses.
 
@@ -317,6 +319,72 @@ variable {m : Mode} {a : Agreement} {f : Frame}
 def release (l : Lease) (immediate : Bool) : Lease :=
   {l with owner := Rpc.returnOwner l.owner immediate}
 
+/-- The neutral Value judgement of a private copy-route image, the gate of every lease issued
+outside `borrow`. It reads only its arguments, never a source, and accepts only when all of these
+hold:
+* the route is a copy route `.copy dest cap _ _` whose agreement passes the full neutral setup
+  (`setup a (header m) = none`): a supported header, `expected = built` with a nonzero alignment
+  `A`, the identifier and extent ceiling, and path eligibility, so the destination is reserved,
+  race-free, non-null and `A`-aligned, the copy service matches, and `cap` holds the full extent
+  `E`; then flattening and, on a protected route, the released spans;
+* on the unprotected route (`header m = 0`) the control data carries a present payload with the
+  agreed identifier, as `precopy` requires;
+* the storage identity `k` is backed by that destination (`k.backing = dest`);
+* the image fits the destination (`image.length ≤ cap`), so no held image extends past the
+  writable interval `(dest, cap)` that custody records for the lease;
+* the image length is an admitted extent whose carried classification selects the Value branch on
+  this image, the writer evidence matches the agreement and the inner offset is `A`-aligned;
+* the neutral wire stage accepts the packet `{control with bytes := image}` as a Value shape.
+
+Anything else (a direct route, a failed setup, an absent or mismatched plain payload, a foreign or
+undersized destination, a non-admitted extent, a header-only image, a refused writer or alignment,
+or a wire refusal or non-Value shape) yields `none`. -/
+def privateValue (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) : Option Shape :=
+  match a.path with
+  | .direct _ => none
+  | .copy dest cap _ _ =>
+    if (setup a (header m)).isNone ∧
+        (header m ≠ 0 ∨ (control.present = true ∧ control.encoding = a.encoding)) ∧
+        k.backing = dest ∧ image.length ≤ cap ∧
+        (admittedExtent m a image.length).any (fun x => decide (x.branch image = .value)) ∧
+        writer.any (matchesWriter a) ∧ (dest + offset a (header m)) % a.expected.alignment = 0
+    then
+      match (wireCheck m a {control with bytes := image}).outcome with
+      | .ok s => if s.value then some s else none
+      | .error _ => none
+    else none
+
+/-- Issue the held copy lease of a private image only through its neutral Value judgement
+(`privateValue`). As in `borrow`, the private `Lease` constructor is reached only inside the
+issuing function, after its own judgement accepted the image as a Value under the identity `k`,
+so unjudged caller bytes never become a held lease, and a destination that fails neutral setup or
+cannot hold the image never receives one.
+
+Scope compared with `borrow`. Shared with `borrow`'s `precopy` and wire stage, on the arguments
+alone: neutral setup (including path eligibility), plain presence and identifier, the destination's
+capacity for the image, the admitted extent and its Value branch, writer identity, inner
+`A`-alignment and the neutral wire stage. Not repeated here, and carried instead by the acquiring
+transition whose accepted Value verdict a profile caller (`acquiredLease`) checks first:
+* the timed common gates (tie, membership, clocks and response age, protection screen);
+* the checks that need the arrival frame itself (`storageOK`: a present source at a non-null base
+  inside its capacity and initialized bytes; and from `permitted` / profile `legalAccessOK`: a
+  destination distinct from, and disjoint with, the source allocation, within the address limit);
+* the profile checks (`setupNativeProfile` record, port and path checks, check 1
+  `privateAccessOK` on copy stability, the peer ABI comparison and the inner-address limit);
+* destination-ledger exclusion, which the custody step `CustodyStep.install` enforces.
+
+Issuance reads no source and makes no copy pass: the single copy pass belongs to the acquiring
+transition and is recorded in that transition's own trace. The wire check inside the judgement is a
+pure re-evaluation against the table or client carried in the mode, as before the acquiring
+transition; it updates no state. An implementation gates on that transition's carried verdict
+instead, because re-running a replay check against committed state would refuse the same frame as
+a duplicate. A direct route, a non-admitted extent and every refusal issue nothing. -/
+def issueJudged (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
+    (writer : Option Writer) (image : Bytes) : Option Lease :=
+  (privateValue m a k control writer image).map fun _ =>
+    ⟨k, a.path, image, .held, a.expected, header m⟩
+
 /-- The declared scalar kind accompanies the exact signed, unsigned or IEEE word. -/
 structure Word where
   /-- Declared interpretation. -/
@@ -486,6 +554,73 @@ def StoreBound (m : Mode) (a : Agreement) (store : LeaseStore) (f : Frame) (k : 
     l.identity = key f a.path ∧ l.path = a.path ∧
     l.layout = a.expected ∧ l.headerLen = header m ∧
     SameFields m a l.bytes f.packet.bytes
+
+/-- Decidable readable-image comparison (`req~wire-native-padding-comparison-independent~1`,
+`req~wire-native-padding-equality-independent~1`): equal length, the exact wire header bytes
+`[0, header m)` and every flattened readable field span at `offset a (header m)`. Header-to-payload
+alignment gaps and every other padding byte are never compared. An unflattenable layout compares
+unequal, so the check fails closed. -/
+def sameReadable (m : Mode) (a : Agreement) (bs₁ bs₂ : Bytes) : Bool :=
+  bs₁.length == bs₂.length && bs₁.take (header m) == bs₂.take (header m) &&
+    match flatten [] 0 a.expected.size a.expected.layout with
+    | none => false
+    | some fields => fields.all fun leaf =>
+      let pos := offset a (header m) + leaf.range.offset
+      (bs₁.drop pos).take leaf.range.size == (bs₂.drop pos).take leaf.range.size
+
+/-! ### Exclusive custody of writable copy destinations
+
+The lease key names the source allocation, its generation and the destination address, so two
+leases on one copy route (consecutive source generations, or distinct source keys) have distinct
+keys over the same reserved destination. Exact-key tombstones cannot see that alias. The
+destination ledger records the writable interval of every live (held or deferred) copy lease, and
+an exclusive installation refuses a lease whose destination overlaps a live one
+(`req~sdk-owned-frame-held-not-reused~3`, `req~wire-native-unpreparable-not-admitted~2`).
+Direct leases read shared storage in place, reserve no writable destination and are unaffected. -/
+
+/-- The writable private destination interval `(start, capacity)` a lease occupies, if any. -/
+def Lease.destination (l : Lease) : Option (Nat × Nat) :=
+  match l.path with
+  | .direct _ => none
+  | .copy dest cap _ _ => some (dest, cap)
+
+/-- A held or deferred lease still owns its storage; only a returned one has released it. -/
+def Lease.live (l : Lease) : Bool := l.owner != .returned
+
+/-- Two half-open intervals `[start, start + size)` share at least one address. -/
+def rangesOverlap (x y : Nat × Nat) : Bool := decide (x.1 < y.1 + y.2 ∧ y.1 < x.1 + x.2)
+
+/-- Writable destination intervals of every live copy lease, keyed by the lease identity. -/
+abbrev DestinationLedger := List (Key × (Nat × Nat))
+
+/-- No live destination overlaps the interval `r`. -/
+def destinationFree (live : DestinationLedger) (r : Nat × Nat) : Bool :=
+  live.all fun e => !rangesOverlap e.2 r
+
+/-- A lease may be installed when it reserves no writable destination or its destination is
+free of every live one. -/
+def admitsDestination (live : DestinationLedger) (l : Lease) : Bool :=
+  match l.destination with
+  | none => true
+  | some r => destinationFree live r
+
+/-- Record a newly installed live copy lease. An occupied key (a tombstone or a live lease) is
+not reinstalled by `installLease`, so it records nothing. -/
+def addLive (store : LeaseStore) (live : DestinationLedger) (l : Lease) : DestinationLedger :=
+  match store l.identity, l.destination with
+  | none, some r => if l.live then (l.identity, r) :: live else live
+  | _, _ => live
+
+/-- Remove the destination of a released key once its owner is returned (an immediate
+completion); a deferred return keeps the destination reserved. -/
+def dropLive (live : DestinationLedger) (k : Key) (immediate : Bool) : DestinationLedger :=
+  if immediate then live.filter (fun e => e.1 != k) else live
+
+/-- Exclusive installation: refuse a lease whose writable destination overlaps a live one;
+otherwise install it and record its destination. -/
+def installExclusive (store : LeaseStore) (live : DestinationLedger) (l : Lease) :
+    Option (LeaseStore × DestinationLedger) :=
+  if admitsDestination live l then some (installLease store l, addLive store live l) else none
 
 /-- Single-use initialized-storage bookkeeping transitions starting from a granted slot.
 Every initialization requires a setup-checked agreement (`setup a h = none`). For the full

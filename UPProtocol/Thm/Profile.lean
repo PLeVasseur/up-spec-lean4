@@ -1,3 +1,4 @@
+import UPProtocol.Thm.Profile.Execution.Protobuf
 import UPProtocol.Thm.Profile.Execution.Rpc
 import UPProtocol.Thm.Profile.Transport.Iceoryx2
 import UPProtocol.Thm.Profile.Transport.LoLa

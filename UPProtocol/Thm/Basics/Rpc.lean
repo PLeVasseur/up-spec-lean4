@@ -1,5 +1,4 @@
 import UPProtocol.Spec.Basics.Rpc
-import UPProtocol.Thm.Basics.Proto
 import UPProtocol.Thm.Basics.UAttributes
 
 /-!
@@ -12,9 +11,12 @@ duties. `clientKey` is the separate client correlation key. `ErrorDetail`, `Admi
 admission, TTL delivery, arrival kind and caller acceptance from send-side validation.
 
 ## Main theorems
-`reply_passes`, `produced_error_decodes_matching`, `produce_rejects_oversized_message`,
-`produce_rejects_oversized_detail`, `production_fresh`, `deliver_iff`, `expired_not_delivered`,
+Every statement is parametric in the wire-format hook (`Codec`, `StatusCodec`); none names a
+concrete serialized format. Lawful codecs (`StatusCodec.Lawful`) are required only where bytes
+must read back. `reply_passes`, `produced_error_decodes_matching`, `malformed_detail_refused`,
+`production_fresh`, `deliver_iff`, `expired_not_delivered`,
 `commit_survives`, `clientKey_iff`, `failure_preserved`, `classifyArrival_received_iff`,
+`outcome_bytes_empty`, `conforms_empty_payload`,
 `classified_nonaccepted_pending`, `nonterminal_pending`, `admitted_response_commits`,
 `admitted_zero_ttl_commits`, `admitted_positive_v7_commits`, `admitted_error_status_exact`,
 `admitted_ok_payload_preserved`, `uncorrelated_keeps_pending`, `deadline_past_expires` and
@@ -49,8 +51,8 @@ theorem reply_inputs (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok
 /-- Reply fields pass the selected contract for a checked serialized-Any input. Production checks
 ID freshness and detail envelopes separately. -/
 theorem reply_passes (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok : valid q p)
-    (id : UUID) (v7 : id.isV7) (result : Outcome) (wf : result.wellFormed) :
-    conforms q result (reply q id result) := by
+    (c : Codec) (id : UUID) (v7 : id.isV7) (result : Outcome) (wf : result.wellFormed c) :
+    conforms c q result (reply c q id result) := by
   obtain ⟨src, dst, req⟩ := reply_inputs q p kind ok
   have present : q.id.isSome := by cases h : q.id <;> simp_all
   simp [conforms, reply, canSend, valid, shape, providerCopies, providerReply, src, dst, req,
@@ -58,89 +60,53 @@ theorem reply_passes (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok
   decide
 
 /-- A returned production record extends the history with a previously absent response ID. -/
-theorem production_fresh (m out : UMessage) (r : Outcome) (l l' : History) (rev t b : Nat)
-    (h : produce? m r l rev t b = some (out, l')) :
+theorem production_fresh (c : Codec) (m out : UMessage) (r : Outcome) (l l' : History)
+    (rev t b : Nat) (h : produce? c m r l rev t b = some (out, l')) :
     ∃ x, l' = x :: l ∧ x.pack ∉ l.map V7.pack ∧
       out.attributes.bind (·.id) = some x.pack ∧ some x.pack ≠ m.attributes.bind (·.id) := by
   simp [produce?, Option.bind_eq_some_iff, guard, failure, Alternative.failure] at h
   obtain ⟨a, ha, _, x, _, ⟨hne, fresh⟩, rfl, rfl⟩ := h
   exact ⟨x, rfl, by simpa using fresh, rfl, by simpa [ha] using hne⟩
 
-/-- Production refuses an outcome whose detail is not a decodable Any envelope. -/
-theorem malformed_detail_refused (m : UMessage) (log : History) (rev t b : Nat)
-    (msg : Option String) (ds : List Proto.Bytes) (bad : ds.all Proto.anyValid = false) :
-    produce? m (.offline (some (msg, ds))) log rev t b = none := by
-  have hrep : Proto.statusRepresentable ⟨Proto.ofUCode .unavailable, msg, ds⟩ = false := by
-    apply Bool.eq_false_iff.mpr
-    intro h
-    have ⟨_, hdet⟩ := (Proto.statusRepresentable_iff _).mp h
-    have hall : ds.all Proto.anyValid = true :=
-      List.all_eq_true.mpr fun d hd => (hdet d hd).1
-    rw [hall] at bad
-    cases bad
-  simp [produce?, Outcome.wellFormed, hrep, guard, failure, Alternative.failure]
+/-- Production refuses an outcome whose detail the codec cannot represent (for example a detail
+that is not a decodable Any envelope). -/
+theorem malformed_detail_refused (c : Codec) (m : UMessage) (log : History) (rev t b : Nat)
+    (msg : Option String) (ds : List Bytes)
+    (bad : c.representable ⟨ofUCode .unavailable, msg, ds⟩ = false) :
+    produce? c m (.offline (some (msg, ds))) log rev t b = none := by
+  simp [produce?, Outcome.wellFormed, bad, guard, failure, Alternative.failure]
 
 /-- `CA-01:B08` (`req~ustatus-data-model-proto-write~2`,
 `dsn~service-error-model-error-status-code~1`):
-checked error responses with supplied status detail emitted by `produce?` carry a `UStatus`
-payload that decodes via `Proto.status?` to the exact emitted `UStatus` whose `code` equals
-the outer `commstatus`, and extract cleanly as `.matched` when consumed. -/
-theorem produced_error_decodes_matching (req out : UMessage) (q : UAttributes)
-    (msg : Option String) (ds : List Proto.Bytes) (log log' : History) (rev t b : Nat)
-    (hq : req.attributes = some q)
-    (h : produce? req (.offline (some (msg, ds))) log rev t b = some (out, log')) :
-    let expected : Proto.UStatus := ⟨Proto.ofUCode .unavailable, msg, ds⟩
-    out.payload = some (Proto.status expected) ∧
-    out.payload.bind Proto.status? = some expected ∧
+checked error responses with supplied status detail emitted by `produce?` under a lawful codec
+carry a `UStatus` payload that decodes via the codec's reader to the exact emitted `UStatus` whose
+`code` equals the outer `commstatus`, and extract cleanly as `.matched` when consumed. -/
+theorem produced_error_decodes_matching (c : Codec) (hc : c.Lawful) (req out : UMessage)
+    (q : UAttributes) (msg : Option String) (ds : List Bytes) (log log' : History)
+    (rev t b : Nat) (hq : req.attributes = some q)
+    (h : produce? c req (.offline (some (msg, ds))) log rev t b = some (out, log')) :
+    let expected : UStatus := ⟨ofUCode .unavailable, msg, ds⟩
+    out.payload = some (c.write expected) ∧
+    out.payload.bind c.read? = some expected ∧
     out.attributes.bind (·.commstatus) = some expected.code ∧
-    consume q out true = some (.failed expected.code (.matched expected)) := by
+    consume c.toStatusCodec q out true = some (.failed expected.code (.matched expected)) := by
   simp [produce?, hq, Option.bind_eq_some_iff, guard, failure, Alternative.failure] at h
   obtain ⟨⟨hcan, hkind, hwf⟩, x, _, _, rfl, rfl⟩ := h
-  have hrep : Proto.statusRepresentable ⟨Proto.ofUCode .unavailable, msg, ds⟩ = true := hwf
-  have ⟨hmsg, hdet⟩ := (Proto.statusRepresentable_iff _).mp hrep
-  have hrt := Proto.status_round_trip ⟨Proto.ofUCode .unavailable, msg, ds⟩ hmsg hdet
+  have hrep : c.representable ⟨ofUCode .unavailable, msg, ds⟩ = true := hwf
+  have hrt := hc _ hrep
   have hvalid : valid q req.payload.isSome = true := by simpa [canSend, hq] using hcan
   have hqId : q.id.isSome = true := by
     have hk : q.kind = .request := by revert hkind; cases q.kind <;> decide
     have ⟨_, _, hreq⟩ := reply_inputs q req.payload.isSome hk hvalid
     cases hid : q.id <;> simp_all
   have hcode : Int32.ofNat (Outcome.offline (some (msg, ds))).status.toNat =
-      Proto.ofUCode .unavailable := rfl
-  have hne : Proto.ofUCode .unavailable ≠ 0 := by decide
+      ofUCode .unavailable := rfl
+  have hne : ofUCode .unavailable ≠ 0 := by decide
   refine ⟨rfl, ?_, ?_, ?_⟩
   · simp [reply, Outcome.bytes, hrt]
   · simp [reply, hcode]
   · simp [consume, consumeWith, neutralAdmission, reply, clientKey, hqId, guard, interpret,
       hcode, hne, Outcome.bytes, hrt, classifyDetail]
-
-/-- `CA-01:B08` (P40 witness refutation): `produce?` refuses any offline error message whose UTF-8
-byte length is `2^31` or larger before emitting bytes. -/
-theorem produce_rejects_oversized_message (req : UMessage) (msg : String)
-    (ds : List Proto.Bytes) (log : History) (rev t b : Nat) (h : 2^31 ≤ msg.toUTF8.size) :
-    produce? req (.offline (some (some msg, ds))) log rev t b = none := by
-  have hrep := Proto.statusRepresentable_message_overflow (Proto.ofUCode .unavailable) msg ds h
-  simp [produce?, Outcome.wellFormed, hrep, guard, failure, Alternative.failure]
-
-/-- `CA-01:B08`: `produce?` refuses any offline error carrying an `Any` detail of `2^31` or more
-bytes before emitting bytes. -/
-theorem produce_rejects_oversized_detail (req : UMessage) (msg : Option String)
-    (d : Proto.Bytes) (ds : List Proto.Bytes) (log : History) (rev t b : Nat)
-    (hmem : d ∈ ds) (hlen : 2^31 ≤ d.length) :
-    produce? req (.offline (some (msg, ds))) log rev t b = none := by
-  have hrep := Proto.statusRepresentable_detail_overflow (Proto.ofUCode .unavailable) msg d ds
-    hmem hlen
-  simp [produce?, Outcome.wellFormed, hrep, guard, failure, Alternative.failure]
-
-/-- Symbolic first-overflow boundary for `Outcome.wellFormed`: UTF-8 length `2^31 - 1` passes while
-`2^31` fails. -/
-theorem produce_message_length_boundary (okMsg badMsg : String)
-    (hok : okMsg.toUTF8.size = 2^31 - 1) (hbad : badMsg.toUTF8.size = 2^31) :
-    (Outcome.offline (some (some okMsg, []))).wellFormed = true ∧
-    (Outcome.offline (some (some badMsg, []))).wellFormed = false := by
-  constructor
-  · exact (Proto.statusRepresentable_iff _).mpr
-      ⟨fun _ hm => by cases hm; omega, by simp⟩
-  · exact Proto.statusRepresentable_message_overflow _ badMsg [] (by omega)
 
 /-- Presentation invariant for `ErrorDetail` (`dsn~service-error-model-failed-rpc~3`,
 `dsn~service-error-model-failed-rpc-mismatch-diagnostic~1`): a `.matched` detail agrees exactly
@@ -151,7 +117,7 @@ def ErrorDetail.validFor (outer : Int32) : ErrorDetail → Prop
   | .diagnosticOnly st => st.code ≠ outer
 
 /-- `classifyDetail` always satisfies `ErrorDetail.validFor`. -/
-theorem classifyDetail_validFor (outer : Int32) (o : Option Proto.UStatus) :
+theorem classifyDetail_validFor (outer : Int32) (o : Option UStatus) :
     (classifyDetail outer o).validFor outer := by
   cases o with
   | none => trivial
@@ -161,41 +127,50 @@ theorem classifyDetail_validFor (outer : Int32) (o : Option Proto.UStatus) :
     · simp [h, ErrorDetail.validFor]
     · simp [h, ErrorDetail.validFor]
 
-/-- Dropping an unknown present tag would change failure into success. -/
-theorem unknown_status_loss :
-    interpret (some 99) none none false = .failed 99 .absent ∧
-    interpret (some (-99)) none none false = .failed (-99) .absent ∧
-    interpret none none none false = .success none := by decide
+/-- Dropping an unknown present tag would change failure into success, under every codec. -/
+theorem unknown_status_loss (sc : StatusCodec) :
+    interpret sc (some 99) none none false = .failed 99 .absent ∧
+    interpret sc (some (-99)) none none false = .failed (-99) .absent ∧
+    interpret sc none none none false = .success none := by
+  refine ⟨?_, ?_, ?_⟩ <;> simp [interpret, classifyDetail] <;> decide
 
 /-- All nonzero raw statuses fail regardless of encoding, detail parsing or extraction policy,
 and any exposed detail obeys the matched vs diagnostic-only presentation invariant. -/
-theorem failure_preserved (n : Int32) (ne : n ≠ 0) (e : Option Id16) (p : Option Proto.Bytes)
-    (extract : Bool) :
-    ∃ detail, interpret (some n) e p extract = .failed n detail ∧ detail.validFor n := by
-  refine ⟨classifyDetail n (if extract && e == some 2 then p.bind Proto.status? else none),
+theorem failure_preserved (sc : StatusCodec) (n : Int32) (ne : n ≠ 0) (e : Option Id16)
+    (p : Option Bytes) (extract : Bool) :
+    ∃ detail, interpret sc (some n) e p extract = .failed n detail ∧ detail.validFor n := by
+  refine ⟨classifyDetail n (if extract && e == some sc.encoding then p.bind sc.read? else none),
     by simp [interpret, ne], classifyDetail_validFor n _⟩
 
 /-- A decoded payload `UStatus` whose `code` equals the exact outer `commstatus` is exposed as
 `.matched`. -/
-theorem interpret_matched (n : Int32) (ne : n ≠ 0) (p : Option Proto.Bytes) (st : Proto.UStatus)
-    (hdec : p.bind Proto.status? = some st) (heq : st.code = n) :
-    interpret (some n) (some 2) p true = .failed n (.matched st) := by
+theorem interpret_matched (sc : StatusCodec) (n : Int32) (ne : n ≠ 0) (p : Option Bytes)
+    (st : UStatus) (hdec : p.bind sc.read? = some st) (heq : st.code = n) :
+    interpret sc (some n) (some sc.encoding) p true = .failed n (.matched st) := by
   simp [interpret, ne, hdec, classifyDetail, heq]
 
 /-- A decoded payload `UStatus` whose `code` disagrees with the outer `commstatus` (including an
 omitted implicit-zero `code = 0`) is exposed strictly as `.diagnosticOnly`
 (`dsn~service-error-model-failed-rpc-mismatch-diagnostic~1`). -/
-theorem interpret_mismatch_diagnostic (n : Int32) (ne : n ≠ 0) (p : Option Proto.Bytes)
-    (st : Proto.UStatus) (hdec : p.bind Proto.status? = some st) (hne : st.code ≠ n) :
-    interpret (some n) (some 2) p true = .failed n (.diagnosticOnly st) := by
+theorem interpret_mismatch_diagnostic (sc : StatusCodec) (n : Int32) (ne : n ≠ 0)
+    (p : Option Bytes) (st : UStatus) (hdec : p.bind sc.read? = some st) (hne : st.code ≠ n) :
+    interpret sc (some n) (some sc.encoding) p true = .failed n (.diagnosticOnly st) := by
   simp [interpret, ne, hdec, classifyDetail, hne]
 
 /-- Malformed or undecodable payload bytes yield `.absent` detail without altering the outer
 failure code. -/
-theorem interpret_malformed_absent (n : Int32) (ne : n ≠ 0) (e : Option Id16)
-    (p : Option Proto.Bytes) (extract : Bool) (hbad : p.bind Proto.status? = none) :
-    interpret (some n) e p extract = .failed n .absent := by
-  by_cases h : extract && e == some 2 <;> simp [interpret, ne, h, hbad, classifyDetail]
+theorem interpret_malformed_absent (sc : StatusCodec) (n : Int32) (ne : n ≠ 0)
+    (e : Option Id16) (p : Option Bytes) (extract : Bool) (hbad : p.bind sc.read? = none) :
+    interpret sc (some n) e p extract = .failed n .absent := by
+  by_cases h : extract && e == some sc.encoding <;> simp [interpret, ne, h, hbad, classifyDetail]
+
+/-- Detail extraction never consults the codec when the announced encoding is not the codec's
+registered encoding: no encoding identifier is privileged (`basics/error_model.adoc:289–312`). -/
+theorem interpret_foreign_encoding_absent (sc : StatusCodec) (n : Int32) (ne : n ≠ 0)
+    (e : Option Id16) (p : Option Bytes) (extract : Bool) (hforeign : e ≠ some sc.encoding) :
+    interpret sc (some n) e p extract = .failed n .absent := by
+  have h : (e == some sc.encoding) = false := by simpa using hforeign
+  simp [interpret, ne, h, classifyDetail]
 
 /-- Two valid methods can satisfy single-message rules and the provider copy duties but
 disagree on the invoked endpoint; the client key and the provider policy both reject it. -/
@@ -240,7 +215,7 @@ theorem providerReply_clientKey (q r : UAttributes) (h : providerReply q r) : cl
 /-- Exact characterization of `deliver?` (`dsn~up-attributes-ttl~2`,
 `dsn~up-attributes-ttl-timeout~3`): zero TTL always delivers without reading `id` or timestamp,
 whereas positive TTL requires a present unexpired UUIDv7 `id`. -/
-theorem deliver_iff (a : UAttributes) (p : Option Proto.Bytes) (wall : Nat) :
+theorem deliver_iff (a : UAttributes) (p : Option Bytes) (wall : Nat) :
     deliver? ⟨some a, p⟩ wall = some ⟨some a, p⟩ ↔
       a.ttl.val = 0 ∨ (∃ i, a.id = some i ∧ i.isV7 = true ∧ wall ≤ i.timestamp + a.ttl.val) := by
   by_cases h0 : a.ttl = 0
@@ -262,42 +237,42 @@ theorem deliver_iff (a : UAttributes) (p : Option Proto.Bytes) (wall : Nat) :
           simp [deliver?, h0, hvne, hid, UUID.expired, hpos, hv7, hle, hlt]
 
 /-- Zero TTL performs no ID or timestamp lookup (`dsn~up-attributes-ttl~2`). -/
-theorem deliver_zero_ttl (a : UAttributes) (p : Option Proto.Bytes) (wall : Nat)
+theorem deliver_zero_ttl (a : UAttributes) (p : Option Bytes) (wall : Nat)
     (h0 : a.ttl.val = 0) : deliver? ⟨some a, p⟩ wall = some ⟨some a, p⟩ :=
   (deliver_iff a p wall).mpr (.inl h0)
 
 /-- Positive TTL with an absent ID is never deliverable (`dsn~up-attributes-ttl-timeout~3`). -/
-theorem deliver_positive_no_id (a : UAttributes) (p : Option Proto.Bytes) (wall : Nat)
+theorem deliver_positive_no_id (a : UAttributes) (p : Option Bytes) (wall : Nat)
     (hpos : 0 < a.ttl.val) (hnone : a.id = none) : deliver? ⟨some a, p⟩ wall = none := by
   have hne : a.ttl ≠ 0 := fun h => by rw [h] at hpos; exact Nat.lt_irrefl 0 hpos
   simp [deliver?, hne, hnone]
 
 /-- Positive TTL with a non-v7 ID is never deliverable (`dsn~up-attributes-ttl-timeout~3`). -/
-theorem deliver_positive_non_v7 (a : UAttributes) (p : Option Proto.Bytes) (i : UUID) (wall : Nat)
+theorem deliver_positive_non_v7 (a : UAttributes) (p : Option Bytes) (i : UUID) (wall : Nat)
     (hpos : 0 < a.ttl.val) (hid : a.id = some i) (hnon : i.isV7 = false) :
     deliver? ⟨some a, p⟩ wall = none := by
   have hne : a.ttl ≠ 0 := fun h => by rw [h] at hpos; exact Nat.lt_irrefl 0 hpos
   simp [deliver?, hne, hid, UUID.expired, hpos, hnon]
 
 /-- A retry strictly past a positive message TTL never delivers, regardless of correlation. -/
-theorem expired_not_delivered (a : UAttributes) (p : Option Proto.Bytes) (i : UUID) (now : Nat)
+theorem expired_not_delivered (a : UAttributes) (p : Option Bytes) (i : UUID) (now : Nat)
     (hi : a.id = some i) (positive : 0 < a.ttl.val) (late : i.timestamp + a.ttl.val < now) :
     deliver? ⟨some a, p⟩ now = none := by
   have hne : a.ttl ≠ 0 := fun h => by rw [h] at positive; exact Nat.lt_irrefl 0 positive
   simp [deliver?, hne, hi, UUID.expired, positive, late]
 
 /-- A committed result, including abandonment, survives any sequence of later observations. -/
-theorem commit_survives (r : Result) (events : List (Nat × Nat × Event)) :
-    events.foldl (fun c e => advance e.1 e.2.1 e.2.2 c) (.done r) = .done r := by
+theorem commit_survives (sc : StatusCodec) (r : Result) (events : List (Nat × Nat × Event)) :
+    events.foldl (fun c e => advance sc e.1 e.2.1 e.2.2 c) (.done r) = .done r := by
   induction events with
   | nil => rfl
   | cons _ _ ih => exact ih
 
 /-- A committed result survives any sequence of events under any receive-admission policy
 (`dsn~communication-layer-rpc-client-terminal-event~2`). -/
-theorem commit_survives_with (policy : Admission) (r : Result)
+theorem commit_survives_with (sc : StatusCodec) (policy : Admission) (r : Result)
     (events : List (Nat × Nat × Event)) :
-    events.foldl (fun c e => advanceWith policy e.1 e.2.1 e.2.2 c) (.done r) = .done r := by
+    events.foldl (fun c e => advanceWith sc policy e.1 e.2.1 e.2.2 c) (.done r) = .done r := by
   induction events with
   | nil => rfl
   | cons _ _ ih => exact ih
@@ -308,32 +283,35 @@ theorem wait_tie {α : Type} (n : Nat) (passed offered : α) :
   simp [waitResult, isWithinDeadline]
 
 /-- Past the invocation deadline a monotonic call times out independently of wall-clock time. -/
-theorem monotonic_timeout (q : UAttributes) (wall mono t d : Nat) (e : Event) (late : d < mono) :
-    advance wall mono e (.active q (.monotonic t) d) = .done .timeout := by
+theorem monotonic_timeout (sc : StatusCodec) (q : UAttributes) (wall mono t d : Nat) (e : Event)
+    (late : d < mono) :
+    advance sc wall mono e (.active q (.monotonic t) d) = .done .timeout := by
   cases e <;> simp [advance, advanceWith, isWithinDeadline, Nat.not_le.mpr late]
 
 /-- Strictly past the invocation deadline on the selected clock, the first serialized decision
 commits `.timeout` regardless of the event (`dsn~communication-layer-rpc-client-terminal-event~2`),
 even if no timeout timer has fired yet. -/
-theorem deadline_past_expires (policy : Admission) (q : UAttributes) (c : Clock)
+theorem deadline_past_expires (sc : StatusCodec) (policy : Admission) (q : UAttributes)
+    (c : Clock)
     (wall mono d : Nat) (e : Event)
     (late : d < match c with | .wall => wall | .monotonic _ => mono) :
-    advanceWith policy wall mono e (.active q c d) = .done .timeout := by
+    advanceWith sc policy wall mono e (.active q c d) = .done .timeout := by
   cases c <;> cases e <;> simp [advanceWith, isWithinDeadline, Nat.not_le.mpr late]
 
 /-- A failed required deadline-clock read while pending expires the call
 (`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`), whatever the readings. -/
-theorem clock_failure_expires (q : UAttributes) (c : Clock) (wall mono d : Nat) :
-    advance wall mono .clockFailed (.active q c d) = .done .timeout := by
+theorem clock_failure_expires (sc : StatusCodec) (q : UAttributes) (c : Clock)
+    (wall mono d : Nat) :
+    advance sc wall mono .clockFailed (.active q c d) = .done .timeout := by
   simp [advance, advanceWith]
 
 /-- An advisory, provisional or refused arrival commits nothing
 (`dsn~communication-layer-rpc-client-advisory-keeps-pending~1`): before the deadline the call
 stays active, and after it the call can only expire. -/
-theorem nonterminal_pending (q : UAttributes) (c : Clock) (wall mono d : Nat) (m : UMessage)
-    (why : Pending) :
-    advance wall mono (.held m why) (.active q c d) =
-      advance wall mono .observe (.active q c d) := by
+theorem nonterminal_pending (sc : StatusCodec) (q : UAttributes) (c : Clock) (wall mono d : Nat)
+    (m : UMessage) (why : Pending) :
+    advance sc wall mono (.held m why) (.active q c d) =
+      advance sc wall mono .observe (.active q c d) := by
   simp [advance, advanceWith]
 
 /-- A stop never commits success: every stopped outcome carries a failure status. -/
@@ -344,8 +322,8 @@ theorem stop_not_ok (s : Stop) : s.code ≠ .ok := by
   | peerFailed c => exact c.property
 
 /-- The client policy completes only on the client key, without requiring copied fields. -/
-theorem consume_exact (q r : UAttributes) (p : Option Proto.Bytes) (extract : Bool) (x : Result)
-    (ok : consume q ⟨some r, p⟩ extract = some x) :
+theorem consume_exact (sc : StatusCodec) (q r : UAttributes) (p : Option Bytes)
+    (extract : Bool) (x : Result) (ok : consume sc q ⟨some r, p⟩ extract = some x) :
     r.kind = .response ∧ r.requestId.isSome ∧ r.requestId = q.id ∧ r.source = q.sink ∧
       r.sink = q.source := by
   simp [consume, consumeWith, neutralAdmission, guard, Option.bind_eq_some_iff, failure,
@@ -355,76 +333,79 @@ theorem consume_exact (q r : UAttributes) (p : Option Proto.Bytes) (extract : Bo
 /-- For every admitted, unexpired, correlated terminal response accepted while pending and at or
 before the invocation deadline (`t ≤ D`), the client commits the exact interpreted status
 (`dsn~communication-layer-rpc-client-terminal-event~2`, `01:L10`). -/
-theorem admitted_response_commits (policy : Admission) (q r : UAttributes)
-    (p : Option Proto.Bytes) (clk : Clock) (wall mono d : Nat)
+theorem admitted_response_commits (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
+    (p : Option Bytes) (clk : Clock) (wall mono d : Nat)
     (within : (match clk with | .wall => wall | .monotonic _ => mono) ≤ d)
     (hd : deliver? ⟨some r, p⟩ wall = some ⟨some r, p⟩)
     (ha : policy ⟨some r, p⟩ = true) (hk : clientKey q r = true) :
-    advanceWith policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
-      .done (interpret r.commstatus r.encoding p true) := by
+    advanceWith sc policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
+      .done (interpret sc r.commstatus r.encoding p true) := by
   cases clk <;> simp [advanceWith, hd, consumeWith, ha, hk, isWithinDeadline, within, guard]
 
 /-- Every admitted, unexpired, correlated terminal error response at or before the deadline commits
 its exact non-zero numeric status code (including unrecognized signed 32-bit raw codes such as
 `-17`) with a presentation-valid detail, independently of send-side `canSend` validation. -/
-theorem admitted_error_status_exact (policy : Admission) (q r : UAttributes)
-    (p : Option Proto.Bytes) (clk : Clock) (wall mono d : Nat) (code : Int32) (ne : code ≠ 0)
+theorem admitted_error_status_exact (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
+    (p : Option Bytes) (clk : Clock) (wall mono d : Nat) (code : Int32) (ne : code ≠ 0)
     (hcode : r.commstatus = some code)
     (within : (match clk with | .wall => wall | .monotonic _ => mono) ≤ d)
     (hd : deliver? ⟨some r, p⟩ wall = some ⟨some r, p⟩)
     (ha : policy ⟨some r, p⟩ = true) (hk : clientKey q r = true) :
-    ∃ detail, advanceWith policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
+    ∃ detail, advanceWith sc policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
       .done (.failed code detail) ∧ detail.validFor code := by
-  rw [admitted_response_commits policy q r p clk wall mono d within hd ha hk, hcode]
-  exact ⟨classifyDetail code (if true && r.encoding == some 2 then p.bind Proto.status? else none),
+  rw [admitted_response_commits sc policy q r p clk wall mono d within hd ha hk, hcode]
+  exact ⟨classifyDetail code (if true && r.encoding == some sc.encoding then p.bind sc.read?
+      else none),
     by simp [interpret, ne], classifyDetail_validFor code _⟩
 
 /-- Every admitted, unexpired, correlated terminal response with effective `Ok` (`0` or absent) at
 or before the deadline commits success with the exact received optional payload (distinguishing
 absent `none` from present empty `some []`). -/
-theorem admitted_ok_payload_preserved (policy : Admission) (q r : UAttributes)
-    (p : Option Proto.Bytes) (clk : Clock) (wall mono d : Nat)
+theorem admitted_ok_payload_preserved (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
+    (p : Option Bytes) (clk : Clock) (wall mono d : Nat)
     (hok : r.commstatus.getD 0 = 0)
     (within : (match clk with | .wall => wall | .monotonic _ => mono) ≤ d)
     (hd : deliver? ⟨some r, p⟩ wall = some ⟨some r, p⟩)
     (ha : policy ⟨some r, p⟩ = true) (hk : clientKey q r = true) :
-    advanceWith policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
+    advanceWith sc policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
       .done (.success p) := by
-  rw [admitted_response_commits policy q r p clk wall mono d within hd ha hk]
+  rw [admitted_response_commits sc policy q r p clk wall mono d within hd ha hk]
   simp [interpret, hok]
 
 /-- `CA-01:B04`: an admitted, correlated zero-TTL terminal response commits at or before the
 deadline without requiring `r.id` (covering absent, v4 and v7 IDs alike). -/
-theorem admitted_zero_ttl_commits (policy : Admission) (q r : UAttributes)
-    (p : Option Proto.Bytes) (clk : Clock) (wall mono d : Nat)
+theorem admitted_zero_ttl_commits (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
+    (p : Option Bytes) (clk : Clock) (wall mono d : Nat)
     (within : (match clk with | .wall => wall | .monotonic _ => mono) ≤ d)
     (h0 : r.ttl.val = 0)
     (ha : policy ⟨some r, p⟩ = true) (hk : clientKey q r = true) :
-    advanceWith policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
-      .done (interpret r.commstatus r.encoding p true) :=
-  admitted_response_commits policy q r p clk wall mono d within (deliver_zero_ttl r p wall h0) ha hk
+    advanceWith sc policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
+      .done (interpret sc r.commstatus r.encoding p true) :=
+  admitted_response_commits sc policy q r p clk wall mono d within (deliver_zero_ttl r p wall h0)
+    ha hk
 
 /-- `CA-01:B04`: an admitted, correlated positive-TTL terminal response with a present unexpired
 UUIDv7 ID commits at or before the deadline. -/
-theorem admitted_positive_v7_commits (policy : Admission) (q r : UAttributes)
-    (p : Option Proto.Bytes) (i : UUID) (clk : Clock) (wall mono d : Nat)
+theorem admitted_positive_v7_commits (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
+    (p : Option Bytes) (i : UUID) (clk : Clock) (wall mono d : Nat)
     (within : (match clk with | .wall => wall | .monotonic _ => mono) ≤ d)
     (hid : r.id = some i) (hv7 : i.isV7 = true) (htime : wall ≤ i.timestamp + r.ttl.val)
     (ha : policy ⟨some r, p⟩ = true) (hk : clientKey q r = true) :
-    advanceWith policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
-      .done (interpret r.commstatus r.encoding p true) :=
-  admitted_response_commits policy q r p clk wall mono d within
+    advanceWith sc policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
+      .done (interpret sc r.commstatus r.encoding p true) :=
+  admitted_response_commits sc policy q r p clk wall mono d within
     ((deliver_iff r p wall).mpr (.inr ⟨i, hid, hv7, htime⟩)) ha hk
 
 /-- An uncorrelated candidate commits no terminal outcome and leaves an active invocation pending
 at or before the deadline (`dsn~up-attributes-client-response-match~2`), so a later qualifying
 terminal event (response, cancellation, send/peer failure, or expiry) still governs the call. -/
-theorem uncorrelated_keeps_pending (policy : Admission) (q r : UAttributes)
-    (p : Option Proto.Bytes) (clk : Clock) (wall mono d : Nat)
+theorem uncorrelated_keeps_pending (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
+    (p : Option Bytes) (clk : Clock) (wall mono d : Nat)
     (within : (match clk with | .wall => wall | .monotonic _ => mono) ≤ d)
     (uncorr : clientKey q r = false) :
-    advanceWith policy wall mono (.received ⟨some r, p⟩) (.active q clk d) = .active q clk d := by
-  have hcons : consumeWith policy q ⟨some r, p⟩ true = none := by
+    advanceWith sc policy wall mono (.received ⟨some r, p⟩) (.active q clk d) =
+      .active q clk d := by
+  have hcons : consumeWith sc policy q ⟨some r, p⟩ true = none := by
     simp [consumeWith, uncorr, guard, failure, Alternative.failure]
   cases hdel : deliver? ⟨some r, p⟩ wall with
   | none => cases clk <;> simp [advanceWith, hdel, isWithinDeadline, within]
@@ -470,10 +451,11 @@ theorem classified_refusal_held (policy : Admission) (kind : Arrival) (wall : Na
 
 /-- Any non-accepted arrival (`.provisional`, `.advisory`, or `.terminal false`) never commits a
 response and behaves identically to `.observe` on an active call. -/
-theorem classified_nonaccepted_pending (policy : Admission) (kind : Arrival) (q : UAttributes)
-    (c : Clock) (wall mono d : Nat) (m : UMessage) (hnot : kind ≠ .terminal true) :
-    advanceWith policy wall mono (classifyArrival policy kind wall m) (.active q c d) =
-      advanceWith policy wall mono .observe (.active q c d) := by
+theorem classified_nonaccepted_pending (sc : StatusCodec) (policy : Admission) (kind : Arrival)
+    (q : UAttributes) (c : Clock) (wall mono d : Nat) (m : UMessage)
+    (hnot : kind ≠ .terminal true) :
+    advanceWith sc policy wall mono (classifyArrival policy kind wall m) (.active q c d) =
+      advanceWith sc policy wall mono .observe (.active q c d) := by
   unfold classifyArrival
   by_cases h : (policy m && (deliver? m wall).isSome) = true
   · simp only [h, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -486,11 +468,19 @@ theorem classified_nonaccepted_pending (policy : Admission) (kind : Arrival) (q 
       | true => exact absurd rfl hnot
   · simp [h, advanceWith]
 
+/-- Neutral `advance` under the absent registration `StatusCodec.unsupported`; the concrete
+vectors below carry no status-detail payload, so they hold under every codec. -/
+private abbrev adv := advance .unsupported
+
+/-- `advanceWith` under the absent registration `StatusCodec.unsupported`. -/
+private abbrev advW := advanceWith .unsupported
+
 /-- Regression proof for `01:L10` (`LRC-30`): an unexpired correlated zero-TTL response carrying a
 UUIDv4 own ID and raw status `-17` fails send-side `canSend`, yet passes `clientKey` and
 `deliver?`. Under neutral `advance` it commits `.failed (-17) .absent` at or before the deadline;
 under strict `canSend` receive admission it is classified as `.held _ .refused` and leaves the
-call pending until expiry. -/
+call pending until expiry. No payload is present, so the result holds under every codec; the
+vector uses the absent registration `StatusCodec.unsupported`. -/
 theorem v4_zero_ttl_response_commits :
     let reqId := (V7.mk 1000 0 1).pack
     let v4Id : UUID := ⟨0x0190f0a41b2c4d3e, 0x8f40123456789abc⟩
@@ -507,13 +497,13 @@ theorem v4_zero_ttl_response_commits :
     canSend m = false ∧
     clientKey q r = true ∧
     deliver? m 1100 = some m ∧
-    advance 1501 0 .observe (advance 1100 0 (.received m) active) =
+    adv 1501 0 .observe (adv 1100 0 (.received m) active) =
       .done (.failed (-17) .absent) ∧
     classifyArrival canSend (.terminal true) 1100 m = .held m .refused ∧
-    advance 1501 0 .observe
-      (advance 1100 0 (classifyArrival canSend (.terminal true) 1100 m) active) =
+    adv 1501 0 .observe
+      (adv 1100 0 (classifyArrival canSend (.terminal true) 1100 m) active) =
       .done .timeout ∧
-    advanceWith canSend 1501 0 .observe (advanceWith canSend 1100 0 (.received m) active) =
+    advW canSend 1501 0 .observe (advW canSend 1100 0 (.received m) active) =
       .done .timeout := by decide +kernel
 
 -- Concrete #guard verification for B04, B05, B08, B09, 01:L10,
@@ -535,21 +525,21 @@ private def s5UncorrResp : UMessage :=
           sink := s5Req.source, priority := 5, ttl := 500, commstatus := some 0 }, none⟩
 
 -- 01:L10: v4 zero-TTL correlated response commits -17 neutrally and is held under strict canSend.
-#guard advance 1500 0 (.received s5V4Resp) (.active s5Req .wall 1500) =
+#guard adv 1500 0 (.received s5V4Resp) (.active s5Req .wall 1500) =
   .done (.failed (-17) .absent)
 #guard classifyArrival canSend (.terminal true) 1500 s5V4Resp = .held s5V4Resp .refused
 
 -- Stage 5 dsn~up-attributes-client-response-match~2: uncorrelated candidate leaves call pending,
 -- allowing a subsequent qualifying cancellation before deadline to commit .cancelled.
-#guard advance 1200 0 (.stop .cancel)
-  (advance 1100 0 (.received s5UncorrResp) (.active s5Req .wall 1500)) =
+#guard adv 1200 0 (.stop .cancel)
+  (adv 1100 0 (.received s5UncorrResp) (.active s5Req .wall 1500)) =
   .done (.stopped .cancelled)
 
 -- Stage 5 dsn~communication-layer-rpc-client-terminal-event~2: exact deadline t == D commits
 -- immutably, whereas strictly past D (t > D) commits .timeout even on a late .stop .cancel.
-#guard advance 1501 0 .observe
-  (advance 1500 0 (.received s5V4Resp) (.active s5Req .wall 1500)) = .done (.failed (-17) .absent)
-#guard advance 1501 0 (.stop .cancel) (.active s5Req .wall 1500) = .done .timeout
+#guard adv 1501 0 .observe
+  (adv 1500 0 (.received s5V4Resp) (.active s5Req .wall 1500)) = .done (.failed (-17) .absent)
+#guard adv 1501 0 (.stop .cancel) (.active s5Req .wall 1500) = .done .timeout
 
 -- B04: cross zero and positive TTL with absent, v4 and v7 IDs at exact deadline (t = 105),
 -- covering both raw error (-17) and omitted success status, plus strict admission refusal.
@@ -568,54 +558,42 @@ private def b04Msg (id : Option UUID) (ttl : Scalar32) (st : Option Int32) : UMe
           priority := 5, ttl := ttl, commstatus := st }, none⟩
 
 -- Zero TTL commits at deadline for absent, v4 and v7 IDs (error and omitted success).
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg none 0 (some (-17)))) b04Active) =
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg none 0 (some (-17)))) b04Active) =
   .done (.failed (-17) .absent)
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V4) 0 (some (-17))))
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V4) 0 (some (-17))))
   b04Active) = .done (.failed (-17) .absent)
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V7) 0 (some (-17))))
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V7) 0 (some (-17))))
   b04Active) = .done (.failed (-17) .absent)
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg none 0 none)) b04Active) =
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg none 0 none)) b04Active) =
   .done (.success none)
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V4) 0 none)) b04Active) =
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V4) 0 none)) b04Active) =
   .done (.success none)
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V7) 0 none)) b04Active) =
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V7) 0 none)) b04Active) =
   .done (.success none)
 -- Positive TTL requires unexpired v7 ID: absent and v4 stay pending and expire at 106.
-#guard advance 105 0 (.received (b04Msg none 1 (some (-17)))) b04Active = b04Active
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg none 1 (some (-17)))) b04Active) =
+#guard adv 105 0 (.received (b04Msg none 1 (some (-17)))) b04Active = b04Active
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg none 1 (some (-17)))) b04Active) =
   .done .timeout
-#guard advance 105 0 (.received (b04Msg (some b04V4) 1 (some (-17)))) b04Active = b04Active
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V4) 1 (some (-17))))
+#guard adv 105 0 (.received (b04Msg (some b04V4) 1 (some (-17)))) b04Active = b04Active
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V4) 1 (some (-17))))
   b04Active) = .done .timeout
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V7) 1 (some (-17))))
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V7) 1 (some (-17))))
   b04Active) = .done (.failed (-17) .absent)
-#guard advance 105 0 (.received (b04Msg none 1 none)) b04Active = b04Active
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg none 1 none)) b04Active) =
+#guard adv 105 0 (.received (b04Msg none 1 none)) b04Active = b04Active
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg none 1 none)) b04Active) =
   .done .timeout
-#guard advance 105 0 (.received (b04Msg (some b04V4) 1 none)) b04Active = b04Active
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V4) 1 none)) b04Active) =
+#guard adv 105 0 (.received (b04Msg (some b04V4) 1 none)) b04Active = b04Active
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V4) 1 none)) b04Active) =
   .done .timeout
-#guard advance 106 0 .observe (advance 105 0 (.received (b04Msg (some b04V7) 1 none)) b04Active) =
+#guard adv 106 0 .observe (adv 105 0 (.received (b04Msg (some b04V7) 1 none)) b04Active) =
   .done (.success none)
 -- Strict admission (`canSend`) still refuses absent-ID and v4-ID responses even at zero TTL.
-#guard advanceWith canSend 105 0 (.received (b04Msg none 0 (some (-17)))) b04Active = b04Active
-#guard advanceWith canSend 105 0 (.received (b04Msg (some b04V4) 0 (some (-17)))) b04Active =
+#guard advW canSend 105 0 (.received (b04Msg none 0 (some (-17)))) b04Active = b04Active
+#guard advW canSend 105 0 (.received (b04Msg (some b04V4) 0 (some (-17)))) b04Active =
   b04Active
 
--- B05: matched vs diagnostic-only UStatus classification across matched, omitted-zero,
--- mismatched canonical, unrecognized positive/negative and malformed controls.
-#guard interpret (some 14) (some 2) (some [8, 14]) true = .failed 14 (.matched { code := 14 })
-#guard interpret (some 14) (some 2) (some []) true = .failed 14 (.diagnosticOnly { code := 0 })
-#guard interpret (some 14) (some 2) (some [8, 3]) true = .failed 14 (.diagnosticOnly { code := 3 })
-#guard interpret (some 99) (some 2) (some []) true = .failed 99 (.diagnosticOnly { code := 0 })
-#guard interpret (some 99) (some 2) (some [8, 99]) true = .failed 99 (.matched { code := 99 })
-#guard interpret (some (-17)) (some 2) (some (Proto.status { code := -17 })) true =
-  .failed (-17) (.matched { code := -17 })
-#guard interpret (some (-17)) (some 2) (some [8, 14]) true =
-  .failed (-17) (.diagnosticOnly { code := 14 })
-#guard interpret (some 14) (some 2) (some [8]) true = .failed 14 .absent
-#guard interpret (some 14) (some 2) (some [8, 14]) false = .failed 14 .absent
-#guard interpret (some 14) (some 3) (some [8, 14]) true = .failed 14 .absent
+-- B05: matched vs diagnostic-only `UStatus` byte vectors depend on a concrete serialized format;
+-- concrete-format vectors live with each wire format under `UPProtocol.Thm.Wires`.
 
 -- B09: hold identical status-10 send-valid correlated fields fixed across provisional, advisory,
 -- refused, unaccepted terminal with intervening cancellation, and caller-accepted terminal.
@@ -627,17 +605,17 @@ private def b09Status10 : UMessage := b04Msg (some b04V7) 5 (some 10)
 #guard classifyArrival (fun _ => false) (.terminal true) 103 b09Status10 =
   .held b09Status10 .refused
 #guard classifyArrival canSend (.terminal true) 103 b09Status10 = .received b09Status10
-#guard advance 103 0 (classifyArrival canSend .provisional 103 b09Status10) b04Active = b04Active
-#guard advance 103 0 (classifyArrival canSend .advisory 103 b09Status10) b04Active = b04Active
-#guard advance 103 0 (classifyArrival canSend (.terminal false) 103 b09Status10) b04Active =
+#guard adv 103 0 (classifyArrival canSend .provisional 103 b09Status10) b04Active = b04Active
+#guard adv 103 0 (classifyArrival canSend .advisory 103 b09Status10) b04Active = b04Active
+#guard adv 103 0 (classifyArrival canSend (.terminal false) 103 b09Status10) b04Active =
   b04Active
 -- Intervening cancellation between arrival (.terminal false) and acceptance (.terminal true) wins.
-#guard advance 105 0 (classifyArrival canSend (.terminal true) 105 b09Status10)
-  (advance 104 0 (.stop .cancel)
-    (advance 103 0 (classifyArrival canSend (.terminal false) 103 b09Status10) b04Active)) =
+#guard adv 105 0 (classifyArrival canSend (.terminal true) 105 b09Status10)
+  (adv 104 0 (.stop .cancel)
+    (adv 103 0 (classifyArrival canSend (.terminal false) 103 b09Status10) b04Active)) =
   .done (.stopped .cancelled)
 -- Caller-accepted terminal response commits exact failure status 10.
-#guard advance 103 0 (classifyArrival canSend (.terminal true) 103 b09Status10) b04Active =
+#guard adv 103 0 (classifyArrival canSend (.terminal true) 103 b09Status10) b04Active =
   .done (.failed 10 .absent)
 
 /-! ## Systemic property wave SPW-1: handler outcome vocabulary and timer start -/
@@ -663,35 +641,47 @@ theorem outcome_status_closed (o : Outcome) :
   cases o <;> simp [Outcome.status]
 
 /-- Developer detail never changes the offline code. -/
-theorem outcome_status_offline (detail : Option (Option String × List Proto.Bytes)) :
+theorem outcome_status_offline (detail : Option (Option String × List Bytes)) :
     (Outcome.offline detail).status = .unavailable := rfl
 
 /-- The reading value never changes the success code. -/
 theorem outcome_status_reading (n : Scalar32) : (Outcome.reading n).status = .ok := rfl
 
 /-- Absent bytes arise for exactly a detail-free offline failure or a violated precondition. -/
-theorem outcome_bytes_none_iff (o : Outcome) :
-    o.bytes = none ↔ o = .offline none ∨ o = .invalidInput := by
+theorem outcome_bytes_none_iff (c : Codec) (o : Outcome) :
+    o.bytes c = none ↔ o = .offline none ∨ o = .invalidInput := by
   rcases o with _ | n | (_ | ⟨msg, details⟩) | _ <;> simp [Outcome.bytes]
 
-/-- A reading serializes as field 1 (`tag 8`) of its exact value. -/
-theorem outcome_bytes_reading (n : Scalar32) :
-    (Outcome.reading n).bytes = some (Proto.scalar 8 n.val) := rfl
+/-- A reading serializes through the codec's `reading` writer of its exact value. -/
+theorem outcome_bytes_reading (c : Codec) (n : Scalar32) :
+    (Outcome.reading n).bytes c = some (c.reading n) := rfl
+
+/-- A fieldless response is present and is exactly the codec's serialization of an empty field
+list; no length is assumed (`OPT1B-R2-1`). -/
+theorem outcome_bytes_empty (c : Codec) : Outcome.empty.bytes c = some c.encodeEmpty := rfl
+
+/-- A reply conforming to the fieldless contract carries exactly the codec's `encodeEmpty`, so a
+body of another format's fieldless representation fails the contract of `c`. -/
+theorem conforms_empty_payload (c : Codec) (q : UAttributes) (m : UMessage)
+    (h : conforms c q .empty m = true) : m.payload = some c.encodeEmpty := by
+  simp only [conforms, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2
 
 /-- Offline detail serializes as a `UStatus` carrying `UNAVAILABLE`, the message and details. -/
-theorem outcome_bytes_offline (msg : Option String) (details : List Proto.Bytes) :
-    (Outcome.offline (some (msg, details))).bytes =
-      some (Proto.status ⟨Proto.ofUCode .unavailable, msg, details⟩) := rfl
+theorem outcome_bytes_offline (c : Codec) (msg : Option String) (details : List Bytes) :
+    (Outcome.offline (some (msg, details))).bytes c =
+      some (c.write ⟨ofUCode .unavailable, msg, details⟩) := rfl
 
 /-- Every success has serialized bytes, so a response payload is never absent on `OK`. -/
-theorem outcome_bytes_of_ok (o : Outcome) (h : o.status = .ok) : o.bytes.isSome = true := by
+theorem outcome_bytes_of_ok (c : Codec) (o : Outcome) (h : o.status = .ok) :
+    (o.bytes c).isSome = true := by
   cases o <;> simp_all [Outcome.status, Outcome.bytes]
 
 /-- Bytes on a failure are exactly developer-supplied offline detail. -/
-theorem outcome_bytes_of_failure (o : Outcome) (b : Proto.Bytes) (failed : o.status ≠ .ok)
-    (h : o.bytes = some b) :
+theorem outcome_bytes_of_failure (c : Codec) (o : Outcome) (b : Bytes) (failed : o.status ≠ .ok)
+    (h : o.bytes c = some b) :
     ∃ msg details, o = .offline (some (msg, details)) ∧
-      b = Proto.status ⟨Proto.ofUCode .unavailable, msg, details⟩ := by
+      b = c.write ⟨ofUCode .unavailable, msg, details⟩ := by
   rcases o with _ | n | (_ | ⟨msg, details⟩) | _
   · simp [Outcome.status] at failed
   · simp [Outcome.status] at failed
@@ -700,8 +690,8 @@ theorem outcome_bytes_of_failure (o : Outcome) (b : Proto.Bytes) (failed : o.sta
   · simp [Outcome.bytes] at h
 
 /-- A violated precondition has no status payload. -/
-theorem outcome_bytes_invalidInput (o : Outcome) (h : o.status = .invalidArgument) :
-    o.bytes = none := by
+theorem outcome_bytes_invalidInput (c : Codec) (o : Outcome) (h : o.status = .invalidArgument) :
+    o.bytes c = none := by
   cases o <;> simp_all [Outcome.status, Outcome.bytes]
 
 private theorem kind_beq_request (k : UMessageType) :
@@ -814,5 +804,27 @@ theorem start?_active (m : UMessage) (clock : Clock) (c : Call) (h : start? m cl
       split at h
       · exact ⟨q, _, rfl, (Option.some.inj h).symm⟩
       · cases h
+
+/-- Only an offline outcome with a supplied detail constrains well-formedness: its status must be
+representable under the codec. -/
+theorem Outcome.wellFormed_offline (c : Codec) (msg : Option String) (details : List Bytes) :
+    (Outcome.offline (some (msg, details))).wellFormed c =
+      c.representable ⟨ofUCode .unavailable, msg, details⟩ := rfl
+
+/-- Every outcome without an offline detail is well formed under every codec. -/
+theorem Outcome.wellFormed_of_no_detail (c : Codec) (o : Outcome)
+    (h : ∀ d, o ≠ .offline (some d)) : o.wellFormed c = true := by
+  cases o with
+  | offline d =>
+    cases d with
+    | none => rfl
+    | some d => exact absurd rfl (h d)
+  | _ => rfl
+
+/-- A conforming reply's outcome is well formed under the same codec. -/
+theorem conforms_wellFormed (c : Codec) (q : UAttributes) (o : Outcome) (m : UMessage)
+    (h : conforms c q o m = true) : o.wellFormed c = true := by
+  simp only [conforms, Bool.and_eq_true] at h
+  exact h.1.1.1
 
 end UPProtocol.Basics.Rpc

@@ -87,7 +87,7 @@ structure Slot where
   /-- Released handles awaiting middleware return. -/
   pending : List Token := []
   /-- Independently owned immutable decoded byte values, indexed by the producing tenure. -/
-  decoded : List (Token × Proto.Bytes) := []
+  decoded : List (Token × Bytes) := []
   /-- Last send result, independent of references. -/
   outcome : Option UCode := none
   deriving DecidableEq
@@ -105,7 +105,7 @@ def read? (s : Slot) (caller : Nat) (t : Token) : Option UMessage :=
   if caller = t.receiver ∧ t.generation = s.generation ∧ t ∈ s.live then some s.frame else none
 
 /-- A decoded cell remains independently readable by its sole owner after slot reuse. -/
-def decoded? (s : Slot) (caller : Nat) (t : Token) : Option Proto.Bytes :=
+def decoded? (s : Slot) (caller : Nat) (t : Token) : Option Bytes :=
   if caller = t.receiver then s.decoded.lookup t else none
 
 /-- One atomic action, with the route and slot supplied by the store. -/

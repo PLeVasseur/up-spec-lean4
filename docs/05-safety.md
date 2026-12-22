@@ -444,7 +444,7 @@ atomic publication and physical completion need independent evidence.
 
 ## Verification boundary
 
-This v0.6.0 model targets the sealed Stage 5 up-spec tree
+This v0.7.0 model targets the sealed Stage 5 up-spec tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. The Safety examples check proof dependencies
 by defining module, including private and generated declarations. The
 [project verifier](../scripts/verify.sh) separately checks source policy, import coverage,

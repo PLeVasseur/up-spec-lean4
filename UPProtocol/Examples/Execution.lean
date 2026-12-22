@@ -437,25 +437,25 @@ private def fastOpts : Options := { period := some 10 }
 #guard !validTopic .v3 { topic with instanceId := 65535 }
 #guard (relay .v3 "a" 65535 2 topic .start {}).isNone
 #guard (relay .v4 "a" 1 65535 topic .stop {}).isNone
-#guard (fields .v3 topic .start newLease).map Prod.fst = [1, 3]
-#guard (fields .v4 topic .start newLease).map Prod.fst = [1, 2, 3]
-#guard (fields .v4 topic .stop newLease).map Prod.fst = [1]
-#guard (relay .v3 "a" 1 2 topic .stop {}).map Relay.bytes =
-  some [10, 13, 10, 1, 98, 16, 7, 24, 1, 32, 1, 40, 128, 128, 2]
+#guard (fields .v3 topic .start newLease).map UPProtocol.Basics.Field.tag = [1, 3]
+#guard (fields .v4 topic .start newLease).map UPProtocol.Basics.Field.tag = [1, 2, 3]
+#guard (fields .v4 topic .stop newLease).map UPProtocol.Basics.Field.tag = [1]
+#guard (relay .v3 "a" 1 2 topic .stop {}).map Relay.body = some [.message 1 topic.fields]
 #guard ((run {} [.join 1 {}]).calls.filterMap (encodeCall { peerInstance := 2 })).map Relay.sink =
   [⟨"b", 0, 2, 4, 1⟩]
-#guard (relay .v4 "a" 1 2 topic .start { period := some 50 }).map Relay.bytes =
-  some [10, 13, 10, 1, 98, 16, 7, 24, 1, 32, 1, 40, 128, 128, 2, 24, 50]
-#guard statusBytes .v3 .active = [10, 2, 8, 2]
-#guard statusBytes .v4 .active = [16, 3]
+#guard (relay .v4 "a" 1 2 topic .start { period := some 50 }).map Relay.body =
+  some [.message 1 topic.fields, .scalar 3 50]
+#guard statusField .v3 .active = .message 1 [.scalar 1 2]
+#guard statusField .v4 .active = .scalar 2 3
 #guard decode .v4 (some 9) = none
 
 #guard !validTopic .v4 { topic with instanceId := 0 }
 #guard (relay .v4 "a" 0 1 topic .start {}).isNone
 #guard (relay .v3 "a" 1 0 topic .start {}).isNone
-#guard (relay .v3 "a" 1 2 topic .start { period := some 0 }).map Relay.bytes =
-  some [10, 13, 10, 1, 98, 16, 7, 24, 1, 32, 1, 40, 128, 128, 2, 26, 2, 24, 0]
-#guard v3Fields ⟨{ period := some 50 }, [[8, 1]]⟩ = [(3, [26, 6, 18, 2, 8, 1, 24, 50])]
+#guard (relay .v3 "a" 1 2 topic .start { period := some 0 }).map Relay.body =
+  some [.message 1 topic.fields, .message 3 [.scalar 3 0]]
+#guard v3Fields ⟨{ period := some 50 }, [[8, 1]]⟩ = [.message 3 [.bytes 2 [8, 1], .scalar 3 50]]
+#guard topic.fields = [.bytes 1 [98], .scalar 2 7, .scalar 3 1, .scalar 4 1, .scalar 5 32768]
 private def past := [Event.tick 6, .join 1 { expiry := some 5 }, .fetch]
 #guard (run v3 past).log.getLast? = some (.fetched [])
 #guard (run v3 past).next = 0
@@ -682,10 +682,14 @@ private def fixture : Publication :=
   { topic := { topic with host := "hub" }, id := uuid 0, data := some (7, []) }
 private def fixtureAccess := { localOnly with permitted := [fixture.topic], staleBefore := 0 }
 
-#guard bytes [get fixtureAccess (receive empty fixture) fixture.topic] =
-  [18,72,10,15,10,3,104,117,98,16,7,24,1,32,1,40,128,128,2,
-   18,2,8,0,26,49,10,45,10,18,9,0,112,0,0,0,0,0,0,17,0,0,0,0,0,0,0,128,
-   16,1,26,15,10,3,104,117,98,16,7,24,1,32,1,40,128,128,2,40,2,48,0,96,7,18,0]
+-- The response as format-neutral schema fields. Its exact protobuf octets are checked with the
+-- Protobuf wire format in `UPProtocol.Examples.Wires`.
+#guard payload [get fixtureAccess (receive empty fixture) fixture.topic] =
+  [.message 2 [.message 1 (UPProtocol.Basics.uriFields "hub" 7 1 1 32768),
+    .message 2 (UPProtocol.Basics.statusFields 0 none []),
+    .message 3 [.message 1 [.message 1 [.fixed64 1 28672, .fixed64 2 9223372036854775808],
+      .scalar 2 1, .message 3 (UPProtocol.Basics.uriFields "hub" 7 1 1 32768), .scalar 5 2,
+      .scalar 6 0, .scalar 12 7], .bytes 2 []]]]
 
 #guard match consume ⟨topic, { code := .ok }, some wrong⟩ with
   | .error .malformed => true
@@ -945,7 +949,7 @@ namespace UPProtocol.Execution
 #guard (Uri.checked "vcu.example" 7 0 1 32768).isNone = true
 #guard (Uri.checked "vcu.example" 7 1 1 32768).isSome = true
 
-/-! ## Cross-layer authority and Proto decode-equivalence regressions (`M1`, `S4-2`, `S4-3`) -/
+/-! ## Cross-layer authority and schema-field regressions (`M1`, `S4-2`, `S4-3`) -/
 
 #guard !validHost "[::1_2.0.0.1]"
 #guard (Uri.checked "[::1_2.0.0.1]" 1 1 1 1).isNone = true
@@ -971,16 +975,13 @@ private def sharedAuthorityCases : List (String × Bool) :=
   validHost s == ok && (Uri.mk s 1 1 1 1).valid == ok &&
     (Uri.mk s 1 1 1 1).toBasics.wellFormed == ok
 
--- Explicit-default `Execution.Proto` writers decode identically through `Basics.Proto` readers.
-#guard Proto.status ⟨.ok, none, []⟩ = [8, 0] &&
-  UPProtocol.Basics.Proto.status ⟨0, none, []⟩ = [] &&
-  UPProtocol.Basics.Proto.status? (Proto.status ⟨.ok, none, []⟩) =
-    UPProtocol.Basics.Proto.status? (UPProtocol.Basics.Proto.status ⟨0, none, []⟩)
+-- Execution payloads are format-neutral schema fields; byte rendering and decode equivalence
+-- belong to each serialized wire format under `UPProtocol.Wires` (for example
+-- `UPProtocol.Thm.Wires.Protobuf.uriFields_decode_equiv`).
+#guard (Status.fields ⟨.ok, none, []⟩) = [.scalar 1 0]
 #guard let u0 : Uri := ⟨"", 0, 0, 0, 0⟩
-  UPProtocol.Basics.Proto.uri? .current (Proto.uri u0) = some u0.toBasics &&
-    UPProtocol.Basics.Proto.uri? .current (Proto.uri u0) =
-      UPProtocol.Basics.Proto.uri? .current (UPProtocol.Basics.Proto.uri u0.toBasics)
+  u0.fields = UPProtocol.Basics.uriFields "" 0 0 0 0
 #guard let st : Status := ⟨.unavailable, some "offline", [[10, 1, 97]]⟩
-  UPProtocol.Basics.Proto.status? (Proto.status st) = some st.toReceived.toBasics
+  st.fields = [.scalar 1 14, .bytes 2 "offline".toUTF8.data.toList, .bytes 3 [10, 1, 97]]
 
 end UPProtocol.Execution

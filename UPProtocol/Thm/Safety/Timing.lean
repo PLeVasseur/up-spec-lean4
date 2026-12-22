@@ -928,17 +928,19 @@ as the governed `recordReport` records it. -/
 theorem recordDelayedReport_eq_recordReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (ordered : s.now ≤ a.recorded) :
     recordDelayedReport t limit s a early = recordReport t limit s a early := by
-  simp only [recordDelayedReport, recordReport, monitorStep, Nat.not_lt.mpr ordered, ite_false,
-    Nat.max_eq_right ordered]
+  simp only [recordDelayedReport, recordReport, monitorStep, creditCarried, decide_false,
+    Bool.and_false, Bool.false_and, Nat.not_lt.mpr ordered, ite_false, Nat.max_eq_right ordered]
 
-/-- (`H3-01` monitor side, `req~ssr-qos-arrival-pull~2`): a stamp-valid report, however far
-behind the monitor's linearization time, advances the gap serial exactly once, anchors the next
-gap at its own emission tick and never moves the monitor clock backward. -/
+/-- (`H3-01` monitor side, `req~ssr-qos-arrival-pull~2`, Wave 0D `P4-X10` R2): a stamp-valid
+report, however far behind the monitor's linearization time, advances the gap serial exactly
+once and never moves the monitor clock backward. The next gap is always anchored at the report's
+own emission tick, so the last real emission stays the ordering key, and an already published
+miss is attributed by `creditCarried`. -/
 theorem recordDelayedReport_spec (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (stamp : a.actual ≤ a.recorded) :
     let m := recordDelayedReport t limit s a early
-    m.serial = s.serial + 1 ∧ m.origin = a.recorded ∧ m.now = max s.now a.recorded ∧
-      m.credited = false := by
+    m.serial = s.serial + 1 ∧ m.origin = a.recorded ∧
+      m.now = max s.now a.recorded ∧ m.credited = creditCarried t s a := by
   simp only [recordDelayedReport, Nat.not_lt.mpr stamp, ite_false, checkGap]
   split <;> simp
 
@@ -1033,5 +1035,555 @@ theorem deadlineClock_adopt_preserves_identity (c : DeadlineClock) (src t : Nat)
       (DeadlineClock.adopt c src t).kind = c.kind := by
   unfold DeadlineClock.adopt
   split <;> simp [DeadlineClock.hold]
+
+/-! ## Wave 0D `P4-X10`: report/service race and reports after a published miss
+
+Two defects of the delayed-report path are closed without ever lowering a published count. A
+service pass that checks before recording an already emitted report charged a timely arrival
+(`undrained_service_false_miss`); `serveDraining` records such reports first
+(`drained_timely_no_false_miss`). A report recorded after a credited miss keeps its own emission
+tick as the next gap origin and ordering key, and the published miss is attributed to the gap
+that earned it (`creditCarried`): one uninterrupted silence is charged once
+(`late_report_carried_counted_once`), a chargeable closed gap and an overdue next gap are each
+charged once (`late_report_back_to_back_charged`), and the result is in-order accounting
+(`late_report_in_order`). -/
+
+/-- A report whose stamps are inverted is ignored. -/
+theorem recordDelayedReport_inverted (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (bad : a.recorded < a.actual) : recordDelayedReport t limit s a early = s := by
+  simp [recordDelayedReport, bad]
+
+/-- A bump never lowers a count that is within its ceiling. -/
+theorem bump_never_lowers (c : Count) (limit : Nat) (within : c.value ≤ limit) :
+    c.value ≤ (c.bump limit).value := by
+  unfold Count.bump
+  split
+  · exact Nat.le_refl _
+  · exact Nat.le_min.mpr ⟨within, Nat.le_succ _⟩
+
+/-- A check never lowers the count. -/
+theorem checkGap_never_lowers (t : Timing) (limit : Nat) (s : Monitor) (serial stamp : Nat)
+    (early : Bool) (within : s.count.value ≤ limit) :
+    s.count.value ≤ (checkGap t limit s serial stamp early).count.value := by
+  unfold checkGap
+  split
+  · exact bump_never_lowers _ _ within
+  · exact Nat.le_refl _
+
+/-- A check keeps a count that is within its ceiling within that ceiling. -/
+theorem checkGap_within_limit (t : Timing) (limit : Nat) (s : Monitor) (serial stamp : Nat)
+    (early : Bool) (within : s.count.value ≤ limit) :
+    (checkGap t limit s serial stamp early).count.value ≤ limit := by
+  unfold checkGap
+  split
+  · unfold Count.bump
+    split
+    · exact within
+    · exact Nat.min_le_left _ _
+  · exact within
+
+/-- A check on an already credited gap changes nothing. -/
+theorem checkGap_credited (t : Timing) (limit : Nat) (s : Monitor) (serial stamp : Nat)
+    (early : Bool) (charged : s.credited = true) : checkGap t limit s serial stamp early = s := by
+  simp [checkGap, charged]
+
+/-- A check of a gap that is not a miss changes nothing. -/
+theorem checkGap_in_band (t : Timing) (limit : Nat) (s : Monitor) (serial stamp : Nat)
+    (early : Bool) (ok : missed t (stamp - s.origin) early = false) :
+    checkGap t limit s serial stamp early = s := by
+  simp [checkGap, ok]
+
+/-- A non-early check of a gap within the band is never a miss. -/
+theorem missed_within_band (t : Timing) (gap : Nat) (within : gap ≤ t.bandEnd) :
+    missed t gap false = false := by
+  simp [missed, Nat.not_lt.mpr within]
+
+/-- (`P4-X10`, never retract): a delayed report never lowers the count and always publishes the
+count it leaves, so no published miss is taken back. -/
+theorem recordDelayedReport_never_lowers (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : a.actual ≤ a.recorded) (within : s.count.value ≤ limit) :
+    let m := recordDelayedReport t limit s a early
+    s.count.value ≤ m.count.value ∧ m.visible = m.count := by
+  simp only [recordDelayedReport, Nat.not_lt.mpr stamp, ite_false]
+  exact ⟨checkGap_never_lowers t limit { s with now := max s.now a.recorded } s.serial
+    a.recorded early within, trivial⟩
+
+/-- (`P4-X10`, never retract): whatever its stamps, a delayed report neither lowers the count
+nor takes it above the ceiling. -/
+theorem recordDelayedReport_bounds (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (within : s.count.value ≤ limit) :
+    s.count.value ≤ (recordDelayedReport t limit s a early).count.value ∧
+      (recordDelayedReport t limit s a early).count.value ≤ limit := by
+  unfold recordDelayedReport
+  split
+  · exact ⟨Nat.le_refl _, within⟩
+  · exact ⟨checkGap_never_lowers t limit { s with now := max s.now a.recorded } s.serial
+      a.recorded early within,
+      checkGap_within_limit t limit { s with now := max s.now a.recorded } s.serial
+        a.recorded early within⟩
+
+/-- (`P4-X10`, never retract): a saturated count is left exactly as it is by a delayed report. -/
+theorem recordDelayedReport_saturated (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (sat : s.count.saturated = true) :
+    (recordDelayedReport t limit s a early).count = s.count := by
+  unfold recordDelayedReport
+  split
+  · rfl
+  · simp only [checkGap]
+    split
+    · exact bump_saturated_fixed _ _ sat
+    · rfl
+
+/-- (`P4-X10` R2, anchor): a report recorded after a credited miss charges nothing further,
+keeps the published count, advances the serial once, anchors the next gap at its own emission
+tick and moves the credit to that gap exactly when the report is behind the monitor clock and
+the closed gap was not chargeable. -/
+theorem recordDelayedReport_after_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : a.actual ≤ a.recorded) (charged : s.credited = true) :
+    let m := recordDelayedReport t limit s a early
+    m.count = s.count ∧ m.visible = s.count ∧ m.origin = a.recorded ∧
+      m.now = max s.now a.recorded ∧ m.serial = s.serial + 1 ∧
+      m.credited = (decide (a.recorded < s.now) && !missed t (a.recorded - s.origin) true) := by
+  simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, charged, creditCarried]
+
+/-- (`P4-X10` R2): when the closed gap was itself chargeable, the published miss belongs to it
+and the next gap starts uncredited, to be charged at its own check. -/
+theorem recordDelayedReport_credit_attributed (t : Timing) (limit : Nat) (s : Monitor)
+    (a : Arrival) (early : Bool) (stamp : a.actual ≤ a.recorded)
+    (chargeable : missed t (a.recorded - s.origin) true = true) :
+    (recordDelayedReport t limit s a early).credited = false := by
+  simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, creditCarried, chargeable]
+
+/-- (`P4-X10` R2): a credited miss revealed by a report behind the monitor clock to lie after a
+closed gap that was not chargeable stays credited to the next gap. -/
+theorem recordDelayedReport_credit_carried (t : Timing) (limit : Nat) (s : Monitor)
+    (a : Arrival) (early : Bool) (stamp : a.actual ≤ a.recorded) (charged : s.credited = true)
+    (behind : a.recorded < s.now) (quiet : missed t (a.recorded - s.origin) true = false) :
+    (recordDelayedReport t limit s a early).credited = true := by
+  simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, creditCarried, charged, behind,
+    quiet]
+
+/-- (`P4-X10`): on a gap not yet credited, the report anchors the next gap at its own emission
+tick, exactly as before. -/
+theorem recordDelayedReport_open_gap (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : a.actual ≤ a.recorded) (open_ : s.credited = false) :
+    (recordDelayedReport t limit s a early).origin = a.recorded := by
+  have spec := recordDelayedReport_spec t limit s a early stamp
+  have _unused := open_
+  exact spec.2.1
+
+/-- (`P4-X10`, the theorem requested by the Council): a report of a timely arrival, recorded
+within the binding's latency on a gap not yet credited, leaves the count unchanged whatever the
+monitor clock already reads. -/
+theorem delayed_report_no_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : a.actual ≤ a.recorded) (open_ : s.credited = false)
+    (timely : a.actual ≤ s.origin + t.deadline) (prompt : lateReport t a = false) :
+    let m := recordDelayedReport t limit s a early
+    m.count = s.count ∧ m.visible = s.count ∧ m.origin = a.recorded := by
+  simp only [lateReport, decide_eq_false_iff_not, Nat.not_lt] at prompt
+  have gap : a.recorded - s.origin ≤ t.deadline + t.latency := by omega
+  have band : a.recorded - s.origin ≤ t.bandEnd := by unfold Timing.bandEnd; omega
+  have ok : missed t (a.recorded - s.origin) early = false := by
+    simp [missed, Nat.not_lt.mpr gap, Nat.not_lt.mpr band]
+  simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, ok, open_]
+
+/-- Draining nothing leaves the monitor as it is. -/
+theorem drainReports_nil (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat) :
+    drainReports t limit s stamp [] = s := rfl
+
+/-- Draining records the first eligible report and continues with the rest. -/
+theorem drainReports_cons (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat) (a : Arrival)
+    (rest : List Arrival) :
+    drainReports t limit s stamp (a :: rest) =
+      drainReports t limit
+        (if s.origin ≤ a.recorded ∧ a.recorded ≤ stamp then recordDelayedReport t limit s a false
+         else s) stamp rest := rfl
+
+/-- A report emitted after the check tick is not drained ahead of that check. -/
+theorem drainReports_future (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat) (a : Arrival)
+    (later : stamp < a.recorded) : drainReports t limit s stamp [a] = s := by
+  simp [drainReports, Nat.not_le.mpr later]
+
+/-- A report older than the open gap is not drained: it cannot move the gap origin back. -/
+theorem drainReports_stale (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat) (a : Arrival)
+    (old : a.recorded < s.origin) : drainReports t limit s stamp [a] = s := by
+  simp [drainReports, Nat.not_le.mpr old]
+
+/-- An eligible report is drained exactly by `recordDelayedReport`. -/
+theorem drainReports_eligible (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat)
+    (a : Arrival) (ordered : s.origin ≤ a.recorded) (emitted : a.recorded ≤ stamp) :
+    drainReports t limit s stamp [a] = recordDelayedReport t limit s a false := by
+  simp [drainReports, ordered, emitted]
+
+/-- Draining never lowers the count. -/
+theorem drainReports_never_lowers (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat)
+    (emitted : List Arrival) (within : s.count.value ≤ limit) :
+    s.count.value ≤ (drainReports t limit s stamp emitted).count.value ∧
+      (drainReports t limit s stamp emitted).count.value ≤ limit := by
+  induction emitted generalizing s with
+  | nil => exact ⟨Nat.le_refl _, within⟩
+  | cons a rest ih =>
+    rw [drainReports_cons]
+    have step : s.count.value ≤
+        (if s.origin ≤ a.recorded ∧ a.recorded ≤ stamp then recordDelayedReport t limit s a false
+         else s).count.value ∧
+        (if s.origin ≤ a.recorded ∧ a.recorded ≤ stamp then recordDelayedReport t limit s a false
+         else s).count.value ≤ limit := by
+      split
+      · exact recordDelayedReport_bounds t limit s a false within
+      · exact ⟨Nat.le_refl _, within⟩
+    have tail := ih _ step.2
+    exact ⟨Nat.le_trans step.1 tail.1, tail.2⟩
+
+/-- With nothing to drain, a draining service pass is the plain service pass. -/
+theorem serveDraining_nil (t : Timing) (limit : Nat) (s : Monitor) (p : Service) :
+    serveDraining t limit s [] p = serve t limit s p := rfl
+
+/-- A draining service pass is the plain pass on the drained monitor. -/
+theorem serveDraining_eq (t : Timing) (limit : Nat) (s : Monitor) (emitted : List Arrival)
+    (p : Service) :
+    serveDraining t limit s emitted p = serve t limit (drainReports t limit s p.check emitted) p :=
+  rfl
+
+/-- Publication, read, reaction and hint steps never change the count. -/
+theorem monitorStep_count_fixed (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat)
+    (e : Event) (quiet : e = .publish ∨ e = .read ∨ e = .react ∨ e = .hint) :
+    (monitorStep t limit s stamp e).count = s.count := by
+  unfold monitorStep
+  split
+  · rfl
+  · rcases quiet with rfl | rfl | rfl | rfl
+    · rfl
+    · rfl
+    · dsimp only
+      split <;> rfl
+    · rfl
+
+/-- The count after a service pass is the count after its check step. -/
+theorem serve_count (t : Timing) (limit : Nat) (s : Monitor) (p : Service) :
+    (serve t limit s p).count =
+      (monitorStep t limit s p.check (.check s.serial false)).count := by
+  simp only [serve]
+  rw [monitorStep_count_fixed _ _ _ _ _ (.inr (.inr (.inl rfl))),
+    monitorStep_count_fixed _ _ _ _ _ (.inr (.inl rfl)),
+    monitorStep_count_fixed _ _ _ _ _ (.inl rfl)]
+
+/-- A check step whose gap is within the band leaves the count unchanged. -/
+theorem check_within_band (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat)
+    (within : stamp - s.origin ≤ t.bandEnd) :
+    (monitorStep t limit s stamp (.check s.serial false)).count = s.count := by
+  unfold monitorStep
+  split
+  · rfl
+  · dsimp only
+    rw [checkGap_in_band]
+    exact missed_within_band t _ within
+
+/-- A check step never lowers the count. -/
+theorem check_never_lowers (t : Timing) (limit : Nat) (s : Monitor) (stamp serial : Nat)
+    (early : Bool) (within : s.count.value ≤ limit) :
+    s.count.value ≤ (monitorStep t limit s stamp (.check serial early)).count.value := by
+  unfold monitorStep
+  split
+  · exact Nat.le_refl _
+  · exact checkGap_never_lowers t limit { s with now := stamp } serial stamp early within
+
+/-- (`P4-X10`, never retract): a draining service pass never lowers the count, whatever
+reports it records first. -/
+theorem serveDraining_never_lowers (t : Timing) (limit : Nat) (s : Monitor)
+    (emitted : List Arrival) (p : Service) (within : s.count.value ≤ limit) :
+    s.count.value ≤ (serveDraining t limit s emitted p).count.value := by
+  have drained := drainReports_never_lowers t limit s p.check emitted within
+  rw [serveDraining_eq, serve_count]
+  exact Nat.le_trans drained.1 (check_never_lowers t limit _ p.check _ false drained.2)
+
+/-- (`P4-X10`, drained): a service pass that first records the already emitted report of a
+timely arrival charges nothing. The report closes its gap inside the band, and the check then
+measures only the short gap since that report. -/
+theorem drained_timely_no_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (p : Service) (stamp : a.actual ≤ a.recorded) (open_ : s.credited = false)
+    (ordered : s.origin ≤ a.recorded) (emitted : a.recorded ≤ p.check)
+    (timely : a.actual ≤ s.origin + t.deadline) (prompt : lateReport t a = false)
+    (soon : p.check ≤ a.recorded + t.bandEnd) :
+    (serveDraining t limit s [a] p).count = s.count := by
+  have closed := delayed_report_no_false_miss t limit s a false stamp open_ timely prompt
+  simp only at closed
+  rw [serveDraining_eq, drainReports_eligible t limit s p.check a ordered emitted, serve_count,
+    check_within_band, closed.1]
+  rw [closed.2.2]
+  omega
+
+/-- (`P4-X10`, the race): the same pass without draining charges a miss for that timely arrival
+whenever the check falls past the band of the still open gap, and the later report cannot take
+the published miss back. This is the defect that `serveDraining` closes. -/
+theorem undrained_service_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (stamp : Nat) (valid : a.actual ≤ a.recorded) (open_ : s.credited = false)
+    (clock : s.now ≤ stamp) (past : s.origin + t.bandEnd < stamp) :
+    let checked := monitorStep t limit s stamp (.check s.serial false)
+    checked.count = s.count.bump limit ∧
+      (recordDelayedReport t limit checked a false).count = s.count.bump limit := by
+  have gap : t.bandEnd < stamp - s.origin := by omega
+  have miss : missed t (stamp - s.origin) false = true := by simp [missed, gap]
+  have first : monitorStep t limit s stamp (.check s.serial false) =
+      { s with now := stamp, credited := true, count := s.count.bump limit } := by
+    simp [monitorStep, checkGap, Nat.not_lt.mpr clock, open_, miss]
+  intro checked
+  have known : checked = { s with now := stamp, credited := true, count := s.count.bump limit } :=
+    first
+  rw [known]
+  exact ⟨rfl, (recordDelayedReport_after_miss t limit
+    { s with now := stamp, credited := true, count := s.count.bump limit } a false valid rfl).1⟩
+
+/-- (`P4-X10` R2, no double count): after a report recorded behind a credited miss, a check up
+to one full band past the report's own emission tick charges nothing. The published count is
+never lowered. -/
+theorem late_report_no_double_count (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : Nat) (valid : a.actual ≤ a.recorded) (charged : s.credited = true)
+    (soon : stamp ≤ a.recorded + t.bandEnd) :
+    let m := recordDelayedReport t limit s a early
+    (monitorStep t limit m stamp (.check m.serial false)).count = s.count ∧
+      (monitorStep t limit (monitorStep t limit m stamp (.check m.serial false)) stamp
+        .publish).visible = s.count := by
+  have after := recordDelayedReport_after_miss t limit s a early valid charged
+  simp only at after
+  obtain ⟨count, visible, origin, _, _, _⟩ := after
+  have within : stamp - (recordDelayedReport t limit s a early).origin ≤ t.bandEnd := by
+    rw [origin]
+    omega
+  have same := check_within_band t limit (recordDelayedReport t limit s a early) stamp within
+  refine ⟨same.trans count, ?_⟩
+  by_cases back : stamp < (recordDelayedReport t limit s a early).now
+  · have ignored : monitorStep t limit (recordDelayedReport t limit s a early) stamp
+        (.check (recordDelayedReport t limit s a early).serial false) =
+        recordDelayedReport t limit s a early := by
+      simp [monitorStep, back]
+    rw [ignored]
+    simp [monitorStep, back, visible]
+  · have step : monitorStep t limit (recordDelayedReport t limit s a early) stamp
+        (.check (recordDelayedReport t limit s a early).serial false) =
+        { recordDelayedReport t limit s a early with now := stamp } := by
+      simp only [monitorStep, back, ite_false]
+      rw [checkGap_in_band]
+      exact missed_within_band t _ within
+    rw [step]
+    simp [monitorStep, count]
+
+/-- (`P4-X10` R2, service form): the same bound for a whole service pass. -/
+theorem late_report_serve_no_double_count (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (p : Service) (valid : a.actual ≤ a.recorded) (charged : s.credited = true)
+    (soon : p.check ≤ a.recorded + t.bandEnd) :
+    (serve t limit (recordDelayedReport t limit s a early) p).count = s.count := by
+  rw [serve_count]
+  exact (late_report_no_double_count t limit s a early p.check valid charged soon).1
+
+/-- (`P4-X10` R2, single gap counted once, `req~ssr-qos-gap-counted-once~1`): when a report
+behind the monitor reveals that a credited silence continued past a closed gap that was not
+chargeable, no later check of any serial, stamp or band flag charges that silence again, until
+an arrival closes it. -/
+theorem late_report_carried_counted_once (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp serial : Nat) (probeEarly : Bool) (valid : a.actual ≤ a.recorded)
+    (charged : s.credited = true) (behind : a.recorded < s.now)
+    (quiet : missed t (a.recorded - s.origin) true = false) :
+    let m := recordDelayedReport t limit s a early
+    (monitorStep t limit m stamp (.check serial probeEarly)).count = s.count ∧
+      (monitorStep t limit m stamp (.check serial probeEarly)).credited = true := by
+  have carried := recordDelayedReport_credit_carried t limit s a early valid charged behind quiet
+  have count := (recordDelayedReport_after_miss t limit s a early valid charged).1
+  intro m
+  unfold monitorStep
+  split
+  · exact ⟨count, carried⟩
+  · dsimp only
+    rw [checkGap_credited _ _ _ _ _ _ (by simpa using carried)]
+    exact ⟨count, carried⟩
+
+/-- (`P4-X10` R2, back to back, `req~ssr-qos-detection-bound-stated~3`): when the closed gap was
+chargeable, its published miss is not reused for the next gap. The first check of the next gap
+more than one band after the report's own emission tick charges that gap once more, so the next
+gap is detected on time from its true origin. -/
+theorem late_report_back_to_back_charged (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
+    (early : Bool) (stamp : Nat) (valid : a.actual ≤ a.recorded) (charged : s.credited = true)
+    (chargeable : missed t (a.recorded - s.origin) true = true)
+    (clock : max s.now a.recorded ≤ stamp) (overdue : a.recorded + t.bandEnd < stamp) :
+    let m := recordDelayedReport t limit s a early
+    (monitorStep t limit m stamp (.check m.serial false)).count = s.count.bump limit ∧
+      (monitorStep t limit m stamp (.check m.serial false)).credited = true := by
+  have after := recordDelayedReport_after_miss t limit s a early valid charged
+  simp only at after
+  obtain ⟨count, _, origin, now, _, _⟩ := after
+  have open_ := recordDelayedReport_credit_attributed t limit s a early valid chargeable
+  have gap : t.bandEnd < stamp - a.recorded := by omega
+  have miss : missed t (stamp - a.recorded) false = true := by simp [missed, gap]
+  intro m
+  have notBack : ¬ stamp < m.now := by
+    show ¬ stamp < (recordDelayedReport t limit s a early).now
+    rw [now]
+    omega
+  simp [monitorStep, notBack, checkGap, open_, m, origin, miss, count]
+
+/-- (`P4-X10` R2, in-order accounting): a report emitted at `a.recorded` and recorded only after
+the check at `c` that credited the open gap leaves the same count, serial, origin, credit and
+clock after the next check at `c` as processing the report before that check, whenever the
+closed gap's charge does not depend on the band flag and the published miss is attributable
+(the closed gap was a miss, or the next gap is one at `c`). Otherwise the published miss was a
+false miss that only draining prevents (`undrained_service_false_miss`); it is never lowered. -/
+theorem late_report_in_order (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival) (c : Nat)
+    (valid : a.actual ≤ a.recorded) (open_ : s.credited = false) (clock : s.now ≤ a.recorded)
+    (behind : a.recorded < c) (charged : missed t (c - s.origin) false = true)
+    (sharp : missed t (a.recorded - s.origin) true = missed t (a.recorded - s.origin) false)
+    (attributable : missed t (a.recorded - s.origin) false = true ∨
+      missed t (c - a.recorded) false = true) :
+    let late := monitorStep t limit
+      (recordDelayedReport t limit (monitorStep t limit s c (.check s.serial false)) a false) c
+      (.check (s.serial + 1) false)
+    let inOrder := monitorStep t limit (recordReport t limit s a false) c
+      (.check (s.serial + 1) false)
+    late.count = inOrder.count ∧ late.serial = inOrder.serial ∧ late.origin = inOrder.origin ∧
+      late.credited = inOrder.credited ∧ late.now = inOrder.now := by
+  have notBack : ¬ c < s.now := by omega
+  have notBack' : ¬ a.recorded < s.now := by omega
+  have notLate : ¬ a.actual > a.recorded := by omega
+  have notBackC : ¬ c < a.recorded := by omega
+  have maxc : max c a.recorded = c := by omega
+  have behindDec : decide (a.recorded < c) = true := by simp [behind]
+  rcases attributable with closedMiss | nextMiss
+  · have chargeable : missed t (a.recorded - s.origin) true = true := by rw [sharp, closedMiss]
+    cases hn : missed t (c - a.recorded) false <;>
+      simp [monitorStep, recordDelayedReport, recordReport, checkGap, creditCarried, notBack,
+        notBack', notLate, notBackC, maxc, open_, charged, closedMiss, chargeable, hn]
+  · cases hc : missed t (a.recorded - s.origin) false
+    · have quiet : missed t (a.recorded - s.origin) true = false := by rw [sharp, hc]
+      simp [monitorStep, recordDelayedReport, recordReport, checkGap, creditCarried, notBack,
+        notBack', notLate, notBackC, maxc, open_, charged, hc, quiet, nextMiss, behindDec]
+    · have chargeable : missed t (a.recorded - s.origin) true = true := by rw [sharp, hc]
+      simp [monitorStep, recordDelayedReport, recordReport, checkGap, creditCarried, notBack,
+        notBack', notLate, notBackC, maxc, open_, charged, hc, chargeable, nextMiss]
+
+private def raceTiming : Timing :=
+  { clock := ⟨1000000, 100000⟩, binding := .pull true, deadline := 1024, latency := 24,
+    resolution := 2, publication := some 9 }
+private def passAt (tick : Nat) : Service := ⟨tick, tick, tick, tick⟩
+
+/-- `P4-X10` witness A (`D = 1024`, `L = 24`, band end `1050`): the timely arrival
+`(actual = 1020, recorded = 1031)` is charged a miss when the service pass at `1051` runs before
+its report is recorded, and is charged nothing when the pass drains that report first. -/
+theorem p4x10_drained_timely_no_false_miss :
+    let timely : Arrival := ⟨1020, 1031⟩
+    deadlineError raceTiming = none ∧ raceTiming.bandEnd = 1050 ∧
+      lateReport raceTiming timely = false ∧
+      (recordDelayedReport raceTiming 9 (serve raceTiming 9 (enterMonitor 0) (passAt 1051))
+        timely false).count.value = 1 ∧
+      (serveDraining raceTiming 9 (enterMonitor 0) [timely] (passAt 1051)).count.value = 0 ∧
+      (serveDraining raceTiming 9 (enterMonitor 0) [timely] (passAt 1051)).visible.value = 0 ∧
+      (serveDraining raceTiming 9 (enterMonitor 0) [timely] (passAt 1051)).origin = 1031 :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- `P4-X10` witness B (R2): the report `(10, 10)` recorded after the service pass at `2000` has
+charged the silent interval does not let the pass at `2001` charge it again. The count stays
+`1`, the published count is never lowered and the next gap is anchored at the report's own
+emission tick `10`. -/
+theorem p4x10_late_report_no_double_count :
+    let charged := serve raceTiming 9 (enterMonitor 0) (passAt 2000)
+    let reported := recordDelayedReport raceTiming 9 charged ⟨10, 10⟩ false
+    let again := serve raceTiming 9 reported (passAt 2001)
+    charged.count.value = 1 ∧ charged.visible.value = 1 ∧
+      reported.count.value = 1 ∧ reported.visible.value = 1 ∧ reported.origin = 10 ∧
+      reported.serial = 1 ∧ again.count.value = 1 ∧ again.visible.value = 1 ∧
+      again.count.value ≠ 2 :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide⟩
+
+/-- `P4-X10` witness C (R2): continued silence after a credited report is still detected once a
+new gap opens. After the late report `(10, 10)` the single uninterrupted silence from `10` is
+charged once however long it lasts (the pass at `3051` reads `1`, as in-order processing of the
+same events does); a fresh arrival at `3100` closes it, and the next silence is charged at the
+first check past `3100 + 1050`. -/
+theorem p4x10_continued_silence_detected :
+    let charged := serve raceTiming 9 (enterMonitor 0) (passAt 2000)
+    let reported := recordDelayedReport raceTiming 9 charged ⟨10, 10⟩ false
+    let arrived := monitorStep raceTiming 9 reported 3100 (.arrival 3100 false)
+    (serve raceTiming 9 reported (passAt 3050)).count.value = 1 ∧
+      (serve raceTiming 9 reported (passAt 3051)).count.value = 1 ∧
+      (serve raceTiming 9 (recordReport raceTiming 9 (enterMonitor 0) ⟨10, 10⟩ false)
+        (passAt 3051)).count.value = 1 ∧
+      arrived.count.value = 1 ∧ arrived.origin = 3100 ∧
+      (serve raceTiming 9 arrived (passAt 4150)).count.value = 1 ∧
+      (serve raceTiming 9 arrived (passAt 4151)).count.value = 2 :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- `P4-X10` R2, Seat 1's two-report trace: after the service pass at `2000`, the reports
+`(10, 10)` and `(20, 20)` are both recorded at their own emission ticks, in order, the gap serial
+reaches `2`, the single published miss is carried to the open gap from `20` and continued
+silence charges it once. In-order processing of the same events also reads `1`. -/
+theorem p4x10_two_reports_in_order :
+    let charged := serve raceTiming 9 (enterMonitor 0) (passAt 2000)
+    let first := recordDelayedReport raceTiming 9 charged ⟨10, 10⟩ false
+    let second := recordDelayedReport raceTiming 9 first ⟨20, 20⟩ false
+    let inOrder := serve raceTiming 9 (recordReport raceTiming 9
+      (recordReport raceTiming 9 (enterMonitor 0) ⟨10, 10⟩ false) ⟨20, 20⟩ false) (passAt 2000)
+    first.origin = 10 ∧ first.origin ≤ 20 ∧ second.origin = 20 ∧ second.serial = 2 ∧
+      second.now = 2000 ∧ second.count.value = 1 ∧ second.credited = true ∧
+      (serve raceTiming 9 second (passAt 5000)).count.value = 1 ∧ inOrder.count.value = 1 :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide⟩
+
+/-- `P4-X10` R2, back to back (Seat 1 row `1100`, Seat 4 scenarios B2 and B3, Seat 3's
+`serve 4000` case): a report of a closed gap that was itself a miss keeps the published miss for
+that gap, and the next gap is charged from its true origin. Report `1100` after `serve 2000`:
+the pass at `2150` reads `1` and the pass at `2151` reads `2`. Report `1500` after `serve 2000`:
+the next silence is detected at `2551`, and a fresh arrival at `2600` is charged as the second
+miss. Report `1500` after `serve 3000` or `serve 4000`: the next check reads `2`, exactly as
+in-order processing does, and further checks do not charge that gap again. -/
+theorem p4x10_back_to_back_counted :
+    let at2000 := serve raceTiming 9 (enterMonitor 0) (passAt 2000)
+    let r1100 := recordDelayedReport raceTiming 9 at2000 ⟨1100, 1100⟩ false
+    let r1500 := recordDelayedReport raceTiming 9 at2000 ⟨1500, 1500⟩ false
+    let at3000 := recordDelayedReport raceTiming 9
+      (serve raceTiming 9 (enterMonitor 0) (passAt 3000)) ⟨1500, 1500⟩ false
+    let at4000 := recordDelayedReport raceTiming 9
+      (serve raceTiming 9 (enterMonitor 0) (passAt 4000)) ⟨1500, 1500⟩ false
+    let inOrder := serve raceTiming 9
+      (recordReport raceTiming 9 (enterMonitor 0) ⟨1500, 1500⟩ false) (passAt 4000)
+    r1100.count.value = 1 ∧ r1100.origin = 1100 ∧
+      (serve raceTiming 9 r1100 (passAt 2150)).count.value = 1 ∧
+      (serve raceTiming 9 r1100 (passAt 2151)).count.value = 2 ∧
+      (serve raceTiming 9 r1500 (passAt 2550)).count.value = 1 ∧
+      (serve raceTiming 9 r1500 (passAt 2551)).count.value = 2 ∧
+      (monitorStep raceTiming 9 r1500 2600 (.arrival 2600 false)).count.value = 2 ∧
+      (serve raceTiming 9 at3000 (passAt 3000)).count.value = 2 ∧
+      (serve raceTiming 9 (serve raceTiming 9 at3000 (passAt 3000)) (passAt 9000)).count.value =
+        2 ∧
+      (serve raceTiming 9 at4000 (passAt 4000)).count.value = 2 ∧ inOrder.count.value = 2 :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide⟩
+
+/-- (`P4-X10` R3, scope of `late_report_in_order`; Seat 2 `B1-C`, Seat 3 `N5`) The uncertain band
+lies outside the in-order theorem, whose `sharp` premise fails there. A report emitted at `1049`
+(closed gap inside the band `(1048, 1050]`) and recorded behind a charging check at `2100` reads
+`2` after the same-tick recheck, while processing it before that check with the band flag false
+reads `1`. The late order attributes the published miss to the in-band closed gap, as the early
+in-band decision permits, and never under-counts. -/
+theorem p4x10_in_band_outside_in_order :
+    let late := serve raceTiming 9
+      (recordDelayedReport raceTiming 9 (serve raceTiming 9 (enterMonitor 0) (passAt 2100))
+        ⟨1049, 1049⟩ false) (passAt 2100)
+    let inOrder := serve raceTiming 9
+      (recordReport raceTiming 9 (enterMonitor 0) ⟨1049, 1049⟩ false) (passAt 2100)
+    late.count.value = 2 ∧ inOrder.count.value = 1 :=
+  ⟨by decide, by decide⟩
+
+/-- `P4-X10` R2, saturation and stale probes: with ceiling `1` the back-to-back gap leaves the
+saturated count exactly where it saturated, and after a late report a check carrying the
+superseded serial `0` charges nothing however late it runs. -/
+theorem p4x10_saturation_and_stale_probe :
+    let sat := recordDelayedReport raceTiming 1
+      (serve raceTiming 1 (enterMonitor 0) (passAt 2000)) ⟨1100, 1100⟩ false
+    let r1100 := recordDelayedReport raceTiming 9
+      (serve raceTiming 9 (enterMonitor 0) (passAt 2000)) ⟨1100, 1100⟩ false
+    sat.count = ⟨1, true⟩ ∧ (serve raceTiming 1 sat (passAt 2151)).count = ⟨1, true⟩ ∧
+      r1100.serial = 1 ∧
+      (monitorStep raceTiming 9 r1100 9000 (.check 0 false)).count.value = 1 ∧
+      (monitorStep raceTiming 9 r1100 9000 (.check 0 true)).count.value = 1 :=
+  ⟨by decide, by decide, by decide, by decide, by decide⟩
 
 end UPProtocol.Safety

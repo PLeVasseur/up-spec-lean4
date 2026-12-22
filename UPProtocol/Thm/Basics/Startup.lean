@@ -9,12 +9,15 @@ import UPProtocol.Spec.Basics.Startup
 ## Main theorems
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
 From `Memory.initial`: `initial_reachable_separate` and `initial_budget`.
+Target layout: `fitsOn_bounds`, `layout_trace`, `reachable_within_layout` and
+`sufficient_outside_layout`.
 
 ## up-spec References
 basics/resources/startup-memory.adoc:88–100,174–196,335–350,400–403,
 `req~sdk-memory-static~2`, `req~sdk-memory-minimal-origin~1`,
 `req~sdk-memory-within-region~1`, `req~sdk-memory-region-checked~1`,
 `req~sdk-memory-region-resident~1`, `req~sdk-memory-heap-origin~1`,
+`req~sdk-memory-placement-arithmetic-checked~2`,
 basics/resources/startup-sealing.adoc:95–98,282,577–590,689–769,
 `req~sdk-memory-sealing-found-refused~1`, `req~sdk-memory-sealing-unlinked-retained~1`,
 `req~sdk-memory-sealing-fixed-figures-reported~1`,
@@ -31,6 +34,29 @@ theorem placement_fits (f g : Figures) (o : Object) (h : reserve? f o = some g) 
   simp [reserve?] at h
   obtain ⟨⟨⟨fit, free⟩, _⟩, rfl⟩ := h
   exact ⟨fit, free, List.mem_cons_self⟩
+
+/-- A layout-checked reservation is a `reserve?` reservation in a region that the figures'
+target layout can address. -/
+theorem reserveOn_some (f g : Figures) (o : Object) (h : reserveOn? f o = some g) :
+    reserve? f o = some g ∧ ∃ r ∈ f.regions, fitsOn f.layout o r := by
+  unfold reserveOn? at h
+  split at h
+  · rename_i hit
+    obtain ⟨r, hr, fit⟩ := List.any_eq_true.mp hit
+    exact ⟨h, r, hr, of_decide_eq_true fit⟩
+  · cases h
+
+/-- Whatever `reserve?` refuses, the layout-checked reservation refuses too. -/
+theorem reserveOn_none (f : Figures) (o : Object) (h : reserve? f o = none) :
+    reserveOn? f o = none := by
+  unfold reserveOn?
+  split
+  · exact h
+  · rfl
+
+/-- Retaining a region outside the target layout leaves the linked figures untouched. -/
+theorem retainOutside_linked (s : Memory) (id : Nat) (q : Request) (r : Region) (abort : Bool) :
+    (retainOutside s id q r abort).linked = s.linked := rfl
 
 /-- A refused or uninitialized object cannot be exposed. -/
 theorem no_exposure (s : Memory) (p : Nat) (h : s.stage p ≠ some .ready) :
@@ -67,7 +93,7 @@ theorem late_retained (s : Memory) (i p provider : Nat) (r : Region) (orig : Ori
     t.stage p = some .unlinked ∧ t.linked = s.linked ∧
     t.retained = (i, r) :: s.retained ∧ i ∈ t.handled ∧
     ⟨i, p, provider, orig, contract, some r, .retained r.id⟩ ∈ t.history := by
-  simp [handle, arrival, live, owner, resolve, fin, mark, retire]
+  simp [handle, arrival, live, owner, resolve, retainOutside, fin, mark, retire]
 
 /-- A saturated reading, even at exact equality, certifies only a lower bound. -/
 theorem cap_lower_bound (s : Memory) (cap : Nat)
@@ -86,7 +112,7 @@ theorem frozen_step (s : Memory) (e : Event) (h : s.phase = .frozen) :
     simp [advance, step, beginResult, outcome, beginPlacement, admitRequest, arrive,
       handle, decidePlacement, h]
   all_goals
-    repeat' first | split | (simp [resolve, mark, retire, h]; done)
+    repeat' first | split | (simp [resolve, retainOutside, mark, retire, h]; done)
     all_goals simp [resolve, mark, retire, h] <;> split <;> grind
 
 /-- Arbitrarily long finite suffixes can change retention but never reopen or relink. -/
@@ -104,16 +130,17 @@ theorem failed_fit (s : Memory) (o : Object) (active : s.stage o.id = some .acti
     (before : s.phase ≠ .frozen) (unseen : o.id ∉ s.seen) (miss : reserve? s.linked o = none) :
     let u := decidePlacement s o
     u.stage o.id = some .noSpace ∧ u.linked = s.linked ∧ reachable u o.id = false := by
-  simp [decidePlacement, active, before, unseen, miss, mark, reachable]
+  simp [decidePlacement, active, before, unseen, reserveOn_none _ _ miss, mark, reachable]
 
-/-- A successful decision followed by initialization exposes a fitting, disjoint object. -/
+/-- A successful layout-checked decision followed by initialization exposes a fitting, disjoint
+object. -/
 theorem initialized_fit (s : Memory) (o : Object) (f : Figures)
     (active : s.stage o.id = some .active) (before : s.phase ≠ .frozen) (unseen : o.id ∉ s.seen)
-    (fit : reserve? s.linked o = some f) :
+    (fit : reserveOn? s.linked o = some f) :
     let u := decidePlacement s o
     reachable u o.id = false ∧ reachable (advance u (.initialize o.id)) o.id ∧
     (∃ r ∈ s.linked.regions, fits o r) ∧ ∀ p ∈ s.linked.objects, separate o p := by
-  obtain ⟨region, disjoint, recorded⟩ := placement_fits _ _ _ fit
+  obtain ⟨region, disjoint, recorded⟩ := placement_fits _ _ _ (reserveOn_some _ _ _ fit).1
   have found : f.objects.any (·.id == o.id) := List.any_eq_true.mpr ⟨o, recorded, by simp⟩
   simp [decidePlacement, active, before, unseen, fit, mark, reachable, advance, step,
     outcome, found]
@@ -176,6 +203,7 @@ private theorem decide_backed (s : Memory) (o : Object) (h : Backed s.linked) :
   split
   · exact h
   · rename_i f ok
+    replace ok := (reserveOn_some _ _ _ ok).1
     have fit := (placement_fits _ _ _ ok).1
     unfold reserve? at ok
     split at ok <;> cases ok
@@ -202,11 +230,10 @@ theorem backed_step (s : Memory) (e : Event) (h : Backed s.linked) :
   | finish i abort =>
     change Backed (handle s i abort).linked
     unfold handle
-    split
-    · exact h
-    · split
-      · exact resolve_backed _ _ _ _ h
-      · exact h
+    repeat' first
+      | exact h
+      | exact resolve_backed _ _ _ _ h
+      | split
   | _ =>
     simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
     all_goals repeat' first | exact h | split
@@ -263,7 +290,7 @@ private theorem placement_budget (s : Memory) (o : Object)
     f.budget = s.linked.budget ∧ reservedBytes f ≤ s.linked.budget := by
   unfold decidePlacement
   repeat' first | exact ⟨rfl, h⟩ | split
-  exact reserve_bounded _ _ _ (by assumption)
+  exact reserve_bounded _ _ _ (reserveOn_some _ _ _ (by assumption)).1
 
 private theorem handler_budget (s : Memory) (i : Nat) (q : Request) (abort : Bool)
     (h : reservedBytes s.linked ≤ s.linked.budget) :
@@ -287,8 +314,7 @@ theorem budget_trace (s : Memory) (es : List Event) (h : reservedBytes s.linked 
       | place o => exact placement_budget s o h
       | finish i abort =>
         simp only [advance, step, handle]
-        repeat' first | exact ⟨rfl, h⟩ | split
-        exact handler_budget _ _ _ _ h
+        repeat' first | exact ⟨rfl, h⟩ | exact handler_budget _ _ _ _ h | split
       | _ =>
         simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
         all_goals repeat' first | exact ⟨rfl, h⟩ | split
@@ -335,6 +361,7 @@ private theorem decide_disjoint (s : Memory) (o : Object) (h : Disjoint s.linked
   split
   · exact h
   · rename_i f ok
+    replace ok := (reserveOn_some _ _ _ ok).1
     have free := (placement_fits _ _ _ ok).2.1
     unfold reserve? at ok
     split at ok <;> cases ok
@@ -348,11 +375,10 @@ theorem disjoint_step (s : Memory) (e : Event) (h : Disjoint s.linked) :
   | finish i abort =>
     change Disjoint (handle s i abort).linked
     unfold handle
-    split
-    · exact h
-    · split
-      · unfold Disjoint; rw [resolve_objects]; exact h
-      · exact h
+    repeat' first
+      | exact h
+      | (unfold Disjoint; rw [resolve_objects]; exact h)
+      | split
   | _ =>
     simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
     all_goals repeat' first | exact h | split
@@ -960,5 +986,414 @@ theorem recorded_eq_iff (s t : Memory) :
       s.pending = t.pending ∧ s.handled = t.handled ∧ s.retained = t.retained ∧
       s.history = t.history := by
   simp [recorded]
+
+/-! ## Wave 0D BM-04: target layout (pointer width and largest single extent)
+
+The governed `admitted` and `fits` keep their 64-bit address ceiling. `admittedOn` and `fitsOn`
+add the target's own address limit and its largest single extent, and the placement decision,
+region handling and the runtime-entry check all read the layout stored in the figures. -/
+
+/-- The default layout is a 64-bit target. -/
+theorem layout_default : ({} : TargetLayout).ptrBits = 64 ∧
+    ({} : TargetLayout).addressLimit = 2 ^ 64 ∧ ({} : TargetLayout).objectMax = 2 ^ 63 - 1 :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- The address limit is the full range of the pointer width. -/
+theorem addressLimit_eq (t : TargetLayout) : t.addressLimit = 2 ^ t.ptrBits := rfl
+
+/-- The largest single extent is the signed displacement maximum of the pointer width. -/
+theorem objectMax_eq (t : TargetLayout) : t.objectMax = 2 ^ (t.ptrBits - 1) - 1 := rfl
+
+/-- One object never spans the whole address space: the extent cap is below the limit. -/
+theorem objectMax_lt_addressLimit (t : TargetLayout) : t.objectMax < t.addressLimit := by
+  have pos : 0 < 2 ^ (t.ptrBits - 1) := Nat.pow_pos (by decide)
+  have mono : 2 ^ (t.ptrBits - 1) ≤ 2 ^ t.ptrBits :=
+    Nat.pow_le_pow_right (by decide) (Nat.sub_le _ _)
+  simp only [TargetLayout.objectMax, TargetLayout.addressLimit]
+  omega
+
+/-- A wider pointer never lowers the address limit. -/
+theorem addressLimit_mono (t u : TargetLayout) (h : t.ptrBits ≤ u.ptrBits) :
+    t.addressLimit ≤ u.addressLimit :=
+  Nat.pow_le_pow_right (by decide) h
+
+/-- A wider pointer never lowers the largest single extent. -/
+theorem objectMax_mono (t u : TargetLayout) (h : t.ptrBits ≤ u.ptrBits) :
+    t.objectMax ≤ u.objectMax := by
+  have mono : 2 ^ (t.ptrBits - 1) ≤ 2 ^ (u.ptrBits - 1) :=
+    Nat.pow_le_pow_right (by decide) (by omega)
+  simp only [TargetLayout.objectMax]
+  omega
+
+/-- Layout intake is the governed intake plus the two target bounds. -/
+theorem admittedOn_iff (t : TargetLayout) (r : Region) :
+    admittedOn t r ↔ admitted r ∧ r.base + r.size ≤ t.addressLimit ∧ r.size ≤ t.objectMax :=
+  Iff.rfl
+
+/-- Every theorem about a governed admitted region applies to a layout-admitted one. -/
+theorem admittedOn_admitted (t : TargetLayout) (r : Region) (h : admittedOn t r) : admitted r :=
+  h.1
+
+/-- A region ending beyond the target's address limit is refused at intake. -/
+theorem admittedOn_beyond_limit (t : TargetLayout) (r : Region)
+    (beyond : t.addressLimit < r.base + r.size) : ¬ admittedOn t r :=
+  fun h => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le beyond h.2.1)
+
+/-- A region longer than the target's largest single extent is refused at intake. -/
+theorem admittedOn_oversized (t : TargetLayout) (r : Region) (big : t.objectMax < r.size) :
+    ¬ admittedOn t r :=
+  fun h => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le big h.2.2)
+
+/-- On the default 64-bit layout, intake is the governed intake plus the signed extent cap. -/
+theorem admittedOn_default (r : Region) :
+    admittedOn {} r ↔ admitted r ∧ r.size ≤ 2 ^ 63 - 1 := by
+  constructor
+  · exact fun h => ⟨h.1, h.2.2⟩
+  · exact fun h => ⟨h.1, h.1.2.2.1, h.2⟩
+
+/-- A region admitted on a narrower target is admitted on every wider one. -/
+theorem admittedOn_mono (t u : TargetLayout) (r : Region) (wide : t.ptrBits ≤ u.ptrBits)
+    (h : admittedOn t r) : admittedOn u r :=
+  ⟨h.1, Nat.le_trans h.2.1 (addressLimit_mono t u wide),
+    Nat.le_trans h.2.2 (objectMax_mono t u wide)⟩
+
+/-- A layout fit is the governed fit plus the two target bounds on its region. -/
+theorem fitsOn_iff (t : TargetLayout) (o : Object) (r : Region) :
+    fitsOn t o r ↔ fits o r ∧ r.base + r.size ≤ t.addressLimit ∧ r.size ≤ t.objectMax :=
+  Iff.rfl
+
+/-- Every theorem about a governed fit applies to a layout fit, and its region is
+layout-admitted. -/
+theorem fitsOn_fits (t : TargetLayout) (o : Object) (r : Region) (h : fitsOn t o r) :
+    fits o r ∧ admittedOn t r :=
+  ⟨h.1, h.1.1, h.2.1, h.2.2⟩
+
+/-- A layout fit keeps the whole object addressable: it ends within the target's address limit
+and is no longer than the target's largest single extent. -/
+theorem fitsOn_bounds (t : TargetLayout) (o : Object) (r : Region) (h : fitsOn t o r) :
+    o.start + o.size ≤ t.addressLimit ∧ o.size ≤ t.objectMax := by
+  obtain ⟨⟨_, _, _, _, _, low, high, _⟩, lim, cap⟩ := h
+  constructor <;> omega
+
+/-- No object fits a region that ends beyond the target's address limit. -/
+theorem fitsOn_beyond_limit (t : TargetLayout) (o : Object) (r : Region)
+    (beyond : t.addressLimit < r.base + r.size) : ¬ fitsOn t o r :=
+  fun h => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le beyond h.2.1)
+
+/-- No object fits a region longer than the target's largest single extent. -/
+theorem fitsOn_oversized (t : TargetLayout) (o : Object) (r : Region)
+    (big : t.objectMax < r.size) : ¬ fitsOn t o r :=
+  fun h => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le big h.2.2)
+
+/-- Exact characterization of the layout-checked reservation: it succeeds with `g` exactly when
+some region fits on the layout and the governed reservation succeeds with `g`. -/
+theorem reserveOn_iff (f g : Figures) (o : Object) :
+    reserveOn? f o = some g ↔
+      (∃ r ∈ f.regions, fitsOn f.layout o r) ∧ reserve? f o = some g := by
+  constructor
+  · exact fun h => ⟨(reserveOn_some f g o h).2, (reserveOn_some f g o h).1⟩
+  · rintro ⟨⟨r, hr, fit⟩, ok⟩
+    unfold reserveOn?
+    split
+    · exact ok
+    · rename_i miss
+      exact absurd (List.any_eq_true.mpr ⟨r, hr, decide_eq_true fit⟩) miss
+
+/-- With no region that the layout can address, the reservation is refused, whatever the
+governed 64-bit check would say. -/
+theorem reserveOn_outside (f : Figures) (o : Object)
+    (outside : ∀ r ∈ f.regions, ¬ fitsOn f.layout o r) : reserveOn? f o = none := by
+  unfold reserveOn?
+  split
+  · rename_i hit
+    obtain ⟨r, hr, fit⟩ := List.any_eq_true.mp hit
+    exact absurd (of_decide_eq_true fit) (outside r hr)
+  · rfl
+
+/-- A layout-checked reservation never changes the layout, the regions or the ceiling. -/
+theorem reserveOn_layout (f g : Figures) (o : Object) (h : reserveOn? f o = some g) :
+    g.layout = f.layout ∧ g.regions = f.regions ∧ g.budget = f.budget ∧
+      g.objects = o :: f.objects := by
+  have ok := (reserveOn_some f g o h).1
+  unfold reserve? at ok
+  split at ok <;> cases ok
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- The retained record is exactly the one `resolve` writes for a region failing its link
+check: same stage, same history entry, same retained bytes and unchanged linked figures. -/
+theorem retainOutside_eq_resolve (s : Memory) (id : Nat) (q : Request) (r : Region)
+    (abort : Bool) (region : q.arrival = .region r) (bad : linkable s.linked r = false) :
+    resolve s id q abort = retainOutside s id q r abort := by
+  simp [resolve, retainOutside, region, bad]
+
+/-- Retention names the refused placement, keeps the bytes apart and records the provenance. -/
+theorem retainOutside_spec (s : Memory) (id : Nat) (q : Request) (r : Region) (abort : Bool) :
+    let t := retainOutside s id q r abort
+    t.stage q.owner = some (if abort then .abnormal else .unlinked) ∧
+      t.retained = (id, r) :: s.retained ∧ id ∈ t.handled ∧ t.phase = s.phase ∧
+      ⟨id, q.owner, q.provider, q.origin, q.contract, some r, .retained r.id⟩ ∈ t.history := by
+  simp [retainOutside, mark, retire]
+
+/-- A returned region the target layout cannot address is never linked: handling retains it
+unlinked, names the refused placement and leaves every linked figure as it was. -/
+theorem handle_outside_retained (s : Memory) (i : Nat) (q : Request) (r : Region) (abort : Bool)
+    (pending : s.pending.lookup i = some q) (region : q.arrival = .region r)
+    (live : i ∉ s.handled) (owner : s.stage q.owner = some (.waiting i))
+    (outside : ¬ admittedOn s.linked.layout r) :
+    handle s i abort = retainOutside s i q r abort ∧ (handle s i abort).linked = s.linked := by
+  have eq : handle s i abort = retainOutside s i q r abort := by
+    unfold handle
+    simp only [pending, live, owner, not_false_eq_true, and_self, ite_true]
+    split
+    · rename_i r' hreg
+      have same : r' = r := Arrival.region.inj (hreg.symm.trans region)
+      subst same
+      simp [outside]
+    · rename_i other
+      exact absurd region (other r)
+  exact ⟨eq, eq ▸ retainOutside_linked s i q r abort⟩
+
+/-- A returned region that the layout admits is handled by the governed `resolve`. -/
+theorem handle_inside_resolved (s : Memory) (i : Nat) (q : Request) (r : Region) (abort : Bool)
+    (pending : s.pending.lookup i = some q) (region : q.arrival = .region r)
+    (live : i ∉ s.handled) (owner : s.stage q.owner = some (.waiting i))
+    (inside : admittedOn s.linked.layout r) : handle s i abort = resolve s i q abort := by
+  unfold handle
+  simp only [pending, live, owner, not_false_eq_true, and_self, ite_true]
+  split
+  · rename_i r' hreg
+    have same : r' = r := Arrival.region.inj (hreg.symm.trans region)
+    subst same
+    simp [inside]
+  · rfl
+
+/-- A placement that only fits regions outside the layout is refused by name and exposes
+nothing, even when the governed 64-bit reservation would succeed. -/
+theorem outside_layout_refused (s : Memory) (o : Object) (active : s.stage o.id = some .active)
+    (before : s.phase ≠ .frozen) (unseen : o.id ∉ s.seen)
+    (outside : ∀ r ∈ s.linked.regions, ¬ fitsOn s.linked.layout o r) :
+    let u := decidePlacement s o
+    u.stage o.id = some .noSpace ∧ u.linked = s.linked ∧ reachable u o.id = false := by
+  simp [decidePlacement, active, before, unseen, reserveOn_outside _ _ outside, mark, reachable]
+
+/-- A successful decision placed the object in a region the layout can address. -/
+theorem initialized_within_layout (s : Memory) (o : Object) (f : Figures)
+    (fit : reserveOn? s.linked o = some f) :
+    ∃ r ∈ s.linked.regions, fitsOn s.linked.layout o r ∧
+      o.start + o.size ≤ s.linked.layout.addressLimit ∧ o.size ≤ s.linked.layout.objectMax := by
+  obtain ⟨r, hr, on⟩ := (reserveOn_some _ _ _ fit).2
+  exact ⟨r, hr, on, fitsOn_bounds _ _ _ on⟩
+
+private theorem resolve_layout (s : Memory) (i : Nat) (q : Request) (abort : Bool) :
+    (resolve s i q abort).linked.layout = s.linked.layout := by
+  unfold resolve
+  dsimp only
+  split
+  · split <;> rfl
+  · rfl
+  · split <;> rfl
+
+/-- No event changes the target layout. -/
+theorem layout_step (s : Memory) (e : Event) :
+    (advance s e).linked.layout = s.linked.layout := by
+  cases e with
+  | place o =>
+    change (decidePlacement s o).linked.layout = s.linked.layout
+    unfold decidePlacement
+    repeat' first | rfl | split
+    exact (reserveOn_layout _ _ _ (by assumption)).1
+  | finish i abort =>
+    change (handle s i abort).linked.layout = s.linked.layout
+    unfold handle
+    repeat' first | rfl | exact resolve_layout _ _ _ _ | split
+  | _ =>
+    simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
+    all_goals repeat' first | rfl | split
+
+/-- The target layout is fixed along every trace. -/
+theorem layout_trace (s : Memory) (es : List Event) :
+    (run s es).1.linked.layout = s.linked.layout := by
+  rw [run_state]
+  induction es generalizing s with
+  | nil => rfl
+  | cons e _ ih => exact (ih _).trans (layout_step s e)
+
+/-- Every recorded reservation lies in a region that the figures' layout can address. -/
+def BackedOn (f : Figures) : Prop :=
+  ∀ o ∈ f.objects, ∃ r ∈ f.regions, fitsOn f.layout o r
+
+/-- Layout backing implies the governed backing invariant. -/
+theorem backedOn_backed (f : Figures) (h : BackedOn f) : Backed f :=
+  fun o mem => (h o mem).imp fun _ hr => ⟨hr.1, hr.2.1⟩
+
+private theorem resolve_backedOn (s : Memory) (i : Nat) (q : Request) (abort : Bool)
+    (h : BackedOn s.linked) : BackedOn (resolve s i q abort).linked := by
+  unfold resolve
+  dsimp only
+  split
+  · split <;> exact h
+  · exact h
+  · split
+    · exact h
+    · intro o mem
+      obtain ⟨r, hr, fit⟩ := h o mem
+      exact ⟨r, List.mem_cons_of_mem _ hr, fit⟩
+
+/-- Every event preserves layout backing. -/
+theorem backedOn_step (s : Memory) (e : Event) (h : BackedOn s.linked) :
+    BackedOn (advance s e).linked := by
+  cases e with
+  | place o =>
+    change BackedOn (decidePlacement s o).linked
+    unfold decidePlacement
+    repeat' first | exact h | split
+    rename_i f ok
+    obtain ⟨hl, hr, _, ho⟩ := reserveOn_layout _ _ _ ok
+    obtain ⟨r, mem, fit⟩ := (reserveOn_some _ _ _ ok).2
+    intro p hp
+    simp only [hl, hr, ho] at hp ⊢
+    rcases List.mem_cons.mp hp with rfl | old
+    · exact ⟨r, mem, fit⟩
+    · exact h p old
+  | finish i abort =>
+    change BackedOn (handle s i abort).linked
+    unfold handle
+    repeat' first
+      | exact h
+      | exact resolve_backedOn _ _ _ _ h
+      | split
+  | _ =>
+    simp only [advance, step, outcome, beginResult, beginPlacement, admitRequest, arrive]
+    all_goals repeat' first | exact h | split
+
+/-- From layout-backed figures, every reachable object of every trace ends within the target's
+address limit and is no longer than its largest single extent. A 32-bit target therefore never
+exposes an object in a region ending beyond `2 ^ 32` or longer than `2 ^ 31 - 1` bytes. -/
+theorem reachable_within_layout (s : Memory) (es : List Event) (p : Nat)
+    (h : BackedOn s.linked) (ready : reachable (run s es).1 p) :
+    ∃ o ∈ (run s es).1.linked.objects, o.id = p ∧
+      o.start + o.size ≤ s.linked.layout.addressLimit ∧ o.size ≤ s.linked.layout.objectMax ∧
+      ∃ r ∈ (run s es).1.linked.regions, fitsOn s.linked.layout o r := by
+  have fixed := layout_trace s es
+  rw [run_state] at ready fixed ⊢
+  have safe : BackedOn (es.foldl advance s).linked := by
+    clear ready fixed
+    induction es generalizing s with
+    | nil => exact h
+    | cons e _ ih => exact ih _ (backedOn_step _ _ h)
+  simp [reachable] at ready
+  obtain ⟨o, mem, id⟩ := ready.2
+  obtain ⟨r, hr, fit⟩ := safe o mem
+  rw [fixed] at fit
+  exact ⟨o, mem, id, (fitsOn_bounds _ _ _ fit).1, (fitsOn_bounds _ _ _ fit).2, r, hr, fit⟩
+
+/-- The initializer carries the stated layout and is layout-backed. -/
+theorem initial_layout (load : Load) (pol : OriginPolicy) (sources : List BackingSource)
+    (layout : TargetLayout) :
+    (Memory.initial load pol sources layout).linked.layout = layout ∧
+      BackedOn (Memory.initial load pol sources layout).linked :=
+  ⟨rfl, fun _ mem => by simp [Memory.initial] at mem⟩
+
+/-- From the initializer on a stated target, every reachable object is addressable there. -/
+theorem initial_reachable_within_layout (load : Load) (pol : OriginPolicy)
+    (sources : List BackingSource) (layout : TargetLayout) (es : List Event) (p : Nat)
+    (ready : reachable (run (Memory.initial load pol sources layout) es).1 p) :
+    ∃ o ∈ (run (Memory.initial load pol sources layout) es).1.linked.objects, o.id = p ∧
+      o.start + o.size ≤ layout.addressLimit ∧ o.size ≤ layout.objectMax := by
+  obtain ⟨o, mem, id, lim, cap, _⟩ :=
+    reachable_within_layout _ es p (initial_layout load pol sources layout).2 ready
+  exact ⟨o, mem, id, lim, cap⟩
+
+/-- Well-backed figures hold only regions admitted on their own layout. -/
+theorem wellBacked_layout (f : Figures) (ok : wellBacked f = true) :
+    ∀ r ∈ f.regions, admittedOn f.layout r := by
+  simp only [wellBacked, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+  exact ok.1.1.1.1
+
+/-- Well-backed figures place every object in a region that their layout can address. -/
+theorem wellBacked_backedOn (f : Figures) (ok : wellBacked f = true) : BackedOn f := by
+  have regs := wellBacked_layout f ok
+  simp only [wellBacked, Bool.and_eq_true, List.all_eq_true, List.any_eq_true,
+    decide_eq_true_eq] at ok
+  intro o mem
+  obtain ⟨r, hr, fit⟩ := ok.1.1.2 o mem
+  exact ⟨r, hr, fit, (regs r hr).2.1, (regs r hr).2.2⟩
+
+/-- One linked region outside the layout fails the physical backing check. -/
+theorem wellBacked_outside (f : Figures) (r : Region) (mem : r ∈ f.regions)
+    (outside : ¬ admittedOn f.layout r) : wellBacked f = false := by
+  rw [Bool.eq_false_iff]
+  exact fun ok => outside (wellBacked_layout f ok r mem)
+
+/-- Runtime entry refuses a memory holding any linked region outside its target layout, also
+when the region was linked before the trace began. -/
+theorem sufficient_outside_layout (m : Memory) (l : Load) (r : Region)
+    (mem : r ∈ m.linked.regions) (outside : ¬ admittedOn m.linked.layout r) :
+    sufficient m l = false := by
+  simp [sufficient, wellBacked_outside m.linked r mem outside]
+
+/-- On well-backed figures the governed region check still holds. -/
+theorem wellBacked_regionsValid (f : Figures) (ok : wellBacked f = true) :
+    regionsValid f.regions = true ∧ reservedBytes f ≤ f.budget := by
+  simp only [wellBacked, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨ok.1.1.1.2, ok.2⟩
+
+private def grant32 : Intake := ⟨16, 4096, 16, true, false, true⟩
+private def layout32 : TargetLayout := { ptrBits := 32 }
+/-- 32 bytes at `0xfffffff0`: the exclusive end `0x100000010` is beyond a 32-bit target. -/
+private def beyond32 : Region := ⟨1, 0xfffffff0, 32, 0, grant32, .staticNonHeap⟩
+/-- 16 bytes at `0xfffffff0`: the exclusive end is exactly `2 ^ 32`. -/
+private def edge32 : Region := ⟨1, 0xfffffff0, 16, 0, grant32, .staticNonHeap⟩
+private def tail16 : Object := ⟨7, 1, 0xfffffff0, 16, 16, .other⟩
+
+/-- BM-04 witness. The governed 64-bit checks accept a region and a placement whose end lies
+beyond a 32-bit address space. The 32-bit layout refuses both, and still accepts the control
+region ending exactly at `2 ^ 32`. -/
+theorem bm04_32bit_witness :
+    admitted beyond32 ∧ fits tail16 beyond32 ∧
+      ¬ admittedOn layout32 beyond32 ∧ ¬ fitsOn layout32 tail16 beyond32 ∧
+      admittedOn layout32 edge32 ∧ fitsOn layout32 tail16 edge32 ∧
+      admittedOn {} beyond32 :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- The 32-bit single-extent cap is `2 ^ 31 - 1` bytes: a region one byte longer is refused
+although it lies wholly below `2 ^ 32`. -/
+theorem bm04_32bit_extent_cap :
+    layout32.objectMax = 2147483647 ∧ layout32.addressLimit = 4294967296 ∧
+      ¬ admittedOn layout32 ⟨1, 4096, 2147483648, 0, ⟨16, 2147483648, 16, true, false, true⟩,
+        .staticNonHeap⟩ ∧
+      admittedOn layout32 ⟨1, 4096, 2147483647, 0, ⟨16, 2147483648, 16, true, false, true⟩,
+        .staticNonHeap⟩ :=
+  ⟨by decide, by decide, by decide, by decide⟩
+
+-- BM-04 end to end on a 32-bit memory: a placement in the out-of-range region is refused as
+-- `noSpace` and never becomes reachable; the same trace on the in-range control region is ready;
+-- a returned out-of-range region is retained unlinked; entry refuses prelinked out-of-range
+-- backing; the default 64-bit layout keeps every one of these traces as before.
+#guard
+  let start := fun (layout : TargetLayout) (r : Region) =>
+    ({ linked := { budget := 64, regions := [r], layout } } : Memory)
+  let place := [Event.beginOp 7, .place tail16, .initialize 7]
+  let bad := (run (start layout32 beyond32) place).1
+  let good := (run (start layout32 edge32) place).1
+  let wide := (run (start {} beyond32) place).1
+  bad.stage 7 == some .noSpace && !reachable bad 7 && bad.linked.objects.isEmpty &&
+    reachable good 7 && reachable wide 7 &&
+    !wellBacked (start layout32 beyond32).linked && wellBacked (start layout32 edge32).linked &&
+    !sufficient (start layout32 beyond32) Load.zero
+
+#guard
+  let src : BackingSource := ⟨5, .staticNonHeap, calmPol, calmPol⟩
+  let intake := fun (layout : TargetLayout) (r : Region) =>
+    (run (Memory.initial ⟨1, 0, 0, 0, 0, 0, 0⟩ {} [src] layout)
+      [.beginOp 1, .request 1 10 5, .returned 10 5 (.region r), .finish 10 false]).1
+  let bad := intake layout32 beyond32
+  let good := intake layout32 edge32
+  let wide := intake {} beyond32
+  bad.linked.regions.isEmpty && bad.stage 1 == some .unlinked &&
+    bad.retained == [(10, beyond32)] &&
+    bad.history.map (·.outcome) == [.retained 1] &&
+    good.linked.regions == [edge32] && good.stage 1 == some .active &&
+    wide.linked.regions == [beyond32] && bad.linked.layout == layout32
 
 end UPProtocol.Basics.Startup

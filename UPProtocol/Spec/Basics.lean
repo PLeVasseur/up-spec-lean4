@@ -1,9 +1,9 @@
+import UPProtocol.Spec.Basics.Fields
 import UPProtocol.Spec.Basics.HeapClasses
 import UPProtocol.Spec.Basics.Hex
 import UPProtocol.Spec.Basics.Ledger
 import UPProtocol.Spec.Basics.Ownership
 import UPProtocol.Spec.Basics.Permits
-import UPProtocol.Spec.Basics.Proto
 import UPProtocol.Spec.Basics.Registry
 import UPProtocol.Spec.Basics.Rpc
 import UPProtocol.Spec.Basics.Startup

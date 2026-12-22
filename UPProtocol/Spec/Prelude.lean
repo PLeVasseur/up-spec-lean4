@@ -1,7 +1,7 @@
 /-!
 # Eclipse uProtocol — Executable Specification Prelude
 
-Shared foundational data types aligned with the Eclipse uProtocol core protobuf
+Shared foundational data types aligned with the Eclipse uProtocol core IDL
 contracts (`up-core-api/uprotocol/v1/*.proto`) and the sealed `up-spec`
 tree (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 
@@ -15,6 +15,8 @@ specifications and core data definitions. Proofs of Prelude properties live in
 * `UPProtocol.UPriority` — canonical QoS priority classes (`CS0..CS6`).
 * `UPProtocol.MonotonicMs` & `UPProtocol.isWithinDeadline` — monotonic deadline predicate.
 * `UPProtocol.HeapClass` — post-startup allocation discipline classes.
+* `UPProtocol.Basics.Bytes` — wire-format-neutral byte strings for the shared basics and every
+  serialized wire format that encodes them.
 
 ## up-spec References
 * `up-core-api/uprotocol/v1/ucode.proto`
@@ -83,7 +85,7 @@ def UCode.toNat : UCode → Nat
   | .dataLoss           => 15
   | .unauthenticated    => 16
 
-/-- Partial inverse decoding a protobuf numeric tag (`0..16`) to `UCode`. -/
+/-- Partial inverse decoding a canonical numeric tag (`0..16`) to `UCode`. -/
 def UCode.ofNat? : Nat → Option UCode
   | 0  => some .ok
   | 1  => some .cancelled
@@ -184,3 +186,13 @@ inductive HeapClass where
   deriving DecidableEq, Repr, BEq
 
 end UPProtocol
+
+namespace UPProtocol.Basics
+
+/-- Byte strings, including empty strings. Wire-format-neutral: the shared basics and every
+serialized wire format under `UPProtocol.Wires` that encodes them use this one alias. It lives in
+the `Basics` namespace so that layers keeping their own byte alias (for example
+`UPProtocol.Wires.Bytes` over octets) resolve unchanged. -/
+abbrev Bytes := List UInt8
+
+end UPProtocol.Basics

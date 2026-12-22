@@ -1655,6 +1655,40 @@ theorem protected_extent_regression :
     setupProfile .receive { topic with wire := .native 9 8200 8 } largeCap = none := by
   decide +kernel
 
+/-- Zero regression to Stage-5: `checkedProtectedExtent` is, by definition, the generic check at
+`NativeProfile.v1`. -/
+theorem checkedProtectedExtentFor_v1_eq (route h align size : Nat) :
+    checkedProtectedExtentFor UPProtocol.Wires.Native.NativeProfile.v1 route h align size =
+      checkedProtectedExtent route h align size := rfl
+
+/-- Every extent the generic route check admits is the exact rounded extent and fits both the
+selected profile cap and the 32-bit wire `Length` field, for an arbitrary caller profile. -/
+theorem checkedProtectedExtentFor_ok_bounded (p : UPProtocol.Wires.Native.NativeProfile)
+    (route h align size e : Nat) (ok : checkedProtectedExtentFor p route h align size = .ok e) :
+    e = roundUp h align + size ∧ e ≤ p.maxProtectedExtent ∧
+      e ≤ UPProtocol.Wires.Native.wireU32Max := by
+  unfold checkedProtectedExtentFor at ok
+  dsimp only at ok
+  split at ok
+  · contradiction
+  · rename_i fits
+    cases ok
+    have le : roundUp h align + size ≤ p.ceiling := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at fits
+      exact Nat.le_of_not_lt fits.2
+    exact ⟨rfl, Nat.le_trans le (Nat.min_le_left _ _), Nat.le_trans le (Nat.min_le_right _ _)⟩
+
+/-- Route-level custom-profile witness: a 64 KiB profile admits `E = 65536` that Stage-5 refuses,
+and a `2^40` profile still refuses `E = wireU32Max + 1`. -/
+theorem checkedProtectedExtentFor_custom_profile_witness :
+    checkedProtectedExtentFor ⟨"e2e-native-camera-64k", 65536⟩ 7 48 64 65472 = .ok 65536 ∧
+    checkedProtectedExtent 7 48 64 65472 =
+      .error ⟨7, .invalidArgument, .protectedExtent 65536⟩ ∧
+    checkedProtectedExtentFor ⟨"e2e-native-huge", 2^40⟩ 7 48 1 (2^32 - 49) = .ok (2^32 - 1) ∧
+    checkedProtectedExtentFor ⟨"e2e-native-huge", 2^40⟩ 7 48 1 (2^32 - 48) =
+      .error ⟨7, .invalidArgument, .protectedExtent (2^32)⟩ :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
 private def subscriber : RouteDeclaration := { direction := .receive, route := topicR }
 
 private def acceptedEnv (env : SetupEnvelope) : Bool :=
@@ -2467,7 +2501,7 @@ private theorem wire_setup : setupNativeProfile rpcContext rpcAgreement 48 = non
     exact List.mergeSort_of_pairwise (by decide +kernel)
   have spans : complete rpcAgreement ⟨identity2, 0xf010, [⟨0, 16⟩], "e2e-native-v1"⟩
       [⟨[], .u64, ⟨0, 16⟩⟩] = true := by
-    unfold complete
+    unfold complete completeFor
     rw [coverage]
     decide +kernel
   have ok : UPProtocol.Wires.Native.setup rpcAgreement 48 = none := by

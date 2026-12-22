@@ -642,6 +642,9 @@ theorem report_fits (s : Setup) : rows (reportFor s) ≤ requiredCapacity s := b
   have run := checkKeys_length_le s
   have unrun : (skippedKeys s).length ≤ (plannedKeys s).length :=
     Nat.le_trans (eraseDups_len _) (List.length_filter_le _ _)
+  have lockRow : (if s.locked then 1 else 0) ≤
+      (if s.locked || s.mode == .locked then 1 else 0) := by
+    cases s.locked <;> simp
   simp only [rows, reportFor, requiredCapacity, List.length_map] at *
   omega
 
@@ -7191,5 +7194,115 @@ theorem enterGroupDisposed_lockConflict_refused (g : GroupCall)
     (hunif : g.lockUniform = true) (hconf : g.lockConflict = true) :
     enterGroupDisposed g = (⟨[], false, some (.policy strictLockFinding), none⟩, []) := by
   simp [enterGroupDisposed, enterGroupLocked, hunif, hconf, groupDispositions]
+
+/-! ## Wave 0D `P4-X8`: capacity and setup preparation under lock drift
+
+`Locked` is selectable only on a locked image (`image_locked`). A setup that runs `Locked` but
+whose own lock flag is unset has drifted from its image. The capacity preflight charged the
+strict-lock row from the flag alone, so the drifted setup was sized one row below the
+image-bound one. `requiredCapacity` now charges the row whenever the setup carries the lock or
+runs `Locked`, and the whole preparation no longer depends on the drifted flag. -/
+
+/-- A setup running `Locked` never has a strict-lock conflict, whatever its lock flag. -/
+theorem strictLockConflict_locked_mode (s : Setup) (b : Bool) (h : s.mode = .locked) :
+    strictLockConflict { s with locked := b } = false := by
+  simp [strictLockConflict, h, selectMode]
+
+/-- (`P4-X8`, off-by-one closed): for a setup running `Locked`, the capacity preflight is the
+same whatever the lock flag says, so lock drift can no longer under-size it by one row. -/
+theorem requiredCapacity_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
+    requiredCapacity { s with locked := b } = requiredCapacity s := by
+  cases s
+  cases h
+  rename_i locked owned
+  cases b <;> cases locked <;> rfl
+
+/-- (`P4-X8`): the worst-case finding bound of a setup running `Locked` ignores the lock flag. -/
+theorem findingBound_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
+    findingBound { s with locked := b } = findingBound s := by
+  cases s
+  cases h
+  rename_i locked owned
+  cases b <;> cases locked <;> rfl
+
+/-- (`P4-X8`): setup preparation of a setup running `Locked` is the same whatever the lock flag
+says: same builds, refusals, report, stored report and dispositions. Binding the flag to a
+locked image therefore changes nothing for a setup that already runs `Locked`. -/
+theorem prepare_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
+    prepare { s with locked := b } = prepare s := by
+  cases s
+  cases h
+  rename_i locked owned
+  cases b <;> cases locked <;> rfl
+
+/-- (`P4-X8`): `requiredCapacity` charges the lock row as one additive summand, exactly `1` for a
+locked setup or a setup running `Locked` and `0` otherwise, so a setup with neither is sized
+exactly as before. -/
+theorem requiredCapacity_lock_row (s : Setup) :
+    requiredCapacity s =
+      (6 + (helperEdges s).length + s.evidence.packages.length + (combinations s).length +
+        s.evidence.issues.length + 4 * (guaranteeScopes s).length +
+        2 * (2 * (plannedKeys s).length + (checklist s).length) + 7 * findingBound s +
+        (2 * s.evidence.issues.length + s.evidence.acks.length) * (1 + s.routes.length) +
+        7 * s.routes.length +
+        (3 * s.routes.length * s.routes.length + 4 + 5 * s.routes.length + findingBound s +
+          4 * (guaranteeScopes s).length + (helperRequests s).length)) +
+        (if s.locked || s.mode == .locked then 1 else 0) ∧
+    (s.locked = true ∨ s.mode = .locked →
+        (if s.locked || s.mode == .locked then 1 else 0) = 1) ∧
+      (s.locked = false ∧ s.mode ≠ .locked →
+        (if s.locked || s.mode == .locked then 1 else 0) = 0) := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold requiredCapacity
+    dsimp only
+    generalize (2 * s.evidence.issues.length + s.evidence.acks.length) * (1 + s.routes.length) = A
+    generalize 3 * s.routes.length * s.routes.length = B
+    omega
+  · rintro (h | h) <;> simp [h]
+  · rintro ⟨h, m⟩
+    simp [h, m]
+
+/-- (`P4-X8`, no build under a refused state): under a strict-lock conflict setup preparation
+runs no route build in any mode and always refuses. -/
+theorem prepare_lock_conflict_runs_nothing (s : Setup) (conflict : strictLockConflict s = true) :
+    (prepare s).builds = [] ∧ (prepare s).errors ≠ [] := by
+  refine ⟨?_, prepare_lock_refused s conflict⟩
+  unfold prepare
+  split
+  · simp
+  · split
+    · rfl
+    · simp [buildsFor, conflict]
+
+/-- (`P4-X8`): binding a non-`Locked` deployment state to a locked image is a strict-lock
+conflict, so the image-bound preparation runs no route build and refuses. -/
+theorem prepare_image_bound_refuses (s : Setup) (i : Image) (lockedImage : i.locked = true)
+    (nonLocked : s.mode ≠ .locked) :
+    strictLockConflict { s with locked := i.locked } = true ∧
+      (prepare { s with locked := i.locked }).builds = [] ∧
+      (prepare { s with locked := i.locked }).errors ≠ [] := by
+  have conflict : strictLockConflict { s with locked := i.locked } = true := by
+    cases hm : s.mode <;> simp_all [strictLockConflict, selectMode]
+  exact ⟨conflict, prepare_lock_conflict_runs_nothing _ conflict⟩
+
+/-- (`P4-X8`): binding a setup to the lock of the image whose state it may run changes neither
+its preparation nor its capacity. On a locked image the admitted state is `Locked`; on an
+unlocked image a setup claiming no lock is already bound. -/
+theorem prepare_image_bound (s : Setup) (i : Image) (allowed : imageMode i s.mode = true)
+    (honest : i.locked = false → s.locked = false) :
+    prepare { s with locked := i.locked } = prepare s ∧
+      requiredCapacity { s with locked := i.locked } = requiredCapacity s := by
+  cases hi : i.locked with
+  | true =>
+    have m := image_locked i s.mode hi allowed
+    exact ⟨prepare_lock_drift s true m, requiredCapacity_lock_drift s true m⟩
+  | false =>
+    have same : ({ s with locked := false } : Setup) = s := by
+      have hs := honest hi
+      cases s
+      simp only at hs
+      simp [hs]
+    rw [same]
+    exact ⟨rfl, rfl⟩
 
 end UPProtocol.Safety

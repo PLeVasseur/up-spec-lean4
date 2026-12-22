@@ -242,9 +242,16 @@ inductive RequestInput where
   /-- Serialized request with its physical encoding, presence and decoder availability. -/
   | serialized {α : Type} (d : Serialized.Composition α) (a : Replay.Arrival)
       (outer : Nat) (present available : Bool)
-  /-- Native request including the binding's acquisition and writer evidence. -/
+  /-- Native request including the binding's acquisition and writer evidence, and the live
+  destination ledger of the responder's copy custody. -/
   | native (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
       (operation : Unit → Bool) (copy : Native.CopyObservation)
+      (live : UPProtocol.Wires.Native.DestinationLedger)
+
+/-- The live copy-destination ledger an observation carries (none for a serialized request). -/
+def RequestInput.ledger : RequestInput → UPProtocol.Wires.Native.DestinationLedger
+  | .serialized .. => []
+  | .native _ _ _ _ _ live => live
 
 private def invalidRow : ReplyRow := ⟨1, .invalidArgument, 0⟩
 
@@ -258,10 +265,15 @@ private def refusedTag (t : Replay.Table) (bs : Bytes) (why : Replay.Cause) :
   | .control final kind => some (bs, some ⟨if final then 2 else 3, .aborted, kind⟩)
 
 /-- Select only answerable wire outcomes. A copy route takes the tag from its private
-image. Corruption, identity mismatch and all failures before wire entry give no tag. -/
+image. Corruption, identity mismatch and all failures before wire entry give no tag. A native
+request is judged by the checked transition against the responder's live destination ledger, so
+a refused peer ABI or a held or deferred copy destination is refused before any copy pass. A
+serialized request is received through the checked bounded receive, so a committed frame beyond
+the inner input bound is answered with the invalid-argument row before any decoder runs
+(`req~wire-serialized-invalid-input-refused~1`). -/
 def screenRequest (t : Rpc.RustTable) : RequestInput → Option (Bytes × Option ReplyRow)
   | .serialized d a outer present available =>
-    let del := Serialized.receiveValueBounded d t a outer present available
+    let del := Serialized.receiveValueBoundedChecked d t a outer present available
     match del.receipt.stage with
     | .committed j =>
       match j.refusal with
@@ -273,8 +285,8 @@ def screenRequest (t : Rpc.RustTable) : RequestInput → Option (Bytes × Option
     | .contended => refusedTag t.table a.payload .contended
     | .integrity .undeclaredID => some (a.payload, some invalidRow)
     | _ => none
-  | .native ctx a f op copy => do
-    let tr := Native.transition ctx (.ingress t) a f none op none none copy
+  | .native ctx a f op copy live => do
+    let tr := Native.transitionChecked ctx (.ingress t) a f none op none none copy live
     guard (tr.report.probes.wireInvocations = 1)
     let bs ← match a.path with
       | .direct _ => some f.packet.bytes

@@ -4,6 +4,7 @@ import UPProtocol.Spec.Profile.Wires.Serialized
 import UPProtocol.Spec.Profile.Wires.Native
 import UPProtocol.Spec.Profile.Wires.Sender
 import UPProtocol.Spec.Profile.Wires.Identity
+import UPProtocol.Spec.Wires.Protobuf
 
 /-!
 # Profile Execution RPC: clocks, tenure tie, wire age, ledger, server admission & leases
@@ -452,7 +453,7 @@ def arrivalCopy (ev : ArrivalEvidence) (o : Outer) (wall : Option Nat) (serial :
 /-- Decode diagnostics on the retained body only. Unparseable optional details do not
 synthesize a status or change the effective outer status. -/
 def parsedDetail (body : Option UPProtocol.Execution.Bytes) : Option ReceivedStatus :=
-  (body.bind UPProtocol.Basics.Proto.status?).map ReceivedStatus.ofBasics
+  (body.bind UPProtocol.Wires.Protobuf.status?).map ReceivedStatus.ofBasics
 
 /-- Preserve the checked echo name even though the neutral tag and route bin are shared.
 The setup and metadata guards precede this projection on a live response. -/
@@ -1588,11 +1589,13 @@ def serverReadDecision {α : Type} : Except UPProtocol.Wires.Rpc.Failure α → 
   | .error .allocationFailed => ⟨.decodeFailed, some .allocationFailed, .invalidArgument⟩
   | .error _ => ⟨.wireRefused .corrupt, some .wireCorrupt, .silent⟩
 
-/-- Decode the same retained image as receiveValue after its successful wire judgment.
+/-- Decode the same retained image as the checked receive after its successful wire judgment,
+through the shared checked body: an image beyond the inner input bound is refused as
+`.invalidInput` before the decoder runs (`req~wire-serialized-invalid-input-refused~1`).
 Protected native needs no second check (req~ssr-peer-rpc-decode-no-own-native-check~1). -/
 def protectedDecode : Composition → Payload → ServerDecision
   | .serialized d, .serialized _ bs available =>
-    serverReadDecision (Serialized.decodeBody d.inner (bs.drop (headerSize d.kind)) available)
+    serverReadDecision (Serialized.decodeChecked d bs available)
   | .native .., .native .. => ⟨.admitted, none, .silent⟩
   | _, _ => ⟨.preflightFailed, some .encoding, .silent⟩
 
@@ -1749,18 +1752,24 @@ open UPProtocol.Profile.Wires.Sender (BoundResponder RequestInput ReplyRow check
 open UPProtocol.Profile.Wires.Rpc (RustTable)
 
 /-- Construct the protected observation from the installed wire and the retained image.
-The serialized Boolean conveys storage availability only. -/
+The serialized Boolean conveys storage availability only. This execution-level responder holds
+no native copy custody of its own, so a native observation carries an empty live-destination
+ledger; the copy-custody ledger is enforced where it exists, by `Sender.screenRequest` on a
+request that carries it and by `Native.receiveCopyChecked`. -/
 def Composition.input (src : Uri) : Composition → Payload → Option RequestInput
   | .serialized d, .serialized enc bs available =>
     some (.serialized d ⟨rawFields src,bs,true,true⟩ enc true available)
-  | .native a ctx _, .native f _ => some (.native ctx a f (fun _ => true) .stable)
+  | .native a ctx _, .native f _ => some (.native ctx a f (fun _ => true) .stable [])
   | _, _ => none
 
 /-- The sole observable decode result at the reply boundary. The checked reader is reached
-only on accepted replay. Native and earlier stops produce no serialized readback. -/
+only on accepted replay, through the checked bounded receive, so input beyond the inner input
+bound reads back `.invalidInput` under every decoder. Native and earlier stops produce no
+serialized readback. -/
 def boundedRead (t : RustTable) : RequestInput → Option ServerDecision
   | .serialized d a enc present available =>
-    let j := UPProtocol.Profile.Wires.Serialized.receiveValueBounded d t a enc present available
+    let j := UPProtocol.Profile.Wires.Serialized.receiveValueBoundedChecked
+      d t a enc present available
     j.readback.map serverReadDecision
   | .native .. => none
 
@@ -1778,7 +1787,7 @@ def sameInput (src : RawSource) (wire : Composition) (p : Payload) : RequestInpu
         d.described == route.described && d.kind == route.kind && d.maxExtent == route.maxExtent &&
         d.routeBound == route.routeBound && readOK == available
     | _, _ => false
-  | .native ctx a f _ _ =>
+  | .native ctx a f _ _ _ =>
     match wire, p with
     | .native b context _, .native g _ =>
       a == b && ctx == context && f.packet.sender == src && f == g
@@ -1904,7 +1913,7 @@ def screenWire (rx : Receiver) (req : ServerRequest) (n : Numbers) (p : Payload)
       let mismatch := stop ⟨.wireRefused .identityMismatch, some .wireIdentityMismatch, .silent⟩
       return match input with
       | .serialized d a enc present available =>
-        let del := UPProtocol.Profile.Wires.Serialized.receiveValueBounded
+        let del := UPProtocol.Profile.Wires.Serialized.receiveValueBoundedChecked
           d rx.current a enc present available
         match del.receipt.stage with
         | .encoding | .setup => stop ⟨.preflightFailed, some .encoding, .silent⟩
@@ -2232,7 +2241,7 @@ def serverComplete (m : ProfileSystem) (result : Finish) (reverseCanSend : Bool 
     let r : Request :=
       ⟨req.id, req.createdAt, req.method, req.source, req.ttl, req.priority, none,
         m.handlerTag.isSome, req.allowAbsent⟩
-    match answer r kind result with
+    match answer UPProtocol.Wires.Protobuf.statusCodec r kind result with
     | none => { m with refusals := m.refusals ++ [.invalidArgument] }
     | some a =>
       addAnswer { m with handler := none, handlerTag := none }

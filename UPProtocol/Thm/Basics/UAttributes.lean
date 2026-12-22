@@ -1,18 +1,17 @@
 import UPProtocol.Spec.Basics.UAttributes
-import UPProtocol.Thm.Basics.Proto
+import UPProtocol.Thm.Basics.Status
 
 /-!
 # Classic validation at the descriptor boundary
 
 ## Main definitions
-`decode?` handles presence and open enums. `rawOfDecoded`, `sendWireWith` and `sendBytesWith`
-adapt protobuf wire decoding to checked submission. `executeSendWith` and `SendTrace.ReachableWith`
-connect handover traces directly to `sendWith` inputs and stage order.
+`decode?` handles presence and open enums. `executeSendWith` and `SendTrace.ReachableWith`
+connect handover traces directly to `sendWith` inputs and stage order. Serialized wire formats
+bridge their decoded records to `sendRawWith` and prove the byte boundary in their own modules
+under `UPProtocol.Thm.Wires`.
 
 ## Main theorems
 `validation_iff` compares the decision to a separate relation. `invalid_first` orders refusal.
-`sendWire_unknown_kind`, `sendBytes_malformed_stops_before_send` and
-`sendBytes_writeMessage_eq_send` verify the lossless byte-to-submission boundary.
 `traceValue_eq_knownPrefix`, `validWith_knownPrefix` and `sendWith_knownPrefix` bind default
 validation and send to `knownPrefixPolicy`.
 `success_iff_handed` classifies successful `Decision` outcomes, while `executeSendWith_decision`,
@@ -22,9 +21,7 @@ validation and send to `knownPrefixPolicy`.
 ## up-spec References
 basics/uattributes.adoc:28–130,302–385,741–745,946–1132,
 `def~umessage-send-validation-set~2`, `dsn~up-attributes-traceparent~3`,
-`dsn~up-attributes-request-priority~2`, `req~uattributes-data-model-proto-read~2`,
-`req~uattributes-data-model-proto-write~2`, basics/umessage.adoc:60–97,
-`req~umessage-data-model-proto-read~1`, `req~umessage-data-model-proto-write~1`,
+`dsn~up-attributes-request-priority~2`, basics/umessage.adoc:60–97,
 basics/upriority.adoc:28–60,
 up-core-api/uprotocol/v1/uattributes.proto:29–130, umessage.proto:27–35,
 up-l1/utransport.adoc:242–395,516–533, `dsn~utransport-send-refusal-order~1`,
@@ -88,7 +85,7 @@ theorem unknown_type (a : Raw) (h : a.kind < 0 ∨ 4 < a.kind) : decode? a = non
 
 /-- A binary API cannot recover the presence of explicit zero. -/
 theorem ttl_presence_loss : (none : Option Scalar32) ≠ some 0 ∧
-    wireTtl none = wireTtl (some 0) ∧ Proto.scalar 48 0 = [] := by decide
+    wireTtl none = wireTtl (some 0) := by decide
 
 /-- Normalization preserves the duration and expiry for every richer representation. -/
 theorem ttl_semantics (t : Option Scalar32) (id : UUID) (now : Nat) :
@@ -220,13 +217,13 @@ theorem request_priority_domain (a : UAttributes) (p : Bool) (h : valid a p) :
   grind
 
 /-- Unknown kinds reach the same first-stage refusal even under competing failures. -/
-theorem raw_unknown (a : Raw) (p : Option Proto.Bytes) (early late : Option (RefusalCode × Nat))
+theorem raw_unknown (a : Raw) (p : Option Bytes) (early late : Option (RefusalCode × Nat))
     (inside : Bool) (bad : a.kind < 0 ∨ 4 < a.kind) :
     sendRaw a p early inside late = .invalid := by
   simp [sendRaw, sendRawWith, unknown_type a bad, sendWith, canSendWith]
 
 /-- Unset type cannot pass checked submission, even when its encoding fits. -/
-theorem raw_unset (a : Raw) (p : Option Proto.Bytes) (early late : Option (RefusalCode × Nat))
+theorem raw_unset (a : Raw) (p : Option Bytes) (early late : Option (RefusalCode × Nat))
     (inside : Bool) (zero : a.kind = 0) : sendRaw a p early inside late = .invalid := by
   have no : canSendWith knownPrefixPolicy ⟨decode? a, p⟩ = false := by
     cases h : a.encoding with
@@ -404,44 +401,9 @@ theorem runtime_ambiguous_exposure (m : UMessage) (hvalid : canSend m = true)
   · simp [executeSend, executeSendWith, hcan]; decide
   · simp [executeSend, executeSendWith, hcan]; decide
 
-/-! ## Lossless wire-decoding to checked-submission boundary (`CA-01:B02`) -/
-
-/-- `rawOfDecoded` is a lossless left inverse to `toDecoded` through `decode?`. -/
-theorem decode_rawOfDecoded_toDecoded (a : UAttributes) :
-    decode? (rawOfDecoded (toDecoded a)) = some a := by
-  simpa [rawOfDecoded, toDecoded, encode, rebind] using header_round_trip a
-
-/-- An unknown signed `kind` decoded from protobuf bytes fails checked submission (`sendWireWith`)
-with `.invalid`, even under competing contract, domain or runtime failures. -/
-theorem sendWire_unknown_kind (policy : TraceExtensionPolicy) (m : Proto.WireMessage)
-    (early late : Option (RefusalCode × Nat)) (inside : Bool)
-    (bad : m.attributes.kind < 0 ∨ 4 < m.attributes.kind) :
-    sendWireWith policy m early inside late = .invalid := by
-  have hdec : decode? (rawOfDecoded m.attributes) = none := unknown_type _ bad
-  simp [sendWireWith, sendRawWith, hdec, sendWith, canSendWith]
-
-/-- Malformed protobuf bytes fail decoding in `sendBytesWith` and stop with `none` before send
-validation ever runs (`req~umessage-data-model-proto-read~1`). -/
-theorem sendBytes_malformed_stops_before_send (d : Proto.Descriptor)
-    (policy : TraceExtensionPolicy) (bs : Proto.Bytes)
-    (early late : Option (RefusalCode × Nat)) (inside : Bool)
-    (hbad : Proto.umessage? d bs = none) :
-    sendBytesWith d policy bs early inside late = none := by
-  simp [sendBytesWith, hbad]
-
-/-- End-to-end write -> read -> submission coherence: bytes emitted by `Proto.writeMessage?` for a
-typed message decode losslessly and yield the exact same `sendWith` decision. -/
-theorem sendBytes_writeMessage_eq_send (policy : TraceExtensionPolicy) (a : UAttributes)
-    (payload : Option Proto.Bytes) (bs : Proto.Bytes)
-    (early late : Option (RefusalCode × Nat)) (inside : Bool)
-    (hw : Proto.writeMessage? ⟨toDecoded a, payload⟩ = some bs) :
-    sendBytesWith .current policy bs early inside late =
-      some (sendWith policy ⟨some a, payload⟩ early inside late) := by
-  have hrt := Proto.writeMessage_round_trip ⟨toDecoded a, payload⟩ bs hw
-  simp [sendBytesWith, hrt, sendWireWith, sendRawWith, decode_rawOfDecoded_toDecoded]
-
--- Concrete #guard checks for T07 (single canonical traceparent parser), B06 (reachable valid-input
--- lost-ack vs pre-handover failure traces) and B02 (byte write/read -> checked submission).
+-- Concrete #guard checks for T07 (single canonical traceparent parser) and B06 (reachable
+-- valid-input lost-ack vs pre-handover failure traces). The B02 byte write/read -> checked
+-- submission vectors live with each serialized wire format under `UPProtocol.Thm.Wires`.
 private def samplePub (tr : Option String) : UMessage :=
   { attributes := some {
       kind := .publish
@@ -464,18 +426,6 @@ private def lostAckTrace : SendTrace :=
 #guard lostAckTrace.decision == .runtime sampleDown 1
 #guard executeSend ⟨none, none⟩ none true (some (sampleDown, 1)) .postHandover == ⟨.invalid, false⟩
 
--- B02 end-to-end wire regressions: valid write->send, unknown kind refused at send, malformed
--- bytes stopping before send (`none`), and omitted/empty attributes failing validation at send.
-#guard (do
-  let a ← (samplePub none).attributes
-  let bs ← Proto.writeMessage? ⟨toDecoded a, none⟩
-  sendBytes .current bs none true none) = some (.handed (samplePub none))
-#guard (Proto.umessage? .current [10, 2, 16, 99]).any (fun m => m.attributes.kind == 99)
-#guard sendBytes .current [10, 2, 16, 99] none true none = some .invalid
-#guard sendBytes .current [] none true none = some .invalid
-#guard sendBytes .current [10, 0] none true none = some .invalid
-#guard sendBytes .current (Proto.block 10 [96, 128, 128, 4]) none true none = none
-#guard sendBytes .current [255] none true none = none
 #guard traceValueWithPolicy (fun _ ext => ext.isNone)
   "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
 #guard traceValueWithPolicy (fun _ ext => ext.isNone)

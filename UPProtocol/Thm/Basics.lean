@@ -1,9 +1,9 @@
+import UPProtocol.Thm.Basics.Fields
 import UPProtocol.Thm.Basics.HeapClasses
 import UPProtocol.Thm.Basics.Hex
 import UPProtocol.Thm.Basics.Ledger
 import UPProtocol.Thm.Basics.Ownership
 import UPProtocol.Thm.Basics.Permits
-import UPProtocol.Thm.Basics.Proto
 import UPProtocol.Thm.Basics.Registry
 import UPProtocol.Thm.Basics.Rpc
 import UPProtocol.Thm.Basics.Startup

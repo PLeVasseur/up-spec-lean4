@@ -674,8 +674,8 @@ namespace Envelope
 open LoLa
 
 private def limits : Limits := { metadata := 12, payload := 64, alignment := 8 }
-private def cfg : Setup := ⟨loan,limits,0,[8,16],by decide⟩
-private def fixedCfg : Setup := ⟨fixed,limits,0,[8,16],by decide⟩
+private def cfg : Setup := ⟨loan,limits,64,[8,16],by decide⟩
+private def fixedCfg : Setup := ⟨fixed,limits,64,[8,16],by decide⟩
 private def emit (c : Setup) (request : Option Nat) (raw : Bytes) : Option Bytes := do
   let a ← acquire c bytes request raw
   let b ← edit a (.write bytes.bytes)
@@ -696,13 +696,13 @@ private def envelope := (emit cfg (some 3) [3,4]).getD []
 private def corrupt := envelope.set 24 255
 
 #guard envelope.length > 24
-#guard checkEnvelope limits 0 envelope == some (partsOf bytes [3,4])
-#guard (checkEnvelope limits 1 envelope).isNone
-#guard (checkEnvelope limits 8 envelope).isSome
-#guard (checkEnvelope limits 0 corrupt).isNone
-#guard (checkEnvelope limits 0 (envelope.take 23)).isNone
-#guard (checkEnvelope limits 0 (envelope.set 5 1)).isNone
-#guard !setupMaps limits 0 [1]
+#guard checkEnvelopeChecked limits 64 envelope == some (partsOf bytes [3,4])
+#guard (checkEnvelopeChecked limits 1 envelope).isNone
+#guard (checkEnvelopeChecked limits 8 envelope).isSome
+#guard (checkEnvelopeChecked limits 64 corrupt).isNone
+#guard (checkEnvelopeChecked limits 64 (envelope.take 23)).isNone
+#guard (checkEnvelopeChecked limits 64 (envelope.set 5 1)).isNone
+#guard !setupMaps limits 64 [1]
 #guard (emit cfg none [3]).isNone
 #guard (emit cfg (some 3) []).isNone
 #guard (emit fixedCfg (some 3) [3]).isSome && (emit fixedCfg (some 4) [3]).isNone
@@ -712,12 +712,12 @@ private def corrupt := envelope.set 24 255
 
 -- An optional metadata field can be empty. The source hint is still mandatory.
 private def optional := { limits with metadata := 0, metadataRequired := false }
-private def optionalCfg : Setup := ⟨loan,optional,0,[8,16],by decide⟩
-#guard !supported loan { optional with metadataRequired := true } 0 [8,16]
-#guard !fits ⟨0,0,24,0,0⟩ optional 0 24
+private def optionalCfg : Setup := ⟨loan,optional,64,[8,16],by decide⟩
+#guard !supported loan { optional with metadataRequired := true } 64 [8,16]
+#guard !fits ⟨0,0,24,0,0⟩ optional 64 24
 #guard (emit optionalCfg (some 3) []).any fun sample =>
-  checkEnvelope optional 0 sample == some (partsOf bytes []) &&
-    (checkEnvelope limits 0 sample).isNone
+  checkEnvelopeChecked optional 64 sample == some (partsOf bytes []) &&
+    (checkEnvelopeChecked limits 64 sample).isNone
 #guard (emit optionalCfg (some 3) [1]).isNone
 
 

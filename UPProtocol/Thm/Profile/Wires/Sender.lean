@@ -1,7 +1,9 @@
 import UPProtocol.Spec.Profile.Wires.Sender
 import UPProtocol.Thm.Wires.Profile
 import UPProtocol.Thm.Wires.Serialized
+import UPProtocol.Thm.Profile.Wires.Serialized
 import UPProtocol.Spec.Wires.Lease
+import UPProtocol.Thm.Profile.Wires.Native
 
 /-!
 # Profile role-bound E2E sender proofs
@@ -293,11 +295,12 @@ theorem no_retarget {r s : BoundResponder} (tag : RequestTag r)
 native request if the profile stopped before the wire. -/
 theorem prewire_no_tag (r : BoundResponder) (t : Rpc.RustTable) (ctx : Native.ProfileContext)
     (a : Native.Agreement) (f : Native.Frame) (op : Unit → Bool) (copy : Native.CopyObservation)
-    (stop : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 0) :
-    checkRequest r t (.native ctx a f op copy) = none ∧
-      ∀ bs row, ¬ CheckedRequest r t (.native ctx a f op copy) bs row := by
-  have denied : screenRequest t (.native ctx a f op copy) = none := by
+    (live : UPProtocol.Wires.Native.DestinationLedger)
+    (stop : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 0) :
+    checkRequest r t (.native ctx a f op copy live) = none ∧
+      ∀ bs row, ¬ CheckedRequest r t (.native ctx a f op copy live) bs row := by
+  have denied : screenRequest t (.native ctx a f op copy live) = none := by
     simp [screenRequest, stop, guard]
   constructor
   · unfold checkRequest
@@ -309,12 +312,13 @@ theorem prewire_no_tag (r : BoundResponder) (t : Rpc.RustTable) (ctx : Native.Pr
 /-- A wrong encoding is silent even when the lower-level wire could parse the same bytes. -/
 theorem wrong_encoding_no_tag (r : BoundResponder) (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (wrong : f.packet.encoding ≠ a.encoding) :
-    checkRequest r t (.native ctx a f op copy) = none := by
-  apply (prewire_no_tag r t ctx a f op copy ?_).1
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (wrong : f.packet.encoding ≠ a.encoding) :
+    checkRequest r t (.native ctx a f op copy live) = none := by
+  apply (prewire_no_tag r t ctx a f op copy live ?_).1
   cases hm : member t.table.plan f.packet.sender <;> cases ht : op () <;>
     cases he : f.packet.present <;>
-      simp [Native.transition, Rpc.screen, hm, ht, Native.encodingExit, he, wrong,
+      simp [Native.transitionChecked, Rpc.screen, hm, ht, Native.encodingExit, he, wrong,
         Native.profileReject]
 
 -- Accept an actual protected request, then send a reply with a distinct server ID.
@@ -418,7 +422,7 @@ private def frame (host : String) : Native.Frame :=
   let bs := (Native.emitValue wire (sender host) true [5]).2.toOption.getD []
   ⟨⟨bs,src,none,wire.encoding,true⟩,64,64,ctx.peerWriter,1,bs.length,true,.owned⟩
 private def nativeInput (f : Native.Frame) : RequestInput :=
-  .native ctx wire f (fun _ => true) .stable
+  .native ctx wire f (fun _ => true) .stable []
 private def refused : Bool :=
   (table "a").any fun t =>
   (openBoundResponder (role "a") none).toOption.any fun r =>
@@ -457,10 +461,14 @@ theorem prewire_refused : refused = true := by decide +kernel
     neither r t (serialInput {a with onTime := false}) &&
     neither r t (serialInput {a with payload := a.payload.dropLast}) &&
     neither r t (nativeInput {f with packet.present := false}) &&
-    neither r t (.native ctx wire f (fun _ => false) .stable) &&
+    neither r t (.native ctx wire f (fun _ => false) .stable []) &&
     neither r t (nativeInput {f with writer := none}) &&
-    neither r t (.native ctx cp f (fun _ => true) .unstable) &&
-    both r t (.native ctx cp f (fun _ => true) .stable) f.packet.bytes
+    neither r t (.native ctx cp f (fun _ => true) .unstable []) &&
+    both r t (.native ctx cp f (fun _ => true) .stable []) f.packet.bytes &&
+    neither r t (.native ctx cp f (fun _ => true) .stable [(⟨1, 1, 256⟩, (256, 64))]) &&
+    neither r t (.native ctx cp f (fun _ => true) .stable [(⟨1, 1, 300⟩, (300, 8))]) &&
+    both r t (.native ctx cp f (fun _ => true) .stable [(⟨1, 1, 512⟩, (512, 64))])
+      f.packet.bytes
 
 #guard (table "b").any fun tb => (openBoundResponder (role "a") none).toOption.any fun ra =>
   neither ra tb (nativeInput (frame "b"))
@@ -642,18 +650,19 @@ theorem openBoundSender_ok (role : SendingRole) (sid : Option Nat) (expected st 
 
 /-! ### `screenRequest` complete branch, `.wire`/`.replay` pinning and refusal-row theorems -/
 
-/-- Serialized `.committed` acceptance with `readback = some (.ok val)` yields
-`some (a.payload, none)` (no mandatory refusal row). -/
+/-- Serialized `.committed` acceptance whose checked bounded readback is `some (.ok val)` yields
+`some (a.payload, none)` (no mandatory refusal row). The readback is that of the checked receive
+`receiveValueBoundedChecked`, which `screenRequest` runs (PP2-W1). -/
 theorem screenRequest_serialized_ok {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (j : Replay.Result) (val : α)
     (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
       .committed j)
     (hRef : j.refusal = none)
-    (hRead : (Serialized.receiveValueBounded d t a outer present available).readback =
+    (hRead : (Serialized.receiveValueBoundedChecked d t a outer present available).readback =
       some (.ok val)) :
     screenRequest t (.serialized d a outer present available) = some (a.payload, none) := by
-  simp [screenRequest, hStage, hRef, hRead]
+  simp [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, hRead]
 
 /-- Serialized `.committed` acceptance whose inner decode fails (`readback = some (.error err)`)
 prescribes the `invalidRow` reply (`⟨1, .invalidArgument, 0⟩`). -/
@@ -667,7 +676,29 @@ theorem screenRequest_serialized_decode_error {α : Type} (t : Rpc.RustTable)
       some (.error err)) :
     screenRequest t (.serialized d a outer present available) =
       some (a.payload, some ⟨1, .invalidArgument, 0⟩) := by
-  simp only [screenRequest, hStage, hRef, hRead]
+  obtain ⟨e, he⟩ : ∃ e, (Serialized.receiveValueBoundedChecked d t a outer present
+      available).readback = some (.error e) := by
+    by_cases hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput
+    · exact ⟨err, by rw [Serialized.receiveValueBoundedChecked_within _ _ _ _ _ _ hb]; exact hRead⟩
+    · exact ⟨.invalidInput, (Serialized.receiveValueBoundedChecked_over_inner_bound d t a outer
+        present available j hStage hRef (by omega) (fun _ => .error .invalidInput)).1⟩
+  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, he]
+  rfl
+
+/-- PP2-W1: a committed, refusal-free serialized request beyond the inner input bound
+(`d.branchMax d.inner.effectiveMaxInput`) prescribes the `invalidRow` reply without entering any
+decoder, so no relabeled or permissive decoder can turn it into an accepted request. -/
+theorem screenRequest_serialized_over_inner_bound {α : Type} (t : Rpc.RustTable)
+    (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
+    (j : Replay.Result)
+    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+      .committed j)
+    (hRef : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
+    screenRequest t (.serialized d a outer present available) =
+      some (a.payload, some ⟨1, .invalidArgument, 0⟩) := by
+  have he := (Serialized.receiveValueBoundedChecked_over_inner_bound d t a outer present
+    available j hStage hRef hb (fun _ => .error .invalidInput)).1
+  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, he]
   rfl
 
 /-- Serialized pre-wire rejection stages (`.unprotected`, `.encoding`, `.membership`, `.ttl`)
@@ -680,7 +711,8 @@ theorem screenRequest_serialized_prewire_none {α : Type} (t : Rpc.RustTable)
       (Serialized.receiveValueBounded d t a outer present available).receipt.stage = .membership ∨
       (Serialized.receiveValueBounded d t a outer present available).receipt.stage = .ttl) :
     screenRequest t (.serialized d a outer present available) = none := by
-  rcases hStage with h | h | h | h <;> simp [screenRequest, h]
+  rcases hStage with h | h | h | h <;>
+    simp [screenRequest, Serialized.receiveValueBoundedChecked_receipt, h]
 
 /-- Serialized `.integrity .undeclaredID` prescribes exact `invalidRow` (`⟨1, .invalidArgument,
 0⟩`). -/
@@ -690,7 +722,7 @@ theorem screenRequest_serialized_undeclared_id {α : Type} (t : Rpc.RustTable)
       .integrity .undeclaredID) :
     screenRequest t (.serialized d a outer present available) =
       some (a.payload, some ⟨1, .invalidArgument, 0⟩) := by
-  simp only [screenRequest, hStage]
+  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage]
   rfl
 
 /-- Serialized `.integrity f` with `f ≠ .undeclaredID` produces no reply tag. -/
@@ -702,7 +734,8 @@ theorem screenRequest_serialized_other_integrity_none {α : Type} (t : Rpc.RustT
     screenRequest t (.serialized d a outer present available) = none := by
   cases f with
   | undeclaredID => exact absurd rfl hNe
-  | corrupt | identityMismatch => simp [screenRequest, hStage]
+  | corrupt | identityMismatch =>
+    simp [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage]
 
 /-- Serialized `.committed` replay refusal pins every arm of `refusedTag`: `.silent → none`,
 `.invalidArgument → ⟨1, .invalidArgument, 0⟩`, `.control true k → ⟨2, .aborted, k⟩`, and
@@ -722,7 +755,7 @@ theorem screenRequest_serialized_committed_refusal {α : Type} (t : Rpc.RustTabl
       | .control true kind => some (a.payload, some ⟨2, .aborted, kind⟩)
       | .control false kind => some (a.payload, some ⟨3, .aborted, kind⟩) := by
   dsimp only
-  simp only [screenRequest, hStage, hRef]
+  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef]
   change (match Rpc.profileAnswer (t.table.policy (field a.payload 0 4))
         (t.table.cells (field a.payload 0 4)) (stamp a.payload) why with
       | .silent => none
@@ -751,7 +784,7 @@ theorem screenRequest_serialized_contended {α : Type} (t : Rpc.RustTable)
       | .control true kind => some (a.payload, some ⟨2, .aborted, kind⟩)
       | .control false kind => some (a.payload, some ⟨3, .aborted, kind⟩) := by
   dsimp only
-  simp only [screenRequest, hStage]
+  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage]
   change (match Rpc.profileAnswer (t.table.policy (field a.payload 0 4))
         (t.table.cells (field a.payload 0 4)) (stamp a.payload) .contended with
       | .silent => none
@@ -768,35 +801,40 @@ theorem screenRequest_serialized_contended {α : Type} (t : Rpc.RustTable)
 theorem screenRequest_native_wire_invocations_ne_one (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
     (op : Unit → Bool) (copy : Native.CopyObservation)
-    (hNe : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations ≠ 1) :
-    screenRequest t (.native ctx a f op copy) = none := by
+    (live : UPProtocol.Wires.Native.DestinationLedger)
+    (hNe : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations ≠ 1) :
+    screenRequest t (.native ctx a f op copy live) = none := by
   simp [screenRequest, guard, hNe]
 
 /-- Native direct-path acceptance (`.ok .requestValue` with `wireInvocations = 1`) returns
 `some (f.packet.bytes, none)`. -/
 theorem screenRequest_native_direct_ok (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (tr0 : Native.Trust)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (hPath : a.path = .direct tr0)
-    (hWire : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 1)
-    (hOut : (Native.transition ctx (.ingress t) a f none op none none copy).report.outcome =
+    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 1)
+    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.outcome =
       .ok .requestValue) :
-    screenRequest t (.native ctx a f op copy) = some (f.packet.bytes, none) := by
+    screenRequest t (.native ctx a f op copy live) = some (f.packet.bytes, none) := by
   simp [screenRequest, guard, hWire, hPath, hOut]
 
 /-- Native direct-path `.error (.wire .undeclaredID)` prescribes exact `invalidRow`
 (`⟨1, .invalidArgument, 0⟩`), pinning the `.wire` error branch. -/
 theorem screenRequest_native_wire_undeclared_id (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (tr0 : Native.Trust)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (hPath : a.path = .direct tr0)
-    (hWire : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 1)
-    (hOut : (Native.transition ctx (.ingress t) a f none op none none copy).report.outcome =
+    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 1)
+    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.outcome =
       .error (.wire .undeclaredID)) :
-    screenRequest t (.native ctx a f op copy) =
+    screenRequest t (.native ctx a f op copy live) =
       some (f.packet.bytes, some ⟨1, .invalidArgument, 0⟩) := by
   simp only [screenRequest, guard, hWire, ↓reduceIte, pure, bind, Option.bind_some, hPath, hOut]
   rfl
@@ -804,14 +842,16 @@ theorem screenRequest_native_wire_undeclared_id (t : Rpc.RustTable)
 /-- Native direct-path `.error (.wire fault)` with `fault ≠ .undeclaredID` yields `none`. -/
 theorem screenRequest_native_wire_other_none (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (tr0 : Native.Trust)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (fault : Fault) (hNe : fault ≠ .undeclaredID)
     (hPath : a.path = .direct tr0)
-    (hWire : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 1)
-    (hOut : (Native.transition ctx (.ingress t) a f none op none none copy).report.outcome =
+    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 1)
+    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.outcome =
       .error (.wire fault)) :
-    screenRequest t (.native ctx a f op copy) = none := by
+    screenRequest t (.native ctx a f op copy live) = none := by
   cases fault with
   | undeclaredID => exact absurd rfl hNe
   | corrupt | identityMismatch =>
@@ -822,16 +862,18 @@ theorem screenRequest_native_wire_other_none (t : Rpc.RustTable)
 `.control`). -/
 theorem screenRequest_native_replay_refusal (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (tr0 : Native.Trust)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (why : Replay.Cause) (hPath : a.path = .direct tr0)
-    (hWire : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 1)
-    (hOut : (Native.transition ctx (.ingress t) a f none op none none copy).report.outcome =
+    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 1)
+    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.outcome =
       .error (.replay why)) :
     let id := field f.packet.bytes 0 4
     let ans := Rpc.profileAnswer (t.table.policy id) (t.table.cells id)
       (stamp f.packet.bytes) why
-    screenRequest t (.native ctx a f op copy) =
+    screenRequest t (.native ctx a f op copy live) =
       match ans with
       | .silent => none
       | .invalidArgument => some (f.packet.bytes, some ⟨1, .invalidArgument, 0⟩)
@@ -855,31 +897,74 @@ theorem screenRequest_native_replay_refusal (t : Rpc.RustTable)
 acquired `img.image`, not from `f.packet.bytes`. -/
 theorem screenRequest_native_copy_ok (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (dst cap : Nat) (pr rf : Bool)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (dst cap : Nat) (pr rf : Bool)
     (img : Native.Image) (hPath : a.path = .copy dst cap pr rf)
-    (hWire : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 1)
-    (hImg : (Native.transition ctx (.ingress t) a f none op none none copy).image = some img)
-    (hOut : (Native.transition ctx (.ingress t) a f none op none none copy).report.outcome =
+    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 1)
+    (hImg : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).image = some img)
+    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.outcome =
       .ok .requestValue) :
-    screenRequest t (.native ctx a f op copy) = some (img.image, none) := by
+    screenRequest t (.native ctx a f op copy live) = some (img.image, none) := by
   simp [screenRequest, guard, hWire, hPath, hImg, hOut]
 
 /-- Native copy-path `.error (.wire .undeclaredID)` prescribes exact `invalidRow` using the
 private acquired `img.image`. -/
 theorem screenRequest_native_copy_wire_undeclared_id (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
-    (op : Unit → Bool) (copy : Native.CopyObservation) (dst cap : Nat) (pr rf : Bool)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) (dst cap : Nat) (pr rf : Bool)
     (img : Native.Image) (hPath : a.path = .copy dst cap pr rf)
-    (hWire : (Native.transition ctx (.ingress t) a f none op none none
-      copy).report.probes.wireInvocations = 1)
-    (hImg : (Native.transition ctx (.ingress t) a f none op none none copy).image = some img)
-    (hOut : (Native.transition ctx (.ingress t) a f none op none none copy).report.outcome =
+    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.probes.wireInvocations = 1)
+    (hImg : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).image = some img)
+    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+      copy live).report.outcome =
       .error (.wire .undeclaredID)) :
-    screenRequest t (.native ctx a f op copy) =
+    screenRequest t (.native ctx a f op copy live) =
       some (img.image, some ⟨1, .invalidArgument, 0⟩) := by
   simp only [screenRequest, guard, hWire, ↓reduceIte, pure, bind, Option.bind_some, hPath, hImg,
     Option.map_some, hOut]
   rfl
+
+/-- (`B2`, responder path) A copy-route native request whose setup-fixed destination overlaps a
+live (held or deferred) copy lease in the responder's destination ledger is refused before any
+copy pass and is never answered: no reply tag exists. -/
+theorem screenRequest_native_destination_held (t : Rpc.RustTable)
+    (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger) {d cap : Nat} {res st : Bool}
+    (path : a.path = .copy d cap res st)
+    (held : UPProtocol.Wires.Native.destinationFree live (d, cap) = false) :
+    screenRequest t (.native ctx a f op copy live) = none := by
+  have z := Native.transitionChecked_destination_held ctx (.ingress t) a f none op none none copy
+    live path held
+  simp [screenRequest, path, z.1]
+
+/-- (`B2`, responder path) A definite-Value native request with a missing or mismatched peer ABI
+is refused before any copy pass and is never answered. -/
+theorem screenRequest_native_peer_refused (t : Rpc.RustTable)
+    (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
+    (op : Unit → Bool) (copy : Native.CopyObservation)
+    (live : UPProtocol.Wires.Native.DestinationLedger)
+    (value : Native.precheck ctx (.ingress t) a f = .ok .value)
+    (peer : ctx.peerWriter.any (UPProtocol.Wires.Native.matchesWriter a) = false) :
+    screenRequest t (.native ctx a f op copy live) = none := by
+  have z := Native.transitionChecked_peer_refused ctx (.ingress t) a f none op none none copy
+    live value peer
+  cases hp : a.path with
+  | copy d cap res st => simp [screenRequest, hp, z.1]
+  | direct tr =>
+    have wire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+        copy live).report.probes.wireInvocations ≠ 1 := by
+      by_cases hm : member t.table.plan f.packet.sender = true <;>
+      by_cases ht : op () = true <;>
+      by_cases he : Native.encodingExit a f.packet = .matched <;>
+      simp_all [Native.transitionChecked, UPProtocol.Wires.Rpc.screen, Native.admitFrameChecked,
+        Native.peerRefusal, Native.profileReject]
+    simp [screenRequest, guard, wire]
 
 end UPProtocol.Profile.Wires.Sender

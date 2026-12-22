@@ -217,16 +217,18 @@ def Tally.ofOrdinal (n : Nat) : Tally :=
 
 /-- One executed transmit attempt. A slot key identifies a fresh loan generation. -/
 structure Attempt where
-  /-- Route, occurrence, zero-based attempt. Absent on a byte leg. -/
+  /-- Route, occurrence, zero-based attempt. Absent unless the Streamer fills a lending slot. -/
   slot : Option (Nat × Nat × Nat)
   /-- Direct payload copies into this loan. -/
   copies : Nat
   deriving DecidableEq, Repr
 
-/-- Execute the payload part of the plan once at submit-start, with no staging. -/
+/-- Execute the payload part of the plan once at submit-start, with no staging. Only a lending
+egress slot is loaned and filled by the Streamer; an Owned egress binding copies the direct source
+span itself at send (`NativeLegs.bindingCopies`). -/
 def attempt (r : Route) (i : Nat) (f : Frame) (n : Nat) : Attempt :=
   match r.egress with
-  | .bytes => ⟨none, 0⟩
+  | .bytes | .owned => ⟨none, 0⟩
   | .slot => ⟨some (r.id, i, n), if f.payload == .absent then 0 else 1⟩
 
 /-- Route state plus a ghost journal keyed by unique occurrence, independent of UUID equality. -/
@@ -701,9 +703,13 @@ def activate (routes : List Route) : Option Streamer :=
 must reserve a distinct exact source address. Two routes reserving one address make the
 deployment inconsistent, because `ingest` would admit and account each such frame on both, so
 activation refuses it before any generation (`req~up-streamer-config-exact-addresses~1`,
-`req~up-streamer-config-invalid-refused~1`). -/
+`req~up-streamer-config-invalid-refused~1`). A wildcard source (any wildcard component, or an
+invalid authority) names no exact reserved address and is refused as well
+(`req~up-streamer-config-wildcard-source-refused~1`). -/
 def activateChecked (routes : List Route) : Option Streamer :=
-  if (routes.map Route.source).Nodup then activate routes else none
+  if (routes.map Route.source).Nodup then
+    if routes.all (fun r => r.source.concrete) then activate routes else none
+  else none
 
 /-- One ingress message: find the reserving route first, then apply that route's transition;
 otherwise record the unreserved count, unsent RPC report, and explicit generation evidence. -/
@@ -719,5 +725,191 @@ def ingest (st : Streamer) (f : Frame) (cap : Capacity) (wall : Option Nat) (who
     { st with unreservedOrdinal := st.unreservedOrdinal + 1
               unsentOrdinal := st.unsentOrdinal + ev.unsentReported
               unreservedLog := st.unreservedLog ++ [ev] }
+
+/-! ### Publish-only grouped `1 → K` fan-out
+
+Source uniqueness stays a reservation-level rule: `activateChecked` keeps one route per exact
+source. A fan-out group reserves one exact Publish source once and forwards each admitted frame
+to `K ≥ 1` children. Each child is an ordinary route with its own capacity check before take,
+gate, retention and counters. The group holds one ingress reservation per admitted frame until
+the last child that took the frame is terminal. A Request, Response or Notification reaching the
+group is refused at the group and reaches no child, so a request can never produce `K` replies. -/
+
+/-- A Publish-only fan-out group of children on one exact source. -/
+structure FanoutGroup where
+  /-- The one exact source this group reserves. -/
+  source : Uri
+  /-- The egress children, each an ordinary route on `source`. -/
+  children : List Route
+
+/-- A concrete topic source, at least one child, every child on that source and distinct child
+route identities. -/
+def FanoutGroup.wellFormed (g : FanoutGroup) : Bool :=
+  g.source.topic && !g.children.isEmpty && g.children.all (fun r => r.source == g.source) &&
+    decide (g.children.map Route.id).Nodup
+
+/-- One ingress reservation: the admission ordinal and, for every child that took the frame and
+is not yet terminal for it, the child route identity paired with the child-local admission
+ordinal under which that child's own journal records the frame. -/
+structure Reservation where
+  /-- Group admission ordinal. -/
+  ordinal : Nat
+  /-- Open children: `(child route identity, child-local admission ordinal)`. -/
+  pending : List (Nat × Nat)
+  deriving DecidableEq, Repr
+
+/-- A fan-out group with its children's route states and its live ingress reservations. -/
+structure Grouped where
+  /-- The group. -/
+  group : FanoutGroup
+  /-- Each child route with its own state. -/
+  states : List (Route × State)
+  /-- Fresh group admission ordinal. -/
+  next : Nat := 0
+  /-- Live ingress reservations, oldest first. -/
+  reservations : List Reservation := []
+  /-- Frames of another message type refused at the group. -/
+  refused : Nat := 0
+
+/-- Checked activation with fan-out groups. Every reserved source (single routes and groups) is
+concrete and reserved once, every route identity is unique and every group is well formed;
+single routes are then activated by `activateChecked`. -/
+def activateGrouped (singles : List Route) (groups : List FanoutGroup) :
+    Option (Streamer × List Grouped) :=
+  let sources := singles.map Route.source ++ groups.map FanoutGroup.source
+  let ids := singles.map Route.id ++ groups.flatMap (fun g => g.children.map Route.id)
+  if decide sources.Nodup && decide ids.Nodup && groups.all FanoutGroup.wellFormed &&
+      groups.all (fun g => g.source.concrete) then
+    (activateChecked singles).map fun st =>
+      (st, groups.map fun g => { group := g, states := g.children.map (·, {}) })
+  else none
+
+/-- Whether a child took the frame (its ordinal advanced) and is not yet terminal for it. -/
+def tookOpen (before after : State) : Bool :=
+  after.next == before.next + 1 && (after.journal before.next).isNone
+
+/-- Terminal evidence for one open child take: the child's own route state records a terminal
+journal entry (forwarded or discarded) at the child-local ordinal of that take. A notification,
+an access or a mere report is not evidence. -/
+def childClosed (gs : Grouped) (child ord : Nat) : Bool :=
+  gs.states.any fun x => x.1.id == child && (x.2.journal ord).isSome
+
+/-- Release the open takes selected by `sel` that hold terminal evidence in their child's own
+journal, and drop a reservation once no open take remains. The evidence test is part of the
+release itself: a selected take without a terminal entry in its child's journal is kept, so no
+caller can strip a pending take, and so no reservation, without terminal journal evidence. -/
+def Grouped.release (gs : Grouped) (sel : Nat → Nat × Nat → Bool) : Grouped :=
+  let settled := gs.reservations.map fun r =>
+    { r with pending := r.pending.filter fun p => !(sel r.ordinal p && childClosed gs p.1 p.2) }
+  { gs with reservations := settled.filter fun r => !r.pending.isEmpty }
+
+/-- Reconcile every live reservation against the children's own journals: release every open take
+that now holds terminal evidence, keeping each surviving take under its original group ordinal,
+and drop every reservation whose last open take became terminal. -/
+def Grouped.reconcile (gs : Grouped) : Grouped := gs.release fun _ _ => true
+
+/-- One ingress frame at a fan-out group. A foreign source is not the group's; another message
+type is refused at the group. A Publish frame is offered to every child under that child's own
+capacity observation `cap child.id`, sampled independently before its take. The live reservations
+are then reconciled against the children's post-ingress journals, so a take that became terminal
+during this ingress (an oldest-ticket eviction) is released at once, and one fresh ingress
+reservation under the group ordinal `gs.next` records every child that took the frame and is open,
+together with the child-local ordinal of its take. -/
+def ingestGrouped (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (wall : Option Nat)
+    (who : CounterOwner) (rev : Reverse) : Grouped :=
+  if f.source != gs.group.source then gs
+  else if f.kind != .publish then { gs with refused := gs.refused + 1 }
+  else
+    let take := fun (x : Route × State) =>
+      receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev
+    let pending := (gs.states.filter fun x => tookOpen x.2 (take x)).map fun x => (x.1.id, x.2.next)
+    let moved : Grouped :=
+      { gs with states := gs.states.map fun x => (x.1, take x), next := gs.next + 1 }
+    let kept := moved.reconcile
+    { kept with
+      reservations :=
+        kept.reservations ++ if pending.isEmpty then [] else [⟨gs.next, pending⟩] }
+
+/-- A child reported its terminal disposition for a grouped frame. The report is checked against
+the child's own journal by `Grouped.release`: only an open take of that child on that reservation
+whose child-local ordinal holds terminal evidence is released, so the reservation is released
+exactly when its last open take is terminal. An early, repeated or unbacked report changes
+nothing. -/
+def childTerminal (gs : Grouped) (ordinal child : Nat) : Grouped :=
+  gs.release fun o (p : Nat × Nat) => o == ordinal && p.1 == child
+
+/-- Whether an event is route ingress (a take decision). -/
+def Event.ingress : Event → Bool
+  | .receiveFrame .. => true
+  | _ => false
+
+/-- One worker, gate or return event of a child route, applied to that child's own state; the
+group then reconciles its reservations against the child journals, so the group and the child
+states advance together. Child ingress is not a child event: a grouped frame enters the children
+only through `ingestGrouped`, which offers it to every child under the group's Publish filter and
+records its reservation. A `.receiveFrame` event addressed to one child is rejected and changes
+nothing, so no child take can exist outside a group reservation. -/
+def childStep (gs : Grouped) (child : Nat) (a : Input) : Grouped :=
+  if a.event.ingress then gs
+  else
+    ({ gs with
+      states := gs.states.map fun (x : Route × State) =>
+        if x.1.id == child then (x.1, applyInput x.1 x.2 a) else x } : Grouped).reconcile
+
+/-! ### Completed-pass supervision with incarnation
+
+A watchdog access or a running timer is not evidence of progress. The pass monitor of one Streamer
+incarnation renews only on a completed worker pass of that incarnation, observes stalls on an
+independent observation clock and latches once stalled. A completion exactly at the threshold
+wins over an observation at that instant (the stall needs a strictly later observation). An
+unreadable observation cannot certify progress and trips the monitor. A restart creates a strictly
+newer incarnation, so delayed events of an earlier incarnation never cross. -/
+
+/-- Pass monitor of one Streamer incarnation. -/
+structure PassMonitor where
+  /-- Current incarnation. -/
+  incarnation : Nat
+  /-- Observation instant at which this incarnation started. -/
+  started : Nat
+  /-- Largest permitted interval without a completed pass. -/
+  threshold : Nat
+  /-- Observation instant of the latest completed pass. -/
+  lastPass : Option Nat := none
+  /-- Completed passes of this incarnation. -/
+  passes : Nat := 0
+  /-- Latched stall. -/
+  stalled : Bool := false
+  deriving DecidableEq, Repr
+
+/-- Events seen by the pass monitor. -/
+inductive MonitorEvent where
+  /-- A worker pass of `incarnation` completed at observation instant `instant`. -/
+  | passCompleted (incarnation : Nat) (instant : Nat)
+  /-- A watchdog access or timer tick carrying no pass evidence. -/
+  | access (incarnation : Nat)
+  /-- One reading of the independent observation clock; `none` is an unreadable clock. -/
+  | observe (reading : Option Nat)
+  /-- A supervised restart into `incarnation` at observation instant `instant`. -/
+  | restart (incarnation : Nat) (instant : Nat)
+  deriving DecidableEq, Repr
+
+/-- Start of the current stall interval: the latest completed pass, else the start. -/
+def PassMonitor.anchor (p : PassMonitor) : Nat := p.lastPass.getD p.started
+
+/-- One pass-monitor transition. -/
+def PassMonitor.step (p : PassMonitor) : MonitorEvent → PassMonitor
+  | .passCompleted i t =>
+    if p.stalled || i != p.incarnation || t < p.anchor then p
+    else { p with lastPass := some t, passes := p.passes + 1 }
+  | .access _ => p
+  | .observe none => { p with stalled := true }
+  | .observe (some t) => if p.anchor + p.threshold < t then { p with stalled := true } else p
+  | .restart i t =>
+    if p.incarnation < i then { incarnation := i, started := t, threshold := p.threshold }
+    else p
+
+/-- Replay a sequence of monitor events. -/
+def PassMonitor.run (p : PassMonitor) (es : List MonitorEvent) : PassMonitor :=
+  es.foldl PassMonitor.step p
 
 end UPProtocol.Execution.Streamer

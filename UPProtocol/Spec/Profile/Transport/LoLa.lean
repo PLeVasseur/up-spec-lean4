@@ -234,7 +234,7 @@ def pullLoop (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
         let keep : Receiver cfg :=
           { a with retained := (s.next, cfg.core.handle.route.number, bs) :: s.retained }
         let verdict : Except Cause (Option Message) := do
-          let some f := inspect cfg.core.limits cfg.core.base bs | throw .envelope
+          let some f := inspectChecked cfg.core.limits cfg.core.base bs | throw .envelope
           if noCurrentMatch && hintUri ((bs.drop 24).take f.sourceHint) !=
               some cfg.core.handle.route.source then return none
           return some (← deliver cfg parse bs f)
@@ -264,7 +264,7 @@ def revisit (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
     let (route, bs) ← s.retained.lookup id
     guard (route == cfg.core.handle.route.number)
     let a : Receiver cfg := { s with retained := s.retained.filter (·.1 != id) }
-    let verdict := match inspect cfg.core.limits cfg.core.base bs with
+    let verdict := match inspectChecked cfg.core.limits cfg.core.base bs with
       | none => Except.error Cause.envelope
       | some f => deliver cfg parse bs f
     match verdict with

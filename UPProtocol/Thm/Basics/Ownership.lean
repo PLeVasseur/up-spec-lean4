@@ -276,13 +276,13 @@ theorem decoded?_owner_empty_none (s : Slot) (t : Token) (h : s.decoded = []) :
   simp [decoded?, h]
 
 /-- When `(t, bs)` is at the head of `s.decoded`, the owning receiver reads `some bs`. -/
-theorem decoded?_owner_cons_head (s : Slot) (t : Token) (bs : Proto.Bytes)
-    (rest : List (Token × Proto.Bytes)) (h : s.decoded = (t, bs) :: rest) :
+theorem decoded?_owner_cons_head (s : Slot) (t : Token) (bs : Bytes)
+    (rest : List (Token × Bytes)) (h : s.decoded = (t, bs) :: rest) :
     decoded? s t.receiver t = some bs := by
   simp [decoded?, h]
 
 /-- Exact characterization of `decoded?` returning `some bs`. -/
-theorem decoded?_eq_some_iff (s : Slot) (caller : Nat) (t : Token) (bs : Proto.Bytes) :
+theorem decoded?_eq_some_iff (s : Slot) (caller : Nat) (t : Token) (bs : Bytes) :
     decoded? s caller t = some bs ↔ caller = t.receiver ∧ s.decoded.lookup t = some bs := by
   by_cases h : caller = t.receiver <;> simp [decoded?, h]
 

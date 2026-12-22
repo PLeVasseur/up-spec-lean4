@@ -3,6 +3,7 @@ import UPProtocol.Thm.Wires.Identity
 import UPProtocol.Thm.Wires.Lease
 import UPProtocol.Thm.Wires.Native
 import UPProtocol.Thm.Wires.Profile
+import UPProtocol.Thm.Wires.Protobuf
 import UPProtocol.Thm.Wires.Rpc
 import UPProtocol.Thm.Wires.Serialized
 import UPProtocol.Thm.Wires.Slots

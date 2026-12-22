@@ -1,5 +1,6 @@
 import UPProtocol.Spec.Prelude
-import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Basics.Fields
+import UPProtocol.Spec.Basics.Status
 import UPProtocol.Spec.Basics.UUri
 
 /-!
@@ -9,9 +10,12 @@ import UPProtocol.Spec.Basics.UUri
 `Uri` enforces both instance validity and canonical host-only grammar + 128-character authority
 length (`validHost`, delegating to `UPProtocol.Basics.UUri.hostOnly`) at `Uri.valid`, with
 proof-carrying checked constructors `ValidHost` and `Uri.checked`. `RawCode` and `ReceivedStatus`
-reuse the signed 32-bit wire status representation from `UPProtocol.Spec.Basics.Proto` so
-unrecognized signed codes (such as `17` or `-1`) reach callers intact while outbound `Status`
-codes remain canonical `UCode`. `Proto` writes small protobuf field numbers and uint64 values.
+reuse the signed 32-bit status representation of the wire-format-agnostic
+`UPProtocol.Basics.UStatus` so unrecognized signed codes (such as `17` or `-1`) reach callers
+intact while outbound `Status` codes remain canonical `UCode`. `Uri.fields` and `Status.fields`
+project to the shared format-neutral schema layouts `UPProtocol.Basics.uriFields` and
+`UPProtocol.Basics.statusFields`; no serialized wire format is named in this layer, and service
+contracts receive any byte codec they need as a `UPProtocol.Basics.StatusCodec` hook.
 
 ## up-spec References
 * `basics/uri.adoc`: `req~uri-data-model-proto-read-width-version-major~2`,
@@ -19,6 +23,7 @@ codes remain canonical `UCode`. `Proto` writes small protobuf field numbers and 
   `dsn~uri-host-only~3`, `dsn~uri-host-only-reject~2`
 * `basics/error_model.adoc`: `dsn~service-error-model-failed-rpc~3`
 * `basics/uattributes.adoc`: `dsn~up-attributes-response-commstatus-unrecognized~1`
+* `basics/payload_encoding_registry.adoc` (payload encoding declared apart from the model)
 * `up-core-api/uprotocol/v1/{uri,ustatus,uuid}.proto`
 -/
 
@@ -112,8 +117,8 @@ abbrev Bytes := List UInt8
 /-- Signed 32-bit wire commstatus code, retaining unrecognized codes. -/
 abbrev RawCode := Int32
 
-/-- Lift a canonical outbound `UCode` to its signed 32-bit wire number (`Basics.Proto.ofUCode`). -/
-def RawCode.ofUCode (c : UCode) : RawCode := UPProtocol.Basics.Proto.ofUCode c
+/-- Lift a canonical outbound `UCode` to its signed 32-bit wire number (`Basics.ofUCode`). -/
+def RawCode.ofUCode (c : UCode) : RawCode := UPProtocol.Basics.ofUCode c
 
 /-- Recover the canonical `UCode`, or `none` for any retained unrecognized signed number. -/
 def RawCode.toUCode? (c : RawCode) : Option UCode :=
@@ -133,7 +138,7 @@ structure Status where
   deriving DecidableEq, Repr
 
 /-- Received UStatus at the wire boundary, retaining unrecognized signed 32-bit codes,
-isomorphic to `UPProtocol.Basics.Proto.UStatus`. -/
+isomorphic to `UPProtocol.Basics.UStatus`. -/
 structure ReceivedStatus where
   /-- Raw signed 32-bit code (`0..16` canonical; any other value retained verbatim). -/
   code : RawCode
@@ -143,12 +148,12 @@ structure ReceivedStatus where
   details : List Bytes := []
   deriving DecidableEq, Repr
 
-/-- Project a received status to `Basics.Proto.UStatus`. -/
-def ReceivedStatus.toBasics (s : ReceivedStatus) : UPProtocol.Basics.Proto.UStatus :=
+/-- Project a received status to `Basics.UStatus`. -/
+def ReceivedStatus.toBasics (s : ReceivedStatus) : UPProtocol.Basics.UStatus :=
   ⟨s.code, s.message, s.details⟩
 
-/-- Import a `Basics.Proto.UStatus` into the execution layer. -/
-def ReceivedStatus.ofBasics (s : UPProtocol.Basics.Proto.UStatus) : ReceivedStatus :=
+/-- Import a `Basics.UStatus` into the execution layer. -/
+def ReceivedStatus.ofBasics (s : UPProtocol.Basics.UStatus) : ReceivedStatus :=
   ⟨s.code, s.message, s.details⟩
 
 /-- Lift a canonical outbound `Status` to a `ReceivedStatus`. -/
@@ -170,56 +175,20 @@ def Id.created (id : Id) : Nat := id.high.toNat / 65536
 def Id.valid (id : Id) : Bool :=
   id.high.toNat / 4096 % 16 == 7 && id.low.toNat / 2^62 == 2
 
-namespace Proto
+/-- Five-field `UUri` schema value with explicit defaults (including an empty authority and zero
+scalars), as carried inside service payloads (`UPProtocol.Basics.uriFields`). -/
+def Uri.fields (u : Uri) : List UPProtocol.Basics.Field :=
+  UPProtocol.Basics.uriFields u.host u.service.toNat u.instanceId.toNat u.major.toNat
+    u.resource.toNat
 
-/-- Base-128 encoding for nonnegative wire values through 64 bits, delegating to
-`UPProtocol.Basics.Proto.varint`. -/
-def varint (v : Nat) : Bytes := UPProtocol.Basics.Proto.varint 10 v
+/-- Canonical outbound `UStatus` schema value with explicit defaults (including `code = 0`),
+optional message and repeated details (`UPProtocol.Basics.statusFields`). -/
+def Status.fields (s : Status) : List UPProtocol.Basics.Field :=
+  UPProtocol.Basics.statusFields s.code.toNat s.message s.details
 
-/-- Varint field intentionally emitting explicit proto3 defaults (including zero) for
-fixed-layout execution wire fixtures. It takes a field number and writes the value in up to ten
-varint bytes. `UPProtocol.Basics.Proto.scalar` instead takes a one-byte wire key, writes the value
-in up to five bytes and elides a zero. The two decode alike on their common domain: a field
-whose key `8 * tag` fits in one byte (`tag < 16`), a value below `128^5 = 2^35`, and a field
-whose proto3 default is implicit. Outside it they differ: `2^35` written by this helper reads
-back, while the five-byte Basics writer truncates it to bytes that do not decode. The bounded
-descriptor results are `UPProtocol.Execution.Proto.uri_decode_equiv` and
-`UPProtocol.Execution.Proto.status_decode_equiv` in `UPProtocol.Thm.Execution.Streamer`. -/
-def scalar (tag v : Nat) : Bytes := varint (8 * tag) ++ varint v
-
-/-- Length-delimited field including present empty values. -/
-def blob (tag : Nat) (b : Bytes) : Bytes := varint (8 * tag + 2) ++ varint b.length ++ b
-
-/-- Little-endian fixed64 field. -/
-def fixed (tag : Nat) (v : UInt64) : Bytes :=
-  varint (8 * tag + 1) ++ (List.range 8).map fun i => (v.toNat / 256^i).toUInt8
-
-/-- Current five-field `UUri` descriptor intentionally emitting explicit proto3 defaults
-(including empty authority and zero scalars; used by `Twin` and `SubscriptionWire` wire
-fixtures). Decodes identically to `UPProtocol.Basics.Proto.uri` under
-`UPProtocol.Basics.Proto.uri? .current` (see `Proto.uri_decode_equiv` in
-`UPProtocol.Thm.Execution.Streamer`). -/
-def uri (u : Uri) : Bytes :=
-  blob 1 u.host.toUTF8.data.toList ++ scalar 2 u.service.toNat ++
-    scalar 3 u.instanceId.toNat ++ scalar 4 u.major.toNat ++ scalar 5 u.resource.toNat
-
-/-- Canonical outbound `UStatus` with optional message and repeated details, intentionally
-emitting explicit proto3 defaults (including `code = 0` as `[8, 0]`; used by `Twin` wire
-fixtures). Decodes identically to `UPProtocol.Basics.Proto.status` under
-`UPProtocol.Basics.Proto.status?` (see `Proto.status_decode_equiv` in
-`UPProtocol.Thm.Execution.Streamer`). -/
-def status (s : Status) : Bytes :=
-  scalar 1 s.code.toNat ++ s.message.toList.flatMap (fun m => blob 2 m.toUTF8.data.toList) ++
-    s.details.flatMap (blob 3)
-
-/-- Provider diagnostics use the checked writer. Retained receive bytes remain lossless. -/
-def writeStatus? (s : Status) : Option Bytes :=
-  UPProtocol.Basics.Proto.writeStatus? s.toReceived.toBasics
-
-/-- Wire-encoded signed `UStatus` delegating to `Basics.Proto.status`. -/
-def receivedStatus (s : ReceivedStatus) : Bytes :=
-  UPProtocol.Basics.Proto.status s.toBasics
-
-end Proto
+/-- Checked provider diagnostics under the registered status codec `c`. Retained receive bytes
+remain lossless. -/
+def Status.write? (c : UPProtocol.Basics.StatusCodec) (s : Status) : Option Bytes :=
+  c.write? s.toReceived.toBasics
 
 end UPProtocol.Execution

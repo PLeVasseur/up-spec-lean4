@@ -1,13 +1,15 @@
-import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Basics.UUID
+import UPProtocol.Spec.Basics.UUri
 import UPProtocol.Spec.Basics.Status
 
 /-!
 # Classic validation at the descriptor boundary
 
 ## Main definitions
-`decode?` handles presence and open enums. `rawOfDecoded`, `toDecoded`, `sendWireWith` and
-`sendBytesWith` connect `Proto.DecodedAttributes` and `Proto.WireMessage` losslessly to checked
-submission (`canSend`, `sendRawWith`).
+`decode?` handles presence and open enums. `sendRawWith` connects a received `Raw` header to
+checked submission (`canSend`). This module is wire-format-agnostic: serialized formats bridge
+their decoded records to `Raw` and `sendRawWith` from their own modules under
+`UPProtocol.Wires`.
 
 ## Main theorems
 See `UPProtocol.Thm.Basics.UAttributes` for `validation_iff`, `invalid_first`,
@@ -56,9 +58,10 @@ structure Header (Kind Encoding : Type) where
   encoding : Option Encoding := none
   deriving DecidableEq, BEq
 
-/-- Descriptor scalars after ordinary protobuf field extraction. Tag 12 keeps every wire
-occurrence in order, so no out-of-width occurrence can be lost to last-value-wins merging
-before the enclosing read is checked (`req~uattributes-data-model-proto-read-width~2`). -/
+/-- Descriptor scalars after ordinary field extraction by a serialized wire format. Tag 12 keeps
+every wire occurrence in order, so no out-of-width occurrence can be lost to last-value-wins
+merging before the enclosing read is checked
+(`req~uattributes-data-model-proto-read-width~2`). -/
 abbrev Raw := Header Int32 (List Scalar32)
 
 /-- Known type and narrow encoding, still subject to validation. -/
@@ -68,8 +71,9 @@ abbrev UAttributes := Header UMessageType Id16
 structure UMessage where
   /-- Optional header on input. -/
   attributes : Option UAttributes
-  /-- A present empty message has value some []. -/
-  payload : Option Proto.Bytes := none
+  /-- Optional payload. A present zero-length payload is `some []`. A fieldless success message
+  carries its format's `StatusCodec.encodeEmpty` bytes, which need not be empty. -/
+  payload : Option Bytes := none
   deriving DecidableEq, BEq
 
 /-- Wire tag and CloudEvents name, with no name for the sentinel. -/
@@ -115,7 +119,7 @@ def decode? (a : Raw) : Option UAttributes := do
   | none => some (rebind a k none)
   | some ns => (mergeEncoding? ns).map fun n => rebind a k (some n)
 
-/-- Tag 6 has implicit proto3 presence (basics/uattributes.adoc:28–32): an omitted tag and an
+/-- Tag 6 has implicit presence (basics/uattributes.adoc:28–32): an omitted tag and an
 explicit zero both decode to `0`. A richer API normalizes through this elision. -/
 def wireTtl (t : Option Scalar32) : Option Scalar32 := t.filter (· != 0)
 
@@ -277,48 +281,14 @@ def send (m : UMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
   sendWith knownPrefixPolicy m early inside failure
 
 /-- Policy-parameterized checked submission of a received header. -/
-def sendRawWith (policy : TraceExtensionPolicy) (a : Raw) (payload : Option Proto.Bytes)
+def sendRawWith (policy : TraceExtensionPolicy) (a : Raw) (payload : Option Bytes)
     (early : Option (RefusalCode × Nat)) (inside : Bool)
     (failure : Option (RefusalCode × Nat)) : Decision :=
   sendWith policy ⟨decode? a, payload⟩ early inside failure
 
 /-- Checked submission of a received header, including unrecognized raw numeric kinds. -/
-def sendRaw (a : Raw) (payload : Option Proto.Bytes) (early : Option (RefusalCode × Nat))
+def sendRaw (a : Raw) (payload : Option Bytes) (early : Option (RefusalCode × Nat))
     (inside : Bool) (failure : Option (RefusalCode × Nat)) : Decision :=
   sendRawWith knownPrefixPolicy a payload early inside failure
-
-/-- Lossless adapter from byte-decoded `Proto.DecodedAttributes` to `Raw`, preserving open enums,
-optional defaults and narrow payload encoding IDs (`req~uattributes-data-model-proto-read~2`). -/
-def rawOfDecoded (a : Proto.DecodedAttributes) : Raw :=
-  ⟨a.kind, a.id, a.source, a.sink, a.priority, a.ttl, a.permissionLevel, a.token, a.requestId,
-    a.commstatus, a.traceparent, a.encoding.map fun e => [Fin.ofNat _ e.val]⟩
-
-/-- Convert typed `UAttributes` to `Proto.DecodedAttributes` for protobuf writing. -/
-def toDecoded (a : UAttributes) : Proto.DecodedAttributes :=
-  ⟨a.id, (descriptor a.kind).1, a.source, a.sink, a.priority, a.ttl, a.permissionLevel,
-    a.commstatus, a.requestId, a.token, a.traceparent, a.encoding⟩
-
-/-- Checked submission of a decoded `Proto.WireMessage` under an explicit traceparent policy. -/
-def sendWireWith (policy : TraceExtensionPolicy) (m : Proto.WireMessage)
-    (early : Option (RefusalCode × Nat)) (inside : Bool)
-    (failure : Option (RefusalCode × Nat)) : Decision :=
-  sendRawWith policy (rawOfDecoded m.attributes) m.payload early inside failure
-
-/-- Checked submission of a decoded `Proto.WireMessage` under `knownPrefixPolicy`. -/
-def sendWire (m : Proto.WireMessage) (early : Option (RefusalCode × Nat)) (inside : Bool)
-    (failure : Option (RefusalCode × Nat)) : Decision :=
-  sendWireWith knownPrefixPolicy m early inside failure
-
-/-- Decode `UMessage` bytes under `d` and run checked submission only on success; malformed bytes
-return `none` before send validation runs (`req~umessage-data-model-proto-read~1`). -/
-def sendBytesWith (d : Proto.Descriptor) (policy : TraceExtensionPolicy) (bs : Proto.Bytes)
-    (early : Option (RefusalCode × Nat)) (inside : Bool)
-    (failure : Option (RefusalCode × Nat)) : Option Decision :=
-  (Proto.umessage? d bs).map fun m => sendWireWith policy m early inside failure
-
-/-- Decode `UMessage` bytes under `d` and run checked submission under `knownPrefixPolicy`. -/
-def sendBytes (d : Proto.Descriptor) (bs : Proto.Bytes) (early : Option (RefusalCode × Nat))
-    (inside : Bool) (failure : Option (RefusalCode × Nat)) : Option Decision :=
-  sendBytesWith d knownPrefixPolicy bs early inside failure
 
 end UPProtocol.Basics

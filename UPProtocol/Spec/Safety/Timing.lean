@@ -4,7 +4,9 @@ import UPProtocol.Spec.Prelude
 # Deadline admission and full-width monitoring
 
 ## Main definitions
-`Timing`, `deadlineError`, `monitorStep`, `serve` and `reactionFits`.
+`Timing`, `deadlineError`, `monitorStep`, `serve` and `reactionFits`. `recordDelayedReport`
+records a pull report behind the monitor clock, and `serveDraining` records every report already
+emitted before it checks the open gap.
 
 ## Main theorems
 See `Thm.Safety.Timing` for admission, suspension and silence bounds.
@@ -13,7 +15,10 @@ See `Thm.Safety.Timing` for admission, suspension and silence bounds.
 * safety/requirements/up-rust/up-l1/runtime/qos-conflicts.adoc
   `req~ssr-qos-invalid-below-arrival-latency~1`, `req~ssr-qos-invalid-short-deadline~1`
 * safety/requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc
-  `req~ssr-qos-deadline-resolution~1`, `req~ssr-qos-gap-counted-once~1`
+  `req~ssr-qos-deadline-resolution~1`, `req~ssr-qos-gap-counted-once~1`,
+  `req~ssr-qos-no-miss-under-threshold~1`, `req~ssr-qos-arrival-pull~2`
+* safety/requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc
+  `req~ssr-binding-arrival-reports~1`
 * safety/requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc
   `req~ssr-qos-detection-bound-stated~3`, `req~ssr-qos-unestablished-j-counting-operates~1`
 * safety/requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc
@@ -261,20 +266,53 @@ def recordReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival) (early :
     Monitor :=
   monitorStep t limit s a.recorded (.arrival a.actual early)
 
+/-- Whether a miss already credited to the open gap stays credited to the gap that a delayed
+report opens (`req~ssr-qos-gap-counted-once~1`). A credited miss was charged by a check at some
+instant `c ≤ s.now`. A report behind the monitor clock (`a.recorded < s.now`) reveals that the
+silence the check charged was in fact split at `a.recorded`. The credit belongs to the closed gap
+when that gap was itself chargeable when it closed (even in the uncertain band): a check before
+`a.recorded` could only have charged that gap, and otherwise its own closure charges it. Then the
+next gap starts uncredited and is charged at its own check. When the closed gap was not chargeable
+the published miss can only belong to the silence after `a.recorded`, so the credit moves to the
+next gap and the same uninterrupted silence is never charged twice. A report not behind the
+monitor closes a gap whose every check already ran, so the credit stays with the closed gap. -/
+def creditCarried (t : Timing) (s : Monitor) (a : Arrival) : Bool :=
+  s.credited && decide (a.recorded < s.now) && !missed t (a.recorded - s.origin) true
+
 /-- Record a fresh pull report whose emission tick `a.recorded` may precede the monitor's latest
 linearization time (`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). The
 binding stamps the report independently and may emit it after an interleaved service point or a
-later queue boundary. The report still closes the current gap at its own emission tick, advances
-the gap serial exactly once and anchors the next gap at that emission tick (OQ-84 keeps the
-report emission time as the silence anchor). The linearization time never moves backward. This
-is exactly `recordReport` whenever the report is not behind the monitor
-(`recordDelayedReport_eq_recordReport`). -/
+later queue boundary. The report closes the current gap at its own emission tick, charging it
+once if it is a miss not yet credited, advances the gap serial exactly once and anchors the next
+gap at that emission tick: the last real emission stays the ordering key and the gap origin
+(OQ-84). A miss already published for the open gap is attributed by `creditCarried`, never
+charged twice and never taken back (`req~ssr-qos-gap-counted-once~1`). The linearization time
+never moves backward. This is exactly `recordReport` whenever the report is not behind the
+monitor (`recordDelayedReport_eq_recordReport`). -/
 def recordDelayedReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival) (early : Bool) :
     Monitor :=
   if a.actual > a.recorded then s else
   let closed := checkGap t limit { s with now := max s.now a.recorded } s.serial a.recorded early
-  { closed with serial := s.serial + 1, origin := a.recorded, credited := false,
+  { closed with serial := s.serial + 1, origin := a.recorded, credited := creditCarried t s a,
                 visible := closed.count }
+
+/-- Record, in the order given, every listed pull report that the binding emitted at or before
+`stamp` and not before the open gap began. A report emitted after `stamp` waits for a later
+pass; a report older than the open gap is left to the receiver's refusal
+(`req~ssr-qos-arrival-pull~2`, `req~ssr-binding-arrival-reports~1`). -/
+def drainReports (t : Timing) (limit : Nat) (s : Monitor) (stamp : Nat)
+    (emitted : List Arrival) : Monitor :=
+  emitted.foldl (fun m a =>
+    if m.origin ≤ a.recorded ∧ a.recorded ≤ stamp then recordDelayedReport t limit m a false
+    else m) s
+
+/-- A service pass that first records every report already emitted by its check tick, then runs
+the scheduled check, publication and application operations. A timely arrival whose report was
+emitted before the check therefore closes its gap before that gap can be charged
+(`req~ssr-qos-no-miss-under-threshold~1`, `req~ssr-qos-arrival-pull~2`). -/
+def serveDraining (t : Timing) (limit : Nat) (s : Monitor) (emitted : List Arrival)
+    (p : Service) : Monitor :=
+  serve t limit (drainReports t limit s p.check emitted) p
 
 /-- Committed terminal outcome of a blocking non-idle wait (
 `req~ssr-bound-work-iterations~4`, `req~ssr-wait-returns~5`). -/

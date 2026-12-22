@@ -893,4 +893,141 @@ theorem h2_04a_missing_created_regression :
     timeVerdict 1000 { wall := some 500, created := none, ttl := some 0 } = .onTime := by
   decide
 
+/-! ## W0D P4-X1: the atomic arrival claim is threaded through the reply pipelines -/
+
+/-- The claimed state publishes the reservation and keeps every other call field. -/
+theorem claimed_publishes {c : Client} (token : Claim c) :
+    (claimed token).claimed = true ∧ (claimed token).tenure = c.tenure ∧
+      (claimed token).deadline = c.deadline ∧ (claimed token).plan = c.plan ∧
+      (claimed token).openCall = true :=
+  ⟨rfl, rfl, rfl, rfl, token.pending⟩
+
+/-- While a claim is held, every concurrent correlation is refused. -/
+theorem correlate_held_none {c : Client} (held : HeldClaim c) (t : Tenure) :
+    correlate c t = none := by
+  simp [correlate, held.busy]
+
+/-- Acquisition succeeds exactly when correlation does. -/
+theorem acquireClaim_isSome (c : Client) (t : Tenure) :
+    (acquireClaim c t).isSome = (correlate c t).isSome := by
+  simp [acquireClaim]
+
+/-- An acquired claim is exclusive: on the returned claimed state every concurrent arrival is
+refused by correlation and by acquisition. -/
+theorem acquireClaim_exclusive (p : (c' : Client) × HeldClaim c') (t' : Tenure) :
+    correlate p.1 t' = none ∧ acquireClaim p.1 t' = none := by
+  have hc := correlate_held_none p.2 t'
+  exact ⟨hc, by simp [acquireClaim, hc]⟩
+
+/-- Acquisition returns exactly the claimed state of the correlation token. -/
+theorem acquireClaim_eq {c : Client} {t : Tenure} {token : Claim c}
+    (h : correlate c t = some token) :
+    acquireClaim c t = some ⟨claimed token, token.held⟩ := by
+  simp [acquireClaim, h]
+
+/-- Committing the held claim on the claimed state is the one-step `step` on the free state:
+the two-phase claim refines the serialized decision exactly. -/
+theorem commitHeld_refines_step {α : Type} {c : Client} (token : Claim c) (now : Option Nat)
+    (d : Except Failure (Outcome α)) :
+    commitHeld (claimed token) now (.arrival token.held d) = step c now (.arrival token d) := by
+  cases d with
+  | error why => cases why <;> rfl
+  | ok r => rfl
+
+/-- Due-first commit of the held claim is the due-first arbitration of the free state. -/
+theorem commitHeldDueFirst_refines {α : Type} {c : Client} (token : Claim c)
+    (now : Option Nat) (d : Except Failure (Outcome α)) :
+    commitHeldDueFirst (claimed token) now (.arrival token.held d) =
+      if c.openCall && now.all (fun t => c.deadline < t) then step (α := Unit) c now .timer
+      else step c now (.arrival token d) := by
+  unfold commitHeldDueFirst
+  by_cases hd : (c.openCall && now.all (fun t => c.deadline < t)) = true
+  · have hd' : ((claimed token).openCall && now.all (fun t => (claimed token).deadline < t))
+        = true := hd
+    simp only [hd', hd, ↓reduceIte, commitHeld, step]
+    rfl
+  · have hd' : ¬ ((claimed token).openCall && now.all (fun t => (claimed token).deadline < t))
+        = true := hd
+    simp only [hd', hd, Bool.false_eq_true, ↓reduceIte]
+    exact commitHeld_refines_step token now d
+
+/-- Every arrival commit releases the reservation, on refusal, advisory, terminal and expiry. -/
+theorem commitHeld_arrival_releases {α : Type} {c : Client} (held : HeldClaim c)
+    (now : Option Nat) (d : Except Failure (Outcome α)) :
+    (commitHeld c now (.arrival held d)).call.claimed = false := by
+  cases d with
+  | error why =>
+    cases why <;> simp only [commitHeld, HeldClaim.refuse] <;> split <;> rfl
+  | ok r =>
+    simp only [commitHeld]
+    split
+    · cases r <;> rfl
+    · rfl
+
+/-- An expiring timer on the claimed state revokes the provisional claim and closes the call
+once. -/
+theorem commitHeld_timer_revokes (c : Client) (t : Nat) (live : c.openCall = true)
+    (late : c.deadline < t) :
+    (commitHeld (α := Unit) c (some t) .timer).call.claimed = false ∧
+      (commitHeld (α := Unit) c (some t) .timer).call.openCall = false ∧
+      (commitHeld (α := Unit) c (some t) .timer).timeout = some (timeoutName c) := by
+  simp [commitHeld, live, late, timeoutName]
+
+/-- A consumed claim cannot be re-validated: after the commit no held token for the returned
+state exists, so a stale token never commits twice. -/
+theorem check_after_commit_none {α : Type} {c : Client} (held : HeldClaim c)
+    (now : Option Nat) (d : Except Failure (Outcome α)) (t : Tenure) :
+    HeldClaim.check (commitHeld c now (.arrival held d)).call t = none := by
+  have r := commitHeld_arrival_releases held now d
+  simp [HeldClaim.check, r]
+
+/-- Re-validation succeeds only on a pending, claimed state of the observed tenure. -/
+theorem check_some {c : Client} {t : Tenure} {h : HeldClaim c} (ok : HeldClaim.check c t = some h) :
+    c.claimed = true ∧ c.openCall = true ∧ t = c.tenure := by
+  unfold HeldClaim.check at ok
+  split at ok
+  · rename_i hh
+    exact ⟨hh.2.2.2.2, hh.2.2.2.1, hh.1⟩
+  · cases ok
+
+/-- Serial second arrival: after a terminal first commit the call is closed, so any later
+arrival on the returned state is refused at the tie. -/
+theorem commitHeld_terminal_second_refused {α : Type} {c : Client} (held : HeldClaim c)
+    (now : Option Nat) (d : Except Failure (Outcome α))
+    (closed : (commitHeld c now (.arrival held d)).call.openCall = false) (t : Tenure) :
+    acquireClaim (commitHeld c now (.arrival held d)).call t = none ∧
+      correlate (commitHeld c now (.arrival held d)).call t = none := by
+  have hc : correlate (commitHeld c now (.arrival held d)).call t = none := by
+    simp [correlate, closed]
+  exact ⟨by simp [acquireClaim, hc], hc⟩
+
+/-- A call-expiry arrival (`.ttl`) on the claimed state closes the call and releases the claim,
+naming the timeout. -/
+theorem commitHeld_ttl_closes {α : Type} {c : Client} (held : HeldClaim c) (now : Option Nat) :
+    (commitHeld (α := α) c now (.arrival held (.error .ttl))).call.openCall = false ∧
+      (commitHeld (α := α) c now (.arrival held (.error .ttl))).call.claimed = false := by
+  simp [commitHeld]
+
+/-- A failed clock read (`.clockFailure`) on the claimed state closes the call and releases the
+claim, without a frame refusal record. -/
+theorem commitHeld_clock_closes {α : Type} {c : Client} (held : HeldClaim c) (now : Option Nat) :
+    (commitHeld (α := α) c now (.arrival held (.error .clockFailure))).call.openCall = false ∧
+      (commitHeld (α := α) c now (.arrival held (.error .clockFailure))).call.last = c.last := by
+  simp [commitHeld]
+
+namespace W0DClaim
+
+
+/-- Concrete regression: the first arrival acquires the claim; a second arrival racing on the
+claimed state is refused, and after a terminal value the call is closed and refuses again. -/
+theorem two_arrivals_regression :
+    (acquireClaim sampleClient ⟨1, 7, 0⟩).isSome = true ∧
+    ((acquireClaim sampleClient ⟨1, 7, 0⟩).bind fun p => acquireClaim p.1 ⟨1, 7, 0⟩).isNone = true ∧
+    ((acquireClaim sampleClient ⟨1, 7, 0⟩).map fun p =>
+      (commitHeld (α := Unit) p.1 (some 10) (.arrival p.2 (.ok (.value ())))).call.openCall) =
+        some false := by
+  decide
+
+end W0DClaim
+
 end UPProtocol.Wires.Rpc

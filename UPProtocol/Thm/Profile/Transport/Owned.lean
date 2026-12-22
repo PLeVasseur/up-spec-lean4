@@ -1389,4 +1389,79 @@ on a torn-down route, and an arena that is not bound to the route answers `NOT_F
 abandonment and to forgetting. The open route still allocates. -/
 theorem closed_route_controls : closedRouteChecks = true := by decide +kernel
 
+/-- A forwarding reservation must be admitted and leave both partitions in budget. -/
+theorem forward_allocation_checked (s t : BudgetedArena) (m : Message) (id : Nat)
+    (ok : allocateForwardBudgeted s m = .ok (id, t)) :
+    s.handle.acceptsForward m ∧ t.handle = s.handle ∧ withinBudget t := by
+  unfold allocateForwardBudgeted at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i accepted
+  split at ok <;> try contradiction
+  dsimp only at ok
+  split at ok <;> try contradiction
+  cases ok
+  exact ⟨by simpa only [Bool.not_eq_true', Bool.not_eq_false] using accepted, rfl, by assumption⟩
+
+/-- Forwarding retains the typed path's direction, route and sender ceiling precedence. -/
+theorem forward_allocation_limits (s : BudgetedArena) (m : Message)
+    (sender : s.handle.direction.hasSender) (known : Owned.routeKnown s.handle.core s.arena)
+    (full : liveSenders s ≥ s.budget.senderLimit) :
+    allocateForwardBudgeted s m = .error .senderBudgetExhausted := by
+  simp [allocateForwardBudgeted, sender, known, full]
+
+/-- A receive-only profile cannot be used to originate or forward a frame. -/
+theorem forward_receive_only (s : BudgetedArena) (m : Message) (id : Nat) (ev : Signal)
+    (no : s.handle.direction.hasSender = false) :
+    allocateForwardBudgeted s m = .error (.transportError .failedPrecondition) ∧
+      sendForwardSpanBudgeted s id ev = (.failedPrecondition, s) := by
+  simp [allocateForwardBudgeted, sendForwardSpanBudgeted, no]
+
+/-- Successful forward submission rechecks the stored message and preserves the exact
+binding successor, including its single copy record for a nonempty transfer. -/
+theorem forward_submission_checked (s : BudgetedArena) (id : Nat) (ev : Signal)
+    (ok : (sendForwardSpanBudgeted s id ev).1 = .ok) :
+    ∃ block, s.arena.live.lookup id = some (.sender block) ∧
+      s.handle.acceptsForward block.message ∧
+      (sendForwardSpanBudgeted s id ev).2.arena = (Owned.send s.handle.core s.arena id ev).2 ∧
+      withinBudget (sendForwardSpanBudgeted s id ev).2 := by
+  unfold sendForwardSpanBudgeted at ok ⊢
+  split at ok <;> try contradiction
+  rename_i dir
+  split at ok <;> try contradiction
+  rename_i known
+  split at ok <;> try contradiction
+  rename_i block found
+  split at ok <;> try contradiction
+  rename_i good
+  dsimp only at ok
+  split at ok <;> try contradiction
+  rename_i room
+  refine ⟨block, found, ?_, ?_⟩
+  · simpa only [Bool.not_eq_true', Bool.not_eq_false] using good
+  · simp only [dir, known, good, Bool.false_eq_true, ↓reduceIte]
+    rw [ite_eq_left room]
+    exact ⟨rfl, room⟩
+
+/-- With wire ID 1, a frame tagged 13 can only use forwarding. The sender writes the
+original span and the only copy event transfers its two bytes into middleware. -/
+theorem forward_foreign_encoding_regression :
+    let h := borrowedHandle.core
+    let attached := (Owned.manage h { bound := some h.route } (.attach 0)).2
+    let ready : BudgetedArena :=
+      { handle := borrowedHandle, budget := tightBudget, checked := by decide,
+        arena := (Owned.manage h attached .activate).2 }
+    let m := { borrowedMsg with encoding := some 13 }
+    allocateBudgeted ready m = .error (.transportError .invalidArgument) ∧
+      (do
+        let (id, s) ← allocateForwardBudgeted ready m
+        let (code, next) := sendForwardSpanBudgeted s id .normal
+        return (s.arena.copies, (sendBudgeted s id .normal).1, code, next.arena.copies,
+          next.arena.live.lookup s.arena.next)) =
+        (Except.ok ([], UCode.invalidArgument, UCode.ok, [⟨0,1,2⟩], some (Block.middleware m)) :
+          Except BudgetError (List Copy × UCode × UCode × List Copy × Option Block)) := by
+  exact ⟨rfl, rfl⟩
+
 end UPProtocol.Profile.Transport.Owned

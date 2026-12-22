@@ -696,8 +696,7 @@ private theorem unregisteredStep_preserves_none {k : Registration} {s t : Servic
           | true => exact h
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte]
-            cases (s.config.denied.contains k'.pattern.source.authority ||
-                k'.pattern.sink.any (fun u => s.config.denied.contains u.authority)) with
+            cases patternDenied s.config k'.pattern with
             | true => exact h
             | false =>
               simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1986,18 +1985,28 @@ def fixtureParser : TextParser where
 
 /-! ## W0C-HAMMERFIX-A1 `H2-02`: resolved authority checks; `H3-04`: draining unregistration -/
 
-/-- A barred pattern is refused with `PermissionDenied` before capacity, repeats and support. -/
+/-- A barred new pattern is refused after validity, duplicate and capacity checks. -/
 theorem registerChecked_denied (s : Service) (k : Registration) (hp : s.config.push = true)
-    (hv : k.pattern.valid = true) (hd : patternDenied s.config k.pattern = true) :
+    (hv : k.pattern.valid = true) (hd : patternDenied s.config k.pattern = true)
+    (hn : s.listeners.contains k = false)
+    (hc : s.listeners.length < s.config.limit ∧
+      (s.listeners.filter (·.pattern == k.pattern)).length < s.config.perPattern) :
     registerChecked s k = (.permissionDenied, s) := by
-  simp [registerChecked, hp, hv, hd]
+  have hn' : k ∉ s.listeners := by simpa using hn
+  have hc' : ¬(s.listeners.length ≥ s.config.limit ||
+      (s.listeners.filter (·.pattern == k.pattern)).length ≥ s.config.perPattern) := by
+    simp [Nat.not_le.mpr hc.1, Nat.not_le.mpr hc.2]
+  simp [registerChecked, register, hp, hv, hd, hn', hc']
 
-/-- While any authority is denied, a wildcard source filter is refused with `PermissionDenied`
-(`req~utransport-registerlistener-permission-denied~1`). -/
+/-- A wildcard source is barred when the configured denied list is nonempty and the
+new-registration capacity checks pass. -/
 theorem registerChecked_wildcard (s : Service) (k : Registration) (hp : s.config.push = true)
     (hv : k.pattern.valid = true) (hw : k.pattern.source.authority = "*")
-    (hne : s.config.denied ≠ []) : registerChecked s k = (.permissionDenied, s) := by
-  apply registerChecked_denied s k hp hv
+    (hne : s.config.denied ≠ []) (hn : s.listeners.contains k = false)
+    (hc : s.listeners.length < s.config.limit ∧
+      (s.listeners.filter (·.pattern == k.pattern)).length < s.config.perPattern) :
+    registerChecked s k = (.permissionDenied, s) := by
+  apply registerChecked_denied s k hp hv _ hn hc
   cases h : s.config.denied with
   | nil => exact absurd h hne
   | cons x xs => simp [patternDenied, authorityDenied, hw, h]
@@ -2044,11 +2053,69 @@ theorem arriveChecked_commits_shown (s : Service) (pdu : Option Message) (now : 
       subst he
       simp only [List.mem_filter] at hmem
       obtain ⟨hshown, _⟩ := hmem
-      by_cases hd : messageDenied s.config m = true
-      · simp [hd] at hshown
-      · simp only [Option.any_some, hd, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
-          Bool.not_eq_true'] at hshown
-        exact ⟨hshown.1, hshown.2⟩
+      simpa using hshown
+
+/-- The two registration entry points use one decision table. -/
+theorem register_priority_agrees (s : Service) (k : Registration) :
+    registerChecked s k = register s k := rfl
+
+/-- The compatibility result keeps the generation and origin of each concurrent wait. -/
+theorem unregister_wait_retained (s t : Service) (k : Registration) (caller : Option Nat)
+    (p : PendingUnregister) (wait : startUnregister s k caller = (.waiting p, t)) :
+    (unregister s k caller).2.pendingUnregister = p :: t.pendingUnregister := by
+  simp [unregister, wait]
+
+/-- A wait cannot be resumed through the wrapper without its saved identity. -/
+theorem resumePending_unknown (s : Service) (p : PendingUnregister)
+    (absent : p ∉ s.pendingUnregister) : resumePending s p = (some .notFound, s) := by
+  simp [resumePending, absent]
+
+private theorem scan_source (p : Pattern) (name : Option String) (now : Nat)
+    (xs : List (Option Message)) (m : Message) (hit : (scan p name now xs).1 = some m) :
+    some m ∈ xs := by
+  induction xs with
+  | nil => contradiction
+  | cons x xs ih =>
+    cases x with
+    | none => exact .tail _ (ih hit)
+    | some v =>
+      simp only [scan] at hit
+      split at hit
+      · exact .tail _ (ih hit)
+      · split at hit
+        · cases hit
+          exact .head _
+        · exact .tail _ (ih hit)
+
+/-- Every delivered message was present in the incoming queue and passed the current ACL. -/
+theorem receive_authorized (s : Service) (p : Pattern) (now : Nat) (m : Message)
+    (ok : (receive s p now).1 = .ok m) :
+    some m ∈ s.fifo ∧ messageDenied s.config m = false := by
+  let clean := s.fifo.filter fun pdu => !pdu.any (messageDenied s.config)
+  have hit : (scan p s.config.localName now clean).1 = some m := by
+    unfold receive at ok
+    split at ok
+    · contradiction
+    · change ((scan p s.config.localName now clean).1.elim
+        (.error .notFound) Except.ok : Except UCode Message) = .ok m at ok
+      cases h : (scan p s.config.localName now clean).1 <;> simp [h] at ok
+      subst m
+      rfl
+  simpa [clean] using scan_source p s.config.localName now clean m hit
+
+/-- A denied arrival cannot spend queue capacity or callback identities on either entry. -/
+theorem denied_arrival_inert (s : Service) (m : Message) (now : Nat)
+    (denied : messageDenied s.config m) :
+    arrive s (some m) now = s ∧ arriveChecked s (some m) now = s := by
+  have empty (xs : List Registration) : xs.filter (fun _ => false) = [] := by
+    induction xs <;> simp_all
+  simp [arriveChecked, arrive, denied, empty]
+
+/-- Old denied entries are invisible and cannot hide the earliest allowed match. -/
+theorem denied_head_skipped (s : Service) (p : Pattern) (now : Nat) (m : Message)
+    (pull : s.config.pull) (denied : messageDenied s.config m) :
+    receive { s with fifo := some m :: s.fifo } p now = receive s p now := by
+  simp [receive, pull, denied]
 
 namespace HammerFixA1
 
@@ -2065,19 +2132,59 @@ private def secretMsg : Message :=
     source := ⟨"ecusecret", 1, 1, 1, 0x8000⟩, sink := none, ttl := none }
 private def emptyLocalMsg : Message := { secretMsg with source := ⟨"", 1, 1, 1, 0x8000⟩ }
 
+/-- An existing wildcard listener, installed directly (the wildcard is no longer registrable on
+this configuration), together with its generation. -/
+private def seededWildcard : Service :=
+  { secretSvc with listeners := [wildcardReg], generations := [(wildcardReg, 0)]
+                   nextGeneration := 1 }
+private def otherMsg : Message := { secretMsg with source := ⟨"ecuother", 1, 1, 1, 0x8000⟩ }
+
 /-- `H2-02` regression on the Hammer-2 fixture: the wildcard and empty-local registrations are
-refused like the direct one, the authority check precedes capacity, the gate resolves the empty
-local authority, and even a raw-registered wildcard listener never starts the denied callback. -/
+refused like the direct one, capacity precedes denial, the gate resolves the empty local
+authority, and an existing wildcard listener (seeded directly, since `register` now refuses the
+wildcard) never starts the denied callback, while the same listener does start one for an
+allowed authority. -/
 theorem h2_02_authority_regression :
     (registerChecked secretSvc directReg).1 = .permissionDenied ∧
     (registerChecked secretSvc wildcardReg).1 = .permissionDenied ∧
     (registerChecked secretSvc emptyLocalReg).1 = .permissionDenied ∧
     (registerChecked { config := { secretCfg with limit := 0 } } directReg).1 =
-      .permissionDenied ∧
+      .resourceExhausted ∧
     gate secretCfg emptyLocalMsg = none ∧
-    (arriveChecked (register secretSvc wildcardReg).2 (some secretMsg) 10).owed = [] ∧
-    (dispatch (arrive (register secretSvc wildcardReg).2 (some secretMsg) 10) 10).1 = none := by
+    seededWildcard.listeners = [wildcardReg] ∧
+    (arriveChecked seededWildcard (some secretMsg) 10).owed = [] ∧
+    (dispatch (arrive seededWildcard (some secretMsg) 10) 10).1 = none ∧
+    (arriveChecked seededWildcard (some otherMsg) 10).owed.length = 1 ∧
+    (dispatch (arrive seededWildcard (some otherMsg) 10) 10).1.isSome = true := by
   decide
+
+/-- (`BM-02`) A fresh registration (not already listed) whose resolved authority is denied is
+never newly listed by `register`. A repeat of an already listed registration is outside this
+statement: `register` checks repeats before denial and leaves an existing listing as it is. -/
+theorem register_denied_not_listed (s : Service) (k : Registration)
+    (fresh : s.listeners.contains k = false) (denied : patternDenied s.config k.pattern = true) :
+    k ∉ (register s k).2.listeners := by
+  have notMem : k ∉ s.listeners := by simpa using fresh
+  unfold register
+  dsimp only
+  repeat (first | exact notMem | split)
+  all_goals simp_all
+
+/-- A barred arrival is inert and an already queued denied PDU is purged. -/
+theorem denied_fifo_regression :
+    arriveChecked secretSvc (some secretMsg) 10 = secretSvc ∧
+    arrive secretSvc (some emptyLocalMsg) 10 = secretSvc ∧
+    receive { secretSvc with fifo := [some secretMsg] } directReg.pattern 10 =
+      (.error .notFound, secretSvc) := by exact ⟨rfl, rfl, rfl⟩
+
+/-- An outside call can resume the saved generation after its callback returns. -/
+theorem unregister_resume_regression :
+    let busy := (dispatch queued 1000).2
+    let wait := unregister busy registration none
+    let token : PendingUnregister := ⟨registration, 0, none⟩
+    let done := resumePending (returned wait.2 0) token
+    wait.1 = none ∧ wait.2.pendingUnregister = [token] ∧
+      done.1 = some .ok ∧ done.2.pendingUnregister = [] ∧ done.2.listeners = [] := by decide
 
 private def pushCfg : Config := { mapping := .cloudEvents, localName := some "local", limit := 2 }
 private def msg (n : Nat) : Message :=

@@ -1,12 +1,15 @@
-import UPProtocol.Spec.Basics.Proto
+import UPProtocol.Spec.Wires.Protobuf
+import UPProtocol.Thm.Basics.Fields
+import UPProtocol.Thm.Basics.Rpc
 
 /-!
-# Protobuf wire proofs, round-trips and submessage width checks
+# Protobuf wire proofs, round-trips, submessage width checks and registrations
 
 ## Main definitions
 `uuid?`, `uri?`, `mergeUUri?`, `batch?`, `status?`, `uattributes?`, `umessage?`, `writeStatus?`,
 `uattributes`, `writeAttributes?`, `umessage` and `writeMessage?` implement the supported
-protobuf wire language.
+protobuf wire language. `statusCodec` and `rpcCodec` register it with the wire-agnostic hooks of
+`UPProtocol.Basics`; `renderFields` renders format-neutral schema fields.
 
 ## Main theorems
 Universal proofs: `little_inverse`, `uuid_round_trip`, `uri_round_trip`, `status_round_trip`,
@@ -16,12 +19,23 @@ Universal proofs: `little_inverse`, `uuid_round_trip`, `uri_round_trip`, `status
 `readAttributes_rejects_overwidth_endpoint`, `umessage_rejects_overwidth_encoding`,
 `umessage_rejects_overwidth_endpoint`, `umessage_fragments_reject_bad_attr` and
 `mergeUUri_rejects_bad_fragment`.
+Registrations: `statusCodec_lawful`, `rpcCodec_lawful`, `statusCodec_encodeEmpty` and the
+protobuf instances of the parametric `UPProtocol.Basics.Rpc` results
+(`produced_error_decodes_matching`, `malformed_detail_refused`, `produce_rejects_oversized_message`,
+`produce_rejects_oversized_detail`, `produce_message_length_boundary`).
+Submission boundary: `decode_rawOfDecoded_toDecoded`, `sendWire_unknown_kind`,
+`sendBytes_malformed_stops_before_send` and `sendBytes_writeMessage_eq_send`.
+Explicit-default schema rendering: `uriFields_decode`, `uriFields_decode_equiv`,
+`statusFields_decode` and `statusFields_decode_equiv`.
 Finite executable regression vectors: `unknown_fields_and_groups_skipped`,
 `umessage_fragment_width_rejected` and `ancestor_stage5_vectors`.
 
 ## up-spec References
 basics/uuid.adoc:133–148, `req~uuid-proto-read~1`, `req~uuid-proto-write~1`.
 basics/uri.adoc:104–162,220–222,273–330, `req~uri-data-model-proto-read-width-type-id~2`,
+`req~uri-data-model-proto-read-width-instance-id~2`,
+`req~uri-data-model-proto-read-width-version-major~2`,
+`req~uri-data-model-proto-read-width-resource-id~2`,
 `dsn~uri-schema-generation-no-trial~1`, `dsn~uri-schema-generation-adapter-explicit~1`,
 `dsn~uri-schema-generation-no-default~3`.
 basics/error_model.adoc:37–93, `req~ustatus-data-model-impl~4`,
@@ -30,11 +44,16 @@ basics/uattributes.adoc:63–85, `req~uattributes-data-model-proto-write~2`,
 `req~uattributes-data-model-proto-read~2`, `req~uattributes-data-model-proto-read-width~2`.
 basics/umessage.adoc:57–98, `req~umessage-data-model-proto-read~1`,
 `req~umessage-data-model-proto-write~1`.
+basics/error_model.adoc:220–314, `dsn~service-error-model-error-status-code~1`,
+`dsn~service-error-model-failed-rpc-mismatch-diagnostic~1`,
+basics/payload_encoding_registry.adoc:100–217.
 up-core-api/uprotocol/v1/uri.proto:25–58, uuid.proto:24–27, ustatus.proto:27–41,
 uattributes.proto:29–73, umessage.proto:27–35.
 -/
 
-namespace UPProtocol.Basics.Proto
+namespace UPProtocol.Wires.Protobuf
+
+open UPProtocol.Basics
 
 /-- Each fixed-width word round-trips in the presence of arbitrary following fields. -/
 theorem little_inverse (k n : Nat) (tail : Bytes) (h : n < 256 ^ k) :
@@ -1509,10 +1528,12 @@ theorem fields_prefix_append_none (d : Descriptor) (k1 : Nat) (f0 f1 : Fields) (
                   exact ih f0 after hpre fuel'
           · simp [hkv, guard, failure, Alternative.failure] at hpre
 
-/-- Universal `UUri` width-rejection theorem (`req~uri-data-model-proto-read-width-type-id~2` and
-all three siblings): any over-width numeric occurrence for any known field of `d` after any valid
-prefix `pre` and before any arbitrary suffix `suf` (including a later valid overwrite) fails
-`fields?` at every fuel and fails `uri? d`. -/
+/-- Universal `UUri` width-rejection theorem (`req~uri-data-model-proto-read-width-type-id~2`,
+`req~uri-data-model-proto-read-width-instance-id~2`,
+`req~uri-data-model-proto-read-width-version-major~2` and
+`req~uri-data-model-proto-read-width-resource-id~2`): any over-width numeric occurrence for any
+known field of `d` after any valid prefix `pre` and before any arbitrary suffix `suf` (including
+a later valid overwrite) fails `fields?` at every fuel and fails `uri? d`. -/
 theorem fields_rejects_overwidth (d : Descriptor) (k1 : Nat) (f0 f1 : Fields)
     (pre occ suf rest after : Bytes) (key n : Nat)
     (hpre : fields? (some d) k1 f0 pre = some f1)
@@ -2254,4 +2275,548 @@ theorem innerNonMinSink_rejected_by_general : umessage? .current innerNonMinSink
     (by decide) (Or.inr rfl) rfl (by decide) (fun f => ⟨0, f, rfl⟩)
     (by decide) rfl rfl (by decide) (by decide)
 
-end UPProtocol.Basics.Proto
+/-! ## Lossless wire-decoding to checked-submission boundary (`CA-01:B02`)
+
+Relocated from `UPProtocol.Thm.Basics.UAttributes` together with the bridges themselves
+(`req~uattributes-data-model-proto-read~2`, `req~uattributes-data-model-proto-write~2`,
+`req~umessage-data-model-proto-read~1`, `req~umessage-data-model-proto-write~1`). -/
+
+/-- `rawOfDecoded` is a lossless left inverse to `toDecoded` through `decode?`. -/
+theorem decode_rawOfDecoded_toDecoded (a : UAttributes) :
+    decode? (rawOfDecoded (toDecoded a)) = some a := by
+  simpa [rawOfDecoded, toDecoded, encode, rebind] using header_round_trip a
+
+/-- An unknown signed `kind` decoded from protobuf bytes fails checked submission (`sendWireWith`)
+with `.invalid`, even under competing contract, domain or runtime failures. -/
+theorem sendWire_unknown_kind (policy : TraceExtensionPolicy) (m : WireMessage)
+    (early late : Option (RefusalCode × Nat)) (inside : Bool)
+    (bad : m.attributes.kind < 0 ∨ 4 < m.attributes.kind) :
+    sendWireWith policy m early inside late = .invalid := by
+  have hdec : decode? (rawOfDecoded m.attributes) = none := unknown_type _ bad
+  simp [sendWireWith, sendRawWith, hdec, sendWith, canSendWith]
+
+/-- Malformed protobuf bytes fail decoding in `sendBytesWith` and stop with `none` before send
+validation ever runs (`req~umessage-data-model-proto-read~1`). -/
+theorem sendBytes_malformed_stops_before_send (d : Descriptor)
+    (policy : TraceExtensionPolicy) (bs : Bytes)
+    (early late : Option (RefusalCode × Nat)) (inside : Bool)
+    (hbad : umessage? d bs = none) :
+    sendBytesWith d policy bs early inside late = none := by
+  simp [sendBytesWith, hbad]
+
+/-- End-to-end write -> read -> submission coherence: bytes emitted by `writeMessage?` for a
+typed message decode losslessly and yield the exact same `sendWith` decision. -/
+theorem sendBytes_writeMessage_eq_send (policy : TraceExtensionPolicy) (a : UAttributes)
+    (payload : Option Bytes) (bs : Bytes)
+    (early late : Option (RefusalCode × Nat)) (inside : Bool)
+    (hw : writeMessage? ⟨toDecoded a, payload⟩ = some bs) :
+    sendBytesWith .current policy bs early inside late =
+      some (sendWith policy ⟨some a, payload⟩ early inside late) := by
+  have hrt := writeMessage_round_trip ⟨toDecoded a, payload⟩ bs hw
+  simp [sendBytesWith, hrt, sendWireWith, sendRawWith, decode_rawOfDecoded_toDecoded]
+
+
+private def samplePub (tr : Option String) : UMessage :=
+  { attributes := some {
+      kind := .publish
+      id := some ⟨0x03E87000, 0x8000000000000001⟩
+      source := some ⟨"device1", 1, 1, 1, 0x8001⟩
+      traceparent := tr } }
+
+-- B02 end-to-end wire regressions: valid write->send, unknown kind refused at send, malformed
+-- bytes stopping before send (`none`), and omitted/empty attributes failing validation at send.
+#guard (do
+  let a ← (samplePub none).attributes
+  let bs ← writeMessage? ⟨toDecoded a, none⟩
+  sendBytes .current bs none true none) = some (.handed (samplePub none))
+#guard (umessage? .current [10, 2, 16, 99]).any (fun m => m.attributes.kind == 99)
+#guard sendBytes .current [10, 2, 16, 99] none true none = some .invalid
+#guard sendBytes .current [] none true none = some .invalid
+#guard sendBytes .current [10, 0] none true none = some .invalid
+#guard sendBytes .current (block 10 [96, 128, 128, 4]) none true none = none
+#guard sendBytes .current [255] none true none = none
+
+
+/-- The protobuf `UAttributes` TTL default elision: an implicit-presence `ttl` (field 6, key 48)
+of zero writes no field (the protobuf half of `UPProtocol.Basics.ttl_presence_loss`). -/
+theorem ttl_default_elided : scalar 48 0 = [] := by decide
+
+/-! ## Registrations with the wire-agnostic hooks -/
+
+/-- Protobuf announces payload encoding identifier `2`. -/
+theorem statusCodec_encoding : statusCodec.encoding = 2 ∧ rpcCodec.encoding = 2 := ⟨rfl, rfl⟩
+
+/-- A protobuf message with no fields is zero octets: the registered `encodeEmpty` is the
+rendering of the empty field list, and the fieldless example response is the present empty
+payload (`OPT1B-R2-1`). -/
+theorem statusCodec_encodeEmpty :
+    statusCodec.encodeEmpty = renderFields [] ∧ rpcCodec.encodeEmpty = [] ∧
+    Basics.Rpc.Outcome.empty.bytes rpcCodec = some [] := ⟨rfl, rfl, rfl⟩
+
+/-- The protobuf `UStatus` registration is lawful: every representable status reads back. -/
+theorem statusCodec_lawful : statusCodec.Lawful := by
+  intro s h
+  have ⟨hmsg, hdet⟩ := (statusRepresentable_iff s).mp h
+  exact status_round_trip s hmsg hdet
+
+/-- The protobuf example-RPC registration is lawful. -/
+theorem rpcCodec_lawful : rpcCodec.Lawful := statusCodec_lawful
+
+/-- The protobuf `reading` response is the `uint32` field 1 (`tag 8`) of its exact value. -/
+theorem outcome_bytes_reading (n : Scalar32) :
+    (Basics.Rpc.Outcome.reading n).bytes rpcCodec = some (scalar 8 n.val) := rfl
+
+/-- Protobuf instance of `UPProtocol.Basics.Rpc.malformed_detail_refused`: production refuses an
+outcome whose detail is not a decodable Any envelope. -/
+theorem malformed_detail_refused (m : UMessage) (log : History) (rev t b : Nat)
+    (msg : Option String) (ds : List Bytes) (bad : ds.all anyValid = false) :
+    Basics.Rpc.produce? rpcCodec m (.offline (some (msg, ds))) log rev t b = none := by
+  apply UPProtocol.Basics.Rpc.malformed_detail_refused
+  apply Bool.eq_false_iff.mpr
+  intro h
+  have ⟨_, hdet⟩ := (statusRepresentable_iff _).mp h
+  have hall : ds.all anyValid = true :=
+    List.all_eq_true.mpr fun d hd => (hdet d hd).1
+  rw [hall] at bad
+  cases bad
+
+/-- `CA-01:B08` (`req~ustatus-data-model-proto-write~2`,
+`dsn~service-error-model-error-status-code~1`), protobuf instance of
+`UPProtocol.Basics.Rpc.produced_error_decodes_matching`: checked error responses carry a
+`UStatus` payload that decodes via `status?` to the exact emitted `UStatus` whose `code` equals the
+outer `commstatus`, and extract cleanly as `.matched` when consumed. -/
+theorem produced_error_decodes_matching (req out : UMessage) (q : UAttributes)
+    (msg : Option String) (ds : List Bytes) (log log' : History) (rev t b : Nat)
+    (hq : req.attributes = some q)
+    (h : Basics.Rpc.produce? rpcCodec req (.offline (some (msg, ds))) log rev t b =
+      some (out, log')) :
+    let expected : UStatus := ⟨ofUCode .unavailable, msg, ds⟩
+    out.payload = some (status expected) ∧
+    out.payload.bind status? = some expected ∧
+    out.attributes.bind (·.commstatus) = some expected.code ∧
+    Basics.Rpc.consume statusCodec q out true = some (.failed expected.code (.matched expected)) :=
+  UPProtocol.Basics.Rpc.produced_error_decodes_matching rpcCodec rpcCodec_lawful req out q msg ds
+    log log' rev t b hq h
+
+/-- `CA-01:B08` (P40 witness refutation): `produce?` refuses any offline error message whose UTF-8
+byte length is `2^31` or larger before emitting bytes. -/
+theorem produce_rejects_oversized_message (req : UMessage) (msg : String)
+    (ds : List Bytes) (log : History) (rev t b : Nat) (h : 2^31 ≤ msg.toUTF8.size) :
+    Basics.Rpc.produce? rpcCodec req (.offline (some (some msg, ds))) log rev t b = none :=
+  UPProtocol.Basics.Rpc.malformed_detail_refused rpcCodec req log rev t b (some msg) ds
+    (statusRepresentable_message_overflow (ofUCode .unavailable) msg ds h)
+
+/-- `CA-01:B08`: `produce?` refuses any offline error carrying an `Any` detail of `2^31` or more
+bytes before emitting bytes. -/
+theorem produce_rejects_oversized_detail (req : UMessage) (msg : Option String)
+    (d : Bytes) (ds : List Bytes) (log : History) (rev t b : Nat)
+    (hmem : d ∈ ds) (hlen : 2^31 ≤ d.length) :
+    Basics.Rpc.produce? rpcCodec req (.offline (some (msg, ds))) log rev t b = none :=
+  UPProtocol.Basics.Rpc.malformed_detail_refused rpcCodec req log rev t b msg ds
+    (statusRepresentable_detail_overflow (ofUCode .unavailable) msg d ds hmem hlen)
+
+/-- Symbolic first-overflow boundary for `Outcome.wellFormed`: UTF-8 length `2^31 - 1` passes while
+`2^31` fails. -/
+theorem produce_message_length_boundary (okMsg badMsg : String)
+    (hok : okMsg.toUTF8.size = 2^31 - 1) (hbad : badMsg.toUTF8.size = 2^31) :
+    (Basics.Rpc.Outcome.offline (some (some okMsg, []))).wellFormed rpcCodec = true ∧
+    (Basics.Rpc.Outcome.offline (some (some badMsg, []))).wellFormed rpcCodec = false := by
+  constructor
+  · exact (statusRepresentable_iff _).mpr
+      ⟨fun _ hm => by cases hm; omega, by simp⟩
+  · exact statusRepresentable_message_overflow _ badMsg [] (by omega)
+
+/-- The aborted-status vector used by the codec-parametric execution diagnostics fixture
+(`UPProtocol.Thm.Execution.Rpc`, R3-PC-01). -/
+theorem aborted_status_vector :
+    writeStatus? ⟨ofUCode .aborted, none, []⟩ = some [8, 10] ∧
+    status? [8, 10] = some ⟨ofUCode .aborted, none, []⟩ := by decide
+
+/-- A malformed `Any` detail is not representable, so a protobuf-bound provider never produces a
+diagnostic for it; the raw receive serializer still writes a retained status. -/
+theorem malformed_detail_vector :
+    statusRepresentable ⟨ofUCode .internal, none, [[0]]⟩ = false ∧
+    status ⟨-1, none, [[0]]⟩ ≠ [] := by decide
+
+/-- Consumer-side detail interpretation under the Protobuf `UStatus` registration. -/
+private abbrev interpretProto := Basics.Rpc.interpret statusCodec
+
+-- B05 (relocated from `UPProtocol.Thm.Basics.Rpc`): matched vs diagnostic-only UStatus
+-- classification under the Protobuf registration, across matched, omitted-zero,
+-- mismatched canonical, unrecognized positive/negative and malformed controls.
+#guard interpretProto (some 14) (some 2) (some [8, 14]) true = .failed 14 (.matched { code := 14 })
+#guard interpretProto (some 14) (some 2) (some []) true = .failed 14 (.diagnosticOnly { code := 0 })
+#guard interpretProto (some 14) (some 2) (some [8, 3]) true =
+  .failed 14 (.diagnosticOnly { code := 3 })
+#guard interpretProto (some 99) (some 2) (some []) true = .failed 99 (.diagnosticOnly { code := 0 })
+#guard interpretProto (some 99) (some 2) (some [8, 99]) true = .failed 99 (.matched { code := 99 })
+#guard interpretProto (some (-17)) (some 2) (some (status { code := -17 })) true =
+  .failed (-17) (.matched { code := -17 })
+#guard interpretProto (some (-17)) (some 2) (some [8, 14]) true =
+  .failed (-17) (.diagnosticOnly { code := 14 })
+#guard interpretProto (some 14) (some 2) (some [8]) true = .failed 14 .absent
+#guard interpretProto (some 14) (some 2) (some [8, 14]) false = .failed 14 .absent
+#guard interpretProto (some 14) (some 3) (some [8, 14]) true = .failed 14 .absent
+
+
+/-! ## Explicit-default rendering of format-neutral schema fields
+
+Relocated from `UPProtocol.Thm.Execution.Streamer` (formerly `Execution.Proto.uri_decode_basics`,
+`Execution.Proto.uri_decode_equiv`, `Execution.Proto.status_decode_basics` and
+`Execution.Proto.status_decode_equiv` over the removed `Execution.Proto` writer). The statements
+cover the shared layouts `UPProtocol.Basics.uriFields` and `UPProtocol.Basics.statusFields` for
+every `UUri` and every canonical status; `UPProtocol.Execution.Uri.fields` and
+`UPProtocol.Execution.Status.fields` instantiate them definitionally. -/
+
+/-- Explicit-default scalar field (ten-group key and value). -/
+private def xscalar (tag v : Nat) : Bytes := varint 10 (8 * tag) ++ varint 10 v
+
+/-- Explicit-default length-delimited field. -/
+private def xblob (tag : Nat) (b : Bytes) : Bytes :=
+  varint 10 (8 * tag + 2) ++ varint 10 b.length ++ b
+
+private theorem renderFields_map_bytes (t : Nat) (l : List Bytes) :
+    renderFields (l.map (Field.bytes t)) = l.flatMap (xblob t) := by
+  induction l with
+  | nil => simp [renderFields]
+  | cons d ds ih => simp [renderFields, renderField, ih, xblob, List.append_assoc]
+
+private theorem render_uriFields (host : String) (t i m r : Nat) :
+    renderFields (uriFields host t i m r) = xblob 1 host.toUTF8.data.toList ++
+      (xscalar 2 t ++ (xscalar 3 i ++ (xscalar 4 m ++ xscalar 5 r))) := by
+  simp [renderFields, renderField, uriFields, xblob, xscalar, List.append_assoc]
+
+private theorem render_statusFields (c : Nat) (msg : Option String) (ds : List Bytes) :
+    renderFields (statusFields c msg ds) = xscalar 1 c ++
+      msg.toList.flatMap (fun m => xblob 2 m.toUTF8.data.toList) ++ ds.flatMap (xblob 3) := by
+  cases msg <;>
+    simp [statusFields, renderFields, renderField, renderFields_map_bytes, xscalar, xblob,
+      List.append_assoc]
+
+private theorem varint_fuel_eq (k₁ k₂ n : Nat) (p₁ : 0 < k₁) (p₂ : 0 < k₂)
+    (h₁ : n < 128 ^ k₁) (h₂ : n < 128 ^ k₂) :
+    varint k₁ n = varint k₂ n := by
+  induction k₁ generalizing k₂ n with
+  | zero => omega
+  | succ a ih =>
+    cases k₂ with
+    | zero => omega
+    | succ b =>
+      rw [varint, varint]
+      split
+      · rfl
+      · rename_i hge
+        have pa : 0 < a := by cases a <;> simp_all <;> omega
+        have pb : 0 < b := by cases b <;> simp_all <;> omega
+        rw [Nat.pow_succ] at h₁ h₂
+        have ha : n / 128 < 128 ^ a := (Nat.div_lt_iff_lt_mul (k := 128) (by decide)).mpr h₁
+        have hb : n / 128 < 128 ^ b := (Nat.div_lt_iff_lt_mul (k := 128) (by decide)).mpr h₂
+        congr 1
+        exact ih b (n / 128) pa pb ha hb
+
+private theorem varint_ten_five (n : Nat) (h : n < 128 ^ 5) :
+    varint 10 n = varint 5 n :=
+  varint_fuel_eq 10 5 n (by decide) (by decide) (by omega) h
+
+private theorem string_round_trip_data (s : String) :
+    string? s.toUTF8.data.toList = some s := by
+  unfold string?
+  have h : (⟨s.toUTF8.data.toList.toArray⟩ : ByteArray) = s.toByteArray := by
+    cases hb : s.toByteArray
+    simp [String.toUTF8, hb]
+  rw [h]
+  simp [String.fromUTF8?, s.isValidUTF8, String.fromUTF8]
+
+private theorem utf8_data_length (s : String) : s.toUTF8.data.toList.length = s.toUTF8.size := by
+  cases s.toUTF8; simp [ByteArray.size]
+
+private theorem fields_render_scalar2 (k : Nat) (f : Fields)
+    (n : Nat) (tail : Bytes) (hn : n < 65536) :
+    fields? (some .current) (k + 1) f (xscalar 2 n ++ tail) =
+      fields? (some .current) k { f with entity := some n } tail := by
+  have hv5 := varint_ten_five n (by omega)
+  have hkey : varint 10 (8 * 2) = [16] := by decide
+  have hrv := varint_inverse 5 n tail (by decide) (by omega)
+  have h32 : n < 2^32 := by omega
+  unfold xscalar
+  rw [hkey, hv5, List.append_assoc, List.singleton_append, fields?]
+  simp [readVar, keyValid,
+    maxField, knownUriNumeric,
+    limit, hrv, h32, hn, guard]
+
+private theorem fields_render_scalar3 (k : Nat) (f : Fields)
+    (n : Nat) (tail : Bytes) (hn : n < 65536) :
+    fields? (some .current) (k + 1) f (xscalar 3 n ++ tail) =
+      fields? (some .current) k { f with third := some n } tail := by
+  have hv5 := varint_ten_five n (by omega)
+  have hkey : varint 10 (8 * 3) = [24] := by decide
+  have hrv := varint_inverse 5 n tail (by decide) (by omega)
+  have h32 : n < 2^32 := by omega
+  unfold xscalar
+  rw [hkey, hv5, List.append_assoc, List.singleton_append, fields?]
+  simp [readVar, keyValid,
+    maxField, knownUriNumeric,
+    limit, hrv, h32, hn, guard]
+
+private theorem fields_render_scalar4 (k : Nat) (f : Fields)
+    (n : Nat) (tail : Bytes) (hn : n < 256) :
+    fields? (some .current) (k + 1) f (xscalar 4 n ++ tail) =
+      fields? (some .current) k { f with fourth := some n } tail := by
+  have hv5 := varint_ten_five n (by omega)
+  have hkey : varint 10 (8 * 4) = [32] := by decide
+  have hrv := varint_inverse 5 n tail (by decide) (by omega)
+  have h32 : n < 2^32 := by omega
+  unfold xscalar
+  rw [hkey, hv5, List.append_assoc, List.singleton_append, fields?]
+  simp [readVar, keyValid,
+    maxField, knownUriNumeric,
+    limit, hrv, h32, hn, guard]
+
+private theorem fields_render_scalar5 (k : Nat) (f : Fields)
+    (n : Nat) (tail : Bytes) (hn : n < 65536) :
+    fields? (some .current) (k + 1) f (xscalar 5 n ++ tail) =
+      fields? (some .current) k { f with fifth := some n } tail := by
+  have hv5 := varint_ten_five n (by omega)
+  have hkey : varint 10 (8 * 5) = [40] := by decide
+  have hrv := varint_inverse 5 n tail (by decide) (by omega)
+  have h32 : n < 2^32 := by omega
+  unfold xscalar
+  rw [hkey, hv5, List.append_assoc, List.singleton_append, fields?]
+  simp [readVar, keyValid,
+    maxField, knownUriNumeric,
+    limit, hrv, h32, hn, guard]
+
+private theorem scalar_length_ge_two (tag n : Nat) (htag : 8 * tag < 128) (hn : n < 128 ^ 5) :
+    2 ≤ (xscalar tag n).length := by
+  unfold xscalar
+  rw [List.length_append, varint_ten_five (8 * tag) (by omega), varint_ten_five n hn]
+  have h1 := varint_pos_length 5 (8 * tag) (by decide)
+  have h2 := varint_pos_length 5 n (by decide)
+  omega
+
+private theorem blob_length_ge_two (tag : Nat) (bs : Bytes)
+    (htag : 8 * tag + 2 < 128) (hlen : bs.length < 128 ^ 5) :
+    2 ≤ (xblob tag bs).length := by
+  unfold xblob
+  rw [List.length_append, List.length_append,
+    varint_ten_five (8 * tag + 2) (by omega), varint_ten_five bs.length hlen]
+  have h1 := varint_pos_length 5 (8 * tag + 2) (by decide)
+  have h2 := varint_pos_length 5 bs.length (by decide)
+  omega
+
+/-- Decoding the explicit-default rendering of the `UUri` schema layout through `uri? .current`
+recovers the `UUri`, for every authority whose UTF-8 encoding fits in a protobuf `int32`
+length. Instantiated at `u.toBasics`, this is the former `Execution.Proto.uri_decode_basics`. -/
+theorem uriFields_decode (u : UUri) (hhost : u.authorityName.toUTF8.size < 2^31) :
+    uri? .current (renderFields (uriFields u.authorityName u.typeId.val u.instanceId.val
+      u.major.val u.resourceId.val)) = some u := by
+  rcases u with ⟨host, ⟨svc, hsvc⟩, ⟨inst, hinst⟩, ⟨maj, hmaj⟩, ⟨res, hres⟩⟩
+  dsimp only at hhost ⊢
+  let bs := host.toUTF8.data.toList
+  have hlen : bs.length < 2^31 := by simpa [bs, utf8_data_length] using hhost
+  let s2 := xscalar 2 svc
+  let s3 := xscalar 3 inst
+  let s4 := xscalar 4 maj
+  let s5 := xscalar 5 res
+  have hl2 : 2 ≤ s2.length := scalar_length_ge_two 2 svc (by decide) (by omega)
+  have hl3 : 2 ≤ s3.length := scalar_length_ge_two 3 inst (by decide) (by omega)
+  have hl4 : 2 ≤ s4.length := scalar_length_ge_two 4 maj (by decide) (by omega)
+  have hl5 : 2 ≤ s5.length := scalar_length_ge_two 5 res (by decide) (by omega)
+  have hbl : 2 ≤ (xblob 1 bs).length := blob_length_ge_two 1 bs (by decide) (by omega)
+  let tail := s2 ++ (s3 ++ (s4 ++ s5))
+  have hfull : renderFields (uriFields host svc inst maj res) = xblob 1 bs ++ tail :=
+    render_uriFields host svc inst maj res
+  have hfuel : 5 ≤ (xblob 1 bs ++ tail).length := by
+    simp only [tail, List.length_append]; omega
+  obtain ⟨k, hk⟩ : ∃ k, (xblob 1 bs ++ tail).length = k + 5 :=
+    ⟨(xblob 1 bs ++ tail).length - 5, by omega⟩
+  unfold uri?
+  rw [hfull, hk]
+  have hrb := readBlock_inverse bs tail hlen
+  rw [List.append_assoc] at hrb
+  have hbv : varint 10 bs.length = varint 5 bs.length := varint_ten_five bs.length (by omega)
+  have hbk : varint 10 (8 * 1 + 2) = [10] := by decide
+  have hstr : string? bs = some host := string_round_trip_data host
+  have hstep1 : fields? (some .current) (k + 5) {} (xblob 1 bs ++ tail) =
+      fields? (some .current) (k + 4) { host := some host } tail := by
+    unfold xblob
+    rw [hbk, hbv, List.append_assoc, List.append_assoc, List.singleton_append]
+    rw [fields?]
+    simp only [readVar, show (10 : UInt8).toNat = 10 by decide,
+      show 10 < 128 by decide, ↓reduceIte, Bind.bind, Option.bind_some,
+      show keyValid 10 = true by decide, guard, Pure.pure,
+      show 10 / 8 = 1 by decide, show 10 % 8 = 2 by decide, hrb, hstr]
+  rw [hstep1]
+  dsimp only [tail, s2, s3, s4, s5]
+  rw [fields_render_scalar2 (k + 3) _ svc _ hsvc]
+  rw [fields_render_scalar3 (k + 2) _ inst _ hinst]
+  rw [fields_render_scalar4 (k + 1) _ maj _ hmaj]
+  have h5 := fields_render_scalar5 k
+    { host := some host, entity := some svc, third := some inst, fourth := some maj } res []
+    hres
+  rw [List.append_nil] at h5
+  rw [h5]
+  simp [fields?, convert?, UUri.fromFields?, hsvc, hinst, hmaj, hres]
+
+/-- The explicit-default `UUri` layout and the default-eliding `uri` writer are decode-equivalent
+under `uri? .current` (formerly `Execution.Proto.uri_decode_equiv`). -/
+theorem uriFields_decode_equiv (u : UUri) (hhost : u.authorityName.toUTF8.size < 2^31) :
+    uri? .current (renderFields (uriFields u.authorityName u.typeId.val u.instanceId.val
+      u.major.val u.resourceId.val)) = uri? .current (uri u) := by
+  rw [uriFields_decode u hhost, uri_round_trip u hhost]
+
+private theorem readStatus_render_details (ds : List Bytes) (acc : UStatus)
+    (fuel : Nat) (hfuel : (ds.flatMap (xblob 3)).length ≤ fuel)
+    (hdet : ∀ d ∈ ds, anyValid d = true ∧ d.length < 2^31) :
+    readStatus fuel acc (ds.flatMap (xblob 3)) =
+      some { acc with details := acc.details ++ ds } := by
+  induction ds generalizing acc fuel with
+  | nil => simp [readStatus]
+  | cons d rest ih =>
+    have ⟨hvalid, hlen⟩ := hdet d (by simp)
+    have hrest : ∀ x ∈ rest, anyValid x = true ∧ x.length < 2^31 :=
+      fun x hx => hdet x (by simp [hx])
+    have hblob3 : xblob 3 d = 26 :: (varint 5 d.length ++ d) := by
+      unfold xblob
+      have hbk : varint 10 (8 * 3 + 2) = [26] := by decide
+      rw [hbk, varint_ten_five d.length (by omega), List.singleton_append, List.cons_append]
+    rw [List.flatMap_cons, hblob3, List.cons_append, List.append_assoc] at hfuel ⊢
+    cases fuel with
+    | zero => simp at hfuel
+    | succ k =>
+      have hrb := readBlock_inverse d (rest.flatMap (xblob 3)) hlen
+      rw [List.append_assoc] at hrb
+      have hstep : readStatus (k + 1) acc
+          (26 :: (varint 5 d.length ++ (d ++ rest.flatMap (xblob 3)))) =
+          readStatus k { acc with details := acc.details ++ [d] }
+            (rest.flatMap (xblob 3)) := by
+        rw [readStatus]
+        simp [readVar, keyValid,
+          maxField, guard, hrb, hvalid]
+      rw [hstep]
+      have hk : (rest.flatMap (xblob 3)).length ≤ k := by
+        simp only [List.length_cons, List.length_append] at hfuel
+        omega
+      rw [ih { acc with details := acc.details ++ [d] } k hk hrest]
+      simp [List.append_assoc]
+
+
+/-- Decoding the explicit-default rendering of the `UStatus` schema layout through `status?`
+recovers the status for every canonical code and representable message and details, including
+explicit `code = 0` (formerly `Execution.Proto.status_decode_basics`). -/
+theorem statusFields_decode (code : UCode) (msg : Option String) (details : List Bytes)
+    (hrep : statusRepresentable ⟨ofUCode code, msg, details⟩ = true) :
+    status? (renderFields (statusFields code.toNat msg details)) =
+      some ⟨ofUCode code, msg, details⟩ := by
+  have ⟨hmsg, hdet⟩ := (statusRepresentable_iff _).mp hrep
+  dsimp only at hmsg hdet
+  have hcode_lt : code.toNat < 128 := by cases code <;> decide
+  have hsc : xscalar 1 code.toNat = [8, UInt8.ofNat code.toNat] := by
+    unfold xscalar
+    simp [varint, hcode_lt]
+  have htoNat : (UInt8.ofNat code.toNat).toNat = code.toNat := by
+    rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have hint : int32? code.toNat = some (ofUCode code) := by
+    unfold int32? ofUCode
+    have h31 : code.toNat < 2^31 := by omega
+    simp [h31]
+  let tail := msg.toList.flatMap (fun m => xblob 2 m.toUTF8.data.toList) ++
+    details.flatMap (xblob 3)
+  have hst : renderFields (statusFields code.toNat msg details) =
+      8 :: UInt8.ofNat code.toNat :: tail := by
+    rw [render_statusFields, hsc]
+    simp [tail]
+  unfold status?
+  rw [hst]
+  simp only [List.length_cons]
+  have hstep1 : readStatus (tail.length + 1 + 1) { code := 0 }
+      (8 :: UInt8.ofNat code.toNat :: tail) =
+      readStatus (tail.length + 1) { code := ofUCode code } tail := by
+    rw [readStatus]
+    simp only [readVar, show (8 : UInt8).toNat = 8 by decide,
+      show 8 < 128 by decide, ↓reduceIte, Bind.bind, Option.bind_some,
+      show keyValid 8 = true by decide, guard, Pure.pure,
+      show 8 / 8 = 1 by decide, show 8 % 8 = 0 by decide,
+      readU64, htoNat, hcode_lt, Option.filter,
+      decide_eq_true (show code.toNat < 2^64 by omega), hint]
+  rw [hstep1]
+  cases msg with
+  | none =>
+    simp only [tail, Option.toList_none, List.flatMap_nil, List.nil_append]
+    rw [readStatus_render_details details _ _ (by omega) hdet]
+    simp
+  | some m =>
+    have hm : m.toUTF8.size < 2^31 := hmsg m rfl
+    let mbs := m.toUTF8.data.toList
+    have hml : mbs.length < 2^31 := by simpa [mbs, utf8_data_length] using hm
+    have hblob2 : xblob 2 mbs = 18 :: (varint 5 mbs.length ++ mbs) := by
+      unfold xblob
+      have hbk : varint 10 (8 * 2 + 2) = [18] := by decide
+      rw [hbk, varint_ten_five mbs.length (by omega), List.singleton_append, List.cons_append]
+    have hrb := readBlock_inverse mbs (details.flatMap (xblob 3)) hml
+    rw [List.append_assoc] at hrb
+    have hstr : string? mbs = some m := string_round_trip_data m
+    have htail_eq : tail = 18 :: (varint 5 mbs.length ++
+        (mbs ++ details.flatMap (xblob 3))) := by
+      simp only [tail, Option.toList_some, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+      change xblob 2 mbs ++ details.flatMap (xblob 3) = _
+      rw [hblob2, List.cons_append, List.append_assoc]
+    rw [htail_eq]
+    have hstep2 : readStatus
+        ((18 :: (varint 5 mbs.length ++ (mbs ++ details.flatMap (xblob 3)))).length + 1)
+        { code := ofUCode code }
+        (18 :: (varint 5 mbs.length ++ (mbs ++ details.flatMap (xblob 3)))) =
+        readStatus
+          ((18 :: (varint 5 mbs.length ++ (mbs ++ details.flatMap (xblob 3)))).length)
+          { code := ofUCode code, message := some m }
+          (details.flatMap (xblob 3)) := by
+      rw [readStatus]
+      simp only [readVar, show (18 : UInt8).toNat = 18 by decide,
+        show 18 < 128 by decide, ↓reduceIte, Bind.bind, Option.bind_some,
+        show keyValid 18 = true by decide, guard, Pure.pure,
+        show 18 / 8 = 2 by decide, show 18 % 8 = 2 by decide,
+        show (2 : Nat) ≠ 1 by decide, hrb, hstr]
+    rw [hstep2]
+    rw [readStatus_render_details details _ _ (by simp [List.length_append]; omega) hdet]
+    simp
+
+/-- The explicit-default `UStatus` layout and the default-eliding `status` writer are
+decode-equivalent under `status?` (formerly `Execution.Proto.status_decode_equiv`). -/
+theorem statusFields_decode_equiv (code : UCode) (msg : Option String) (details : List Bytes)
+    (hrep : statusRepresentable ⟨ofUCode code, msg, details⟩ = true) :
+    status? (renderFields (statusFields code.toNat msg details)) =
+      status? (status ⟨ofUCode code, msg, details⟩) := by
+  have ⟨hmsg, hdet⟩ := (statusRepresentable_iff _).mp hrep
+  rw [statusFields_decode code msg details hrep, status_round_trip _ hmsg hdet]
+
+-- Explicit-default schema vectors (relocated from `UPProtocol.Examples.Execution`).
+#guard renderFields (statusFields 0 none []) = [8, 0] && status ⟨0, none, []⟩ = [] &&
+  status? (renderFields (statusFields 0 none [])) = status? (status ⟨0, none, []⟩)
+#guard uri? .current (renderFields (uriFields "" 0 0 0 0)) = some ⟨"", 0, 0, 0, 0⟩ &&
+  uri? .current (renderFields (uriFields "" 0 0 0 0)) = uri? .current (uri ⟨"", 0, 0, 0, 0⟩)
+#guard status? (renderFields (statusFields 14 (some "offline") [[10, 1, 97]])) =
+  some ⟨14, some "offline", [[10, 1, 97]]⟩
+
+-- uSubscription relay payload vectors under this format (the schema fields are checked in
+-- `UPProtocol.Examples.Execution`; these are their exact protobuf octets).
+#guard renderFields [.message 1 (uriFields "b" 7 1 1 32768)] =
+  [10, 13, 10, 1, 98, 16, 7, 24, 1, 32, 1, 40, 128, 128, 2]
+#guard renderFields [.message 1 (uriFields "b" 7 1 1 32768), .scalar 3 50] =
+  [10, 13, 10, 1, 98, 16, 7, 24, 1, 32, 1, 40, 128, 128, 2, 24, 50]
+#guard renderFields [.message 1 (uriFields "b" 7 1 1 32768), .message 3 [.scalar 3 0]] =
+  [10, 13, 10, 1, 98, 16, 7, 24, 1, 32, 1, 40, 128, 128, 2, 26, 2, 24, 0]
+#guard renderField (.message 1 [.scalar 1 2]) = [10, 2, 8, 2]
+#guard renderField (.scalar 2 3) = [16, 3]
+#guard renderField (.message 3 [.bytes 2 [8, 1], .scalar 3 50]) = [26, 6, 18, 2, 8, 1, 24, 50]
+
+/-- The checked status writer emits exactly the unchecked bytes when, and only when, the status is
+representable (present message and every detail shorter than `2^31` bytes). -/
+theorem writeStatus?_eq_some_iff (s : UStatus) (b : Bytes) :
+    writeStatus? s = some b ↔ statusRepresentable s = true ∧ status s = b := by
+  by_cases h : statusRepresentable s <;> simp [writeStatus?, h]
+
+/-- Protobuf registers under payload encoding identifier 2, and its status codec announces it. -/
+theorem statusCodec_encodingId : statusCodec.encoding = encodingId ∧ encodingId = 2 :=
+  ⟨rfl, rfl⟩
+
+end UPProtocol.Wires.Protobuf

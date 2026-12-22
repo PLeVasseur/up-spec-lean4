@@ -183,6 +183,37 @@ def sendBudgeted (s : BudgetedArena) (id : Nat) (ev : Signal) : UCode × Budgete
         if withinBudget next then (result.1, next) else (.resourceExhausted, s)
     | _ => (.failedPrecondition, s)
 
+/-- Reserve an Owned sender for opaque forwarding. Forwarding preserves the original serialized
+encoding identifier, so it is gated by `acceptsForward` rather than the typed-origination
+`acceptsSend` predicate. The neutral allocator still performs the same single binding write. -/
+def allocateForwardBudgeted (s : BudgetedArena) (m : Message) :
+    Except BudgetError (Nat × BudgetedArena) :=
+  if !s.handle.direction.hasSender then .error (.transportError .failedPrecondition)
+  else if !Owned.routeKnown s.handle.core s.arena then .error (.transportError .notFound)
+  else if liveSenders s ≥ s.budget.senderLimit then .error .senderBudgetExhausted
+  else if !s.handle.acceptsForward m then .error (.transportError .invalidArgument)
+  else match Owned.allocate s.handle.core s.arena m with
+    | none => .error (.transportError .invalidArgument)
+    | some (id, a') =>
+      let next := { s with arena := a' }
+      if withinBudget next then .ok (id, next) else .error .senderBudgetExhausted
+
+/-- Direct-span forwarding send. It admits foreign serialized IDs under `acceptsForward`,
+performs the Owned binding transfer once, and leaves the sender available when the binding
+reports an error so the caller may retry or abandon it. -/
+def sendForwardSpanBudgeted (s : BudgetedArena) (id : Nat) (ev : Signal) :
+    UCode × BudgetedArena :=
+  if !s.handle.direction.hasSender then (.failedPrecondition, s)
+  else if !Owned.routeKnown s.handle.core s.arena then (.notFound, s)
+  else match s.arena.live.lookup id with
+    | some (.sender block) =>
+      if !s.handle.acceptsForward block.message then (.invalidArgument, s)
+      else
+        let result := Owned.send s.handle.core s.arena id ev
+        let next := { s with arena := result.2 }
+        if withinBudget next then (result.1, next) else (.resourceExhausted, s)
+    | _ => (.failedPrecondition, s)
+
 /-- Resolve storage, route and method before touching the queue. An arena that is not bound
 to this exact route is unknown: a receive charge is admitted only where `readHeld`,
 `releaseBudgeted` and `forgetOwner` can later find the same binding, so no charged receiver

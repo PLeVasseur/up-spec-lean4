@@ -1056,9 +1056,11 @@ theorem pending_report_dischargeable (p : Package) (s : Receiver p) (i t : Nat)
   refine (reportAccepted_iff p s _).2 ⟨?_, Nat.le_max_right _ _, .inl (Nat.le_max_left _ _)⟩
   simp [freshCredit, pull, acquired, pending]
 
-/-- (`H3-01`): an accepted report is committed exactly once: no refusal or loss, one monitor
-advance at its emission tick with a monotone clock, its credit spent and every other credit,
-the queue, the owner table and the queue boundary unchanged. -/
+/-- (`H3-01`, Wave 0D `P4-X10` R2): an accepted report is committed exactly once: no refusal or
+loss, one monitor advance with a monotone clock, its credit spent and every other credit, the
+queue, the owner table and the queue boundary unchanged. The next gap is anchored at the
+report's own emission tick, so the last real emission stays the ordering key for the next
+report. -/
 theorem stepTimely_report_accepted (p : Package) (s : Receiver p) (a : QueueReport)
     (ok : reportAccepted p s a = true) :
     let out := stepTimely p s (.report a)
@@ -1148,9 +1150,10 @@ theorem stepTimely_eq_step (p : Package) (s : Receiver p) (x : Input)
       · rfl
     simp only [stepTimely, step, commitTimely, commit, hplan, htrack]
 
-/-- (`H3-01` deadlock freedom): from a state whose queue is empty, whose owner cells are free and
-which still owes exactly one report, any accepted report makes same-backing reinstallation
-exactly a fresh installation at the next serial. -/
+/-- (`H3-01` deadlock freedom, Wave 0D `P4-X8`): from a state whose queue is empty, whose owner
+cells are free and which still owes exactly one report, any accepted report makes same-backing
+reinstallation exactly a fresh installation at the next serial. The typed reinstallation is the
+image-bound installation. -/
 theorem stepTimely_report_reinstall (b : Boundaries) (p actual : Package) (cfg : Setup)
     (s : Receiver p) (a : QueueReport) (ok : reportAccepted p s a = true)
     (empty : s.binding.queued = none)
@@ -1159,7 +1162,7 @@ theorem stepTimely_report_reinstall (b : Boundaries) (p actual : Package) (cfg :
     reinstall b p actual cfg (stepTimely p s (.report a)).next =
       install b p actual cfg (s.instanceId + 1) ∧
     reinstallChecked b p actual cfg (stepTimely p s (.report a)).next =
-      installChecked b p actual cfg (s.instanceId + 1) := by
+      installImageBound b p actual cfg (s.instanceId + 1) := by
   obtain ⟨_, _, _, serial, _, _, _, _, binding, cells, _, _, inst⟩ :=
     stepTimely_report_accepted p s a ok
   constructor
@@ -1653,5 +1656,392 @@ theorem observedWork_take_empty_and_service (p : Package) (s : Receiver p) (i : 
     observedWork p s (.take i wall busy) out = ⟨1, 0, 0⟩ ∧
       observedWork p s (.service i) out = ⟨1, 0, 0⟩ := by
   simp [observedWork, hempty]
+
+/-! ## Wave 0D `P4-X8`: every installer is closed against the image lock
+
+`install` and `installChecked` keep their governed source. After the capacity correction
+(`requiredCapacity_lock_drift`) neither can succeed outside the image binding: a successful
+governed installation is exactly a successful image-bound installation of the same receiver.
+`reinstallChecked` now installs through `installImageBound`, and a successful `reinstall` is a
+successful image-bound reinstallation. -/
+
+/-- The governed qualification never reads the setup's own lock flag. -/
+theorem qualified_lock_irrelevant (p : Package) (s : Setup) (b : Bool) :
+    qualified p { s with locked := b } = qualified p s := rfl
+
+/-- A qualified setup runs a state that its package image offers. -/
+theorem qualified_image_mode (p : Package) (s : Setup) (ok : qualified p s = true) :
+    imageMode p.image s.mode = true := by
+  simp only [qualified, Bool.and_eq_true] at ok
+  exact ok.1.1.1.1.1.1.2
+
+/-- (`P4-X8`, requested by the Council): a successful governed installation on a locked image
+ran the `Locked` state. -/
+theorem installChecked_locked_image_mode (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r)
+    (lockedImage : p.image.locked = true) : s.mode = .locked := by
+  apply Classical.byContradiction
+  intro nonLocked
+  exact (strict_lock_no_install b p actual s serial (.inl lockedImage) nonLocked).2 r ok
+
+/-- (`P4-X8`): a successful governed installation was prepared without refusal and qualified. -/
+theorem installChecked_ok_gates (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r) :
+    (prepare s).errors = [] ∧ qualified p s = true := by
+  unfold installChecked at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  cases hCh : checkChannel p.channel with
+  | error ce => simp [hCh] at ok
+  | ok _ =>
+    simp only [hCh] at ok
+    split at ok
+    · contradiction
+    split at ok
+    · contradiction
+    · rename_i hEmpty
+      split at ok
+      · contradiction
+      · rename_i hQual
+        exact ⟨by simpa using hEmpty, by simpa using hQual⟩
+
+/-- (`P4-X8`, governed installer closed): every successful `installChecked` is a successful
+image-bound installation of the same receiver. A setup whose lock flag drifted from its image
+is prepared, sized and qualified exactly as the image-bound setup, so no success escapes the
+binding (`req~ssr-strict-lock~1`). -/
+theorem installChecked_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r) :
+    installImageBound b p actual s serial = .ok r := by
+  obtain ⟨prepared, qual⟩ := installChecked_ok_gates b p actual s serial r ok
+  have allowed := qualified_image_mode p s qual
+  have honest : p.image.locked = false → s.locked = false := by
+    intro unlockedImage
+    cases hl : s.locked with
+    | false => rfl
+    | true =>
+      have nonLocked : s.mode ≠ .locked := by
+        intro m
+        rw [m] at allowed
+        simp [imageMode, selectMode, unlockedImage] at allowed
+      exact absurd prepared (strict_lock_refuses_prepare s hl nonLocked).1
+  have same := (prepare_image_bound s p.image allowed honest).1
+  unfold installImageBound
+  unfold installChecked at ok ⊢
+  simp only [same, qualified_lock_irrelevant]
+  exact ok
+
+/-- (`P4-X8`): every successful `install` is a successful image-bound installation. -/
+theorem install_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
+    (serial : Nat) (r : Receiver p) (ok : install b p actual s serial = some r) :
+    installImageBound b p actual s serial = .ok r := by
+  have opt := install_checked_to_option b p actual s serial
+  rw [ok] at opt
+  cases h : installChecked b p actual s serial with
+  | error e => simp [h, Except.toOption] at opt
+  | ok r' =>
+    have same : r' = r := by simpa [h, Except.toOption] using opt
+    exact installChecked_success_image_bound b p actual s serial r (same ▸ h)
+
+/-- (`P4-X8`): a non-quiescent prior installation refuses typed reinstallation by name. -/
+theorem reinstallChecked_not_quiescent (b : Boundaries) (p actual : Package) (s : Setup)
+    (prior : Receiver p)
+    (busy : (prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
+      !(List.range p.slots).all (fun i => (prior.cells i).stage == .free)) = true) :
+    reinstallChecked b p actual s prior =
+      .error (.reinstallNotQuiescent prior.binding.queued.isSome) := by
+  simp only [reinstallChecked, busy, ite_true]
+
+/-- (`P4-X8`, `reinstallChecked` closed): on a quiescent prior installation, typed
+reinstallation is exactly the image-bound installation at the next serial. -/
+theorem reinstallChecked_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
+    (prior : Receiver p)
+    (quiet : (prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
+      !(List.range p.slots).all (fun i => (prior.cells i).stage == .free)) = false) :
+    reinstallChecked b p actual s prior =
+      installImageBound b p actual s (prior.instanceId + 1) := by
+  simp [reinstallChecked, quiet]
+
+/-- (`P4-X8`): a successful typed reinstallation followed a quiescent prior installation and is
+an image-bound installation whose setup carried the image's own lock. -/
+theorem reinstallChecked_ok (b : Boundaries) (p actual : Package) (s : Setup)
+    (prior r : Receiver p) (ok : reinstallChecked b p actual s prior = .ok r) :
+    prior.binding.queued = none ∧ prior.monitor.serial = prior.binding.acquired ∧
+      installChecked b p actual { s with locked := p.image.locked } (prior.instanceId + 1) =
+        .ok r ∧
+      (p.image.locked = true → s.mode = .locked) := by
+  unfold reinstallChecked at ok
+  split at ok
+  · contradiction
+  · rename_i quiet
+    simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, Bool.not_eq_true', not_or,
+      Bool.not_eq_true, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none,
+      Decidable.not_not] at quiet
+    refine ⟨quiet.1.1, quiet.1.2, ok, fun lockedImage => ?_⟩
+    exact installChecked_locked_image_mode b p actual { s with locked := p.image.locked }
+      (prior.instanceId + 1) r ok lockedImage
+
+/-- (`P4-X8`, named refusal): on a locked image, typed reinstallation with a non-`Locked`
+deployment state never installs and is never masked as `.notQualified`
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
+theorem reinstallChecked_lock_refused (b : Boundaries) (p actual : Package) (s : Setup)
+    (prior : Receiver p) (lockedImage : p.image.locked = true) (nonLocked : s.mode ≠ .locked) :
+    (∀ r, reinstallChecked b p actual s prior ≠ .ok r) ∧
+      reinstallChecked b p actual s prior ≠ .error .notQualified := by
+  have bound := installImageBound_lock_refused b p actual s (prior.instanceId + 1) lockedImage
+    nonLocked
+  unfold reinstallChecked
+  split
+  · exact ⟨fun r h => (by cases h), fun h => (by cases h)⟩
+  · exact bound
+
+/-- (`P4-X8`, `reinstall` closed): every successful `reinstall` is a successful image-bound
+typed reinstallation of the same receiver. -/
+theorem reinstall_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
+    (prior r : Receiver p) (ok : reinstall b p actual s prior = some r) :
+    reinstallChecked b p actual s prior = .ok r := by
+  unfold reinstall at ok
+  split at ok
+  · rename_i quiet
+    have bound := install_success_image_bound b p actual s (prior.instanceId + 1) r ok
+    simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none, BindingQueue.sample,
+      Option.map_eq_none_iff] at quiet
+    have idle : (prior.binding.queued.isSome ||
+        prior.monitor.serial != prior.binding.acquired ||
+        !(List.range p.slots).all (fun i => (prior.cells i).stage == .free)) = false := by
+      simp [quiet.1.1, quiet.1.2, quiet.2]
+    rw [reinstallChecked_image_bound b p actual s prior idle]
+    exact bound
+  · contradiction
+
+/-! ## Wave 0D `P4-X10`: reports drained before a gap check -/
+
+/-- A probe checks the open gap at its own stamp. -/
+theorem checkStamp_probe (x : Probe) : (Input.observe (.probe x)).checkStamp = some x.stamp :=
+  rfl
+
+/-- An ordered service point checks the open gap at its stamp. -/
+theorem checkStamp_service (stamp : Nat) :
+    (Input.observe (.service stamp)).checkStamp = some stamp := rfl
+
+/-- A completed receive checks the open gap at its stamp. -/
+theorem checkStamp_received (i stamp : Nat) (wall : Option Nat) (busy : Bool) :
+    (Input.received i stamp wall busy).checkStamp = some stamp := rfl
+
+/-- Offers, reports, takes, owner operations and the remaining observations check no gap. -/
+theorem checkStamp_none (writer : Nat) (e : Envelope) (wall : Option Nat) (qa : QueueArrival)
+    (a : QueueReport) (i stamp : Nat) (busy : Bool) :
+    (Input.offer writer e wall qa).checkStamp = none ∧ (Input.report a).checkStamp = none ∧
+      (Input.take i wall busy).checkStamp = none ∧ (Input.service i).checkStamp = none ∧
+      (Input.observe (.publish stamp)).checkStamp = none ∧
+      (Input.observe (.read stamp)).checkStamp = none ∧
+      (Input.observe (.react stamp)).checkStamp = none :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- An input that checks no gap is dispatched alone. -/
+theorem drainedInputs_plain (emitted : List QueueReport) (e : Input)
+    (plain : e.checkStamp = none) : drainedInputs emitted e = [e] := by
+  simp [drainedInputs, plain]
+
+/-- Before a checking input, exactly the reports emitted by its check tick are dispatched, in
+the order given, and the checking input comes last. -/
+theorem drainedInputs_check (emitted : List QueueReport) (e : Input) (stamp : Nat)
+    (checks : e.checkStamp = some stamp) :
+    drainedInputs emitted e =
+      (emitted.filter fun a => decide (a.recorded ≤ stamp)).map Input.report ++ [e] := by
+  simp [drainedInputs, checks]
+
+/-- With nothing emitted, draining dispatches the input alone. -/
+theorem drainedInputs_nil (e : Input) : drainedInputs [] e = [e] := by
+  unfold drainedInputs
+  split <;> rfl
+
+/-- A report emitted after the check tick is not dispatched ahead of that check. -/
+theorem drainedInputs_future (a : QueueReport) (e : Input) (stamp : Nat)
+    (checks : e.checkStamp = some stamp) (later : stamp < a.recorded) :
+    drainedInputs [a] e = [e] := by
+  simp [drainedInputs, checks, Nat.not_le.mpr later]
+
+/-- A report emitted by the check tick is dispatched immediately before the checking input. -/
+theorem drainedInputs_emitted (a : QueueReport) (e : Input) (stamp : Nat)
+    (checks : e.checkStamp = some stamp) (emitted : a.recorded ≤ stamp) :
+    drainedInputs [a] e = [.report a, e] := by
+  simp [drainedInputs, checks, emitted]
+
+/-- The checking input is always dispatched, and always last. -/
+theorem drainedInputs_last (emitted : List QueueReport) (e : Input) :
+    (drainedInputs emitted e).getLast? = some e := by
+  unfold drainedInputs
+  split <;> simp
+
+/-- A draining run is the timely run over the drained dispatch order. -/
+theorem runDraining_eq (p : Package) (s : Receiver p) (xs : List (List QueueReport × Input)) :
+    runDraining p s xs = runTimely p s (xs.flatMap fun x => drainedInputs x.1 x.2) := rfl
+
+/-- With no input, a draining run changes nothing. -/
+theorem runDraining_nil (p : Package) (s : Receiver p) : runDraining p s [] = s := rfl
+
+/-- A draining run of inputs that check no gap, with nothing emitted, is the timely run. -/
+theorem runDraining_plain (p : Package) (s : Receiver p) (e : Input)
+    (emitted : List QueueReport) (plain : e.checkStamp = none) :
+    runDraining p s [(emitted, e)] = (stepTimely p s e).next := by
+  simp [runDraining, drainedInputs_plain emitted e plain, runTimely]
+
+/-- A draining service point with one already emitted report is that report's timely step
+followed by the service point's timely step. -/
+theorem runDraining_report_then_service (p : Package) (s : Receiver p) (a : QueueReport)
+    (stamp : Nat) (emitted : a.recorded ≤ stamp) :
+    runDraining p s [([a], .observe (.service stamp))] =
+      (stepTimely p (stepTimely p s (.report a)).next (.observe (.service stamp))).next := by
+  simp [runDraining, drainedInputs_emitted a (.observe (.service stamp)) stamp rfl emitted,
+    runTimely]
+
+/-- A service point checks the open gap and publishes the count on the receiver's monitor. -/
+theorem stepTimely_service_monitor (p : Package) (s : Receiver p) (stamp : Nat) :
+    (stepTimely p s (.observe (.service stamp))).next.monitor =
+      monitorStep p.timing ceiling
+        (monitorStep p.timing ceiling s.monitor stamp (.check s.monitor.serial false)) stamp
+        .publish := by
+  simp [stepTimely, planStepTimely, planStep, commitTimely, trackTimely, track, Plan.emitted,
+    Movement.boundary]
+
+/-- (`P4-X10`, receiver level, drained): a service point that first dispatches the already
+emitted report of a timely arrival charges nothing to the receiver's deadline counter. -/
+theorem runDraining_timely_no_false_miss (p : Package) (s : Receiver p) (a : QueueReport)
+    (stamp : Nat) (ok : reportAccepted p s a = true) (open_ : s.monitor.credited = false)
+    (emitted : a.recorded ≤ stamp)
+    (timely : a.actual ≤ s.monitor.origin + p.timing.deadline)
+    (prompt : lateReport p.timing a.toArrival = false)
+    (soon : stamp ≤ a.recorded + p.timing.bandEnd) :
+    (runDraining p s [([a], .observe (.service stamp))]).monitor.count = s.monitor.count := by
+  have valid := ((reportAccepted_iff p s a).1 ok).2.1
+  have reported := (stepTimely_report_accepted p s a ok).2.2.1
+  have closed := delayed_report_no_false_miss p.timing ceiling s.monitor a.toArrival false valid
+    open_ timely prompt
+  simp only at reported closed
+  rw [runDraining_report_then_service p s a stamp emitted, stepTimely_service_monitor,
+    monitorStep_count_fixed _ _ _ _ _ (.inl rfl), reported, check_within_band, closed.1]
+  rw [closed.2.2]
+  show stamp - a.recorded ≤ p.timing.bandEnd
+  omega
+
+/-- (`P4-X10` R2, receiver level, no double count): an accepted report committed after a credited
+miss charges nothing and keeps its own emission tick as the next gap origin, and a service point
+up to one full band past that tick charges nothing either. The published count is never
+lowered. -/
+theorem runTimely_late_report_no_double_count (p : Package) (s : Receiver p) (a : QueueReport)
+    (stamp : Nat) (ok : reportAccepted p s a = true) (charged : s.monitor.credited = true)
+    (soon : stamp ≤ a.recorded + p.timing.bandEnd) :
+    let reported := (stepTimely p s (.report a)).next
+    reported.monitor.count = s.monitor.count ∧ reported.monitor.visible = s.monitor.count ∧
+      reported.monitor.origin = a.recorded ∧
+      (stepTimely p reported (.observe (.service stamp))).next.monitor.count = s.monitor.count ∧
+      (stepTimely p reported (.observe (.service stamp))).next.monitor.visible =
+        s.monitor.count := by
+  have valid := ((reportAccepted_iff p s a).1 ok).2.1
+  have reported := (stepTimely_report_accepted p s a ok).2.2.1
+  have after := recordDelayedReport_after_miss p.timing ceiling s.monitor a.toArrival false valid
+    charged
+  have again := late_report_no_double_count p.timing ceiling s.monitor a.toArrival false stamp
+    valid charged soon
+  simp only at reported after again
+  intro next
+  have known : next.monitor = recordDelayedReport p.timing ceiling s.monitor a.toArrival false :=
+    reported
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · rw [known]; exact after.1
+  · rw [known]; exact after.2.1
+  · rw [known]; exact after.2.2.1
+  · rw [stepTimely_service_monitor, monitorStep_count_fixed _ _ _ _ _ (.inl rfl), known]
+    exact again.1
+  · rw [stepTimely_service_monitor, known]
+    exact again.2
+
+/-- (`P4-X10` R2, receiver level, Seat 1's two-report trace): two pull credits pending at ticks
+`10` and `20`, a service point at `2000` that credits a miss before either report is recorded,
+then the reports `(10, 10)` and `(20, 20)`. The governed `reportOK` refuses both (they are behind
+the monitor clock), while `reportAccepted` accepts both because each emission is not before the
+last recorded emission. The second report is ordered after the first at its own emission tick,
+the gap serial reaches the acquisition count, the single published miss is charged once, and
+same-backing reinstallation is exactly a fresh image-bound installation (quiescence). -/
+theorem p4x10_two_report_quiescence (b : Boundaries) (p actual : Package) (cfg : Setup)
+    (pull : p.timing.binding = .pull true) (band : p.timing.bandEnd = 1050)
+    (inBand : p.timing.deadline + p.timing.latency = 1048) :
+    let s0 : Receiver p :=
+      { instanceId := 1, binding := { acquired := 2 },
+        pendingReport := fun i => if i = 0 then some 10 else if i = 1 then some 20 else none,
+        lastBoundary := 20 }
+    let s1 := (stepTimely p s0 (.observe (.service 2000))).next
+    let a0 : QueueReport := { actual := 10, recorded := 10, instanceId := 1, occurrence := 0 }
+    let a1 : QueueReport := { actual := 20, recorded := 20, instanceId := 1, occurrence := 1 }
+    let o2 := stepTimely p s1 (.report a0)
+    let o3 := stepTimely p o2.next (.report a1)
+    s1.monitor.credited = true ∧ s1.monitor.count.value = 1 ∧
+      reportOK p s1 a0 = false ∧ reportAccepted p s1 a0 = true ∧ o2.refusal = none ∧
+      o2.next.monitor.origin = 10 ∧ reportOK p o2.next a1 = false ∧
+      reportAccepted p o2.next a1 = true ∧ o3.refusal = none ∧ o3.next.monitor.origin = 20 ∧
+      o3.next.monitor.serial = o3.next.binding.acquired ∧ o3.next.monitor.count.value = 1 ∧
+      o3.next.monitor.credited = true ∧
+      reinstallChecked b p actual cfg o3.next = installImageBound b p actual cfg 2 := by
+  intro s0 s1 a0 a1 o2 o3
+  have overdue : missed p.timing 2000 false = true := by simp [missed, band]
+  have quiet0 : missed p.timing 10 true = false := by simp [missed, band, inBand]
+  have quiet1 : missed p.timing (20 - 10) true = false := by simp [missed, band, inBand]
+  have m1 : s1.monitor =
+      { origin := 0, now := 2000, credited := true, count := ⟨1, false⟩
+        visible := ⟨1, false⟩ } := by
+    simp only [s1, stepTimely_service_monitor]
+    simp [s0, monitorStep, checkGap, enterMonitor, overdue, Count.bump, ceiling]
+  have b1 : s1.binding = s0.binding ∧ s1.pendingReport = s0.pendingReport ∧
+      s1.instanceId = s0.instanceId ∧ s1.lastBoundary = s0.lastBoundary ∧ s1.cells = s0.cells := by
+    simp [s1, stepTimely, planStepTimely, planStep, commitTimely, trackTimely, track,
+      updateReports, applyUpdate, move, Plan.emitted, Movement.boundary]
+  have fresh0 : freshCredit s1 a0 = true := by
+    simp [freshCredit, pull, b1.1, b1.2.1, b1.2.2.1, s0, a0]
+  have ok0 : reportAccepted p s1 a0 = true :=
+    (reportAccepted_iff p s1 a0).2 ⟨fresh0, by simp [a0], .inl (by simp [m1, a0])⟩
+  have refused0 : reportOK p s1 a0 = false := by simp [reportOK, m1, a0]
+  obtain ⟨none2, _, mon2, ser2, org2, now2, spent2, other2, bind2, cells2, lb2, _, inst2⟩ :=
+    stepTimely_report_accepted p s1 a0 ok0
+  have cr2 : o2.next.monitor.credited = true := by
+    rw [mon2]
+    have := recordDelayedReport_credit_carried p.timing ceiling s1.monitor a0.toArrival false
+      (by simp [a0]) (by simp [m1]) (by simp [m1, a0]) (by simpa [m1, a0] using quiet0)
+    exact this
+  have fresh1 : freshCredit o2.next a1 = true := by
+    have keep := other2 1 (by simp [a0])
+    simp [o2, freshCredit, pull, bind2, keep, inst2, b1.1, b1.2.1, b1.2.2.1, s0, a1]
+  have ok1 : reportAccepted p o2.next a1 = true :=
+    (reportAccepted_iff p o2.next a1).2 ⟨fresh1, by simp [a1], .inl (by simp [o2, org2, a0, a1])⟩
+  have refused1 : reportOK p o2.next a1 = false := by simp [o2, reportOK, now2, m1, a0, a1]
+  obtain ⟨none3, _, mon3, ser3, org3, _, _, _, bind3, cells3, _, _, _⟩ :=
+    stepTimely_report_accepted p o2.next a1 ok1
+  have cnt3 : o3.next.monitor.count = s1.monitor.count := by
+    simp only [o3, o2] at cr2 ⊢
+    rw [mon3, (recordDelayedReport_after_miss p.timing ceiling o2.next.monitor a1.toArrival false
+      (by simp [a1]) cr2).1, mon2,
+      (recordDelayedReport_after_miss p.timing ceiling s1.monitor a0.toArrival false
+      (by simp [a0]) (by simp [m1])).1]
+  have cr3 : o3.next.monitor.credited = true := by
+    rw [mon3]
+    exact recordDelayedReport_credit_carried p.timing ceiling o2.next.monitor a1.toArrival false
+      (by simp [a1]) cr2 (by simp [o2, now2, m1, a0, a1]) (by simpa [o2, org2, a0, a1] using quiet1)
+  have serial3 : o3.next.monitor.serial = 2 := by simp [o3, o2, ser3, ser2, m1]
+  have acq3 : o3.next.binding.acquired = 2 := by simp [o3, o2, bind3, bind2, b1.1, s0]
+  refine ⟨by simp [m1], by simp [m1], refused0, ok0, none2,
+    by simp [o2, org2, a0], refused1, ok1, none3, by simp [o3, org3, a1], by rw [serial3, acq3],
+    by rw [cnt3, m1], cr3, ?_⟩
+  have empty : o3.next.binding.queued = none := by simp [o3, o2, bind3, bind2, b1.1, s0]
+  have free : (List.range p.slots).all (fun i => (o3.next.cells i).stage == .free) = true := by
+    simp [o3, o2, cells3, cells2, b1.2.2.2.2, s0]
+  have inst3 : o3.next.instanceId = 1 := by
+    have same := (stepTimely_report_accepted p o2.next a1 ok1).2.2.2.2.2.2.2.2.2.2.2.2
+    simp only [o3]
+    rw [same]
+    simp [o2, inst2, b1.2.2.1, s0]
+  simp [reinstallChecked, serial3, acq3, empty, free, inst3]
 
 end UPProtocol.Safety

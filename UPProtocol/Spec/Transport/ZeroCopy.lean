@@ -367,6 +367,62 @@ def step (h : Handle) (p : Pool) : Event → Pool
   | .control cmd caller => reconcile p (control h p.port .library cmd caller).2
   | .returned => { p with port := finishCall h p.port }
 
+/-- The observable result of one checked Zero-Copy step. A successful grant retains its exact
+key, a receive retains the optional ticket (including an empty queue), and a waiting control
+call remains distinguishable from an inert no-op. -/
+inductive StepResult where
+  /-- The new writer identity. -/
+  | granted (key : Key)
+  /-- A held ticket, or an empty queue. -/
+  | received (ticket : Option Ticket)
+  /-- The exact transport status, including committed errors. -/
+  | code (code : UCode)
+  /-- The requested operation succeeded. -/
+  | applied
+  /-- A control barrier remains pending. -/
+  | waiting (command : Control) (caller : Option Callback)
+  /-- The operation had no applicable owner or transition. -/
+  | noOp
+  deriving DecidableEq
+
+/-- Result-bearing custody transition. Its second projection is deliberately the legacy pool
+transition, while the first projection exposes keys, tickets, refusal codes and waits. -/
+def stepChecked (h : Handle) (p : Pool) (e : Event) : StepResult × Pool :=
+  match e with
+  | .grant n m =>
+    match grant h p n m with
+    | .ok (k,q) => (.granted k, q)
+    | .error code => (.code code, p)
+  | .edit k op =>
+    match edit h p k op with
+    | some q => (.applied, q)
+    | none => (.noOp, p)
+  | .send k route event =>
+    let (code,q) := submit h p k route event
+    (.code code, q)
+  | .giveBack k =>
+    match giveBack h p k with
+    | some q => (.applied, q)
+    | none => (.noOp, p)
+  | .receive i push event =>
+    match takeNext h p.port i push event with
+    | .error code => (.code code, p)
+    | .ok (ticket,port) => (.received ticket, { p with port })
+  | .drop t =>
+    match drop h p.port t with
+    | some port => (.applied, { p with port })
+    | none => (.noOp, p)
+  | .complete t =>
+    match cleanup p.port t with
+    | some port => (.applied, reconcile p port)
+    | none => (.noOp, reconcile p p.port)
+  | .control cmd caller =>
+    let (code,port) := control h p.port .library cmd caller
+    match code with
+    | none => (.waiting cmd caller, reconcile p port)
+    | some c => (.code c, reconcile p port)
+  | .returned => (.applied, { p with port := finishCall h p.port })
+
 /-- A borrowed callback owns exactly its held ticket through return, even after detach. -/
 def callbacks (r : Route) (s : Port) : Bool :=
   match r.delivery with

@@ -8,7 +8,7 @@ Machine-checked round-trip and boundary lemmas for `UPProtocol.Spec.Prelude`.
 
 namespace UPProtocol
 
-/-- Every canonical `UCode` round-trips faithfully through its protobuf wire tag. -/
+/-- Every canonical `UCode` round-trips faithfully through its canonical numeric tag. -/
 theorem ucode_of_nat_to_nat (c : UCode) : UCode.ofNat? c.toNat = some c := by
   cases c <;> rfl
 
@@ -31,5 +31,10 @@ theorem deadline_strictly_past_refused (d : MonotonicMs) :
 theorem upriority_rpc_eligible_iff (p : UPriority) :
     p.isRpcEligible = true ↔ p = .cs4 ∨ p = .cs5 ∨ p = .cs6 := by
   cases p <;> decide
+
+/-- `Basics.Bytes` is a plain octet list: concatenation adds lengths and adds no framing. -/
+theorem bytes_append_length (a b : Basics.Bytes) :
+    (a ++ b : Basics.Bytes).length = a.length + b.length := by
+  simp
 
 end UPProtocol

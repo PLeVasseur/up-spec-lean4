@@ -56,6 +56,9 @@ inductive Binding where
   | bytes
   /-- Direct egress slot. -/
   | slot
+  /-- Owned private storage: on ingress the binding has already copied the payload into private
+  storage; on egress the binding copies the direct source span once at send. -/
+  | owned
   deriving DecidableEq, Repr
 
 /-- Serialized data and native storage have distinct identifier spaces. -/
@@ -301,18 +304,104 @@ inductive Cause where
   | gatedFailed (detail : UCode)
   deriving DecidableEq, Repr
 
-/-- Only serialized carriers enter a deployment filter. -/
+/-! ### Separated ingress and egress storage for native opaque forwarding
+
+`Binding` names how a leg is bound: a byte-only leg, a lending slot or Owned private storage.
+Each leg's binding is the setup evidence of its native storage (`Binding.storage`), and the two
+directions are modeled separately (`Route.legs`). Both kinds of storage are native storage of the
+bounded core; a byte-only or detached copy-off leg is not representable as `LegStorage`, so it
+can never carry a native frame: the forwarding admission (`checkPayload`, and so `limitsUnder`)
+and the identity-checked `checkNative` both require storage evidence on both legs.
+The full native identity (representation, independent encoding identifier and alignment) is
+carried beside the opaque loan and must be identical on both legs: the Streamer forwards the
+frame opaquely and never transcodes (`req~up-streamer-no-transcoding~1`). -/
+
+/-- Native storage of one leg of a bounded route. -/
+inductive LegStorage where
+  /-- A lending slot: on ingress the reader holds a loan of transport storage; on egress the
+  Streamer copies the payload once into the loaned slot. -/
+  | zeroCopySlot
+  /-- An owned private frame: on ingress the binding has already copied the payload into
+  private storage; on egress the binding copies the direct source span once at send. -/
+  | ownedPrivate
+  deriving DecidableEq, Repr
+
+/-- Separately modeled ingress and egress storage of a native route. -/
+structure NativeLegs where
+  /-- Who owns the bytes the Streamer reads. -/
+  ingress : LegStorage
+  /-- Who fills the egress. -/
+  egress : LegStorage
+  deriving DecidableEq, Repr
+
+/-- Full native identity carried beside the opaque loan. -/
+structure NativeIdentity where
+  /-- Declared native representation. -/
+  name : Nat
+  /-- Independent encoding identifier of the representation. -/
+  encoding : UInt16
+  /-- Required alignment of the representation. -/
+  alignment : Nat
+  deriving DecidableEq, Repr
+
+/-- The native storage a binding evidences: a direct slot is a lending slot, an Owned leg is
+owned private storage, and a byte-only leg is no native storage at all. -/
+def Binding.storage : Binding → Option LegStorage
+  | .bytes => none
+  | .slot => some .zeroCopySlot
+  | .owned => some .ownedPrivate
+
+/-- The native storage of both legs of a route, present only when each leg's binding evidences
+native storage. A byte-only leg on either side leaves the route without native storage. -/
+def Route.legs (r : Route) : Option NativeLegs :=
+  match r.ingress.storage, r.egress.storage with
+  | some i, some e => some ⟨i, e⟩
+  | _, _ => none
+
+/-- Only serialized carriers enter a deployment filter. A native carrier needs a declared
+representation, a fully initialized extent, valid access evidence and native storage evidence on
+both legs (`Route.legs`): a byte-only leg is refused, a lending slot or Owned storage on either
+side is admitted. On the routes a slot-or-bytes binding can express this is exactly the slot to
+slot rule. -/
 def checkPayload (r : Route) (p : Payload) : Option Cause :=
   match p with
   | .absent => none
   | .native n size initialized _ =>
-    if r.names.contains n && initialized ≥ size && r.ingress == .slot &&
-        r.egress == .slot && r.nativePath != .invalid then
+    if r.names.contains n && initialized ≥ size && r.legs.isSome && r.nativePath != .invalid then
       none else some .native
   | .serialized id _ =>
     match r.encoding with
     | none => none
     | some (name, ids) => if ids.contains id then none else some (.encoding name)
+
+/-- Native admission over separated storage and the full carried identity: the forwarding
+admission `checkPayload` (declared representation, fully initialized extent, valid access
+evidence and native storage evidence on both legs, so a byte-only leg is refused), and the same
+declared, aligned identity on both legs. Every pairing of the two storage kinds (`NativeLegs`) is
+admitted alike; the legs decide only who copies. Serialized and absent payloads keep
+`checkPayload`. -/
+def checkNative (r : Route) (declared : List NativeIdentity)
+    (ingressId egressId : NativeIdentity) (p : Payload) : Option Cause :=
+  match p with
+  | .native n _ _ _ =>
+    checkPayload r p <|>
+      if ingressId.name == n && ingressId == egressId && declared.contains ingressId &&
+          decide (0 < ingressId.alignment) then none
+      else some .native
+  | _ => checkPayload r p
+
+/-- Payload copies performed by the Streamer itself for one submit attempt: one into a lending
+egress slot, none toward an owned egress (whose binding copies the direct source span). -/
+def NativeLegs.streamerCopies (legs : NativeLegs) : Nat :=
+  match legs.egress with
+  | .zeroCopySlot => 1
+  | .ownedPrivate => 0
+
+/-- Payload copies performed by the egress binding for one submit attempt. -/
+def NativeLegs.bindingCopies (legs : NativeLegs) : Nat :=
+  match legs.egress with
+  | .zeroCopySlot => 0
+  | .ownedPrivate => 1
 
 /-- Count fields to be represented by this binding's envelope. -/
 def width (f : Frame) : Nat :=
@@ -372,6 +461,25 @@ def limits (r : Route) (f : Frame) : Option Cause :=
   if f.source == r.source && headerWidth f > r.envelopeSlots then some .envelope
   else limitsUnder r.semantics r f
 
+/-- Identity-checked static admission: `limitsUnder` with the native decision taken by
+`checkNative` at the same precedence position (reservation, envelope, metadata, native carrier,
+payload size, token). -/
+def limitsNativeUnder (sem : MetadataSemantics) (r : Route) (declared : List NativeIdentity)
+    (ingressId egressId : NativeIdentity) (f : Frame) : Option Cause :=
+  if f.source != r.source then some .unreserved
+  else if !envelope f || width f > r.envelopeSlots then some .envelope
+  else if !metadataOK sem r f then some .metadata
+  else checkNative r declared ingressId egressId f.payload <|>
+    if f.payload.size > r.maxPayload then some .payload
+    else if (f.token.getD []).length > r.maxToken then some .token
+    else none
+
+/-- `limits` with the identity-checked native decision under the route's bound semantics. -/
+def limitsNative (r : Route) (declared : List NativeIdentity)
+    (ingressId egressId : NativeIdentity) (f : Frame) : Option Cause :=
+  if f.source == r.source && headerWidth f > r.envelopeSlots then some .envelope
+  else limitsNativeUnder r.semantics r declared ingressId egressId f
+
 /-- Wall time comes from the sampling event. Creation comes only from the identifier. -/
 def expiry (f : Frame) (wall : Option Nat) : Option Cause :=
   if f.ttl == 0 then none
@@ -386,6 +494,19 @@ def refusal (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) : Option
   match expiry f wall with
   | some why => some why
   | none => if closed then some .gated else limits r f
+
+/-- The identity-checked forwarding admission: `refusal` with `limitsNative` in place of
+`limits`, under the same precedence (expiry, unreadable clock, closed gate, static limits).
+It is the normative admission entry for native payloads: a binding that forwards a native payload
+admits it here against its declared identities. The ordinary `run` path (`receiveCore` and
+`submit` through `refusal`) enforces native storage evidence on both legs but not identity
+equality; identity-checked acceptance implies ordinary acceptance, not the converse. -/
+def refusalNative (r : Route) (declared : List NativeIdentity)
+    (ingressId egressId : NativeIdentity) (closed : Bool) (wall : Option Nat) (f : Frame) :
+    Option Cause :=
+  match expiry f wall with
+  | some why => some why
+  | none => if closed then some .gated else limitsNative r declared ingressId egressId f
 
 /-- Checked transfer plan. Only a successful submit decision executes its copy. -/
 structure Transfer where

@@ -4,7 +4,9 @@ import UPProtocol.Spec.Execution.Wire
 # Versioned uSubscription relay
 
 ## Main definitions
-`relay` builds the envelope and serialized payload. `decode` isolates client states.
+`relay` builds the envelope and the payload as format-neutral schema fields
+(`UPProtocol.Basics.Field`); the serialized wire format that renders them is chosen by the
+binding, not here. `decode` isolates client states.
 
 ## up-spec References
 * up-l3/usubscription/v3/README.adoc:162-185,263-280
@@ -73,11 +75,11 @@ def decode (v : Version) (field : Option Nat) : Option Relation :=
   else if n == tag v .pending then some .pending
   else if n == tag v .active then some .active else none
 
-/-- Wire bytes for the status field of a Subscribe response, excluding the returned topic. -/
-def statusBytes (v : Version) (r : Relation) : Bytes :=
+/-- Schema field for the status of a Subscribe response, excluding the returned topic. -/
+def statusField (v : Version) (r : Relation) : UPProtocol.Basics.Field :=
   match v with
-  | .v3 => Proto.blob 1 (Proto.scalar 1 (tag v r))
-  | .v4 => Proto.scalar 2 (tag v r)
+  | .v3 => .message 1 [.scalar 1 (tag v r)]
+  | .v4 => .scalar 2 (tag v r)
 
 /-- Last whole millisecond of 9999-12-31 UTC in the nonnegative Timestamp domain. -/
 def maxTimestamp : Nat := 253402300799999
@@ -90,8 +92,8 @@ def Options.validFor (o : Options) (k : Kind) : Bool :=
 def validTTL (ms : Nat) : Bool := 0 < ms && ms ≤ 4294967295
 
 /-- Primitive field projection. The checked producer is `relay`. -/
-def timestamp (ms : Nat) : Bytes :=
-  Proto.scalar 1 (ms / 1000) ++ Proto.scalar 2 (ms % 1000 * 1000000)
+def timestamp (ms : Nat) : List UPProtocol.Basics.Field :=
+  [.scalar 1 (ms / 1000), .scalar 2 (ms % 1000 * 1000000)]
 
 /-- Decode a Google Timestamp `(seconds, nanos)` at the wire boundary:
 rejects negative components, out-of-range nanos (`≥ 10^9`), and off-grid sub-millisecond
@@ -117,22 +119,22 @@ structure V3Attributes where
   details : List Bytes := []
 
 /-- Preserve present zero. An entirely absent attribute set needs no wrapper. -/
-def v3Fields (a : V3Attributes) : List (Nat × Bytes) :=
-  let body := a.options.expiry.toList.flatMap (fun t => Proto.blob 1 (timestamp t)) ++
-    a.details.flatMap (Proto.blob 2) ++
-    a.options.period.toList.flatMap (fun p => Proto.scalar 3 p.toNat)
+def v3Fields (a : V3Attributes) : List UPProtocol.Basics.Field :=
+  let body := (a.options.expiry.toList.map fun t => .message 1 (timestamp t)) ++
+    a.details.map (.bytes 2) ++
+    a.options.period.toList.map (fun p => .scalar 3 p.toNat)
   if a.options.expiry.isSome || !a.details.isEmpty || a.options.period.isSome then
-    [(3, Proto.blob 3 body)] else []
+    [.message 3 body] else []
 
 /-- V4 uses direct scalar fields, without a details list. -/
-def v4Fields (o : Options) : List (Nat × Bytes) :=
-  (o.expiry.toList.map fun t => (2, Proto.blob 2 (timestamp t))) ++
-    o.period.toList.map fun p => (3, Proto.scalar 3 p.toNat)
+def v4Fields (o : Options) : List UPProtocol.Basics.Field :=
+  (o.expiry.toList.map fun t => .message 2 (timestamp t)) ++
+    o.period.toList.map fun p => .scalar 3 p.toNat
 
 /-- Tag list is derived from the same fields that form the payload. Subscriber identity is
 carried in the RPC source UUri, not in reserved field 2. -/
-def fields (v : Version) (u : Uri) (k : Kind) (o : Options) : List (Nat × Bytes) :=
-  let topic := [(1, Proto.blob 1 (Proto.uri u))]
+def fields (v : Version) (u : Uri) (k : Kind) (o : Options) : List UPProtocol.Basics.Field :=
+  let topic := [.message 1 u.fields]
   match k, v with
   | .stop, _ => topic
   | .start, .v3 => topic ++ v3Fields { options := o }
@@ -146,12 +148,9 @@ structure Relay where
   sink : Uri
   /-- Validated request TTL in milliseconds, carried outside the method payload. -/
   ttl : Nat
-  /-- Tagged protobuf fields, including each wire key. -/
-  body : List (Nat × Bytes)
+  /-- Format-neutral payload schema fields in field order, each carrying its field number. -/
+  body : List UPProtocol.Basics.Field
   deriving DecidableEq, Repr
-
-/-- Serialize a relay in field order. -/
-def Relay.bytes (r : Relay) : Bytes := r.body.flatMap Prod.snd
 
 /-- Both endpoints use service type zero. Reject invalid endpoints before making a call. -/
 def relay (v : Version) (host : String) (src dst : UInt16) (u : Uri) (k : Kind)

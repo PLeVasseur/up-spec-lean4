@@ -2290,7 +2290,7 @@ theorem profileClaim_requires_64bit (e : ReleaseEvidence) (r : Limits) (h : Hand
   have rec' := rec
   simp only [ReleaseEvidence.recorded, Bool.and_eq_true, Option.any_eq_true] at rec'
   obtain ⟨⟨_, ⟨l, hl, _⟩⟩, ⟨ps, hp, _⟩⟩ := rec'
-  exact ⟨bits, by simp [hl], by simp [hp], addr, pair, rec, signed, coh⟩
+  exact ⟨bits.1, by simp [hl], by simp [hp], addr, pair, rec, signed, coh⟩
 
 /-- The profile is never claimed for a 32-bit target, whatever the evidence or the limits
 (`req~ssr-binding-iceoryx2-no-32bit-claim~1`). -/
@@ -2361,10 +2361,22 @@ theorem channel_coherent (ch : BoundChannel) : ch.limits.coherent = true := by
     repeat' first | contradiction | split at ok
   · rfl
 
+/-- A complete record for another release cannot substantiate the pinned profile. -/
+theorem wrong_release_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
+    (wrong : e.label ≠ "0.9.3") : profileClaim e r h = false := by
+  simp [profileClaim, wrong]
+
 private def labelOnly : ReleaseEvidence := { abiBits := 64, label := "0.9.3" }
 
 private def recorded (bits : Nat) : ReleaseEvidence :=
   { abiBits := bits, label := "0.9.3", lockfile := some "Cargo.lock", patchOrder := some [] }
+
+/-- Changing the release alone invalidates otherwise sufficient evidence. -/
+theorem release_name_regression :
+    profileClaim (recorded 64) e03Limits e03SendHandle.core = true ∧
+    profileClaim { recorded 64 with label := "0.9.4" } e03Limits e03SendHandle.core = false ∧
+    profileClaim { recorded 64 with label := "custom" } e03Limits e03SendHandle.core = false := by
+  decide +kernel
 
 /-- The E03 layout passes the arithmetic pairing check at the 64-bit ceiling and, rebuilt with
 `withAddressMax`, at the 32-bit ceiling; a structure-updated 32-bit width is incoherent and

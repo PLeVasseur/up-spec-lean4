@@ -788,6 +788,50 @@ def visitTimed (s : Search) (wall : Option Nat) (e : Hop) : Search :=
     else { s with result := some (.error .deadlineExceeded), dispatchedBudget := none }
   | some now => visit s now e
 
+/-! ### Event order separated from the deadline clock
+
+`visitTimed` hands a wall sample straight to `visit`, whose old-time guard returns the unchanged
+search when the reading is earlier than the last accepted one. Under a common wall clock that
+step can be a lawful backward adjustment, and the event handed in (for example a current parent
+failure) is then silently dropped. `visitClocked` names the deadline clock: a backward step of a
+wall clock is honored and the current event is processed at the last accepted instant (time in
+the search never moves backward), while a backward step of a receipt-anchored monotonic clock is
+a detected rollback, a failed required time reading, which expires the pending search. A failed
+read expires it as `visitTimed` does. A forward or equal reading is exactly `visit`. -/
+
+/-- The declared deadline clock of a search. -/
+inductive SearchClock where
+  /-- Receipt-anchored monotonic time: it never lawfully steps backward. -/
+  | monotonic
+  /-- Common wall time with bounded conversion: it may lawfully step backward. -/
+  | wall
+  deriving DecidableEq, Repr
+
+/-- Clock-aware `visit` with the deadline clock named and event order kept separate. -/
+def visitClocked (clock : SearchClock) (s : Search) (reading : Option Nat) (e : Hop) :
+    Search :=
+  match reading with
+  | none => visitTimed s none e
+  | some now =>
+    if s.result.isSome then s
+    else if now < s.now then
+      match clock with
+      | .monotonic => s.stop .deadlineExceeded
+      | .wall => visit s s.now e
+    else visit s now e
+
+/-- Grant computed from finer clock units before flooring. `nowFine` and `deadlineFine` are
+samples in units of `1 / unit` millisecond. The remaining duration is subtracted first and only
+then floored to whole milliseconds, so independently floored timestamps are never subtracted. A
+remainder below one millisecond grants nothing: the dispatch is omitted. A positive grant is
+capped at `0xffffffff`. -/
+def issueFine (q : Query) (site : Site) (nowFine deadlineFine unit : Nat) : Option Dispatch :=
+  let granted := (deadlineFine - nowFine) / unit
+  if ascends q && 0 < unit && 0 < granted then
+    site.parent.map fun p =>
+      ⟨site.host, p, q.method, q.pattern, nowFine / unit, min granted 0xffffffff⟩
+  else none
+
 /-- Registry row, kept separate from the recursive parent cache. -/
 structure Row where
   /-- Owner's authenticated identity. -/

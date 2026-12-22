@@ -8,6 +8,8 @@ import UPProtocol.Spec.Basics.Permits
 `step` orders events for one memory. `report` separates linked storage and retained bytes.
 `OriginPolicy` enforces static-only vs heap-backed origin rules (`req~sdk-memory-minimal-origin~1`,
 `req~sdk-memory-heap-origin~1`). `coversLoad` binds physical placed resources to `Load`.
+`TargetLayout` states the target's pointer width. `admittedOn`, `fitsOn` and `reserveOn?` bound
+every region and placement by its address limit and largest single extent.
 
 ## Main theorems
 `placement_fits`, `admission_cutoff`, `permanent`, `late_retained` and `cap_lower_bound`.
@@ -18,6 +20,7 @@ basics/resources/startup-memory.adoc:88–100,174–196,335–350,400–403,
 `req~sdk-memory-static~2`, `req~sdk-memory-minimal-origin~1`,
 `req~sdk-memory-within-region~1`, `req~sdk-memory-region-checked~1`,
 `req~sdk-memory-region-resident~1`, `req~sdk-memory-heap-origin~1`,
+`req~sdk-memory-placement-arithmetic-checked~2`,
 basics/resources/startup-sealing.adoc:95–98,282,577–590,689–769,
 `req~sdk-memory-sealing-found-refused~1`, `req~sdk-memory-sealing-unlinked-retained~1`,
 `req~sdk-memory-sealing-fixed-figures-reported~1`,
@@ -187,6 +190,22 @@ def placedBudget (load : Load) : Nat :=
 def retainedForecast (factors : List (Option Nat)) : Option Nat :=
   (factors.mapM id).map List.sum
 
+/-- Address layout of the deployment target. Every address lies below `2 ^ ptrBits`, and one
+region or object extends over at most the largest signed pointer displacement,
+`2 ^ (ptrBits - 1) - 1` bytes. The default is a 64-bit target; a 32-bit target states
+`ptrBits := 32` (`req~sdk-memory-region-checked~1`,
+`req~sdk-memory-placement-arithmetic-checked~2`). -/
+structure TargetLayout where
+  /-- Pointer width in bits. -/
+  ptrBits : Nat := 64
+  deriving DecidableEq
+
+/-- Exclusive upper limit of every address on this target. -/
+def TargetLayout.addressLimit (t : TargetLayout) : Nat := 2 ^ t.ptrBits
+
+/-- Largest byte extent of one region or object: the signed displacement maximum. -/
+def TargetLayout.objectMax (t : TargetLayout) : Nat := 2 ^ (t.ptrBits - 1) - 1
+
 /-- Measured physical holdings, distinct from a deployment demand calculation. -/
 structure Figures where
   /-- Precomputed placement ceiling in bytes. An unconfigured memory admits zero bytes. -/
@@ -195,6 +214,8 @@ structure Figures where
   regions : List Region := []
   /-- Effective placements, including uninitialized reservations. -/
   objects : List Object := []
+  /-- Target layout bounding every linked region and placement. No event changes it. -/
+  layout : TargetLayout := {}
   deriving DecidableEq
 
 /-- Bookkeeping and reserved object extents count even before initialization. -/
@@ -214,6 +235,18 @@ abbrev fits (o : Object) (r : Region) : Prop :=
     r.base + r.overhead ≤ o.start ∧ o.start + o.size ≤ r.base + r.size ∧
     r.base + r.size ≤ 2^64
 
+/-- Region intake on a stated target: the 64-bit intake check, an end address within the
+target's address limit and an extent within its largest single object
+(`req~sdk-memory-region-checked~1`). -/
+abbrev admittedOn (t : TargetLayout) (r : Region) : Prop :=
+  admitted r ∧ r.base + r.size ≤ t.addressLimit ∧ r.size ≤ t.objectMax
+
+/-- A reservation that fits a region admitted on the stated target, so neither its end address
+nor its extent exceeds what the target can address
+(`req~sdk-memory-placement-arithmetic-checked~2`). -/
+abbrev fitsOn (t : TargetLayout) (o : Object) (r : Region) : Prop :=
+  fits o r ∧ r.base + r.size ≤ t.addressLimit ∧ r.size ≤ t.objectMax
+
 /-- No overlapping extent or reused object identity. -/
 abbrev separate (o p : Object) : Prop :=
   o.id ≠ p.id ∧ (o.start + o.size ≤ p.start ∨ p.start + p.size ≤ o.start)
@@ -232,6 +265,11 @@ def linkable (f : Figures) (r : Region) : Bool :=
   f.regions.all fun t => r.id != t.id &&
     (r.base + r.size ≤ t.base || t.base + t.size ≤ r.base)
 
+/-- Place only in a region the figures' target layout can address. Every other placement check
+is the one `reserve?` makes. -/
+def reserveOn? (f : Figures) (o : Object) : Option Figures :=
+  if f.regions.any (fun r => decide (fitsOn f.layout o r)) then reserve? f o else none
+
 /-- Check that every linked region is admitted and pairwise non-overlapping with distinct IDs. -/
 def regionsValid : List Region → Bool
   | [] => true
@@ -246,9 +284,11 @@ def pairwiseSeparate : List Object → Bool
   | [] => true
   | o :: os => os.all (fun p => decide (separate o p)) && pairwiseSeparate os
 
-/-- Physical backing well-formedness: admitted disjoint regions, every placed object fits a region,
-all objects are pairwise separate, and reserved bytes stay within the computed ceiling. -/
+/-- Physical backing well-formedness: every region is admitted on the figures' target layout,
+regions are disjoint, every placed object fits a region, all objects are pairwise separate, and
+reserved bytes stay within the computed ceiling. -/
 def wellBacked (f : Figures) : Bool :=
+  f.regions.all (fun r => decide (admittedOn f.layout r)) &&
   regionsValid f.regions &&
   f.objects.all (fun o => f.regions.any fun r => decide (fits o r)) &&
   pairwiseSeparate f.objects &&
@@ -444,7 +484,7 @@ def admitRequest (s : Memory) (p id source : Nat) : Memory :=
 def decidePlacement (s : Memory) (o : Object) : Memory :=
   if s.stage o.id ≠ some .active then s
   else if s.phase = .frozen ∨ o.id ∈ s.seen then mark s o.id .sealed
-  else match reserve? s.linked o with
+  else match reserveOn? s.linked o with
     | none => mark s o.id .noSpace
     | some f => { mark s o.id .reserved with linked := f }
 
@@ -491,12 +531,28 @@ def resolve (s : Memory) (id : Nat) (q : Request) (abort : Bool) : Memory :=
       { mark (retire s id entry) q.owner .active with
         linked := { s.linked with regions := r :: s.linked.regions } }
 
-/-- A handler must own the pending placement and cannot replay an old request. -/
+/-- Retain a returned region that the target layout cannot address, exactly as `resolve`
+retains a region failing its link check: unlinked, apart from all placed objects, with its
+provenance recorded (`req~sdk-memory-region-checked~1`). -/
+def retainOutside (s : Memory) (id : Nat) (q : Request) (r : Region) (abort : Bool) : Memory :=
+  let entry : HandledRecord :=
+    ⟨id, q.owner, q.provider, q.origin, q.contract, some r, .retained r.id⟩
+  { mark (retire s id entry) q.owner (if abort then .abnormal else .unlinked) with
+    retained := (id, r) :: s.retained }
+
+/-- A handler must own the pending placement and cannot replay an old request. A returned
+region outside the target layout is never linked. -/
 def handle (s : Memory) (id : Nat) (abort : Bool) : Memory :=
   match s.pending.lookup id with
   | none => s
   | some q =>
-    if id ∉ s.handled ∧ s.stage q.owner = some (.waiting id) then resolve s id q abort else s
+    if id ∉ s.handled ∧ s.stage q.owner = some (.waiting id) then
+      match q.arrival with
+      | .region r =>
+        if admittedOn s.linked.layout r then resolve s id q abort
+        else retainOutside s id q r abort
+      | _ => resolve s id q abort
+    else s
 
 /-- Distinct observation, decision, initialization, return and completion events. -/
 inductive Event where
@@ -600,8 +656,8 @@ structure Report where
 /-- Well-formed initial memory: open, empty, and with the computed deployment ceiling for this
 layout rather than a caller-chosen budget. Origin policy defaults fail-closed to static-only. -/
 def Memory.initial (load : Load) (originPolicy : OriginPolicy := {})
-    (sources : List BackingSource := []) : Memory :=
-  { linked := { budget := placedBudget load }, originPolicy, sources }
+    (sources : List BackingSource := []) (layout : TargetLayout := {}) : Memory :=
+  { linked := { budget := placedBudget load, layout }, originPolicy, sources }
 
 /-- Count only retained backing and publish the finality signal on each report. -/
 def report (s : Memory) (cap : Nat) : Report :=

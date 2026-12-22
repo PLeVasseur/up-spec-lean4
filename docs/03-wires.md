@@ -1,6 +1,6 @@
 # 03 · From a physical frame to a delivered value
 
-This chapter of the v0.6.0 model targets the sealed Stage 5 `up-spec` tree
+This chapter of the v0.7.0 model targets the sealed Stage 5 `up-spec` tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`.
 The [model](../UPProtocol/Spec/Wires.lean), [proofs](../UPProtocol/Thm/Wires.lean) and
 [scenarios](../UPProtocol/Examples/Wires.lean) target Lean 4.36.0.
@@ -116,7 +116,21 @@ Use a common `Rpc.Deployment` with one entry per distinct serialized composition
 native assignment. Duplicate IDs disable the registry. F0E2 is illustrative fixture data.
 The normative native profile is `e2e-native-v1`. The
 [native proofs](../UPProtocol/Thm/Wires/Native.lean) relate released, ordered CRC spans to the
-readable fields of a supplied layout. The 8192-byte cap applies to protected native extents.
+readable fields of a supplied layout. Setup is generic over a
+[`NativeProfile`](../UPProtocol/Spec/Wires/Native.lean#L240), a name and a protected-extent cap.
+[`setupFor`](../UPProtocol/Spec/Wires/Native.lean#L286) refuses a protected extent above the
+profile's ceiling: its cap clamped to `wireU32Max = 2^32 - 1`, the largest 32-bit `Length`.
+The release must name the selected profile. `setup` is `setupFor NativeProfile.v1`
+([`setupFor_v1_eq_setup`](../UPProtocol/Thm/Wires/Native.lean#L56)), so the 8192-byte cap of
+`NativeProfile.v1` applies to protected native extents.
+[`setupFor_extent_bounded`](../UPProtocol/Thm/Wires/Native.lean#L90) bounds every accepted
+protected extent by both the cap and `wireU32Max` for any caller profile, and
+[`setupFor_clamps_above_u32_max`](../UPProtocol/Thm/Wires/Native.lean#L79) shows that a larger cap
+behaves exactly as `wireU32Max`. In
+[`setupFor_custom_profile_witness`](../UPProtocol/Thm/Wires/Native.lean#L285) a 64 KiB profile accepts
+`E = 65536`, which `v1` refuses, and a `2^40` profile still refuses `E = 2^32`. The route-level
+[`checkedProtectedExtentFor`](../UPProtocol/Spec/Profile/Transport/Routes.lean#L371) has the same
+ceiling. A profile other than `v1` needs its own normative wire and residual-error record.
 For a response, physical size selects Value or header only. If both extents equal 48,
 only a zero result and zero status select Value. Writer checks apply on the Value branch.
 SB03 has one readable `u8` at offset zero. Its span record is complete at both sizes.
@@ -172,7 +186,7 @@ In `evolvedAt` the writer reserves 60 bytes. A 61-byte route bound rejects the e
 The success branch alone suffices for non-response routes (`admitted_input_success_only`).
 Responses take the maximum over success, error detail and refusal detail
 (`admitted_input_covers_branches`). `emit_reply_fits_reservation` bounds successful sends,
-including this [57-byte error detail example](../UPProtocol/Thm/Wires/Serialized.lean#L964-L966).
+including this [57-byte error detail example](../UPProtocol/Thm/Wires/Serialized.lean#L1059-L1061).
 `check_reply_ok_bounded` and `reply_extent_fits_admitted` bound accepted replies.
 
 `setupCheck` runs `structuralCheck` before `policyCheck`. The first checks the registry,
@@ -208,6 +222,128 @@ An error after reservation consumes the counter. An inner refusal after replay c
 preserves that commit. The [serialized proofs](../UPProtocol/Thm/Wires/Serialized.lean)
 cover these boundaries. See `up-l1/wires/e2e/headers-and-records.adoc`
 (`req~wire-e2e-serialized-distinct-encoding-id~1`).
+
+## Protobuf wire format
+
+Protobuf is one serialized wire format among peers. It is registered under payload encoding
+identifier 2. The [model](../UPProtocol/Spec/Wires/Protobuf.lean) instantiates the neutral hooks
+`Basics.StatusCodec` and `Basics.Rpc.Codec`; `UPProtocol.Basics` never names it. Its
+[proofs](../UPProtocol/Thm/Wires/Protobuf.lean) and the execution-level statements in
+[`Thm/Profile/Execution/Protobuf.lean`](../UPProtocol/Thm/Profile/Execution/Protobuf.lean)
+restate the Protobuf-bound behavior that the neutral chapters state for any codec.
+
+### UUIDs and the URI descriptor
+
+[`uuid_round_trip`](../UPProtocol/Thm/Wires/Protobuf.lean#L90) covers standalone UUID bytes.
+
+The caller chooses the URI descriptor before reading bytes.
+[`descriptor_ambiguity`](../UPProtocol/Thm/Wires/Protobuf.lean#L103) gives one byte list with two
+distinct successful interpretations. Trial decoding cannot select the generation. A separate rule
+applies to conversion. The packed adapter needs all four ancestor tags, including a present
+authority, even if empty. A packed identifier with a zero instance half retains zero. See
+[`packed_present`](../UPProtocol/Thm/Wires/Protobuf.lean#L697) and the finite
+[`ancestor_stage5_vectors`](../UPProtocol/Thm/Wires/Protobuf.lean#L683).
+[`m10_twoMeanings`](../UPProtocol/Examples/Wires.lean#L2317) also drops the empty authority tag and
+checks refusal. For the current descriptor,
+[`uri_round_trip`](../UPProtocol/Thm/Wires/Protobuf.lean#L332) assumes the UTF-8 authority length fits
+a signed 32-bit length.
+
+> - `basics/uri.adoc`
+>   - L220 · `dsn~uri-schema-generation-no-trial~1`
+>   - L295 · `dsn~uri-schema-generation-no-default~3`
+
+### Write and read a message
+
+[`Encoding`](../UPProtocol/Examples/Wires.lean#L2141) exercises nested UUIDs, both endpoints,
+negative enum values, present zero fields and empty strings. Use
+[`toDecoded`](../UPProtocol/Spec/Wires/Protobuf.lean#L636) for typed headers. The checked
+writers [`writeAttributes?`](../UPProtocol/Spec/Wires/Protobuf.lean#L608) and
+[`writeMessage?`](../UPProtocol/Spec/Wires/Protobuf.lean#L623) pair with
+[`uattributes?`](../UPProtocol/Spec/Wires/Protobuf.lean#L549) and
+[`umessage?`](../UPProtocol/Spec/Wires/Protobuf.lean#L579). Successful current-descriptor writes read
+back exactly by [`writeAttributes_round_trip`](../UPProtocol/Thm/Wires/Protobuf.lean#L1102) and
+[`writeMessage_round_trip`](../UPProtocol/Thm/Wires/Protobuf.lean#L1173). The writers check the sizes
+of length-delimited fields. In a message, missing or empty attributes decode to the default record.
+An absent payload remains distinct from present empty bytes, and an omitted TTL and explicit zero
+have the same wire-level meaning; see [absence in a typed message](01-basics.md#absence-in-a-typed-message). The field layouts are in
+`up-core-api/uprotocol/v1/uattributes.proto:29–73` and
+`up-core-api/uprotocol/v1/umessage.proto:27–35`.
+
+> - `basics/uattributes.adoc`
+>   - L63 · `req~uattributes-data-model-proto-write~2`
+>   - L72 · `req~uattributes-data-model-proto-read~2`
+> - `basics/umessage.adoc`
+>   - L69 · `req~umessage-data-model-proto-write~1`
+>   - L78 · `req~umessage-data-model-proto-read~1`
+
+[`unknown_fields_and_groups_skipped`](../UPProtocol/Thm/Wires/Protobuf.lean#L595) is a collection of
+examples for `uuid?`, `uri?`, `batch?`, `status?`, `anyValid`, `uattributes?` and `umessage?`. The
+reader checks field keys, varints, block lengths, group nesting and UTF-8 where a string is
+expected. [`any_key_bound`](../UPProtocol/Thm/Wires/Protobuf.lean#L242) rejects an `Any` envelope
+whose decoded first key fails the field-number check.
+[`readU64_bound`](../UPProtocol/Thm/Wires/Protobuf.lean#L249) and
+[`readBlock_bound`](../UPProtocol/Thm/Wires/Protobuf.lean#L255) give numeric bounds at successful
+reads. [`protoAny_controls`](../UPProtocol/Examples/Wires.lean#L2304) and
+[`protoAny_overflows`](../UPProtocol/Examples/Wires.lean#L2295) check the largest valid field
+number and unsigned varint alongside the first overflows.
+
+An earlier out-of-range value cannot be repaired by overwriting it.
+[`repeated_widths`](../UPProtocol/Thm/Wires/Protobuf.lean#L229) shows what would go wrong with a
+merge-first reader. [`mergeUUri_rejects_bad_fragment`](../UPProtocol/Thm/Wires/Protobuf.lean#L287)
+covers the URI fragment list.
+[`umessage_rejects_overwidth_encoding`](../UPProtocol/Thm/Wires/Protobuf.lean#L1997) covers tag 12.
+[`umessage_rejects_overwidth_endpoint`](../UPProtocol/Thm/Wires/Protobuf.lean#L2050) covers a known
+numeric URI field inside either source or sink. Both results assume the specified prefixes parse and
+the relevant keys, blocks and offending varint decode. The suffix can be arbitrary.
+[`umessage_fragments_reject_bad_attr`](../UPProtocol/Thm/Wires/Protobuf.lean#L2127) covers an
+attribute fragment that fails for every accumulator, following framed attribute fragments.
+[`umessage_fragment_width_rejected`](../UPProtocol/Thm/Wires/Protobuf.lean#L638) and
+[`m11_mergeBoundary_bytes`](../UPProtocol/Examples/Wires.lean#L2326) are finite controls. The latter
+shows failure of the enclosing byte read. Its neutral counterpart
+[`m11_mergeBoundary`](../UPProtocol/Examples/Basics.lean#L1206) shows raw submission rejection.
+
+> - `basics/uattributes.adoc`
+>   - L81 · `req~uattributes-data-model-proto-read-width~2`
+> - `basics/uri.adoc`
+>   - L125 · `req~uri-data-model-proto-read-width-type-id~2`
+>   - L134 · `req~uri-data-model-proto-read-width-instance-id~2`
+>   - L143 · `req~uri-data-model-proto-read-width-version-major~2`
+>   - L152 · `req~uri-data-model-proto-read-width-resource-id~2`
+
+### Send decoded bytes
+
+[`rawOfDecoded`](../UPProtocol/Spec/Wires/Protobuf.lean#L631) converts a width-checked header to raw
+form. [`sendBytesWith`](../UPProtocol/Spec/Wires/Protobuf.lean#L653) passes a decoded message
+through [`sendWireWith`](../UPProtocol/Spec/Wires/Protobuf.lean#L641) to the neutral checked
+submission `Basics.sendRawWith`. Malformed bytes yield `none` by
+[`sendBytes_malformed_stops_before_send`](../UPProtocol/Thm/Wires/Protobuf.lean#L2300). A decodable
+unknown kind reaches validation and yields `some .invalid`.
+[`sendBytes_writeMessage_eq_send`](../UPProtocol/Thm/Wires/Protobuf.lean#L2309) connects a successful
+write of typed attributes and an optional payload to exactly the same send decision.
+
+### Status codec and RPC bodies
+
+[`clientKey_providerOk`](../UPProtocol/Examples/Wires.lean#L2277) holds the Protobuf body and its
+encoding fixed. The provider sets `commstatus` to explicit Ok and includes the present empty body
+that `statusCodec.encodeEmpty` gives this fieldless response type
+([`statusCodec_encodeEmpty`](../UPProtocol/Thm/Wires/Protobuf.lean#L2352)). Removing only the status
+breaks provider conformance. The receiver observes the same successful payload in both cases.
+
+[`status_round_trip`](../UPProtocol/Thm/Wires/Protobuf.lean#L513) assumes that the optional UTF-8
+message, if present, uses fewer than 2³¹ bytes and that each detail is a valid serialized `Any`
+envelope shorter than 2³¹ bytes. Unknown detail types remain opaque.
+[`writeStatus_round_trip`](../UPProtocol/Thm/Wires/Protobuf.lean#L715) uses a successful
+[`writeStatus?`](../UPProtocol/Spec/Wires/Protobuf.lean#L364).
+[`produced_error_decodes_matching`](../UPProtocol/Thm/Wires/Protobuf.lean#L2388) and
+[`malformed_detail_refused`](../UPProtocol/Thm/Wires/Protobuf.lean#L2371) restate the neutral results
+for this codec. [`produce_message_length_boundary`](../UPProtocol/Thm/Wires/Protobuf.lean#L2420) tests
+the symbolic UTF-8 length limit.
+[`statusRepresentable_detail_overflow`](../UPProtocol/Thm/Wires/Protobuf.lean#L734) rules out any
+detail at or beyond it. See `up-core-api/uprotocol/v1/ustatus.proto:27–41`.
+
+> - `basics/error_model.adoc`
+>   - L80 · `req~ustatus-data-model-proto-write~2`
+>   - L89 · `req~ustatus-data-model-proto-read~2`
 
 ## Reading the figures
 

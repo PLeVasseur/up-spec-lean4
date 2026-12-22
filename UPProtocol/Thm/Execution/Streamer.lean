@@ -1,5 +1,6 @@
 import UPProtocol.Spec.Execution.Streamer
 import UPProtocol.Thm.Basics.UAttributes
+import UPProtocol.Thm.Execution.Journal
 
 /-!
 # Reverse routing, transfer and gate races
@@ -7,9 +8,11 @@ import UPProtocol.Thm.Basics.UAttributes
 ## Main theorems
 `UPProtocol.Execution.Uri.valid_iff_parts`, `UPProtocol.Execution.validHost_eq_basics`, and
 `UPProtocol.Execution.Uri.valid_eq_basics` prove universal URI/host equivalence with
-`UPProtocol.Basics.UUri.wellFormed`. `UPProtocol.Execution.Proto.uri_decode_equiv` and
-`UPProtocol.Execution.Proto.status_decode_equiv` prove protobuf decode-equivalence of
-`Execution.Proto` explicit-default writers through the `Basics.Proto` readers.
+`UPProtocol.Basics.UUri.wellFormed`. Execution payload schema fields (`Uri.fields`,
+`Status.fields`) are the shared format-neutral layouts `UPProtocol.Basics.uriFields` and
+`UPProtocol.Basics.statusFields`; their decode equivalence under a concrete serialized format is
+proved with that format (for Protobuf, `UPProtocol.Wires.Protobuf.uriFields_decode_equiv` and
+`UPProtocol.Wires.Protobuf.statusFields_decode_equiv`).
 `unreserved_loss`, `ingest_unreserved_request_generated`, and `ingest_unreserved_request_gen_failed`
 bind RPC error generation evidence to the journal and unreserved event log.
 `traceValid_iff_basics` proves universal traceparent equivalence with `UPProtocol.Basics`.
@@ -1177,7 +1180,9 @@ theorem activateChecked_spec (routes : List Route) (st : Streamer)
     (routes.map Route.source).Nodup ∧ activate routes = some st := by
   unfold activateChecked at ok
   split at ok
-  · exact ⟨by assumption, ok⟩
+  · split at ok
+    · exact ⟨by assumption, ok⟩
+    · cases ok
   · cases ok
 
 private theorem filter_source_le_one (routes : List Route) (x : Uri)
@@ -1250,6 +1255,1427 @@ theorem h2_09_envelope_and_activation_regression :
   decide
 
 end HammerFixA1
+
+/-! ## W0D PP3-Carrier: separated ingress and egress storage, full native identity -/
+
+/-- (`B3`) The forwarding admission refuses a native frame on a route with a byte-only leg on
+either side: a byte-only binding is not native storage evidence. -/
+theorem checkPayload_byte_only_refused (r : Route) (n size initialized storage : Nat)
+    (bytes : r.ingress = .bytes ∨ r.egress = .bytes) :
+    checkPayload r (.native n size initialized storage) = some .native := by
+  have none_ : r.legs = none := by
+    unfold Route.legs
+    rcases bytes with h | h <;> rw [h] <;> simp [Binding.storage]
+  simp [checkPayload, none_]
+
+/-- (`B3`) A native frame admitted by the forwarding admission has native storage evidence on
+both legs. -/
+theorem checkPayload_native_storage (r : Route) (n size initialized storage : Nat)
+    (ok : checkPayload r (.native n size initialized storage) = none) :
+    ∃ legs, r.legs = some legs := by
+  simp only [checkPayload] at ok
+  split at ok
+  · rename_i h
+    simp only [Bool.and_eq_true] at h
+    exact Option.isSome_iff_exists.mp h.1.2
+  · cases ok
+
+/-- (`B3`) On a slot-or-bytes route, native storage evidence on both legs is exactly the slot to
+slot rule: the storage-aware forwarding admission keeps every legacy decision. -/
+theorem legs_isSome_legacy (r : Route) (ing : r.ingress ≠ .owned) (egr : r.egress ≠ .owned) :
+    r.legs.isSome = (r.ingress == .slot && r.egress == .slot) := by
+  unfold Route.legs
+  cases hi : r.ingress <;> cases he : r.egress <;> simp_all [Binding.storage]
+
+/-- (`B3`) Identity-checked native admission refines the forwarding admission: whatever it admits,
+`checkPayload` admits too, so it never admits a route without native storage evidence. -/
+theorem checkNative_refines (r : Route) (declared : List NativeIdentity) (i e : NativeIdentity)
+    (p : Payload) (ok : checkNative r declared i e p = none) : checkPayload r p = none := by
+  cases p with
+  | native n size initialized storage =>
+    simp only [checkNative] at ok
+    cases h : checkPayload r (.native n size initialized storage) with
+    | none => rfl
+    | some c => rw [h] at ok; cases ok
+  | absent | serialized _ _ => exact ok
+
+/-- (`B3`) Identity-checked native admission refuses a byte-only leg on either side. -/
+theorem checkNative_byte_only_refused (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (n size initialized storage : Nat)
+    (bytes : r.ingress = .bytes ∨ r.egress = .bytes) :
+    checkNative r declared i e (.native n size initialized storage) = some .native := by
+  simp [checkNative, checkPayload_byte_only_refused r n size initialized storage bytes]
+
+/-- (`B3`, restated) Native admission does not depend on which kind of native storage either leg
+has: any two bindings that evidence native storage (a lending slot or Owned storage) are
+admitted alike. Byte-only legs are excluded by `checkNative_byte_only_refused`. -/
+theorem checkNative_binding_independent (r : Route) (bi be : Binding)
+    (declared : List NativeIdentity) (i e : NativeIdentity) (p : Payload)
+    (hi : bi.storage.isSome = true) (he : be.storage.isSome = true)
+    (ri : r.ingress.storage.isSome = true) (re : r.egress.storage.isSome = true) :
+    checkNative { r with ingress := bi, egress := be } declared i e p =
+      checkNative r declared i e p := by
+  have same : ({ r with ingress := bi, egress := be } : Route).legs.isSome = r.legs.isSome := by
+    obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp hi
+    obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp he
+    obtain ⟨u, hu⟩ := Option.isSome_iff_exists.mp ri
+    obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp re
+    simp [Route.legs, hx, hy, hu, hv]
+  cases p <;> simp [checkNative, checkPayload, same]
+
+/-- The legacy slot to slot fixture is preserved: with the frame's declared, aligned identity on
+both legs, native admission agrees with `checkPayload` on a slot to slot route. -/
+theorem checkNative_slot_regression (r : Route) (declared : List NativeIdentity)
+    (id : NativeIdentity) (n size initialized storage : Nat)
+    (ing : r.ingress = .slot) (egr : r.egress = .slot) (name : id.name = n)
+    (mem : declared.contains id = true) (aligned : 0 < id.alignment) :
+    checkNative r declared id id (.native n size initialized storage) =
+      checkPayload r (.native n size initialized storage) := by
+  have mem' : id ∈ declared := by simpa using mem
+  have _slotToSlot : r.legs.isSome = true := by simp [Route.legs, ing, egr, Binding.storage]
+  cases h : checkPayload r (.native n size initialized storage) <;>
+    simp [checkNative, h, name, mem', aligned]
+
+/-- No transcoding: a native frame is admitted only with one declared identity, equal on both
+legs and naming the frame's representation. -/
+theorem checkNative_no_transcoding (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (n size initialized storage : Nat)
+    (ok : checkNative r declared i e (.native n size initialized storage) = none) :
+    i = e ∧ i.name = n ∧ declared.contains i = true := by
+  simp only [checkNative] at ok
+  cases h : checkPayload r (.native n size initialized storage) with
+  | some c => rw [h] at ok; cases ok
+  | none =>
+    rw [h] at ok
+    simp only [HOrElse.hOrElse, OrElse.orElse, Option.orElse] at ok
+    split at ok
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      exact ⟨hc.1.1.2, hc.1.1.1, hc.1.2⟩
+    · cases ok
+
+/-- Every pairing of ingress and egress storage costs exactly one payload copy per submit
+attempt: the Streamer copies into a lending egress slot, the binding copies toward an owned
+egress. -/
+theorem nativeLegs_one_copy (legs : NativeLegs) :
+    legs.streamerCopies + legs.bindingCopies = 1 := by
+  cases legs with
+  | mk i e => cases e <;> rfl
+
+/-- (`B3`, restated) A binding evidences native storage exactly for a lending slot and for Owned
+storage. -/
+theorem binding_storage (b : Binding) :
+    Binding.storage b =
+      (if b = .slot then some .zeroCopySlot
+       else if b = .owned then some .ownedPrivate else none) := by
+  cases b <;> rfl
+
+/-- (`B3`, transfer path) The planned Streamer copies of a native carrier on a route with native
+storage are exactly the copies its egress storage assigns to the Streamer; the Streamer's
+executed attempt makes the same number. -/
+theorem transfer_copies_legs (r : Route) (f : Frame) (legs : NativeLegs)
+    (hl : r.legs = some legs) (present : f.payload ≠ .absent) (i n : Nat) :
+    (transfer r f).copies = legs.streamerCopies ∧
+      (attempt r i f n).copies = legs.streamerCopies := by
+  have hp : (f.payload == .absent) = false := by simpa using present
+  unfold Route.legs at hl
+  cases heg : r.egress <;> cases hig : r.ingress <;>
+    simp only [heg, hig, Binding.storage, Option.some.injEq, reduceCtorEq] at hl <;>
+    subst hl <;>
+    simp [transfer, transferUnder, attempt, heg, hp, present, NativeLegs.streamerCopies]
+
+/-- (`B3`) The identity-checked forwarding admission agrees with `refusal` on every frame that
+carries no native payload. -/
+theorem refusalNative_non_native (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (closed : Bool) (wall : Option Nat) (f : Frame)
+    (plain : ∀ n size initialized storage, f.payload ≠ .native n size initialized storage) :
+    refusalNative r declared i e closed wall f = refusal r closed wall f := by
+  have same : checkNative r declared i e f.payload = checkPayload r f.payload := by
+    cases h : f.payload with
+    | native n size initialized storage => exact absurd h (plain n size initialized storage)
+    | absent | serialized _ _ => rfl
+  simp [refusalNative, refusal, limitsNative, limits, limitsNativeUnder, limitsUnder, same]
+
+/-- (`B3`) The identity-checked static admission keeps the `limitsUnder` precedence: a foreign
+source is `.unreserved`, then an unrepresentable envelope is `.envelope`, then metadata without a
+sound reuse or conversion is `.metadata`, then the native decision, then payload size
+(`.payload`) and token length (`.token`). -/
+theorem limitsNativeUnder_precedence (sem : MetadataSemantics) (r : Route)
+    (declared : List NativeIdentity) (i e : NativeIdentity) (f : Frame) :
+    ((f.source != r.source) = true →
+      limitsNativeUnder sem r declared i e f = some .unreserved) ∧
+    ((f.source != r.source) = false → (!envelope f || width f > r.envelopeSlots) = true →
+      limitsNativeUnder sem r declared i e f = some .envelope) ∧
+    ((f.source != r.source) = false → (!envelope f || width f > r.envelopeSlots) = false →
+      metadataOK sem r f = false → limitsNativeUnder sem r declared i e f = some .metadata) ∧
+    ((f.source != r.source) = false → (!envelope f || width f > r.envelopeSlots) = false →
+      metadataOK sem r f = true → checkNative r declared i e f.payload = none →
+      f.payload.size > r.maxPayload → limitsNativeUnder sem r declared i e f = some .payload) ∧
+    ((f.source != r.source) = false → (!envelope f || width f > r.envelopeSlots) = false →
+      metadataOK sem r f = true → checkNative r declared i e f.payload = none →
+      f.payload.size ≤ r.maxPayload → (f.token.getD []).length > r.maxToken →
+      limitsNativeUnder sem r declared i e f = some .token) := by
+  refine ⟨fun h1 => ?_, fun h1 h2 => ?_, fun h1 h2 h3 => ?_, fun h1 h2 h3 h4 h5 => ?_,
+    fun h1 h2 h3 h4 h5 h6 => ?_⟩ <;>
+    simp_all [limitsNativeUnder, Nat.not_lt.mpr]
+
+/-- (`B3`) The identity-checked forwarding admission refuses a native frame whose route has a
+byte-only leg with `.native`, after the reservation, envelope and metadata checks. -/
+theorem limitsNative_byte_only_refused (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (f : Frame) (n size initialized storage : Nat)
+    (native : f.payload = .native n size initialized storage)
+    (bytes : r.ingress = .bytes ∨ r.egress = .bytes)
+    (reserved : f.source = r.source) (fits : (!envelope f || width f > r.envelopeSlots) = false)
+    (narrow : headerWidth f ≤ r.envelopeSlots) (metaOK : metadataOK r.semantics r f = true) :
+    limitsNative r declared i e f = some .native := by
+  have refused := checkNative_byte_only_refused r declared i e n size initialized storage bytes
+  have wideFalse : ¬ headerWidth f > r.envelopeSlots := Nat.not_lt.mpr narrow
+  simp [limitsNative, limitsNativeUnder, reserved, wideFalse, fits, metaOK, native, refused]
+
+/-- (`B3`, Seat 2 `B3-C`) The checked `limitsNative` keeps the native-width `.envelope` refusal of
+`limits`: a reserved frame whose header is wider than the route's envelope is refused as
+`.envelope` before any storage or identity check, whatever the legs and identities. -/
+theorem limitsNative_wide_envelope (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (f : Frame) (reserved : f.source = r.source)
+    (wide : headerWidth f > r.envelopeSlots) :
+    limitsNative r declared i e f = some .envelope := by
+  simp [limitsNative, reserved, wide]
+
+/-- (`B3`) The identity-checked forwarding admission keeps the `refusal` precedence: expiry, then
+the unreadable clock (both from `expiry`), then the closed gate (`.gated`), then the checked
+static limits. -/
+theorem refusalNative_precedence (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (closed : Bool) (wall : Option Nat) (f : Frame) :
+    (∀ why, expiry f wall = some why → refusalNative r declared i e closed wall f = some why) ∧
+    (expiry f wall = none → closed = true →
+      refusalNative r declared i e closed wall f = some .gated) ∧
+    (expiry f wall = none → closed = false →
+      refusalNative r declared i e closed wall f = limitsNative r declared i e f) := by
+  refine ⟨fun why h => by simp [refusalNative, h], fun h c => by simp [refusalNative, h, c],
+    fun h c => by simp [refusalNative, h, c]⟩
+
+/-- (`B3`) The identity-checked static admission refines `limitsUnder`. -/
+theorem limitsNativeUnder_refines (sem : MetadataSemantics) (r : Route)
+    (declared : List NativeIdentity) (i e : NativeIdentity) (f : Frame)
+    (ok : limitsNativeUnder sem r declared i e f = none) : limitsUnder sem r f = none := by
+  unfold limitsNativeUnder at ok
+  unfold limitsUnder
+  split at ok
+  · cases ok
+  · rename_i h1
+    rw [ite_eq_right h1]
+    split at ok
+    · cases ok
+    · rename_i h2
+      rw [ite_eq_right h2]
+      split at ok
+      · cases ok
+      · rename_i h3
+        rw [ite_eq_right h3]
+        cases hc : checkNative r declared i e f.payload with
+        | some c => rw [hc] at ok; cases ok
+        | none =>
+          rw [checkNative_refines r declared i e f.payload hc]
+          rw [hc] at ok
+          exact ok
+
+/-- (`B3`) The identity-checked forwarding admission refines `refusal`: whatever it admits,
+`refusal` admits too. -/
+theorem refusalNative_refines (r : Route) (declared : List NativeIdentity)
+    (i e : NativeIdentity) (closed : Bool) (wall : Option Nat) (f : Frame)
+    (ok : refusalNative r declared i e closed wall f = none) : refusal r closed wall f = none := by
+  unfold refusalNative at ok
+  unfold refusal
+  cases hx : expiry f wall with
+  | some why => rw [hx] at ok; cases ok
+  | none =>
+    rw [hx] at ok
+    cases closed with
+    | true => cases ok
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at ok ⊢
+      unfold limitsNative at ok
+      unfold limits
+      split at ok
+      · cases ok
+      · rename_i h
+        rw [ite_eq_right h]
+        exact limitsNativeUnder_refines _ r declared i e f ok
+
+namespace W0DCarrier
+
+private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
+private def ident : Id := ⟨0x0190000000007001, 0x8000000000000001⟩
+private def route1 : Route :=
+  { id := 1, source := src, ingress := .slot, egress := .slot, names := [7], envelopeSlots := 6 }
+private def natPayload : Payload := .native 7 4 4 0x1000
+private def natId : NativeIdentity := ⟨7, 0x0011, 8⟩
+private def natFrame : Frame :=
+  { id := ident, kind := .publish, source := src, payload := natPayload }
+private def ownedIn : Route := { route1 with ingress := .owned }
+private def ownedOut : Route := { route1 with egress := .owned }
+private def bytesIn : Route := { route1 with ingress := .bytes }
+private def forward (r : Route) : State :=
+  run r [{ event := .receiveFrame (.message natFrame) .available .worker },
+    { event := .start 0 }, { event := .finish 0 .success }]
+
+/-- (`B3`, restated) Owned + Native regression with a real Owned witness: an Owned ingress (or
+egress) leg evidences owned private storage and is admitted with the full identity on both legs,
+by `checkNative` and by the forwarding admission itself, while a byte-only leg stays refused; a
+transcoding attempt (another encoding on egress) and an undeclared identity are refused. -/
+theorem owned_native_regression :
+    ownedIn.legs = some ⟨.ownedPrivate, .zeroCopySlot⟩ ∧
+    ownedOut.legs = some ⟨.zeroCopySlot, .ownedPrivate⟩ ∧ bytesIn.legs = none ∧
+    checkPayload ownedIn natPayload = none ∧ checkPayload route1 natPayload = none ∧
+    checkPayload bytesIn natPayload = some .native ∧
+    checkNative ownedIn [natId] natId natId natPayload = none ∧
+    checkNative ownedOut [natId] natId natId natPayload = none ∧
+    checkNative bytesIn [natId] natId natId natPayload = some .native ∧
+    checkNative route1 [natId] natId { natId with encoding := 0x0012 } natPayload =
+      some .native ∧
+    checkNative route1 [] natId natId natPayload = some .native := by
+  decide
+
+/-- (`B3`, full receive and transfer path) Through the Streamer's own receive, submit and
+successful return: an Owned-to-slot route forwards the native frame with one Streamer copy into
+the egress loan; a slot-to-Owned route forwards it with no Streamer copy (the Owned egress
+binding copies once); a byte-only ingress is refused at receive as `.native` and never
+forwarded. The identity-checked admission agrees. -/
+theorem owned_native_forwarding_path :
+    refusalNative ownedIn [natId] natId natId false (some 0) natFrame = none ∧
+    refusalNative ownedOut [natId] natId natId false (some 0) natFrame = none ∧
+    refusalNative bytesIn [natId] natId natId false (some 0) natFrame = some .native ∧
+    ((forward ownedIn).journal 0).any (fun x => match x with
+      | .forwarded c => c.copies == 1 | _ => false) = true ∧
+    (forward ownedIn).copies 0 = 1 ∧
+    ((forward ownedOut).journal 0).any (fun x => match x with
+      | .forwarded c => c.copies == 0 | _ => false) = true ∧
+    (forward ownedOut).copies 0 = 0 ∧
+    ((forward bytesIn).journal 0).any (fun x => match x with
+      | .discarded l => l.cause == .native | _ => false) = true := by
+  decide +kernel
+
+end W0DCarrier
+
+/-! ## W0D PP3-Streamer: wildcard-source refusal -/
+
+/-- Checked activation refuses any route whose source is not concrete (a wildcard source). -/
+theorem activateChecked_wildcard (routes : List Route) (r : Route) (mem : r ∈ routes)
+    (wild : r.source.concrete = false) : activateChecked routes = none := by
+  have hall : routes.all (fun r => r.source.concrete) = false := by
+    rw [Bool.eq_false_iff]
+    intro h
+    rw [List.all_eq_true] at h
+    simp [h r mem] at wild
+  simp [activateChecked, hall]
+
+/-- Every route of a checked activation reserves a concrete source. -/
+theorem activateChecked_concrete (routes : List Route) (st : Streamer)
+    (ok : activateChecked routes = some st) : ∀ r ∈ routes, r.source.concrete = true := by
+  intro r mem
+  cases h : r.source.concrete with
+  | true => rfl
+  | false => rw [activateChecked_wildcard routes r mem h] at ok; cases ok
+
+/-! ## W0D PP3-Streamer: Publish-only grouped `1 → K` fan-out -/
+
+/-- A grouped activation reserves every source once, with concrete sources only, and activates
+its single routes through `activateChecked`. -/
+theorem activateGrouped_spec (singles : List Route) (groups : List FanoutGroup)
+    (p : Streamer × List Grouped) (ok : activateGrouped singles groups = some p) :
+    (singles.map Route.source ++ groups.map FanoutGroup.source).Nodup ∧
+      groups.all (fun g => g.source.concrete) = true ∧
+      groups.all FanoutGroup.wellFormed = true ∧ activateChecked singles = some p.1 := by
+  unfold activateGrouped at ok
+  dsimp only at ok
+  split at ok
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨st, hst, rfl⟩ := Option.map_eq_some_iff.mp ok
+    exact ⟨h.1.1.1, h.2, h.1.2, hst⟩
+  · cases ok
+
+/-- A frame of another message type is refused at the group: no child sees it and no ingress
+reservation is taken. -/
+theorem ingestGrouped_non_publish (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse)
+    (src : f.source = gs.group.source) (kind : f.kind ≠ .publish) :
+    let g := ingestGrouped gs f cap wall who rev
+    g.states = gs.states ∧ g.reservations = gs.reservations ∧ g.refused = gs.refused + 1 := by
+  have hk : (f.kind != .publish) = true := by
+    revert kind
+    cases f.kind <;> decide
+  simp only [ingestGrouped, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hk]
+  exact ⟨trivial, trivial, trivial⟩
+
+/-! ### Child-local events never take (`W0D-R3-1`) -/
+
+private theorem settle_keeps_next (s : State) (i : Nat) (x : Final) :
+    (settle s i x).next = s.next := by
+  unfold settle
+  split <;> rfl
+
+private theorem account_keeps_next (r : Route) (s : State) (i : Nat) (input : Option Frame)
+    (why : Cause) (who : CounterOwner) (rev : Reverse) (d : Option FailureDetail) :
+    (account r s i input why who rev d).next = s.next := by
+  unfold account
+  split
+  · rfl
+  · exact settle_keeps_next ..
+
+private theorem drop_keeps_next (r : Route) (s : State) (i : Nat) (why : Cause) (rev : Reverse)
+    (d : Option FailureDetail) : (drop r s i why rev d).next = s.next := by
+  unfold drop
+  split
+  · rfl
+  · exact account_keeps_next ..
+
+private theorem park_keeps_next (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (w : Option Nat) (rev : Reverse) : (park r s i t w rev).next = s.next := by
+  unfold park
+  split
+  · rfl
+  · split
+    · dsimp only
+      split
+      · exact drop_keeps_next ..
+      · exact (account_keeps_next ..).trans (drop_keeps_next ..)
+    · exact account_keeps_next ..
+
+private theorem onFailure_keeps_next (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (w : Option Nat) (c : UCode) (rev : Reverse) : (onFailure r s i t w c rev).next = s.next := by
+  unfold onFailure
+  dsimp only
+  split
+  · exact drop_keeps_next ..
+  · exact park_keeps_next ..
+
+private theorem returned_keeps_next (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (w : Option Nat) (a : Return) (rev : Reverse) : (returned r s i t w a rev).next = s.next := by
+  unfold returned
+  dsimp only
+  split
+  · rfl
+  · cases a with
+    | success =>
+      dsimp only
+      split
+      · exact settle_keeps_next ..
+      · exact drop_keeps_next ..
+    | failure => exact onFailure_keeps_next ..
+    | ackLost => exact onFailure_keeps_next ..
+
+/-- (`W0D-R3-1`) A non-ingress route event (gate, start, return, drain, release or reverse
+completion) never takes: the admission ordinal is unchanged. -/
+theorem step_next_of_not_ingress (r : Route) (s : State) (w : Option Nat) (v : Reverse)
+    (e : Event) (h : e.ingress = false) : (step r s w v e).next = s.next := by
+  cases e with
+  | receiveFrame => simp [Event.ingress] at h
+  | close c =>
+    simp only [step]
+    split <;> rfl
+  | start i =>
+    simp only [step]
+    cases s.pending i with
+    | none => rfl
+    | some t =>
+      simp only [Option.elim, submit]
+      split
+      · rfl
+      · split
+        · exact drop_keeps_next ..
+        · rfl
+  | finish i a =>
+    simp only [step]
+    cases s.pending i with
+    | none => rfl
+    | some t => exact returned_keeps_next ..
+  | drain i =>
+    simp only [step, sweep]
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · exact drop_keeps_next ..
+        · split
+          · exact drop_keeps_next ..
+          · rfl
+  | release i | reverseDone i =>
+    simp only [step]
+    split <;> rfl
+
+/-- One route ingress takes at most one admission ordinal. -/
+theorem receiveFrame_next_le (r : Route) (s : State) (x : Ingress) (cap : Capacity)
+    (w : Option Nat) (who : CounterOwner) (v : Reverse) :
+    (receiveFrame r s x cap w who v).next ≤ s.next + 1 := by
+  unfold receiveFrame
+  split
+  · omega
+  · unfold receiveCore
+    split
+    · exact Nat.le_succ _
+    · split
+      · exact Nat.le_of_eq (account_keeps_next ..)
+      · split
+        · exact Nat.le_of_eq (account_keeps_next ..)
+        · dsimp only
+          split
+          · exact Nat.le_of_eq (park_keeps_next ..)
+          · exact Nat.le_refl _
+
+/-! ### Evidence-checked release and reconciliation (`W0D-R3-1`, `W0D-R3-2`) -/
+
+/-- Every child take listed by a live reservation. -/
+def Grouped.listed (gs : Grouped) : List (Nat × Nat) := gs.reservations.flatMap Reservation.pending
+
+/-- Releasing never touches the child route states. -/
+theorem release_states (gs : Grouped) (sel : Nat → Nat × Nat → Bool) :
+    (gs.release sel).states = gs.states := rfl
+
+/-- Each reservation left by a release is a nonempty, ordinal-preserving restriction of a live
+reservation to the takes the release did not select with terminal evidence. -/
+theorem release_mem (gs : Grouped) (sel : Nat → Nat × Nat → Bool) (r' : Reservation)
+    (mem : r' ∈ (gs.release sel).reservations) :
+    ∃ r ∈ gs.reservations, r'.ordinal = r.ordinal ∧ r'.pending ≠ [] ∧
+      ∀ p, p ∈ r'.pending ↔
+        p ∈ r.pending ∧ !(sel r.ordinal p && childClosed gs p.1 p.2) = true := by
+  simp only [Grouped.release, List.mem_filter, List.mem_map] at mem
+  obtain ⟨⟨r, hr, rfl⟩, ne⟩ := mem
+  refine ⟨r, hr, rfl, ?_, fun p => List.mem_filter⟩
+  intro e
+  rw [e] at ne
+  cases ne
+
+/-- Releasing keeps every take that the release does not select with terminal evidence, in a
+reservation of the same ordinal. -/
+theorem release_keeps (gs : Grouped) (sel : Nat → Nat × Nat → Bool) (r : Reservation)
+    (mem : r ∈ gs.reservations) (p : Nat × Nat) (hp : p ∈ r.pending)
+    (kept : !(sel r.ordinal p && childClosed gs p.1 p.2) = true) :
+    ∃ r' ∈ (gs.release sel).reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending := by
+  let r' : Reservation :=
+    { r with pending := r.pending.filter fun q => !(sel r.ordinal q && childClosed gs q.1 q.2) }
+  have hf : p ∈ r'.pending := List.mem_filter.mpr ⟨hp, kept⟩
+  refine ⟨r', ?_, rfl, hf⟩
+  simp only [Grouped.release, List.mem_filter, List.mem_map]
+  refine ⟨⟨r, mem, rfl⟩, ?_⟩
+  show (!r'.pending.isEmpty) = true
+  cases h : r'.pending with
+  | nil => rw [h] at hf; cases hf
+  | cons _ _ => rfl
+
+/-- (`W0D-R3-1`, evidence-checked release) Whatever its selection, a release never removes an open
+take: a take without terminal evidence in its child's own journal keeps its reservation under the
+same group ordinal. -/
+theorem release_never_releases_open (gs : Grouped) (sel : Nat → Nat × Nat → Bool)
+    (r : Reservation) (mem : r ∈ gs.reservations) (p : Nat × Nat) (hp : p ∈ r.pending)
+    (open_ : childClosed gs p.1 p.2 = false) :
+    ∃ r' ∈ (gs.release sel).reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending :=
+  release_keeps gs sel r mem p hp (by simp [open_])
+
+/-- A released listing only drops takes. -/
+theorem release_listed (gs : Grouped) (sel : Nat → Nat × Nat → Bool) (p : Nat × Nat)
+    (h : p ∈ (gs.release sel).listed) :
+    ∃ r ∈ gs.reservations, p ∈ r.pending ∧ !(sel r.ordinal p && childClosed gs p.1 p.2) = true := by
+  obtain ⟨r', hr', hp⟩ := List.mem_flatMap.mp h
+  obtain ⟨r, hr, -, -, iff⟩ := release_mem gs sel r' hr'
+  exact ⟨r, hr, (iff p).mp hp⟩
+
+private theorem count_release (rs : List Reservation) (keep : Nat → Nat × Nat → Bool)
+    (p : Nat × Nat) (kp : ∀ o, keep o p = true) :
+    (((rs.map fun r =>
+        ({ r with pending := r.pending.filter (keep r.ordinal) } : Reservation)).filter
+      fun r => !r.pending.isEmpty).flatMap Reservation.pending).count p =
+      (rs.flatMap Reservation.pending).count p := by
+  induction rs with
+  | nil => rfl
+  | cons r rs ih =>
+    rw [List.map_cons, List.filter_cons, List.flatMap_cons, List.count_append]
+    split
+    · rw [List.flatMap_cons, List.count_append, ih, List.count_filter (kp r.ordinal)]
+    · rename_i h
+      rw [ih]
+      cases e : r.pending.filter (keep r.ordinal) with
+      | nil =>
+        have z : (r.pending.filter (keep r.ordinal)).count p = 0 := by rw [e]; rfl
+        rw [List.count_filter (kp r.ordinal)] at z
+        omega
+      | cons _ _ => simp [e] at h
+
+/-- A release keeps the count of every open take in the listing. -/
+theorem release_count (gs : Grouped) (sel : Nat → Nat × Nat → Bool) (p : Nat × Nat)
+    (open_ : childClosed gs p.1 p.2 = false) :
+    (gs.release sel).listed.count p = gs.listed.count p :=
+  count_release gs.reservations (fun o q => !(sel o q && childClosed gs q.1 q.2)) p
+    (by simp [open_])
+
+private theorem nodup_map_inj {α β : Type} {g : α → β} :
+    ∀ {l : List α}, (l.map g).Nodup → ∀ {x y : α}, x ∈ l → y ∈ l → g x = g y → x = y
+  | [], _, _, _, hx, _, _ => by cases hx
+  | a :: l, h, x, y, hx, hy, e => by
+    rw [List.map_cons, List.nodup_cons] at h
+    rcases List.mem_cons.mp hx with hxa | hxl <;> rcases List.mem_cons.mp hy with hya | hyl
+    · rw [hxa, hya]
+    · subst hxa
+      exact (h.1 (e ▸ List.mem_map_of_mem hyl)).elim
+    · subst hya
+      exact (h.1 (e.symm ▸ List.mem_map_of_mem hxl)).elim
+    · exact nodup_map_inj h.2 hxl hyl e
+
+/-- Under unique child identities, an open take of a child has no terminal evidence. -/
+theorem childClosed_eq_false {gs : Grouped} (ids : (gs.states.map fun x => x.1.id).Nodup)
+    {x : Route × State} (hx : x ∈ gs.states) {o : Nat} (h : x.2.journal o = none) :
+    childClosed gs x.1.id o = false := by
+  unfold childClosed
+  rw [List.any_eq_false]
+  intro y hy
+  by_cases e : y.1.id = x.1.id
+  · have := nodup_map_inj ids hy hx e
+    subst this
+    simp [h]
+  · simp [e]
+
+/-- Without terminal evidence, every child of that identity is open at that ordinal. -/
+theorem journal_of_childClosed {gs : Grouped} {c o : Nat} (h : childClosed gs c o = false)
+    {x : Route × State} (hx : x ∈ gs.states) (e : x.1.id = c) : x.2.journal o = none := by
+  unfold childClosed at h
+  rw [List.any_eq_false] at h
+  have := h x hx
+  cases hj : x.2.journal o with
+  | none => rfl
+  | some v => simp [e, hj] at this
+
+/-- One take per frame: an ingress adds at most one reservation, whatever the number of
+children. -/
+theorem ingestGrouped_single_reservation (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) :
+    (ingestGrouped gs f cap wall who rev).reservations.length ≤ gs.reservations.length + 1 := by
+  unfold ingestGrouped
+  split
+  · simp
+  · split
+    · simp
+    · dsimp only
+      simp only [Grouped.reconcile, Grouped.release, List.length_append]
+      have k := List.length_filter_le (fun (r : Reservation) => !r.pending.isEmpty)
+        (gs.reservations.map fun r =>
+          ({ r with pending := r.pending.filter fun p => !(true && childClosed
+            ({ gs with
+              states := gs.states.map fun x =>
+                (x.1, receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev),
+              next := gs.next + 1 } : Grouped) p.1 p.2) } : Reservation))
+      rw [List.length_map] at k
+      split <;> simp only [List.length_nil, List.length_singleton] <;> omega
+
+/-- The Publish branch of a grouped ingress: every child takes under its own capacity sample, the
+live reservations are reconciled against the post-ingress child journals, and the fresh
+reservation under the group ordinal `gs.next` lists the children that took the frame and are
+open. -/
+theorem ingestGrouped_publish (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) (src : f.source = gs.group.source)
+    (kind : f.kind = .publish) :
+    ingestGrouped gs f cap wall who rev =
+      let take := fun (x : Route × State) =>
+        receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev
+      let pending :=
+        (gs.states.filter fun x => tookOpen x.2 (take x)).map fun x => (x.1.id, x.2.next)
+      let moved : Grouped :=
+        { gs with states := gs.states.map fun x => (x.1, take x), next := gs.next + 1 }
+      let kept := moved.reconcile
+      { kept with
+        reservations :=
+          kept.reservations ++ if pending.isEmpty then [] else [⟨gs.next, pending⟩] } := by
+  have h1 : (f.source != gs.group.source) = false := by simp [src]
+  have h2 : (f.kind != .publish) = false := by rw [kind]; decide
+  simp only [ingestGrouped, h1, h2, Bool.false_eq_true, ↓reduceIte]
+
+/-- Child independence (R2): each child applies its own route transition to the grouped Publish
+frame under its own capacity observation `cap child.id` (sampled before its take), its own gate
+and its own counters. -/
+theorem ingestGrouped_children (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) (src : f.source = gs.group.source)
+    (kind : f.kind = .publish) :
+    (ingestGrouped gs f cap wall who rev).states =
+      gs.states.map fun x =>
+        (x.1, receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev) := by
+  rw [ingestGrouped_publish gs f cap wall who rev src kind]
+  rfl
+
+/-- (`B4`, `W0D-R3-2`) Keyed by group ordinal: every take listed by the reservation under the
+fresh ordinal `gs.next` of an ingress is a real open take of that child: the child advanced its own
+ordinal past the recorded child-local ordinal and holds no terminal journal entry for it. Earlier
+reservations keep their own, smaller ordinals. -/
+theorem ingestGrouped_pending_open (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse)
+    (older : ∀ r ∈ gs.reservations, r.ordinal < gs.next) (r : Reservation)
+    (mem : r ∈ (ingestGrouped gs f cap wall who rev).reservations)
+    (fresh : r.ordinal = gs.next) (p : Nat × Nat) (hp : p ∈ r.pending) :
+    ∃ x ∈ gs.states, x.1.id = p.1 ∧ p.2 = x.2.next ∧
+      tookOpen x.2 (receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev) = true := by
+  by_cases src : f.source = gs.group.source
+  · by_cases kind : f.kind = .publish
+    · rw [ingestGrouped_publish gs f cap wall who rev src kind] at mem
+      rcases List.mem_append.mp mem with old | new
+      · obtain ⟨r0, h0, e, -⟩ := release_mem _ _ r old
+        have := older r0 h0
+        omega
+      · split at new
+        · cases new
+        · simp only [List.mem_singleton] at new
+          subst new
+          simp only [List.mem_map, List.mem_filter] at hp
+          obtain ⟨x, ⟨hx, took⟩, rfl⟩ := hp
+          exact ⟨x, hx, rfl, rfl, took⟩
+    · have hk : (f.kind != .publish) = true := by
+        revert kind
+        cases f.kind <;> decide
+      have h1 : (f.source != gs.group.source) = false := by simp [src]
+      simp only [ingestGrouped, h1, hk, Bool.false_eq_true, ↓reduceIte] at mem
+      have := older r mem
+      omega
+  · have h1 : (f.source != gs.group.source) = true := bne_iff_ne.mpr src
+    simp only [ingestGrouped, h1, ↓reduceIte] at mem
+    have := older r mem
+    omega
+
+/-- A child holds a grouped frame open exactly when it took the frame and has not yet reached a
+terminal disposition for it. -/
+theorem tookOpen_iff (before after : State) :
+    tookOpen before after = true ↔
+      after.next = before.next + 1 ∧ after.journal before.next = none := by
+  simp [tookOpen]
+
+/-! ### Reachable fan-out coherence (`W0D-R3-1`, `W0D-R3-2`) -/
+
+/-- Fan-out reservation coherence: child identities are unique; every live reservation is
+nonempty and older than the next group ordinal; every listed take is an open take of its child;
+and every open child take is listed exactly once. -/
+structure Grouped.Coherent (gs : Grouped) : Prop where
+  /-- Unique child identities. -/
+  ids : (gs.states.map fun x => x.1.id).Nodup
+  /-- No empty reservation. -/
+  nonempty : ∀ r ∈ gs.reservations, r.pending ≠ []
+  /-- Reservation ordinals precede the next group ordinal. -/
+  ordinals : ∀ r ∈ gs.reservations, r.ordinal < gs.next
+  /-- Every listed take is open in its own child. -/
+  listedOpen : ∀ p ∈ gs.listed,
+    ∃ x ∈ gs.states, x.1.id = p.1 ∧ p.2 < x.2.next ∧ x.2.journal p.2 = none
+  /-- Every open child take is listed exactly once. -/
+  openListed : ∀ x ∈ gs.states, ∀ o, o < x.2.next → x.2.journal o = none →
+    gs.listed.count (x.1.id, o) = 1
+
+/-- No coherent group reserves a take with terminal evidence. -/
+theorem Grouped.Coherent.unreleased {gs : Grouped} (h : gs.Coherent) (p : Nat × Nat)
+    (hp : p ∈ gs.listed) : childClosed gs p.1 p.2 = false := by
+  obtain ⟨x, hx, e, -, hj⟩ := h.listedOpen p hp
+  rw [← e]
+  exact childClosed_eq_false h.ids hx hj
+
+private theorem one_reservation (rs : List Reservation) (p : Nat × Nat)
+    (h : (rs.flatMap Reservation.pending).count p = 1) :
+    (rs.filter fun r => decide (p ∈ r.pending)).length = 1 := by
+  induction rs with
+  | nil => simp at h
+  | cons r rs ih =>
+    rw [List.flatMap_cons, List.count_append] at h
+    rw [List.filter_cons]
+    by_cases hp : p ∈ r.pending
+    · have pos : 0 < r.pending.count p := List.count_pos_iff.mpr hp
+      have rest : (rs.flatMap Reservation.pending).count p = 0 := by omega
+      have none : (rs.filter fun r => decide (p ∈ r.pending)) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro r' hr' hin
+        simp only [decide_eq_true_eq] at hin
+        exact List.count_eq_zero.mp rest (List.mem_flatMap.mpr ⟨r', hr', hin⟩)
+      simp [hp, none]
+    · have z : r.pending.count p = 0 := List.count_eq_zero_of_not_mem hp
+      simp only [hp, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact ih (by omega)
+
+/-- In a coherent group every open child take belongs to exactly one live reservation. -/
+theorem Grouped.Coherent.exactly_one {gs : Grouped} (h : gs.Coherent) {x : Route × State}
+    (hx : x ∈ gs.states) {o : Nat} (lt : o < x.2.next) (op : x.2.journal o = none) :
+    (gs.reservations.filter fun r => decide ((x.1.id, o) ∈ r.pending)).length = 1 :=
+  one_reservation _ _ (h.openListed x hx o lt op)
+
+/-- A checked grouped activation starts coherent: unique child identities, no take and no
+reservation. -/
+theorem activateGrouped_coherent {singles : List Route} {groups : List FanoutGroup}
+    {p : Streamer × List Grouped} (ok : activateGrouped singles groups = some p) :
+    ∀ g ∈ p.2, g.Coherent := by
+  unfold activateGrouped at ok
+  dsimp only at ok
+  split at ok
+  · rename_i h
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨st, -, rfl⟩ := Option.map_eq_some_iff.mp ok
+    intro g hg
+    obtain ⟨G, hG, rfl⟩ := List.mem_map.mp hg
+    have wf := List.all_eq_true.mp h.1.2 G hG
+    simp only [FanoutGroup.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · simpa [List.map_map, Function.comp_def] using wf.2
+    · intro r hr; cases hr
+    · intro r hr; cases hr
+    · intro q hq; cases hq
+    · intro x hx o lt
+      obtain ⟨c, -, rfl⟩ := List.mem_map.mp hx
+      cases lt
+  · cases ok
+
+/-- (`W0D-R3-1`, `W0D-R3-2`) Every release, whatever its selection, preserves coherence. -/
+theorem release_coherent {gs : Grouped} (h : gs.Coherent) (sel : Nat → Nat × Nat → Bool) :
+    (gs.release sel).Coherent where
+  ids := h.ids
+  nonempty := fun r' mem => (release_mem gs sel r' mem).choose_spec.2.2.1
+  ordinals := fun r' mem => by
+    obtain ⟨r, hr, e, -⟩ := release_mem gs sel r' mem
+    exact e ▸ h.ordinals r hr
+  listedOpen := fun p hp => by
+    obtain ⟨r, hr, hm, -⟩ := release_listed gs sel p hp
+    exact h.listedOpen p (List.mem_flatMap.mpr ⟨r, hr, hm⟩)
+  openListed := fun x hx o lt hj =>
+    (release_count gs sel _ (childClosed_eq_false h.ids hx hj)).trans (h.openListed x hx o lt hj)
+
+/-- Replacing each child state by a successor that keeps its admission ordinal and every journal
+entry, then reconciling, preserves coherence. -/
+private theorem advance_coherent {gs : Grouped} (h : gs.Coherent) (F : Route × State → State)
+    (same : ∀ x ∈ gs.states, (F x).next = x.2.next)
+    (stable : ∀ x ∈ gs.states, ∀ o v, x.2.journal o = some v → (F x).journal o = some v) :
+    ({ gs with states := gs.states.map fun x => (x.1, F x) } : Grouped).reconcile.Coherent := by
+  let moved : Grouped := { gs with states := gs.states.map fun x => (x.1, F x) }
+  have ids : (moved.states.map fun x => x.1.id).Nodup := by
+    simpa [moved, List.map_map, Function.comp_def] using h.ids
+  have opened : ∀ x ∈ gs.states, ∀ o, (F x).journal o = none → x.2.journal o = none := by
+    intro x hx o hj
+    cases e : x.2.journal o with
+    | none => rfl
+    | some v => rw [stable x hx o v e] at hj; cases hj
+  refine ⟨ids, fun r' mem => (release_mem moved _ r' mem).choose_spec.2.2.1, ?_, ?_, ?_⟩
+  · intro r' mem
+    obtain ⟨r, hr, e, -⟩ := release_mem moved _ r' mem
+    exact e ▸ h.ordinals r hr
+  · intro p hp
+    obtain ⟨r, hr, hm, keep⟩ := release_listed moved _ p hp
+    obtain ⟨x, hx, e, lt, -⟩ := h.listedOpen p (List.mem_flatMap.mpr ⟨r, hr, hm⟩)
+    have closed : childClosed moved p.1 p.2 = false := by simpa using keep
+    have hy : (x.1, F x) ∈ moved.states := List.mem_map_of_mem hx
+    refine ⟨(x.1, F x), hy, e, ?_, journal_of_childClosed closed hy e⟩
+    rw [same x hx]
+    exact lt
+  · intro y hy o lt hj
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hy
+    rw [same x hx] at lt
+    have hj0 := opened x hx o hj
+    rw [show moved.reconcile = moved.release (fun _ _ => true) from rfl,
+      release_count moved _ _ (childClosed_eq_false ids hy hj)]
+    exact h.openListed x hx o lt hj0
+
+/-- (`W0D-R3-1`) Every child event preserves coherence. A rejected ingress changes nothing; any
+other event keeps each child's admission ordinal and journal, and the group reconciles. -/
+theorem childStep_coherent {gs : Grouped} (h : gs.Coherent) (c : Nat) (a : Input) :
+    (childStep gs c a).Coherent := by
+  unfold childStep
+  split
+  · exact h
+  · rename_i hi
+    have hi' : a.event.ingress = false := by simpa using hi
+    let F : Route × State → State := fun x => if x.1.id == c then applyInput x.1 x.2 a else x.2
+    have eq : (gs.states.map fun (x : Route × State) =>
+        if x.1.id == c then (x.1, applyInput x.1 x.2 a) else x) =
+        gs.states.map fun x => (x.1, F x) := by
+      apply List.map_congr_left
+      intro x _
+      simp only [F]
+      split <;> rfl
+    rw [eq]
+    refine advance_coherent h F (fun x _ => ?_) (fun x _ o v e => ?_)
+    · simp only [F]
+      split
+      · exact step_next_of_not_ingress x.1 x.2 a.wall a.reverse a.event hi'
+      · rfl
+    · simp only [F]
+      split
+      · exact (step_invariant x.1 x.2 a.wall a.reverse a.event).stable o v e
+      · exact e
+
+/-- (`W0D-R3-1`, `W0D-R3-2`) Every grouped ingress preserves coherence: old takes that became
+terminal during the ingress (an oldest-ticket eviction) are released at once, the surviving
+takes keep their reservations and ordinals, and every new open take is listed exactly once, under
+the fresh ordinal. -/
+theorem ingestGrouped_coherent {gs : Grouped} (h : gs.Coherent) (f : Frame)
+    (cap : Nat → Capacity) (wall : Option Nat) (who : CounterOwner) (rev : Reverse) :
+    (ingestGrouped gs f cap wall who rev).Coherent := by
+  by_cases src : f.source = gs.group.source
+  case neg =>
+    have h1 : (f.source != gs.group.source) = true := bne_iff_ne.mpr src
+    simp only [ingestGrouped, h1, ↓reduceIte]
+    exact h
+  by_cases kind : f.kind = .publish
+  case neg =>
+    have hk : (f.kind != .publish) = true := by
+      revert kind
+      cases f.kind <;> decide
+    have h1 : (f.source != gs.group.source) = false := by simp [src]
+    simp only [ingestGrouped, h1, hk, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨h.ids, h.nonempty, h.ordinals, h.listedOpen, h.openListed⟩
+  rw [ingestGrouped_publish gs f cap wall who rev src kind]
+  generalize hT : (fun (x : Route × State) =>
+    receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev) = T
+  have ext : ∀ x ∈ gs.states, Extends x.1 x.2 (T x) := by
+    intro x _
+    rw [← hT]
+    exact step_invariant x.1 x.2 wall rev (.receiveFrame (.message f) (cap x.1.id) who)
+  have le1 : ∀ x ∈ gs.states, (T x).next ≤ x.2.next + 1 := by
+    intro x _
+    rw [← hT]
+    exact receiveFrame_next_le ..
+  dsimp only
+  generalize hP : ((gs.states.filter fun x => tookOpen x.2 (T x)).map
+    fun x => (x.1.id, x.2.next)) = P
+  let moved : Grouped :=
+    { gs with states := gs.states.map fun x => (x.1, T x), next := gs.next + 1 }
+  have ids : (moved.states.map fun x => x.1.id).Nodup := by
+    simpa [moved, List.map_map, Function.comp_def] using h.ids
+  have memP : ∀ q ∈ P, ∃ x ∈ gs.states, q = (x.1.id, x.2.next) ∧ tookOpen x.2 (T x) = true := by
+    intro q hq
+    rw [← hP] at hq
+    simp only [List.mem_map, List.mem_filter] at hq
+    obtain ⟨x, ⟨hx, took⟩, rfl⟩ := hq
+    exact ⟨x, hx, rfl, took⟩
+  have nodupP : P.Nodup := by
+    rw [← hP]
+    apply List.Pairwise.of_map (S := (· ≠ ·)) Prod.fst (fun a b hab e => hab (congrArg Prod.fst e))
+    rw [List.map_map]
+    exact (List.Sublist.map _ List.filter_sublist).nodup h.ids
+  have listedEq : ({ moved.reconcile with
+      reservations := moved.reconcile.reservations ++
+        if P.isEmpty then [] else [⟨gs.next, P⟩] } : Grouped).listed =
+      moved.reconcile.listed ++ P := by
+    simp only [Grouped.listed, List.flatMap_append]
+    congr 1
+    split
+    · rename_i e
+      simp only [List.flatMap_nil]
+      exact (List.isEmpty_iff.mp e).symm
+    · simp
+  have keptSub :
+      ∀ q ∈ moved.reconcile.listed, q ∈ gs.listed ∧ childClosed moved q.1 q.2 = false := by
+    intro q hq
+    obtain ⟨r, hr, hm, keep⟩ := release_listed moved _ q hq
+    exact ⟨List.mem_flatMap.mpr ⟨r, hr, hm⟩, by simpa using keep⟩
+  refine ⟨ids, ?_, ?_, ?_, ?_⟩
+  · intro r mem
+    rcases List.mem_append.mp mem with old | new
+    · exact (release_mem moved _ r old).choose_spec.2.2.1
+    · split at new
+      · cases new
+      · rename_i e
+        simp only [List.mem_singleton] at new
+        subst new
+        intro z
+        exact e (List.isEmpty_iff.mpr z)
+  · intro r mem
+    rcases List.mem_append.mp mem with old | new
+    · obtain ⟨r0, h0, e, -⟩ := release_mem moved _ r old
+      have := h.ordinals r0 h0
+      show r.ordinal < gs.next + 1
+      omega
+    · split at new
+      · cases new
+      · simp only [List.mem_singleton] at new
+        subst new
+        show gs.next < gs.next + 1
+        omega
+  · intro q hq
+    rw [listedEq] at hq
+    rcases List.mem_append.mp hq with old | new
+    · obtain ⟨inOld, closed⟩ := keptSub q old
+      obtain ⟨x, hx, e, lt, -⟩ := h.listedOpen q inOld
+      have hy : (x.1, T x) ∈ moved.states := List.mem_map_of_mem hx
+      refine ⟨(x.1, T x), hy, e, Nat.lt_of_lt_of_le lt (ext x hx).count,
+        journal_of_childClosed closed hy e⟩
+      -- the post state carries no terminal evidence at the listed ordinal
+    · obtain ⟨x, hx, rfl, took⟩ := memP q new
+      obtain ⟨n1, j1⟩ := (tookOpen_iff _ _).mp took
+      exact ⟨(x.1, T x), List.mem_map_of_mem hx, rfl, by simp [n1], j1⟩
+  · intro y hy o lt hj
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hy
+    dsimp only at lt hj
+    rw [listedEq, List.count_append]
+    have hj0 : x.2.journal o = none := by
+      cases e : x.2.journal o with
+      | none => rfl
+      | some v => rw [(ext x hx).stable o v e] at hj; cases hj
+    by_cases old : o < x.2.next
+    · have kept : moved.reconcile.listed.count (x.1.id, o) = 1 := by
+        rw [show moved.reconcile = moved.release (fun _ _ => true) from rfl,
+          release_count moved _ _ (childClosed_eq_false ids hy hj)]
+        exact h.openListed x hx o old hj0
+      have fresh : P.count (x.1.id, o) = 0 := by
+        apply List.count_eq_zero_of_not_mem
+        intro m
+        obtain ⟨z, hz, e, -⟩ := memP _ m
+        simp only [Prod.mk.injEq] at e
+        have := nodup_map_inj h.ids hz hx e.1.symm
+        subst this
+        omega
+      dsimp only
+      omega
+    · have eqo : o = x.2.next := by have := le1 x hx; omega
+      subst eqo
+      have took : tookOpen x.2 (T x) = true :=
+        (tookOpen_iff _ _).mpr ⟨by have := le1 x hx; omega, hj⟩
+      have inP : (x.1.id, x.2.next) ∈ P := by
+        rw [← hP]
+        exact List.mem_map.mpr ⟨x, List.mem_filter.mpr ⟨hx, took⟩, rfl⟩
+      have fresh : P.count (x.1.id, x.2.next) = 1 := nodupP.count_of_mem inP
+      have kept : moved.reconcile.listed.count (x.1.id, x.2.next) = 0 := by
+        apply List.count_eq_zero_of_not_mem
+        intro m
+        obtain ⟨inOld, -⟩ := keptSub _ m
+        obtain ⟨z, hz, e, lt', -⟩ := h.listedOpen _ inOld
+        have := nodup_map_inj h.ids hz hx e
+        subst this
+        omega
+      dsimp only
+      omega
+
+/-- The public fan-out API: checked activation, grouped ingress, child events and releases
+(`childTerminal` and `Grouped.reconcile` are releases). -/
+inductive GroupedReachable : Grouped → Prop where
+  /-- A group of a checked grouped activation. -/
+  | activate {singles : List Route} {groups : List FanoutGroup} {p : Streamer × List Grouped}
+      {g : Grouped} : activateGrouped singles groups = some p → g ∈ p.2 → GroupedReachable g
+  /-- One grouped ingress. -/
+  | ingest {g : Grouped} (f : Frame) (cap : Nat → Capacity) (wall : Option Nat)
+      (who : CounterOwner) (rev : Reverse) :
+      GroupedReachable g → GroupedReachable (ingestGrouped g f cap wall who rev)
+  /-- One child event. -/
+  | child {g : Grouped} (c : Nat) (a : Input) :
+      GroupedReachable g → GroupedReachable (childStep g c a)
+  /-- One release under any selection. -/
+  | release {g : Grouped} (sel : Nat → Nat × Nat → Bool) :
+      GroupedReachable g → GroupedReachable (g.release sel)
+
+/-- (`W0D-R3-1`, `W0D-R3-2`) Every group reachable through the public fan-out API is coherent. -/
+theorem reachable_coherent {g : Grouped} (h : GroupedReachable g) : g.Coherent := by
+  induction h with
+  | activate ok mem => exact activateGrouped_coherent ok _ mem
+  | ingest f cap wall who rev _ ih => exact ingestGrouped_coherent ih f cap wall who rev
+  | child c a _ ih => exact childStep_coherent ih c a
+  | release sel _ ih => exact release_coherent ih sel
+
+/-- A checked child terminal report is a public step. -/
+theorem GroupedReachable.terminal {g : Grouped} (h : GroupedReachable g) (o c : Nat) :
+    GroupedReachable (childTerminal g o c) :=
+  .release _ h
+
+/-- A reconciliation is a public step. -/
+theorem GroupedReachable.reconcile {g : Grouped} (h : GroupedReachable g) :
+    GroupedReachable g.reconcile :=
+  .release _ h
+
+/-- (`W0D-R3-1`) Every open child take reachable through the public fan-out API belongs to
+exactly one live group reservation: no child take exists outside a reservation, and none is
+reserved twice. -/
+theorem reachable_open_take_one_reservation {g : Grouped} (h : GroupedReachable g)
+    {x : Route × State} (hx : x ∈ g.states) {o : Nat} (lt : o < x.2.next)
+    (op : x.2.journal o = none) :
+    (g.reservations.filter fun r => decide ((x.1.id, o) ∈ r.pending)).length = 1 :=
+  (reachable_coherent h).exactly_one hx lt op
+
+/-- (`W0D-R3-2`) No group reachable through the public fan-out API reserves a terminal child
+take: every listed take is a real open take of its child, with no terminal journal evidence. -/
+theorem reachable_no_terminal_reserved {g : Grouped} (h : GroupedReachable g) (r : Reservation)
+    (mem : r ∈ g.reservations) (p : Nat × Nat) (hp : p ∈ r.pending) :
+    childClosed g p.1 p.2 = false ∧
+      ∃ x ∈ g.states, x.1.id = p.1 ∧ p.2 < x.2.next ∧ x.2.journal p.2 = none :=
+  have inL : p ∈ g.listed := List.mem_flatMap.mpr ⟨r, mem, hp⟩
+  ⟨(reachable_coherent h).unreleased p inL, (reachable_coherent h).listedOpen p inL⟩
+
+/-- (`W0D-R3-2`, reconciliation at ingress, keyed by group ordinal) After a grouped ingress from a
+coherent group no reservation lists a take with terminal evidence in its child's post-ingress
+journal: a take terminated during the ingress (an oldest-ticket eviction) is released by the
+ingress itself, and a reservation whose last take terminated is gone. -/
+theorem ingestGrouped_reconciled {gs : Grouped} (h : gs.Coherent) (f : Frame)
+    (cap : Nat → Capacity) (wall : Option Nat) (who : CounterOwner) (rev : Reverse)
+    (r : Reservation) (mem : r ∈ (ingestGrouped gs f cap wall who rev).reservations)
+    (p : Nat × Nat) (hp : p ∈ r.pending) :
+    childClosed (ingestGrouped gs f cap wall who rev) p.1 p.2 = false :=
+  (ingestGrouped_coherent h f cap wall who rev).unreleased p (List.mem_flatMap.mpr ⟨r, mem, hp⟩)
+
+/-- (`W0D-R4-2`, Seat 3 `L1`, no early release under ingress) For every grouped ingress, from any
+group: every take listed by a live reservation whose child journal, after the ingress, still holds
+no terminal entry keeps a reservation under exactly the same group ordinal. -/
+theorem ingestGrouped_never_releases_open (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) (r : Reservation)
+    (mem : r ∈ gs.reservations) (p : Nat × Nat) (hp : p ∈ r.pending)
+    (open_ : childClosed (ingestGrouped gs f cap wall who rev) p.1 p.2 = false) :
+    ∃ r' ∈ (ingestGrouped gs f cap wall who rev).reservations, r'.ordinal = r.ordinal ∧
+      p ∈ r'.pending := by
+  by_cases src : f.source = gs.group.source
+  · by_cases kind : f.kind = .publish
+    · rw [ingestGrouped_publish gs f cap wall who rev src kind] at open_ ⊢
+      let moved : Grouped :=
+        { gs with
+          states := gs.states.map fun x =>
+            (x.1, receiveFrame x.1 x.2 (.message f) (cap x.1.id) wall who rev)
+          next := gs.next + 1 }
+      obtain ⟨r', hr', ho, hp'⟩ :=
+        release_never_releases_open moved (fun _ _ => true) r mem p hp open_
+      exact ⟨r', List.mem_append_left _ hr', ho, hp'⟩
+    · have hk : (f.kind != .publish) = true := by
+        revert kind
+        cases f.kind <;> decide
+      have h1 : (f.source != gs.group.source) = false := by simp [src]
+      simp only [ingestGrouped, h1, hk, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨r, mem, rfl, hp⟩
+  · have h1 : (f.source != gs.group.source) = true := bne_iff_ne.mpr src
+    simp only [ingestGrouped, h1, ↓reduceIte]
+    exact ⟨r, mem, rfl, hp⟩
+
+/-- (`W0D-R4-2`, Seat 3 `L1`, survivor ordinals) For every grouped ingress, from any group, every
+reservation after the ingress either survives from before it, under exactly the same group
+ordinal and listing only takes that reservation already listed, or carries the group ordinal
+`gs.next` of the fresh reservation. No ingress renumbers a surviving reservation. This statement
+fixes only the ordinal of a non-surviving reservation: that an ingress adds at most one, and which
+takes it lists, are `ingestGrouped_single_reservation` and `ingestGrouped_pending_open`. -/
+theorem ingestGrouped_survivor_ordinal (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) (r' : Reservation)
+    (mem : r' ∈ (ingestGrouped gs f cap wall who rev).reservations) :
+    (∃ r ∈ gs.reservations, r'.ordinal = r.ordinal ∧ ∀ p ∈ r'.pending, p ∈ r.pending) ∨
+      r'.ordinal = gs.next := by
+  by_cases src : f.source = gs.group.source
+  · by_cases kind : f.kind = .publish
+    · rw [ingestGrouped_publish gs f cap wall who rev src kind] at mem
+      rcases List.mem_append.mp mem with old | new
+      · obtain ⟨r, hr, ho, -, iff⟩ := release_mem _ _ r' old
+        exact .inl ⟨r, hr, ho, fun p hp => ((iff p).mp hp).1⟩
+      · split at new
+        · cases new
+        · simp only [List.mem_singleton] at new
+          subst new
+          exact .inr rfl
+    · have hk : (f.kind != .publish) = true := by
+        revert kind
+        cases f.kind <;> decide
+      have h1 : (f.source != gs.group.source) = false := by simp [src]
+      simp only [ingestGrouped, h1, hk, Bool.false_eq_true, ↓reduceIte] at mem
+      exact .inl ⟨r', mem, rfl, fun _ hp => hp⟩
+  · have h1 : (f.source != gs.group.source) = true := bne_iff_ne.mpr src
+    simp only [ingestGrouped, h1, ↓reduceIte] at mem
+    exact .inl ⟨r', mem, rfl, fun _ hp => hp⟩
+
+/-- (`B4`, no early release): a terminal report never clears a reservation while any open take
+of it lacks terminal evidence in its child's own journal. The report is checked, not trusted. -/
+theorem childTerminal_never_releases_open (gs : Grouped) (o c : Nat) (r : Reservation)
+    (mem : r ∈ gs.reservations) (p : Nat × Nat) (hp : p ∈ r.pending)
+    (open_ : childClosed gs p.1 p.2 = false) :
+    ∃ r' ∈ (childTerminal gs o c).reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending :=
+  release_never_releases_open gs _ r mem p hp open_
+
+/-- (`W0D-R3-1`) A child ingress event is rejected: it changes neither the group nor any child
+state, so no child take can exist outside a group reservation. -/
+theorem childStep_ingress_rejected (gs : Grouped) (c : Nat) (a : Input)
+    (h : a.event.ingress = true) : childStep gs c a = gs := by
+  simp [childStep, h]
+
+/-- (`W0D-R3-1`) In particular a raw `.receiveFrame` addressed to one child is inert. -/
+theorem childStep_receiveFrame (gs : Grouped) (c : Nat) (x : Ingress) (k : Capacity)
+    (o : CounterOwner) (w : Option Nat) (v : Reverse) :
+    childStep gs c { event := .receiveFrame x k o, wall := w, reverse := v } = gs :=
+  childStep_ingress_rejected gs c _ rfl
+
+/-- (`W0D-R3-1`) Child events never take: every child keeps its route and its admission
+ordinal. -/
+theorem childStep_next (gs : Grouped) (c : Nat) (a : Input) :
+    (childStep gs c a).states.map (fun x => (x.1.id, x.2.next)) =
+      gs.states.map fun x => (x.1.id, x.2.next) := by
+  unfold childStep
+  split
+  · rfl
+  · rename_i hi
+    have hi' : a.event.ingress = false := by simpa using hi
+    show (gs.states.map fun (x : Route × State) =>
+        if x.1.id == c then (x.1, applyInput x.1 x.2 a) else x).map
+        (fun x => (x.1.id, x.2.next)) = _
+    rw [List.map_map]
+    apply List.map_congr_left
+    intro x _
+    simp only [Function.comp]
+    split
+    · simp [applyInput, step_next_of_not_ingress x.1 x.2 a.wall a.reverse a.event hi']
+    · rfl
+
+/-- (`B4`, no early release under child transitions): after a child event the group and the
+child states advance together, and every open take whose child journal (after the event) still
+has no terminal entry keeps its reservation. -/
+theorem childStep_never_releases_open (gs : Grouped) (c : Nat) (a : Input) (r : Reservation)
+    (mem : r ∈ gs.reservations) (p : Nat × Nat) (hp : p ∈ r.pending)
+    (open_ : childClosed (childStep gs c a) p.1 p.2 = false) :
+    ∃ r' ∈ (childStep gs c a).reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending := by
+  by_cases hi : a.event.ingress = true
+  · rw [childStep_ingress_rejected gs c a hi]
+    exact ⟨r, mem, rfl, hp⟩
+  · have key : ∀ m : Grouped, m.reservations = gs.reservations →
+        childClosed m.reconcile p.1 p.2 = false →
+        ∃ r' ∈ m.reconcile.reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending :=
+      fun m hm hc => release_never_releases_open m _ r (hm ▸ mem) p hp hc
+    simp only [childStep, hi, Bool.false_eq_true, ↓reduceIte] at open_ ⊢
+    exact key _ (by rfl) open_
+
+/-- A non-ingress child event applies the route transition to exactly that child's own state. -/
+theorem childStep_states (gs : Grouped) (c : Nat) (a : Input) (h : a.event.ingress = false) :
+    (childStep gs c a).states =
+      gs.states.map fun x => if x.1.id == c then (x.1, applyInput x.1 x.2 a) else x := by
+  simp [childStep, h, Grouped.reconcile, release_states]
+
+/-- Releasing changes nothing when no live take is selected with terminal evidence and every
+reservation is nonempty. -/
+theorem release_all_kept (gs : Grouped) (sel : Nat → Nat × Nat → Bool)
+    (nonempty : ∀ r ∈ gs.reservations, r.pending ≠ [])
+    (all : ∀ r ∈ gs.reservations, ∀ p ∈ r.pending,
+      (sel r.ordinal p && childClosed gs p.1 p.2) = false) :
+    gs.release sel = gs := by
+  have h1 : (gs.reservations.map fun r =>
+      ({ r with pending := r.pending.filter fun p => !(sel r.ordinal p && childClosed gs p.1 p.2) }
+        : Reservation)) = gs.reservations := by
+    rw [List.map_congr_left (g := id) (fun r mem => ?_), List.map_id]
+    cases r with
+    | mk o ps =>
+      simp only [id, Reservation.mk.injEq, true_and]
+      exact List.filter_eq_self.mpr (fun q hq => by simp [all _ mem q hq])
+  have h2 : (gs.reservations.filter fun r => !r.pending.isEmpty) = gs.reservations := by
+    apply List.filter_eq_self.mpr
+    intro r mem
+    simpa [List.isEmpty_iff] using nonempty r mem
+  simp only [Grouped.release, h1, h2]
+
+/-- (`B4`): an unbacked report (no open take of that child has terminal evidence) changes
+nothing. -/
+theorem childTerminal_unbacked (gs : Grouped) (o c : Nat)
+    (nonempty : ∀ r ∈ gs.reservations, r.pending ≠ [])
+    (unbacked : ∀ r ∈ gs.reservations, ∀ p ∈ r.pending, p.1 = c → childClosed gs p.1 p.2 = false) :
+    childTerminal gs o c = gs := by
+  apply release_all_kept gs _ nonempty
+  intro r mem p hp
+  by_cases hc : p.1 = c
+  · simp [unbacked r mem p hp hc]
+  · simp [hc]
+
+/-- The reservation is released when its last open take is terminal in its child's journal. -/
+theorem childTerminal_last_releases (gs : Grouped) (o c l : Nat)
+    (only : gs.reservations = [⟨o, [(c, l)]⟩]) (closed : childClosed gs c l = true) :
+    (childTerminal gs o c).reservations = [] := by
+  simp [childTerminal, Grouped.release, only, closed]
+
+/-- While another child is open the single source reservation is held. -/
+theorem childTerminal_holds_until_last (gs : Grouped) (o c₁ l₁ c₂ l₂ : Nat)
+    (two : gs.reservations = [⟨o, [(c₁, l₁), (c₂, l₂)]⟩]) (ne : c₂ ≠ c₁)
+    (closed : childClosed gs c₁ l₁ = true) :
+    (childTerminal gs o c₁).reservations = [⟨o, [(c₂, l₂)]⟩] := by
+  simp [childTerminal, Grouped.release, two, closed, ne]
+
+namespace W0DFanout
+
+private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
+private def ident : Id := ⟨0x0190000000007001, 0x8000000000000001⟩
+private def child1 : Route := { id := 1, source := src, envelopeSlots := 6 }
+private def child2 : Route := { child1 with id := 2 }
+private def group : FanoutGroup := ⟨src, [child1, child2]⟩
+private def pubFrame : Frame :=
+  { id := ident, kind := .publish, source := src, payload := .serialized 0 [0x01] }
+private def wildRoute : Route := { child1 with source := { src with resource := 0xFFFF } }
+private def grouped : Option Grouped :=
+  (activateGrouped [] [group]).bind fun p => p.2.head?
+private def all : Nat → Capacity := fun _ => .available
+
+/-- Fan-out regression: two routes on one source stay refused by `activateChecked` (source
+`Nodup` kept), the same two children activate as one Publish group, a wildcard source is
+refused, a Request is refused at the group, and a Publish frame takes one reservation of both
+open children at their child-local ordinals. -/
+theorem grouped_fanout_regression :
+    (activateChecked [child1, child2]).isNone = true ∧
+    (activateChecked [wildRoute]).isNone = true ∧
+    (activateChecked [child1]).isSome = true ∧
+    (activateGrouped [] [{ group with source := wildRoute.source }]).isNone = true ∧
+    grouped.any (fun g =>
+      let req := ingestGrouped g { pubFrame with kind := .request } all (some 0) .worker {}
+      let pub := ingestGrouped g pubFrame all (some 0) .worker {}
+      req.reservations.isEmpty && req.refused == 1 &&
+      pub.reservations == [⟨0, [(1, 0), (2, 0)]⟩]) = true := by
+  decide +kernel
+
+private def two1 : Route := { child1 with capacity := 2 }
+private def one2 : Route := { child2 with capacity := 1 }
+private def mixed : Grouped :=
+  { group := ⟨src, [two1, one2]⟩, states := [(two1, {}), (one2, {})] }
+private def onlyFirst : Nat → Capacity := fun i => if i = 1 then .available else .leave
+private def start (i : Nat) : Input := { event := .start i }
+private def done (i : Nat) : Input := { event := .finish i .success }
+
+/-- (`B4`) Fan-out terminal-evidence regression. Mixed capacity observations: the first Publish
+is taken by child 1 only. Diverging child ordinals: the second Publish is open at child 1's
+ordinal `1` and child 2's ordinal `0`. Early and repeated reports release nothing while the
+child tickets are open, and both children stay full (capacities `2` and `1`), so a repeated
+Publish is taken by neither. Actual forwarding (start and successful return on the child's own
+state) releases exactly that child's take; each reservation is released only after its last
+child forwarded, and a further Publish is then taken again by both children. -/
+theorem fanout_terminal_evidence_regression :
+    (let g1 := ingestGrouped mixed pubFrame onlyFirst (some 0) .worker {}
+     let g2 := ingestGrouped g1 pubFrame all (some 0) .worker {}
+     let early := childTerminal (childTerminal (childTerminal g2 1 1) 1 2) 1 1
+     let again := ingestGrouped early pubFrame all (some 0) .worker {}
+     let f1 := childStep (childStep early 1 (start 1)) 1 (done 1)
+     let f2 := childStep (childStep f1 2 (start 0)) 2 (done 0)
+     let f3 := childStep (childStep f2 1 (start 0)) 1 (done 0)
+     let g3 := ingestGrouped f3 pubFrame all (some 0) .worker {}
+     let opened := fun (g : Grouped) => g.states.map fun x => (x.2.next, x.2.occupied)
+     g1.reservations == [⟨0, [(1, 0)]⟩] &&
+      g2.reservations == [⟨0, [(1, 0)]⟩, ⟨1, [(1, 1), (2, 0)]⟩] &&
+      opened g2 == [(2, [1, 0]), (1, [0])] &&
+      early.reservations == g2.reservations && opened early == opened g2 &&
+      again.reservations == g2.reservations && opened again == opened g2 &&
+      f1.reservations == [⟨0, [(1, 0)]⟩, ⟨1, [(2, 0)]⟩] &&
+      (childTerminal f1 1 2).reservations == f1.reservations &&
+      f2.reservations == [⟨0, [(1, 0)]⟩] &&
+      f3.reservations == [] &&
+      g3.reservations == [⟨2, [(1, 2), (2, 1)]⟩]) = true := by
+  decide +kernel
+
+private def rawTake : Input := { event := .receiveFrame (.message pubFrame) .available .worker }
+
+/-- (`W0D-R3-1`) Direct child ingress regression from the checked activation of `group`. A raw
+`.receiveFrame` addressed to child 1 would, as a route event, take the frame at ordinal `0`; as a
+child event of the group it is rejected: no child takes, the group ordinal and reservations stay
+empty, and the same frame still enters through `ingestGrouped` as one reservation of both open
+children. A release that selects every take cannot strip those open takes. -/
+theorem direct_child_ingress_rejected :
+    grouped.any (fun g =>
+      let direct := childStep g 1 rawTake
+      let raw := applyInput child1 {} rawTake
+      let pub := ingestGrouped direct pubFrame all (some 0) .worker {}
+      raw.next == 1 && (raw.journal 0).isNone &&
+      direct.reservations.isEmpty && direct.next == 0 &&
+      direct.states.map (fun x => (x.2.next, x.2.occupied)) == [(0, []), (0, [])] &&
+      pub.reservations == [⟨0, [(1, 0), (2, 0)]⟩] &&
+      (pub.release fun _ _ => true).reservations == pub.reservations &&
+      (childStep pub 2 rawTake).reservations == pub.reservations) = true := by
+  decide +kernel
+
+private def victim : Route := { child1 with capacity := 2, slots := 1, overflow := .oldest }
+private def roomy : Route := { child2 with capacity := 2, slots := 2 }
+private def lone : Option Grouped := (activateGrouped [] [⟨src, [victim]⟩]).bind fun p => p.2.head?
+private def pair : Option Grouped :=
+  (activateGrouped [] [⟨src, [victim, roomy]⟩]).bind fun p => p.2.head?
+private def full : Nat → Capacity := fun _ => .full
+private def evictedFull (s : State) (i : Nat) : Bool :=
+  (s.journal i).any fun d => match d with
+    | .discarded l => l.cause == .full
+    | .forwarded _ => false
+
+/-- (`W0D-R3-2`) Eviction reconciliation regression from checked activations. Single victim: child
+1 (capacity `2`, one retention slot, oldest overflow) parks ordinal `0`; a second Publish evicts it
+(`discarded`, cause `full`) and parks ordinal `1`, and the ingress itself releases reservation `0`
+whose last take became terminal, leaving only reservation `1`. Mixed children: the same eviction
+prunes only child 1's take from reservation `0`, which keeps its original ordinal for the still
+open sibling take of child 2; once child 2 forwards it, reservation `0` is released. -/
+theorem eviction_reconciled_regression :
+    lone.any (fun g =>
+      let g1 := ingestGrouped g pubFrame full (some 0) .worker {}
+      let g2 := ingestGrouped g1 pubFrame full (some 0) .worker {}
+      g1.reservations == [⟨0, [(1, 0)]⟩] &&
+      g2.reservations == [⟨1, [(1, 1)]⟩] &&
+      g2.states.all (fun x => evictedFull x.2 0 && (x.2.journal 1).isNone)) &&
+    pair.any (fun g =>
+      let p1 := ingestGrouped g pubFrame full (some 0) .worker {}
+      let p2 := ingestGrouped p1 pubFrame full (some 0) .worker {}
+      let p3 := childStep (childStep p2 2 (start 0)) 2 (done 0)
+      p1.reservations == [⟨0, [(1, 0), (2, 0)]⟩] &&
+      p2.reservations == [⟨0, [(2, 0)]⟩, ⟨1, [(1, 1), (2, 1)]⟩] &&
+      p2.states.map (fun x => (evictedFull x.2 0, (x.2.journal 0).isNone)) ==
+        [(true, false), (false, true)] &&
+      p3.reservations == [⟨1, [(1, 1), (2, 1)]⟩]) = true := by
+  decide +kernel
+
+end W0DFanout
+
+/-! ## W0D BM-13: completed-pass supervision with incarnation -/
+
+/-- A watchdog access or timer tick carries no pass evidence and never renews the monitor. -/
+theorem passMonitor_access_no_renew (p : PassMonitor) (i : Nat) :
+    p.step (.access i) = p := rfl
+
+/-- A completed pass of another (earlier or unknown) incarnation is ignored. -/
+theorem passMonitor_stale_ignored (p : PassMonitor) (i t : Nat) (stale : i ≠ p.incarnation) :
+    p.step (.passCompleted i t) = p := by
+  simp [PassMonitor.step, stale]
+
+/-- With no completed pass, an observation strictly after the threshold trips the monitor. -/
+theorem passMonitor_stall_trips (p : PassMonitor) (t : Nat) (late : p.anchor + p.threshold < t) :
+    (p.step (.observe (some t))).stalled = true := by
+  simp [PassMonitor.step, late]
+
+/-- An unreadable observation clock cannot certify progress and trips the monitor. -/
+theorem passMonitor_unreadable_trips (p : PassMonitor) :
+    (p.step (.observe none)).stalled = true := rfl
+
+/-- A completion exactly at the threshold wins: it renews before the same-instant
+observation, which then finds no stall. -/
+theorem passMonitor_completion_at_threshold_wins (p : PassMonitor) (open_ : p.stalled = false)
+    (t : Nat) (at_ : t = p.anchor + p.threshold) :
+    ((p.step (.passCompleted p.incarnation t)).step (.observe (some t))).stalled = false := by
+  subst at_
+  have h1 : ¬ (p.anchor + p.threshold < p.anchor) := by omega
+  have h2 : ¬ (p.anchor + p.threshold + p.threshold < p.anchor + p.threshold) := by omega
+  have s1 : p.step (.passCompleted p.incarnation (p.anchor + p.threshold)) =
+      { p with lastPass := some (p.anchor + p.threshold), passes := p.passes + 1 } := by
+    simp only [PassMonitor.step, open_, bne_self_eq_false, Bool.or_false, h1, decide_false,
+      Bool.false_eq_true, ↓reduceIte]
+  rw [s1]
+  simp only [PassMonitor.step, PassMonitor.anchor, Option.getD_some]
+  simp only [PassMonitor.anchor] at h2
+  simp only [h2, ↓reduceIte]
+  exact open_
+
+/-- A stall latches: only a supervised restart into a newer incarnation clears it. -/
+theorem passMonitor_stall_latches (p : PassMonitor) (stalled : p.stalled = true)
+    (e : MonitorEvent) (notRestart : ∀ i t, e ≠ .restart i t) : (p.step e).stalled = true := by
+  cases e with
+  | passCompleted i t => simp [PassMonitor.step, stalled]
+  | access i => exact stalled
+  | observe r =>
+    cases r with
+    | none => rfl
+    | some t =>
+      simp only [PassMonitor.step]
+      split
+      · rfl
+      · exact stalled
+  | restart i t => exact absurd rfl (notRestart i t)
+
+/-- A restart into a newer incarnation starts fresh; one into the same or an older incarnation
+is ignored, so stale handles never cross incarnations. -/
+theorem passMonitor_restart (p : PassMonitor) (i t : Nat) :
+    p.step (.restart i t) =
+      if p.incarnation < i then { incarnation := i, started := t, threshold := p.threshold }
+      else p := rfl
+
+/-- Replaying monitor events is a left fold of single steps. -/
+theorem passMonitor_run_cons (p : PassMonitor) (e : MonitorEvent) (es : List MonitorEvent) :
+    PassMonitor.run p (e :: es) = PassMonitor.run (p.step e) es := rfl
+
+/-- Regression: timer accesses without completed passes trip the monitor; a completed pass of
+the current incarnation keeps it open; a delayed pass of the previous incarnation after a
+restart is ignored. -/
+theorem passMonitor_regression :
+    let p : PassMonitor := ⟨1, 0, 10, none, 0, false⟩
+    (p.run [.access 1, .access 1, .observe (some 11)]).stalled = true ∧
+    (p.run [.passCompleted 1 10, .observe (some 11)]).stalled = false ∧
+    (p.run [.restart 2 5, .passCompleted 1 6]).passes = 0 ∧
+    (p.run [.restart 2 5, .passCompleted 2 6]).passes = 1 := by
+  decide
 
 end UPProtocol.Execution.Streamer
 
@@ -1355,314 +2781,5 @@ theorem Uri.valid_eq_basics (u : Uri) : u.valid = u.toBasics.wellFormed := by
     cases (⟨u.instanceId.toNat, u.instanceId.toNat_lt⟩ != (0 : UPProtocol.Basics.Id16)) <;>
     rfl
 
-namespace Proto
-
-private theorem varint_fuel_eq (k₁ k₂ n : Nat) (p₁ : 0 < k₁) (p₂ : 0 < k₂)
-    (h₁ : n < 128 ^ k₁) (h₂ : n < 128 ^ k₂) :
-    UPProtocol.Basics.Proto.varint k₁ n = UPProtocol.Basics.Proto.varint k₂ n := by
-  induction k₁ generalizing k₂ n with
-  | zero => omega
-  | succ a ih =>
-    cases k₂ with
-    | zero => omega
-    | succ b =>
-      rw [UPProtocol.Basics.Proto.varint, UPProtocol.Basics.Proto.varint]
-      split
-      · rfl
-      · rename_i hge
-        have pa : 0 < a := by cases a <;> simp_all <;> omega
-        have pb : 0 < b := by cases b <;> simp_all <;> omega
-        rw [Nat.pow_succ] at h₁ h₂
-        have ha : n / 128 < 128 ^ a := (Nat.div_lt_iff_lt_mul (k := 128) (by decide)).mpr h₁
-        have hb : n / 128 < 128 ^ b := (Nat.div_lt_iff_lt_mul (k := 128) (by decide)).mpr h₂
-        congr 1
-        exact ih b (n / 128) pa pb ha hb
-
-private theorem varint_eq_basics5 (n : Nat) (h : n < 128 ^ 5) :
-    varint n = UPProtocol.Basics.Proto.varint 5 n :=
-  varint_fuel_eq 10 5 n (by decide) (by decide) (by omega) h
-
-private theorem string_round_trip_data (s : String) :
-    UPProtocol.Basics.Proto.string? s.toUTF8.data.toList = some s := by
-  unfold UPProtocol.Basics.Proto.string?
-  have h : (⟨s.toUTF8.data.toList.toArray⟩ : ByteArray) = s.toByteArray := by
-    cases hb : s.toByteArray
-    simp [String.toUTF8, hb]
-  rw [h]
-  simp [String.fromUTF8?, s.isValidUTF8, String.fromUTF8]
-
-private theorem utf8_data_length (s : String) : s.toUTF8.data.toList.length = s.toUTF8.size := by
-  cases s.toUTF8; simp [ByteArray.size]
-
-private theorem fields_exec_scalar2 (k : Nat) (f : UPProtocol.Basics.Proto.Fields)
-    (n : Nat) (tail : Bytes) (hn : n < 65536) :
-    UPProtocol.Basics.Proto.fields? (some .current) (k + 1) f (scalar 2 n ++ tail) =
-      UPProtocol.Basics.Proto.fields? (some .current) k { f with entity := some n } tail := by
-  have hv5 := varint_eq_basics5 n (by omega)
-  have hkey : varint (8 * 2) = [16] := by decide
-  have hrv := UPProtocol.Basics.Proto.varint_inverse 5 n tail (by decide) (by omega)
-  have h32 : n < 2^32 := by omega
-  unfold scalar
-  rw [hkey, hv5, List.append_assoc, List.singleton_append, UPProtocol.Basics.Proto.fields?]
-  simp [UPProtocol.Basics.Proto.readVar, UPProtocol.Basics.Proto.keyValid,
-    UPProtocol.Basics.Proto.maxField, UPProtocol.Basics.Proto.knownUriNumeric,
-    UPProtocol.Basics.Proto.limit, hrv, h32, hn, guard]
-
-private theorem fields_exec_scalar3 (k : Nat) (f : UPProtocol.Basics.Proto.Fields)
-    (n : Nat) (tail : Bytes) (hn : n < 65536) :
-    UPProtocol.Basics.Proto.fields? (some .current) (k + 1) f (scalar 3 n ++ tail) =
-      UPProtocol.Basics.Proto.fields? (some .current) k { f with third := some n } tail := by
-  have hv5 := varint_eq_basics5 n (by omega)
-  have hkey : varint (8 * 3) = [24] := by decide
-  have hrv := UPProtocol.Basics.Proto.varint_inverse 5 n tail (by decide) (by omega)
-  have h32 : n < 2^32 := by omega
-  unfold scalar
-  rw [hkey, hv5, List.append_assoc, List.singleton_append, UPProtocol.Basics.Proto.fields?]
-  simp [UPProtocol.Basics.Proto.readVar, UPProtocol.Basics.Proto.keyValid,
-    UPProtocol.Basics.Proto.maxField, UPProtocol.Basics.Proto.knownUriNumeric,
-    UPProtocol.Basics.Proto.limit, hrv, h32, hn, guard]
-
-private theorem fields_exec_scalar4 (k : Nat) (f : UPProtocol.Basics.Proto.Fields)
-    (n : Nat) (tail : Bytes) (hn : n < 256) :
-    UPProtocol.Basics.Proto.fields? (some .current) (k + 1) f (scalar 4 n ++ tail) =
-      UPProtocol.Basics.Proto.fields? (some .current) k { f with fourth := some n } tail := by
-  have hv5 := varint_eq_basics5 n (by omega)
-  have hkey : varint (8 * 4) = [32] := by decide
-  have hrv := UPProtocol.Basics.Proto.varint_inverse 5 n tail (by decide) (by omega)
-  have h32 : n < 2^32 := by omega
-  unfold scalar
-  rw [hkey, hv5, List.append_assoc, List.singleton_append, UPProtocol.Basics.Proto.fields?]
-  simp [UPProtocol.Basics.Proto.readVar, UPProtocol.Basics.Proto.keyValid,
-    UPProtocol.Basics.Proto.maxField, UPProtocol.Basics.Proto.knownUriNumeric,
-    UPProtocol.Basics.Proto.limit, hrv, h32, hn, guard]
-
-private theorem fields_exec_scalar5 (k : Nat) (f : UPProtocol.Basics.Proto.Fields)
-    (n : Nat) (tail : Bytes) (hn : n < 65536) :
-    UPProtocol.Basics.Proto.fields? (some .current) (k + 1) f (scalar 5 n ++ tail) =
-      UPProtocol.Basics.Proto.fields? (some .current) k { f with fifth := some n } tail := by
-  have hv5 := varint_eq_basics5 n (by omega)
-  have hkey : varint (8 * 5) = [40] := by decide
-  have hrv := UPProtocol.Basics.Proto.varint_inverse 5 n tail (by decide) (by omega)
-  have h32 : n < 2^32 := by omega
-  unfold scalar
-  rw [hkey, hv5, List.append_assoc, List.singleton_append, UPProtocol.Basics.Proto.fields?]
-  simp [UPProtocol.Basics.Proto.readVar, UPProtocol.Basics.Proto.keyValid,
-    UPProtocol.Basics.Proto.maxField, UPProtocol.Basics.Proto.knownUriNumeric,
-    UPProtocol.Basics.Proto.limit, hrv, h32, hn, guard]
-
-private theorem scalar_length_ge_two (tag n : Nat) (htag : 8 * tag < 128) (hn : n < 128 ^ 5) :
-    2 ≤ (scalar tag n).length := by
-  unfold scalar
-  rw [List.length_append, varint_eq_basics5 (8 * tag) (by omega), varint_eq_basics5 n hn]
-  have h1 := UPProtocol.Basics.Proto.varint_pos_length 5 (8 * tag) (by decide)
-  have h2 := UPProtocol.Basics.Proto.varint_pos_length 5 n (by decide)
-  omega
-
-private theorem blob_length_ge_two (tag : Nat) (bs : Bytes)
-    (htag : 8 * tag + 2 < 128) (hlen : bs.length < 128 ^ 5) :
-    2 ≤ (blob tag bs).length := by
-  unfold blob
-  rw [List.length_append, List.length_append,
-    varint_eq_basics5 (8 * tag + 2) (by omega), varint_eq_basics5 bs.length hlen]
-  have h1 := UPProtocol.Basics.Proto.varint_pos_length 5 (8 * tag + 2) (by decide)
-  have h2 := UPProtocol.Basics.Proto.varint_pos_length 5 bs.length (by decide)
-  omega
-
-/-- Decoding `Execution.Proto.uri u` through `Basics.Proto.uri? .current` recovers `u.toBasics`
-for every `Uri` whose UTF-8 authority fits in protobuf `int32` length. -/
-theorem uri_decode_basics (u : Uri) (hhost : u.host.toUTF8.size < 2^31) :
-    UPProtocol.Basics.Proto.uri? .current (uri u) = some u.toBasics := by
-  cases u with
-  | mk host svc inst maj res =>
-    dsimp only at hhost
-    let bs := host.toUTF8.data.toList
-    have hlen : bs.length < 2^31 := by simpa [bs, utf8_data_length] using hhost
-    let s2 := scalar 2 svc.toNat
-    let s3 := scalar 3 inst.toNat
-    let s4 := scalar 4 maj.toNat
-    let s5 := scalar 5 res.toNat
-    have hl2 : 2 ≤ s2.length :=
-      scalar_length_ge_two 2 svc.toNat (by decide) (by have := svc.toNat_lt; omega)
-    have hl3 : 2 ≤ s3.length :=
-      scalar_length_ge_two 3 inst.toNat (by decide) (by have := inst.toNat_lt; omega)
-    have hl4 : 2 ≤ s4.length :=
-      scalar_length_ge_two 4 maj.toNat (by decide) (by have := maj.toNat_lt; omega)
-    have hl5 : 2 ≤ s5.length :=
-      scalar_length_ge_two 5 res.toNat (by decide) (by have := res.toNat_lt; omega)
-    have hbl : 2 ≤ (blob 1 bs).length :=
-      blob_length_ge_two 1 bs (by decide) (by omega)
-    let tail := s2 ++ (s3 ++ (s4 ++ s5))
-    have hfull : uri ⟨host, svc, inst, maj, res⟩ = blob 1 bs ++ tail := by
-      simp [uri, bs, tail, s2, s3, s4, s5, List.append_assoc]
-    have hfuel : 5 ≤ (blob 1 bs ++ tail).length := by
-      simp only [tail, List.length_append]; omega
-    obtain ⟨k, hk⟩ : ∃ k, (blob 1 bs ++ tail).length = k + 5 :=
-      ⟨(blob 1 bs ++ tail).length - 5, by omega⟩
-    unfold UPProtocol.Basics.Proto.uri?
-    rw [hfull, hk]
-    have hrb := UPProtocol.Basics.Proto.readBlock_inverse bs tail hlen
-    rw [List.append_assoc] at hrb
-    have hbv : varint bs.length = UPProtocol.Basics.Proto.varint 5 bs.length :=
-      varint_eq_basics5 bs.length (by omega)
-    have hbk : varint (8 * 1 + 2) = [10] := by decide
-    have hstr : UPProtocol.Basics.Proto.string? bs = some host := string_round_trip_data host
-    have hstep1 : UPProtocol.Basics.Proto.fields? (some .current) (k + 5) {} (blob 1 bs ++ tail) =
-        UPProtocol.Basics.Proto.fields? (some .current) (k + 4) { host := some host } tail := by
-      unfold blob
-      rw [hbk, hbv, List.append_assoc, List.append_assoc, List.singleton_append]
-      rw [UPProtocol.Basics.Proto.fields?]
-      simp only [UPProtocol.Basics.Proto.readVar, show (10 : UInt8).toNat = 10 by decide,
-        show 10 < 128 by decide, ↓reduceIte, Bind.bind, Option.bind_some,
-        show UPProtocol.Basics.Proto.keyValid 10 = true by decide, guard, Pure.pure,
-        show 10 / 8 = 1 by decide, show 10 % 8 = 2 by decide, hrb, hstr]
-    rw [hstep1]
-    dsimp only [tail, s2, s3, s4, s5]
-    rw [fields_exec_scalar2 (k + 3) _ svc.toNat _ svc.toNat_lt]
-    rw [fields_exec_scalar3 (k + 2) _ inst.toNat _ inst.toNat_lt]
-    rw [fields_exec_scalar4 (k + 1) _ maj.toNat _ maj.toNat_lt]
-    have h5 := fields_exec_scalar5 k
-      { host := some host, entity := some svc.toNat, third := some inst.toNat,
-        fourth := some maj.toNat } res.toNat [] res.toNat_lt
-    rw [List.append_nil] at h5
-    rw [h5]
-    simp [UPProtocol.Basics.Proto.fields?, UPProtocol.Basics.Proto.convert?,
-      UPProtocol.Basics.UUri.fromFields?, Uri.toBasics, svc.toNat_lt, inst.toNat_lt,
-      maj.toNat_lt, res.toNat_lt]
-
-/-- Explicit-default `Execution.Proto.uri` and default-eliding `Basics.Proto.uri` are
-decode-equivalent under `Basics.Proto.uri? .current`. -/
-theorem uri_decode_equiv (u : Uri) (hhost : u.host.toUTF8.size < 2^31) :
-    UPProtocol.Basics.Proto.uri? .current (uri u) =
-      UPProtocol.Basics.Proto.uri? .current (UPProtocol.Basics.Proto.uri u.toBasics) := by
-  rw [uri_decode_basics u hhost, UPProtocol.Basics.Proto.uri_round_trip u.toBasics hhost]
-
-private theorem readStatus_exec_details (ds : List Bytes) (acc : UPProtocol.Basics.Proto.UStatus)
-    (fuel : Nat) (hfuel : (ds.flatMap (blob 3)).length ≤ fuel)
-    (hdet : ∀ d ∈ ds, UPProtocol.Basics.Proto.anyValid d = true ∧ d.length < 2^31) :
-    UPProtocol.Basics.Proto.readStatus fuel acc (ds.flatMap (blob 3)) =
-      some { acc with details := acc.details ++ ds } := by
-  induction ds generalizing acc fuel with
-  | nil => simp [UPProtocol.Basics.Proto.readStatus]
-  | cons d rest ih =>
-    have ⟨hvalid, hlen⟩ := hdet d (by simp)
-    have hrest : ∀ x ∈ rest, UPProtocol.Basics.Proto.anyValid x = true ∧ x.length < 2^31 :=
-      fun x hx => hdet x (by simp [hx])
-    have hblob3 : blob 3 d = 26 :: (UPProtocol.Basics.Proto.varint 5 d.length ++ d) := by
-      unfold blob
-      have hbk : varint (8 * 3 + 2) = [26] := by decide
-      rw [hbk, varint_eq_basics5 d.length (by omega), List.singleton_append, List.cons_append]
-    rw [List.flatMap_cons, hblob3, List.cons_append, List.append_assoc] at hfuel ⊢
-    cases fuel with
-    | zero => simp at hfuel
-    | succ k =>
-      have hrb := UPProtocol.Basics.Proto.readBlock_inverse d (rest.flatMap (blob 3)) hlen
-      rw [List.append_assoc] at hrb
-      have hstep : UPProtocol.Basics.Proto.readStatus (k + 1) acc
-          (26 :: (UPProtocol.Basics.Proto.varint 5 d.length ++ (d ++ rest.flatMap (blob 3)))) =
-          UPProtocol.Basics.Proto.readStatus k { acc with details := acc.details ++ [d] }
-            (rest.flatMap (blob 3)) := by
-        rw [UPProtocol.Basics.Proto.readStatus]
-        simp [UPProtocol.Basics.Proto.readVar, UPProtocol.Basics.Proto.keyValid,
-          UPProtocol.Basics.Proto.maxField, guard, hrb, hvalid]
-      rw [hstep]
-      have hk : (rest.flatMap (blob 3)).length ≤ k := by
-        simp only [List.length_cons, List.length_append] at hfuel
-        omega
-      rw [ih { acc with details := acc.details ++ [d] } k hk hrest]
-      simp [List.append_assoc]
-
-/-- Decoding `Execution.Proto.status s` through `Basics.Proto.status?` recovers
-`s.toReceived.toBasics` for every representable `Status`, including explicit `code = .ok`. -/
-theorem status_decode_basics (s : Status)
-    (hrep : UPProtocol.Basics.Proto.statusRepresentable s.toReceived.toBasics = true) :
-    UPProtocol.Basics.Proto.status? (status s) = some s.toReceived.toBasics := by
-  have ⟨hmsg, hdet⟩ := (UPProtocol.Basics.Proto.statusRepresentable_iff _).mp hrep
-  cases s with
-  | mk code msg details =>
-    dsimp only [Status.toReceived, ReceivedStatus.toBasics, RawCode.ofUCode] at hmsg hdet ⊢
-    have hcode_lt : code.toNat < 128 := by cases code <;> decide
-    have hsc : scalar 1 code.toNat = [8, UInt8.ofNat code.toNat] := by
-      unfold scalar varint
-      simp [UPProtocol.Basics.Proto.varint, hcode_lt]
-    have htoNat : (UInt8.ofNat code.toNat).toNat = code.toNat := by
-      rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-    have hint : UPProtocol.Basics.Proto.int32? code.toNat =
-        some (UPProtocol.Basics.Proto.ofUCode code) := by
-      unfold UPProtocol.Basics.Proto.int32? UPProtocol.Basics.Proto.ofUCode
-      have h31 : code.toNat < 2^31 := by omega
-      simp [h31]
-    let tail := msg.toList.flatMap (fun m => blob 2 m.toUTF8.data.toList) ++
-      details.flatMap (blob 3)
-    have hst : status ⟨code, msg, details⟩ = 8 :: UInt8.ofNat code.toNat :: tail := by
-      simp [status, hsc, tail]
-    unfold UPProtocol.Basics.Proto.status?
-    rw [hst]
-    simp only [List.length_cons]
-    have hstep1 : UPProtocol.Basics.Proto.readStatus (tail.length + 1 + 1) { code := 0 }
-        (8 :: UInt8.ofNat code.toNat :: tail) =
-        UPProtocol.Basics.Proto.readStatus (tail.length + 1)
-          { code := UPProtocol.Basics.Proto.ofUCode code } tail := by
-      rw [UPProtocol.Basics.Proto.readStatus]
-      simp only [UPProtocol.Basics.Proto.readVar, show (8 : UInt8).toNat = 8 by decide,
-        show 8 < 128 by decide, ↓reduceIte, Bind.bind, Option.bind_some,
-        show UPProtocol.Basics.Proto.keyValid 8 = true by decide, guard, Pure.pure,
-        show 8 / 8 = 1 by decide, show 8 % 8 = 0 by decide,
-        UPProtocol.Basics.Proto.readU64, htoNat, hcode_lt, Option.filter,
-        decide_eq_true (show code.toNat < 2^64 by omega), hint]
-    rw [hstep1]
-    cases msg with
-    | none =>
-      simp only [tail, Option.toList_none, List.flatMap_nil, List.nil_append]
-      rw [readStatus_exec_details details _ _ (by omega) hdet]
-      simp
-    | some m =>
-      have hm : m.toUTF8.size < 2^31 := hmsg m rfl
-      let mbs := m.toUTF8.data.toList
-      have hml : mbs.length < 2^31 := by simpa [mbs, utf8_data_length] using hm
-      have hblob2 : blob 2 mbs = 18 :: (UPProtocol.Basics.Proto.varint 5 mbs.length ++ mbs) := by
-        unfold blob
-        have hbk : varint (8 * 2 + 2) = [18] := by decide
-        rw [hbk, varint_eq_basics5 mbs.length (by omega), List.singleton_append, List.cons_append]
-      have hrb := UPProtocol.Basics.Proto.readBlock_inverse mbs (details.flatMap (blob 3)) hml
-      rw [List.append_assoc] at hrb
-      have hstr : UPProtocol.Basics.Proto.string? mbs = some m := string_round_trip_data m
-      have htail_eq : tail = 18 :: (UPProtocol.Basics.Proto.varint 5 mbs.length ++
-          (mbs ++ details.flatMap (blob 3))) := by
-        simp only [tail, Option.toList_some, List.flatMap_cons, List.flatMap_nil, List.append_nil]
-        change blob 2 mbs ++ details.flatMap (blob 3) = _
-        rw [hblob2, List.cons_append, List.append_assoc]
-      rw [htail_eq]
-      have hstep2 : UPProtocol.Basics.Proto.readStatus
-          ((18 :: (UPProtocol.Basics.Proto.varint 5 mbs.length ++
-            (mbs ++ details.flatMap (blob 3)))).length + 1)
-          { code := UPProtocol.Basics.Proto.ofUCode code }
-          (18 :: (UPProtocol.Basics.Proto.varint 5 mbs.length ++
-            (mbs ++ details.flatMap (blob 3)))) =
-          UPProtocol.Basics.Proto.readStatus
-            ((18 :: (UPProtocol.Basics.Proto.varint 5 mbs.length ++
-              (mbs ++ details.flatMap (blob 3)))).length)
-            { code := UPProtocol.Basics.Proto.ofUCode code, message := some m }
-            (details.flatMap (blob 3)) := by
-        rw [UPProtocol.Basics.Proto.readStatus]
-        simp only [UPProtocol.Basics.Proto.readVar, show (18 : UInt8).toNat = 18 by decide,
-          show 18 < 128 by decide, ↓reduceIte, Bind.bind, Option.bind_some,
-          show UPProtocol.Basics.Proto.keyValid 18 = true by decide, guard, Pure.pure,
-          show 18 / 8 = 2 by decide, show 18 % 8 = 2 by decide,
-          show (2 : Nat) ≠ 1 by decide, hrb, hstr]
-      rw [hstep2]
-      rw [readStatus_exec_details details _ _ (by simp [List.length_append]; omega) hdet]
-      simp
-
-/-- Explicit-default `Execution.Proto.status` and default-eliding `Basics.Proto.status` are
-decode-equivalent under `Basics.Proto.status?`. -/
-theorem status_decode_equiv (s : Status)
-    (hrep : UPProtocol.Basics.Proto.statusRepresentable s.toReceived.toBasics = true) :
-    UPProtocol.Basics.Proto.status? (status s) =
-      UPProtocol.Basics.Proto.status? (UPProtocol.Basics.Proto.status s.toReceived.toBasics) := by
-  have ⟨hmsg, hdet⟩ := (UPProtocol.Basics.Proto.statusRepresentable_iff _).mp hrep
-  rw [status_decode_basics s hrep,
-    UPProtocol.Basics.Proto.status_round_trip s.toReceived.toBasics hmsg hdet]
-
-end Proto
 
 end UPProtocol.Execution

@@ -411,4 +411,110 @@ private def wrongErrorBody (n : Nat) : UPProtocol.Wires.Rpc.Packet :=
 #guard named (wrongErrorBody 1) (.wire .corrupt) &&
   named (wrongErrorBody 16) (.wire .corrupt) && named (wrongErrorBody 17) .encoding
 
+/-! ## W0D PP2-W1 (S1-2): the checked bounded receive -/
+
+/-- The checked bounded receive keeps the receipt of `receiveValueBounded` (one replay update,
+the same table history) and agrees with it on every frame within the inner input bound. -/
+theorem receiveValueBoundedChecked_receipt {α : Type} (d : Composition α) (t : RustTable)
+    (a : Arrival) (outer : Nat) (present available : Bool) :
+    (receiveValueBoundedChecked d t a outer present available).receipt =
+      (receiveValueBounded d t a outer present available).receipt := by
+  simp only [receiveValueBoundedChecked, receiveValueBounded, receiveValueChecked_spec]
+  split
+  · split <;> rfl
+  · rfl
+
+/-- Within the inner input bound the checked bounded receive is `receiveValueBounded` itself. -/
+theorem receiveValueBoundedChecked_within {α : Type} (d : Composition α) (t : RustTable)
+    (a : Arrival) (outer : Nat) (present available : Bool)
+    (hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput) :
+    receiveValueBoundedChecked d t a outer present available =
+      receiveValueBounded d t a outer present available := by
+  simp only [receiveValueBoundedChecked, receiveValueBounded]
+  exact receiveValueChecked_within d t.table _ outer present available hb
+
+/-- The returned replay state of the checked bounded receive is a legal table history. -/
+theorem receiveValueBoundedChecked_history {α : Type} (d : Composition α) (t : RustTable)
+    (a : Arrival) (outer : Nat) (present available : Bool) :
+    TableHistory (receiveValueBoundedChecked d t a outer present available).receipt.table := by
+  rw [receiveValueBoundedChecked_receipt]
+  exact serialized_history d t a outer present available
+
+/-- S1-2: a committed, refusal-free bounded frame beyond the inner input bound is refused as
+`.invalidInput` with one element debit, and the result is that of every decoder: no decoder,
+relabeled or permissive, is consulted. -/
+theorem receiveValueBoundedChecked_over_inner_bound {α : Type} (d : Composition α)
+    (t : RustTable) (a : Arrival) (outer : Nat) (present available : Bool) (j : Replay.Result)
+    (hc : (receiveValue d t.table
+      { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
+      outer present available).receipt.stage = .committed j)
+    (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput)
+    (dec : Bytes → Except UPProtocol.Wires.Rpc.Failure α) :
+    let v := receiveValueBoundedChecked d t a outer present available
+    v.readback = some (.error .invalidInput) ∧
+      v.charge = some (UPProtocol.Wires.Rpc.debit t.table.plan.key .invalidInput) ∧
+      v = receiveValueCheckedWith dec d t.table
+        { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
+        outer present := by
+  obtain ⟨_, hrb, hch⟩ := receiveValueChecked_over d t.table _ outer present available j hc hr hb
+  exact ⟨hrb, hch, receiveValueChecked_over_decoder_free dec d t.table _ outer present
+    available j hc hr hb⟩
+
+/-! ## W0D P4-X1: the claim-threaded arbitrated reply -/
+
+/-- The claim-threaded arbitrated reply is observationally `receiveReplyArbitrated`: the tie
+publishes the reservation, the frame is judged under the held claim, and the due-first commit on
+the claimed state yields the same update, result, charge, gates and tie debit. -/
+theorem receiveReplyArbitratedClaimed_eq {α : Type} (c : UPProtocol.Wires.Rpc.Client)
+    (tie : ResponseTie) (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (k : UPProtocol.Wires.Rpc.Clocks) (available : Bool) :
+    receiveReplyArbitratedClaimed c tie d pkt k available =
+      receiveReplyArbitrated c tie d pkt k available := by
+  unfold receiveReplyArbitratedClaimed receiveReplyArbitrated
+  split
+  · rfl
+  · cases decideTenure c tie with
+    | error why => rfl
+    | ok token =>
+      simp only [UPProtocol.Wires.Rpc.commitHeldDueFirst_refines]
+      rfl
+
+/-- The claim-threaded arbitrated reply releases the claim on every tied arrival. -/
+theorem receiveReplyArbitratedClaimed_releases {α : Type} (c : UPProtocol.Wires.Rpc.Client)
+    (tie : ResponseTie) (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (k : UPProtocol.Wires.Rpc.Clocks) (available : Bool)
+    (token : UPProtocol.Wires.Rpc.Claim c) (tied : decideTenure c tie = .ok token)
+    (notDue : callDue c k.wall = false) :
+    (receiveReplyArbitratedClaimed c tie d pkt k available).update.call.claimed = false := by
+  have nd : ((UPProtocol.Wires.Rpc.claimed token).openCall &&
+      k.wall.all (fun t => (UPProtocol.Wires.Rpc.claimed token).deadline < t)) = false :=
+    notDue
+  simp only [receiveReplyArbitratedClaimed, notDue, Bool.false_eq_true, ↓reduceIte, tied,
+    UPProtocol.Wires.Rpc.commitHeldDueFirst, nd]
+  exact UPProtocol.Wires.Rpc.commitHeld_arrival_releases _ _ _
+
+/-- The claim-threaded arbitrated reply keeps the held refusal order: a due call is the one
+execution debit `.late`; an undeclared sender of a tied, timely frame is `.membership`. -/
+theorem receiveReplyArbitratedClaimed_refusals {α : Type} (c : UPProtocol.Wires.Rpc.Client)
+    (tie : ResponseTie) (d : Composition α) (pkt : UPProtocol.Wires.Rpc.Packet)
+    (k : UPProtocol.Wires.Rpc.Clocks) (available : Bool) :
+    (callDue c k.wall = true →
+      (receiveReplyArbitratedClaimed c tie d pkt k available).tieDebit = some .late) ∧
+    (∀ token, callDue c k.wall = false → decideTenure c tie = .ok token →
+      member c.plan pkt.sender = false →
+      (receiveReplyArbitratedClaimed c tie d pkt k available).result =
+        some (.error .membership)) ∧
+    (∀ token, callDue c k.wall = false → decideTenure c tie = .ok token →
+      member c.plan pkt.sender = true → profileTime c.deadline k = .onTime →
+      (pkt.present && pkt.encoding == d.outer) = false →
+      (receiveReplyArbitratedClaimed c tie d pkt k available).result =
+        some (.error .unprotected)) := by
+  refine ⟨fun due => by simp [receiveReplyArbitratedClaimed, due], ?_, ?_⟩
+  · intro token nd ok nm
+    simp [receiveReplyArbitratedClaimed, nd, ok, UPProtocol.Wires.Rpc.screen,
+      UPProtocol.Wires.Rpc.claimed, nm]
+  · intro token nd ok m ot np
+    simp [receiveReplyArbitratedClaimed, nd, ok, UPProtocol.Wires.Rpc.screen,
+      UPProtocol.Wires.Rpc.claimed, m, ot, np]
+
 end UPProtocol.Profile.Wires.Serialized

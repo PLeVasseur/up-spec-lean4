@@ -99,15 +99,15 @@ def prepare (id now : Nat) (i : Invocation) : Except UCode Request :=
 
 /-- Two example method result contracts, both requiring payload presence. -/
 inductive ResultType where
-  /-- Empty protobuf. -/
+  /-- Fieldless message, serialized by the registered codec's `encodeEmpty`. -/
   | empty
-  /-- Application bytes. -/
+  /-- Application bytes, kept verbatim (a contracted zero-length payload included). -/
   | record
   deriving DecidableEq, Repr
 
 /-- A handler returns a typed success or a non-OK status with optional diagnostics. -/
 inductive Finish where
-  /-- Empty methods serialize as zero bytes. -/
+  /-- For a fieldless method the registered codec's `encodeEmpty` is sent instead of `bytes`. -/
   | success (bytes : Bytes)
   /-- Rejected if the code is OK. -/
   | failure (error : Status) (includeDetails : Bool)
@@ -159,7 +159,7 @@ inductive ArrivalClass where
   | refused (reason : RefusalCause)
   deriving DecidableEq, Repr
 
-/-- Raw response and optional decoded UStatus candidate supplied by the protobuf layer.
+/-- Raw response and optional decoded UStatus candidate supplied by the wire-format layer.
 Uses signed 32-bit `RawCode` so unrecognized wire statuses reach callers intact. -/
 structure Response where
   /-- Issuer-local response identifier. The request identifies the answering endpoint. -/
@@ -178,23 +178,29 @@ structure Response where
   code : Option RawCode
   /-- Application bytes after removing any outer wire header. -/
   body : Option Bytes
-  /-- Trusted decode of body by the protobuf layer. Field order is immaterial. -/
+  /-- Trusted decode of body by the registered wire format. Field order is immaterial. -/
   parsed : Option ReceivedStatus := none
   deriving DecidableEq, Repr
 
-/-- Correlate and serialize canonical provider replies. Request IDs are even, provider IDs odd. -/
-def answer (r : Request) (kind : ResultType) (f : Finish) : Option Response :=
+/-- Correlate and serialize canonical provider replies under the registered status codec `c`.
+Request IDs are even, provider IDs odd. A fieldless success carries `c.encodeEmpty`, so the
+selected format governs its octets; a record success keeps the handler's bytes verbatim.
+Diagnostic details exist only when `c` represents them; the absent registration
+`UPProtocol.Basics.StatusCodec.unsupported` refuses every detail. -/
+def answer (c : UPProtocol.Basics.StatusCodec) (r : Request) (kind : ResultType) (f : Finish) :
+    Option Response :=
   let base : Response :=
     ⟨2 * r.id + 1, r.id, r.method, r.source, r.ttl, r.priority, some (RawCode.ofUCode .ok), none,
       none⟩
   match f with
-  | .success data => some { base with body := some (if kind == .empty then [] else data) }
+  | .success data =>
+    some { base with body := some (if kind == .empty then c.encodeEmpty else data) }
   | .failure err details =>
     if err.code = .ok then none
     else
       let failure := { base with code := some (RawCode.ofUCode err.code) }
       if details then
-        (Proto.writeStatus? err).map fun bs =>
+        (err.write? c).map fun bs =>
           { failure with parsed := some err.toReceived, body := some bs }
       else some failure
 
@@ -747,6 +753,9 @@ structure System where
   replies : List HandlerReply := []
   /-- Capacity and transport failures. -/
   refusals : List UCode := []
+  /-- Status-detail and fieldless-message codec registered by the method contract. The default
+  registers none. -/
+  statusCodec : UPProtocol.Basics.StatusCodec := .unsupported
 
 /-- One runtime operation at a monotonic clock sample. -/
 inductive Event where
@@ -883,7 +892,7 @@ def step (m : System) (now : Nat) (e : Event) : System :=
     match t.handler with
     | none => refuse t .failedPrecondition
     | some (r, k) =>
-      match answer r k result with
+      match answer t.statusCodec r k result with
       | none => refuse t .invalidArgument
       | some a =>
         let done := { t with handler := none }
@@ -896,6 +905,10 @@ def step (m : System) (now : Nat) (e : Event) : System :=
     if id != x.packet.response.id then refuse t .failedPrecondition
     else if t.replies.any (·.answers x.packet.response) then act t i n (.response x)
     else refuse t .notFound
+
+/-- Execute a finite runtime trace from a supplied initial system. -/
+def runFrom (m : System) (es : List (Nat × Event)) : System :=
+  es.foldl (fun m e => step m e.1 e.2) m
 
 /-- Execute a finite runtime trace. -/
 def run (es : List (Nat × Event)) : System := es.foldl (fun m e => step m e.1 e.2) {}
