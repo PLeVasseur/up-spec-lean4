@@ -1,7 +1,7 @@
-import UPProtocol.Spec.Profile.Transport.Routes
-import UPProtocol.Spec.Profile.Transport.ZeroCopy
-import UPProtocol.Spec.Transport.Owned
-import UPProtocol.Thm.Transport.ZeroCopy
+import UPProtocol.Thm.Transport
+import UPProtocol.Thm.Profile.Transport.LoLa
+import UPProtocol.Thm.Execution.Streamer
+import UPProtocol.Thm.Execution.Rpc
 
 /-!
 # Profile Transport route minima, single-call reads, QoS composition and Zero-Copy completions
@@ -1488,7 +1488,7 @@ theorem integrated_receiver_coverage (ih : IntegratedSetupHandle) (d : RouteDecl
       (every_receiver_fits ih e he).2.2.2.2 q n kc hq⟩
     exact List.any_eq_true.mpr ⟨e, he, by simp [same, hq, low]⟩
 
-/-- Integrated admission bounds the sum over the entire table. Every partial sum
+/-- Integrated admission bounds the sum over the entire table. Every subtotal
 also fits since all reservation counts are natural numbers. -/
 theorem admitted_context_sum (ih : IntegratedSetupHandle) :
     ih.envelope.execContextsReserved =
@@ -3150,4 +3150,675 @@ theorem failedSpecMinimum_none_iff (dir : Direction) (r : Route) (c : Capability
   cases dir <;> simp [failedSpecMinimum, Direction.hasReceiver, Direction.hasSender,
     ite_some_eq_none_iff, and_assoc]
 
+/-! ### Exact refusal values and cross-storage operation laws -/
+
+/-- A used direction cannot carry its minimum either above a ceiling or below the floor. -/
+def missesMinimum (used : Bool) (r : Route) (c : Capability) (bm : Option Nat) (n : Nat) :
+    Prop := used = true ∧ (r.maxBytes < n ∨ c.maxBytes < n ∨ n < effectiveBindingMin c bm)
+
+private theorem first_minimum {p : Prop} [Decidable p] (n m : Nat) (rest : Option Nat) :
+    (if p then some n else rest) = some m ↔ (p ∧ n = m) ∨ (¬p ∧ rest = some m) := by
+  by_cases h : p <;> simp [h]
+
+/-- Receiver priority is about the chosen value, even when both directions fail. -/
+theorem failedMinimum_some_iff (d : Direction) (r : Route) (c : Capability)
+    (sm bm : Option Nat) (n : Nat) :
+    let rx := receiveMinimum r.wire
+    let tx := sendMinimum r.wire sm
+    let bad := missesMinimum d.hasReceiver r c bm rx
+    failedMinimum d r c sm bm = some n ↔
+      (bad ∧ rx = n) ∨ (¬bad ∧ missesMinimum d.hasSender r c bm tx ∧ tx = n) := by
+  simp [failedMinimum, first_minimum, missesMinimum, and_assoc, or_assoc]
+
+/-- Internal malformation selects the send minimum. Next comes the largest required
+extent, then the receive minimum, then the send minimum. Equal numbers need no uniqueness
+assumption on the failing conditions. -/
+theorem failedSpecMinimum_some_iff (d : Direction) (r : Route) (c : Capability)
+    (p : PayloadSpec) (bm : Option Nat) (n : Nat) :
+    let large := r.maxBytes < p.requiredBound ∨ c.maxBytes < p.requiredBound
+    let rx := missesMinimum d.hasReceiver r c bm p.receiveMin
+    let tx := missesMinimum d.hasSender r c bm p.sendMin
+    failedSpecMinimum d r c p bm = some n ↔
+      (p.wellFormed = false ∧ p.sendMin = n) ∨
+      (p.wellFormed = true ∧ ((large ∧ p.requiredBound = n) ∨
+        (¬large ∧ ((rx ∧ p.receiveMin = n) ∨ (¬rx ∧ tx ∧ p.sendMin = n))))) := by
+  simp [failedSpecMinimum, first_minimum, missesMinimum, and_assoc, or_assoc]
+
+/-- A normalization error wins before every capacity failure and prevents admission. -/
+theorem normalization_refusal_first (role : RouteRole) (d : Direction) (r : Route)
+    (c : Capability) (p : PayloadSpec) (sm bm : Option Nat) (why : ProfileDiagnosis)
+    (bad : normalizePayload d r sm (some p) (some role) = .error why) :
+    prepareProfileSpec role d r c p sm bm = some why ∧
+    setupProfileSpec role d r c p sm bm = some why ∧
+    admitProfileSpec role d r c p sm bm = none := by
+  simp [prepareProfileSpec, setupProfileSpec, admitProfileSpec, admitPayload, bad]
+  split <;> simp_all
+
+/-- For a normalized declaration the minimum diagnostic is exact in both checks.
+Neither preparation nor setup can disguise a core refusal as a payload minimum. -/
+theorem profile_minimum_iff (role : RouteRole) (d : Direction) (r : Route) (c : Capability)
+    (p : PayloadSpec) (sm bm : Option Nat) (a : NormalizedPayload) (n : Nat)
+    (ok : normalizePayload d r sm (some p) (some role) = .ok a) :
+    let why : ProfileDiagnosis := ⟨r.number, .invalidArgument, .receiveMinimum n⟩
+    let bad := failedSpecMinimum d a.route c a.spec bm = some n
+    (prepareProfileSpec role d r c p sm bm = some why ↔ bad) ∧
+    (setupProfileSpec role d r c p sm bm = some why ↔ bad) ∧
+    (bad → admitProfileSpec role d r c p sm bm = none) := by
+  cases h : failedSpecMinimum d a.route c a.spec bm <;>
+    simp [prepareProfileSpec, setupProfileSpec, admitProfileSpec, admitPayload, ok, h]
+  intro
+  split <;> simp_all
+
+/-- Exact success criteria include the E2E wire restriction and the two canonical
+projections checked by admission, beyond the single-route setup diagnostic. -/
+theorem profile_admission_iff (role : RouteRole) (d : Direction) (r : Route) (c : Capability)
+    (p : PayloadSpec) (sm bm : Option Nat) (e : Bool) (a : NormalizedPayload)
+    (ok : normalizePayload d r sm (some p) (some role) = .ok a) :
+    (admitProfileSpec role d r c p sm bm e).isSome = true ↔
+      setupProfileSpec role d r c p sm bm = none ∧
+      (e = true → r.wire = .serialized) ∧
+      a.route = effectiveRouteForSpec d r a.spec a.senderMin ∧
+      routeMinimum a.route .sendOnly a.senderMin = a.spec.sendMin := by
+  simp only [admitProfileSpec, admitPayload, setupProfileSpec, ok]
+  cases hm : failedSpecMinimum d a.route c a.spec bm <;>
+    cases hc : setup a.route c <;> simp <;> split <;> simp_all
+  split <;> simp_all
+
+/-- Operational receive checks are independent of the codec and the physical layout. -/
+theorem receiveStatus_ok_iff (h : ProfileHandle) (s : Storage) (m : Delivery) :
+    h.receiveStatus s m = .ok ↔ h.core.route.storage = s ∧ h.direction.hasReceiver = true ∧
+      m ∈ h.core.capability.methods ∧ h.core.route.delivery = m := by
+  simp [ProfileHandle.receiveStatus]
+  grind
+
+/-- For any storage, a successful bounded encode and a left inverse at the emitted bytes
+give one typed decode, and opaque forwarding bypasses the decoder. -/
+theorem encoded_round_trip (h : ProfileHandle) (m : Message) (enc : Encoder) (dec : Decoder)
+    (size : Nat) (bs value : Bytes) (encoded : encodeProfile h size enc = .ok bs)
+    (inverse : ∀ b, enc size = .ok b → dec b = .ok value)
+    (body : m.payload = some bs) (tag : m.encoding = some h.core.route.encoding)
+    (valid : h.core.route.accepts m = true) :
+    h.acceptsSend m = true ∧
+    readFrame h.core m true dec = ⟨.ok, 1, some { m with payload := some value }⟩ ∧
+    readFrame h.core m false dec = ⟨.ok, 0, some m⟩ := by
+  unfold encodeProfile at encoded
+  split at encoded <;> try contradiction
+  split at encoded <;> try contradiction
+  split at encoded <;> try contradiction
+  split at encoded <;> try contradiction
+  rename_i b hb
+  split at encoded <;> try contradiction
+  cases encoded
+  have decoded := inverse bs hb
+  simp [ProfileHandle.acceptsSend, readFrame, valid, body, tag, Message.bytes, decoded]
+  grind
+
+/-- A present payload with another encoding remains forwardable. It cannot be sent as
+a typed value or passed to this decoder. -/
+theorem mismatched_forward_only (h : ProfileHandle) (m : Message) (bs : Bytes)
+    (body : m.payload = some bs) (wrong : m.encoding ≠ some h.core.route.encoding)
+    (carry : h.acceptsForward m = true) (dec : Decoder) :
+    h.acceptsSend m = false ∧
+    readFrame h.core m true dec = ⟨.invalidArgument, 0, none⟩ ∧
+    readFrame h.core m false dec = ⟨.ok, 0, some m⟩ := by
+  have valid := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp carry).1).2
+  simp [ProfileHandle.acceptsSend, body, wrong, readFrame, valid]
+
+/-- A live Owned copy and a held loan yield the same read as the direct path for any
+decoder, even one returning an error. The route comparison ignores only storage. -/
+theorem held_reads_agree (o z : Handle) (a : Owned.Arena) (i : Nat) (p : Pool) (t : Ticket)
+    (m : Message) (typed : Bool) (dec : Decoder) (bound : a.bound = some o.route)
+    (same : z.route = { o.route with storage := .zeroCopy })
+    (copy : Owned.read a i = some m) (loan : read z p t = some m) :
+    Owned.readHeld o a i typed dec = readFrame o m typed dec ∧
+    readHeld z p t typed dec = readFrame o m typed dec := by
+  simp [Owned.readHeld, bound, copy, readHeld, loan, readFrame, same, Route.accepts,
+    Route.effectiveExtents]
+
+/-- Substituting a different route cannot consume a sender, expose a frame, or cancel
+the original reservation in either arena. -/
+theorem foreign_handle_inert (h : Handle) (a : Owned.Arena) (p : Pool) (i : Nat) (k : Key)
+    (ev : Signal) (other : a.bound ≠ some h.route)
+    (pool : p.bound ≠ (h.route, h.capability)) (live : p.port.closed = false) :
+    Owned.send h a i ev = (.notFound, a) ∧ Owned.releaseSender h a i = none ∧
+    submit h p k k.route ev = (.notFound, p) ∧ giveBack h p k = none := by
+  simp [Owned.send, other, submit, pool, live, giveBack, lookup, guard, Owned.releaseSender]
+  split <;> constructor <;> rfl
+
+/-- A minimum error also wins over any core failure on the implicit-wire API. -/
+theorem plain_minimum_first (d : Direction) (r : Route) (c : Capability)
+    (sm bm : Option Nat) (a : NormalizedPayload) (n : Nat)
+    (ok : normalizePayload d r sm none none = .ok a)
+    (bad : failedSpecMinimum d a.route c a.spec bm = some n) :
+    prepareProfile d r c sm bm = some ⟨r.number, .invalidArgument, .receiveMinimum n⟩ ∧
+    setupProfile d r c sm bm = some ⟨r.number, .invalidArgument, .receiveMinimum n⟩ ∧
+    admitProfileRoute d r c sm bm = none := by
+  simp [prepareProfile, setupProfile, admitProfileRoute, admitPayload, ok, bad]
+  split <;> simp_all
+
+/-- A core preparation refusal survives element setup unchanged, including path and route. -/
+theorem preparation_survives_setup (d : Direction) (r : Route) (c : Capability)
+    (sm bm : Option Nat) (why : ProfileDiagnosis)
+    (error : prepareProfile d r c sm bm = some why) : setupProfile d r c sm bm = some why := by
+  unfold prepareProfile at error
+  unfold setupProfile
+  cases hn : normalizePayload d r sm none none with
+  | error _ => simpa [hn] using error
+  | ok a =>
+    cases hm : failedSpecMinimum d a.route c a.spec bm with
+    | some _ => simpa [hn, hm] using error
+    | none =>
+      cases hp : prepare a.route c <;> simp [hn, hm, setup, hp] at error ⊢
+      exact error
+
+/-- Successful owned release ends the allocation itself. Merely invalidating its
+ticket would leave a dead block in the live list. Other identities are unchanged. -/
+theorem owned_release_removes_block (h : Handle) (a b : Owned.Arena) (i : Nat)
+    (ok : Owned.release h a i = some b) :
+    b.live = a.live.filter (·.1 != i) ∧ b.live.lookup i = none ∧ b.next = a.next := by
+  unfold Owned.release at ok
+  split at ok <;> try contradiction
+  simp [Option.bind_eq_some_iff] at ok
+  obtain ⟨_, _, _, _, _, _, rfl⟩ := ok
+  simp [Owned.erase, List.lookup_eq_none_iff]
+  grind
+
+/-- The earlier receive floor, the sender alone, malformed dual extents, the high bound,
+and a competing storage fault give four distinct numbers and one core refusal. -/
+theorem competing_minima_controls :
+    let c := { topicCap with storage := .zeroCopy }
+    let p := PayloadSpec.wire .serialized (some 40)
+    failedMinimum .bidirectional topicR c (some 40) (some 2) = some 0 ∧
+    failedMinimum .bidirectional topicR c (some 40) none = some 40 ∧
+    failedSpecMinimum .bidirectional topicR c (.protectedNativeResponse 50 48) = some 50 ∧
+    failedSpecMinimum .bidirectional topicR c (.protectedNativeResponse 8 48) (some 9) =
+      some 48 ∧
+    setupProfileSpec .topic .bidirectional topicR c p none (some 2) =
+      some ⟨11, .invalidArgument, .receiveMinimum 0⟩ ∧
+    setupProfile .bidirectional topicR c = some ⟨11, .invalidArgument, .core .storage⟩ ∧
+    (admitProfileSpec .topic .bidirectional topicR topicCap p).isNone = true ∧
+    (admitProfileSpec .topic .bidirectional topicR topicCap (.wire .serialized (some 32))).isSome
+      = true := by decide +kernel
+
+private def pairedRead : Option Bool := do
+  let o ← admitProfileRoute .bidirectional topicR topicCap
+  let z ← admitProfileRoute .bidirectional { topicR with storage := .zeroCopy }
+    { topicCap with storage := .zeroCopy }
+  let dec : Decoder := fun bs => .ok bs.reverse
+  let enc : Encoder := fun _ => .ok [9, 8]
+  let (id, a) ← Owned.allocate o.core {} sampleMsg
+  let cancelled ← Owned.releaseSender o.core a id
+  let (status, sent) := Owned.send o.core a id .normal
+  let .ok (some i, b) := Owned.receive o.core sent 0 false | none
+  let released ← Owned.release o.core b i
+  let pool ← initial z.core
+  let .ok (k, grantPool) := grant z.core pool 2 sampleMsg | none
+  let aborted ← giveBack z.core grantPool k
+  let (code, published) := encode z.core pool sampleMsg 2 enc
+  let held := step z.core published (.receive 0 false .normal)
+  let t : Ticket := ⟨k, 0⟩
+  let done := step z.core (step z.core held (.drop t)) (.complete t)
+  let expected : Read := ⟨.ok, 1, some { sampleMsg with payload := some [8, 9] }⟩
+  let other := { sampleMsg with encoding := some 2 }
+  let wrong : Handle := ⟨{ topicR with number := 12 }, topicCap, by decide⟩
+  let .ok bs := encodeProfile o 2 enc | none
+  let .error err := encodeProfile z 1 enc | none
+  return status == .ok && code == .ok &&
+    (Owned.releaseSender o.core cancelled id).isNone && (giveBack z.core aborted k).isNone &&
+    (Owned.send wrong a id .normal).1 == .notFound && (giveBack wrong grantPool k).isNone &&
+    bs == [9, 8] && err == .invalidArgument &&
+    o.receiveStatus .owned .pull == .ok && z.receiveStatus .owned .pull == .failedPrecondition &&
+    Owned.readHeld o.core b i true dec == expected && readHeld z.core held t true dec == expected &&
+    (cancelled.live.lookup id).isNone && (released.live.lookup i).isNone &&
+    aborted.returns == 1 && (Owned.release o.core released i).isNone &&
+    (Owned.read released i).isNone && (read z.core done t).isNone && done.returns == 1 &&
+    o.acceptsForward other && !o.acceptsSend other &&
+    readFrame z.core other false dec == ⟨.ok, 0, some other⟩ &&
+    readFrame z.core other true dec == ⟨.invalidArgument, 0, none⟩
+
+/-- Concrete successful sends, receives and releases on both stores with separate aborts,
+a nonidentity decoder, a wrong handle, a bad size and a wrong encoding. -/
+theorem paired_read_controls : pairedRead = some true := by decide +kernel
+
+/-- A fresh Classic value crossing to either frame store preserves the original message,
+including its encoding. Reversing the crossing gives a distinct Classic owner, with both
+temporary identities retired. A second attempt on the retired frame costs nothing. -/
+theorem classic_round_trip (h : Handle) (m : Message) (into out : List Adapter.Offer)
+    (forward : Adapter.reasons h .toFrame m into = [])
+    (back : Adapter.reasons h .toClassic m out = []) :
+    let start := Adapter.deposit {} .classic m
+    let first := Adapter.cross h start 0 (some into) .delivered
+    let last := Adapter.cross h first.2 1 (some out) .delivered
+    first.1 = .downstream .delivered (some 1) ∧
+    last.1 = .downstream .delivered (some 2) ∧
+    last.2.live = [(2, ⟨.toFrame, none, m⟩)] ∧ last.2.ended = [1, 0] ∧
+    last.2.copies = 2 ∧ last.2.allocations = 2 ∧
+    Adapter.cross h last.2 1 (some out) .delivered = (.refused [.ended], last.2) := by
+  have keep : m.payload.map (·.map Adapter.cross.idByte) = m.payload := by
+    have same : Adapter.cross.idByte = id := rfl
+    simp [same]
+  have msg : { m with payload := m.payload.map (·.map Adapter.cross.idByte) } = m := by
+    rw [keep]
+  simp [Adapter.cross, Adapter.deposit, forward, back, msg, List.filter_cons]
+  rfl
+
+/-- Crossing without a copy budget keeps the original input. A rejected downstream
+copy instead ends both lifetimes, charges one allocation and carries the exact cause. -/
+theorem classic_loss_controls :
+    let h : Handle := ⟨topicR, topicCap, by decide⟩
+    let offer : Adapter.Offer := ⟨topicR, .toFrame, .publish, some 1, 32, 1, 1⟩
+    let s := Adapter.deposit {} .classic sampleMsg
+    let loss := Adapter.Outcome.lost "egress"
+    let sent := Adapter.cross h s 0 (some [offer]) .delivered
+    let failed := Adapter.cross h s 0 (some [offer]) loss
+    sent.1 = .downstream .delivered (some 1) ∧
+    (Adapter.cross h sent.2 1 (some [{ offer with direction := .toClassic }]) .delivered).2.live
+      = [(2, ⟨.toFrame, none, sampleMsg⟩)] ∧
+    Adapter.cross h s 0 (some [{ offer with copies := 0 }]) loss =
+      (.refused [.undeclaredCopy], s) ∧
+    failed.1 = .downstream loss none ∧ failed.2.live = [] ∧ failed.2.ended = [1, 0] ∧
+    failed.2.copies = 1 ∧ failed.2.allocations = 1 := by decide +kernel
+
 end UPProtocol.Profile.Transport.Routes
+
+/-!
+# Route-local transport losses and scheduled work
+
+These are compositions of existing transitions. The caller supplies the binding between
+an acquisition and a Streamer ordinal, and chooses when to notify a waiter. The two identity
+spaces need not have the same numbers. No OS scheduling or delivery guarantee is assumed.
+-/
+
+namespace UPProtocol.Profile.Execution.Pump
+
+open UPProtocol.Execution.Streamer
+open UPProtocol.Profile.Transport.LoLa
+open UPProtocol.Transport (Bytes)
+
+/-- A newly reported malformed occurrence increments the primitive ledger and appends
+exactly one terminal row. All prior rows are preserved, even at counter saturation. -/
+theorem primitive_row (r : Route) (s : State) (room : s.occupied.length < r.capacity)
+    (fresh : s.journal s.next = none) :
+    let t := receiveFrame r s .malformed .available (some 0) .primitive {}
+    let loss := Final.discarded ⟨r.id, .malformed, .primitive, none, none⟩
+    t.primitive = s.next :: s.primitive ∧
+    t.journal s.next = some loss ∧
+    rows t = rows s ++ [(s.next, some loss)] ∧
+    account r t s.next none .full .worker {} = t := by
+  let t := receiveFrame r s .malformed .available (some 0) .primitive {}
+  have facts : t.primitive = s.next :: s.primitive ∧ t.next = s.next + 1 ∧
+      t.journal s.next = some (.discarded ⟨r.id, .malformed, .primitive, none, none⟩) ∧
+      ∀ i < s.next, t.journal i = s.journal i := by
+    simp [t, receiveFrame, foreign, receiveCore, Nat.not_le.mpr room, account,
+      takeSlot, settle, fresh]
+    intro i lt
+    simp [Nat.ne_of_lt lt]
+  obtain ⟨charge, count, saved, old⟩ := facts
+  refine ⟨charge, saved, ?_, ?_⟩
+  · change rows t = _
+    simp only [rows, count, List.range_succ, List.map_append, List.map_singleton, saved]
+    congr 1
+    exact List.map_congr_left fun i mem => by rw [old i (List.mem_range.mp mem)]
+  · change account r t s.next none .full .worker {} = t
+    simp [account, saved]
+
+/-- An arbitrary fresh disposition records the route, cause, counter owner and optional
+failure detail. Only primitive ownership adds to the ledger. No subsequent call for
+that ordinal changes any part of the state, even with conflicting detail or owner. -/
+theorem loss_identity (r : Route) (s : State) (i : Nat) (f : Option Frame)
+    (cause : UPProtocol.Execution.Streamer.Cause) (who : CounterOwner) (v : Reverse)
+    (detail : Option FailureDetail) (fresh : s.journal i = none) :
+    let t := account r s i f cause who v detail
+    (∃ rpc, t.journal i = some (.discarded ⟨r.id, cause, who, rpc, detail⟩)) ∧
+    t.primitive = (if who = .primitive then i :: s.primitive else s.primitive) ∧
+    ∀ other input why owner rev evidence, account other t i input why owner rev evidence = t := by
+  let t := account r s i f cause who v detail
+  have saved : ∃ rpc, t.journal i = some (.discarded ⟨r.id, cause, who, rpc, detail⟩) := by
+    simp [t, account, fresh, settle]
+  refine ⟨saved, ?_, ?_⟩
+  · simp [account, fresh, settle]
+  · obtain ⟨rpc, entry⟩ := saved
+    intro other input why owner rev evidence
+    change account other t i input why owner rev evidence = t
+    rw [account, entry]
+    rfl
+
+/-- Once a primitive has charged an ordinal, no later worker pass, including retries,
+can relabel it, change its cause or take the credit. -/
+theorem primitive_stable (r : Route) (s : State) (i : Nat)
+    (why : UPProtocol.Execution.Streamer.Cause)
+    (fresh : s.journal i = none) (budget : Nat) (es : List Input) :
+    let t := account r s i none why .primitive {}
+    let u := worker r t budget es
+    u.journal i = some (.discarded ⟨r.id, why, .primitive, none, none⟩) ∧
+    account r u i none .full .worker {} = u := by
+  let t := account r s i none why .primitive {}
+  have saved : t.journal i = some (.discarded ⟨r.id, why, .primitive, none, none⟩) := by
+    simp [t, account, fresh, settle]
+  have stable := (trace_invariant r t (es.take budget)).stable i _ saved
+  refine ⟨stable, ?_⟩
+  change account r (worker r t budget es) i none .full .worker {} = _
+  unfold worker
+  rw [account, stable]
+  rfl
+
+/-- Translating a physically refused envelope into a primitive malformed entry links
+the two reports on the same route. Custody remains pending until the return completes. -/
+theorem envelope_loss (cfg : ProfileSetup) (r : Route) (bs : Bytes)
+    (parse : Bytes → Option UPProtocol.Profile.Transport.Metadata.Decoded)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok)
+    (bad : UPProtocol.Transport.LoLa.inspectChecked cfg.core.limits cfg.core.base bs = none)
+    (bound : cfg.core.handle.route.number = r.id) (room : 0 < r.capacity) :
+    let rx := (pullLoop cfg parse false allowed { queue := [bs] } 1
+      cfg.profileChecked.2.2.2.2.2.1).2
+    let s := run r [{ event := .receiveFrame .malformed .available .primitive }]
+    rx.counts = [(r.id, .envelope)] ∧ rx.pending = [(0, bs)] ∧ rx.releases.element = 0 ∧
+    s.journal 0 = some (.discarded ⟨r.id, .malformed, .primitive, none, none⟩) ∧
+    s.primitive = [0] ∧ counter s .malformed = 1 := by
+  dsimp only
+  rw [pullLoop_checked_refusal cfg bs parse false allowed bad]
+  simp [bound, run, applyInput, step, receiveFrame, foreign, receiveCore, Nat.not_le.mpr room,
+    account, settle, takeSlot, counter, total, rows, List.range_succ]
+
+/-- Lack of owner credit denies acquisition. Project that result as leave-before-take,
+so even a malformed candidate cannot create an ordinal or a loss at the worker. -/
+theorem backpressure_no_charge (cfg : ProfileSetup) (rx : Receiver cfg) (r : Route) (s : State)
+    (parse : Bytes → Option UPProtocol.Profile.Transport.Metadata.Decoded)
+    (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok)
+    (bs : Bytes) (tail : List Bytes) (queued : rx.queue = bs :: tail)
+    (full : cfg.budget.ownerLimit ≤ chargedOwners rx) (input : Ingress) :
+    let result := pull cfg parse false rx
+    result = (.ownerLimit, rx) ∧
+    step r s none {} (.receiveFrame input
+      (if result.1 == .ownerLimit then .leave else .available) .primitive) = s := by
+  rw [pull_respects_owner_limit cfg parse false rx bs tail allowed queued full]
+  simp [step, receiveFrame, receiveCore]
+
+/-- One reserved worker event on each of two routes creates two separate rows even
+when their ordinal, cause and counter owner coincide. The left cannot spend a second unit. -/
+theorem distinct_route_charges (r q : Route) (different : r.id ≠ q.id)
+    (left : 0 < r.capacity) (right : 0 < q.capacity) :
+    let loss : Input := { event := .receiveFrame .malformed .available .primitive }
+    let p := shared r q {} {} 1 1 [(true, loss), (true, loss), (false, loss)]
+    p.spentLeft = 1 ∧ p.spentRight = 1 ∧ p.left.next = 1 ∧ p.right.next = 1 ∧
+    p.left.journal 0 ≠ p.right.journal 0 ∧
+    counter p.left .malformed = 1 ∧ counter p.right .malformed = 1 := by
+  simp [shared, dispatch, applyInput, step, receiveFrame, foreign, receiveCore, takeSlot,
+    Nat.not_le.mpr left, Nat.not_le.mpr right, account, settle, counter, total, rows,
+    List.range_succ, different]
+
+/-- A proof-level composition for a caller pairing acquisition i with Streamer ordinal j.
+No finish event is issued unless the same route has actually completed the return. The
+caller still owes the association of the two identities and the reported egress result. -/
+def finishAfterReturn {cfg : ProfileSetup} (rx : Receiver cfg) (i : Nat) (r : Route)
+    (s : State) (j : Nat) (result : Return) (wall : Option Nat) :
+    Option (Receiver cfg × State) := do
+  guard (cfg.core.handle.route.number == r.id)
+  let done ← complete rx i
+  return (done, step r s wall {} (.finish j result))
+
+/-- A failed, future or duplicate return cannot authorize egress. This equivalence also
+rules out a vacuous implementation that blocks every finish. -/
+theorem finish_enabled_iff {cfg : ProfileSetup} (rx : Receiver cfg) (i : Nat) (r : Route)
+    (s : State) (j : Nat) (result : Return) (wall : Option Nat) :
+    (finishAfterReturn rx i r s j result wall).isSome = true ↔
+      cfg.core.handle.route.number = r.id ∧ rx.pending.length ≤ cfg.budget.returnLimit ∧
+      i < rx.next ∧ (rx.pending.lookup i).isSome = true := by
+  rw [← complete_eligible]
+  by_cases h : cfg.core.handle.route.number = r.id <;>
+    cases hc : complete rx i <;> simp [finishAfterReturn, guard, h, hc]
+
+/-- A release request alone leaves the observation counts unchanged. From a bounded,
+issued and held acquisition the next return is enabled. It consumes one return, commits
+the invoked faithful transfer and leaves no second finish available for that acquisition. -/
+theorem return_before_commit {cfg : ProfileSetup} (rx : Receiver cfg) (i : Nat) (bs : Bytes)
+    (r : Route) (s : State) (j : Nat) (t : Ticket) (wall : Option Nat)
+    (bound : cfg.core.handle.route.number = r.id)
+    (within : chargedOwners rx ≤ cfg.budget.ownerLimit) (issued : i < rx.next)
+    (held : rx.held.lookup i = some bs) (pending : s.pending j = some t)
+    (invoked : t.stage = .invoked) (fresh : s.journal j = none)
+    (faithful : faithfulUnder r.semantics r t.frame t.carrier = true) :
+    ∃ debt done u, release rx i = some debt ∧ debt.releases = rx.releases ∧
+      debt.pending.lookup i = some bs ∧
+      finishAfterReturn debt i r s j .success wall = some (done, u) ∧
+      done.completions = ⟨i, r.id⟩ :: rx.completions ∧
+      done.releases.binding = rx.releases.binding + 1 ∧
+      chargedOwners done < chargedOwners debt ∧
+      u.journal j = some (.forwarded t.carrier) ∧ u.pending j = none ∧
+      u.physical = s.physical ++ [j] ∧ finishAfterReturn done i r u j .success wall = none := by
+  obtain ⟨debt, sent, _, ok⟩ := release_always_succeeds rx i bs within held
+  obtain ⟨same, history⟩ := request_not_counted rx debt i (.inl sent)
+  have next : debt.next = rx.next ∧ debt.pending.lookup i = some bs := by
+    simp only [release, held, Bind.bind, Option.bind, guard, pure] at sent
+    split at sent <;> first | contradiction | cases sent <;> simp
+  have possible := (complete_eligible debt i).2 ⟨ok, next.1.symm ▸ issued, by simp [next.2]⟩
+  obtain ⟨done, completion⟩ := Option.isSome_iff_exists.mp possible
+  obtain ⟨recorded, _, increment, gone⟩ := complete_emits_observation_once debt done i completion
+  have less := (complete_frame debt done i completion).2.2.2.2.2.2
+  obtain ⟨journal, physical, _, cleared, _⟩ := commit r s j t wall {} invoked fresh faithful
+  refine ⟨debt, done, returned r s j t wall .success {}, sent, same, next.2,
+    ?_, ?_, ?_, less, journal, cleared, physical, ?_⟩
+  · simp [finishAfterReturn, guard, bound, completion, step, pending]
+  · rw [recorded, history, bound]
+  · rw [increment, same]
+  · simp [finishAfterReturn, guard, bound, gone]
+
+/-- An incarnation is credited only for an ordered completed pass. Reads, a stale pass
+and an observation strictly past the threshold leave no opportunity for a late renewal. -/
+theorem pass_boundary (p : PassMonitor) (stale : Nat) (old : stale ≠ p.incarnation)
+    (live : p.stalled = false) :
+    let limit := p.anchor + p.threshold
+    let q := p.run [.access p.incarnation, .passCompleted stale limit, .observe (some limit)]
+    q = p ∧ (q.step (.passCompleted p.incarnation limit)).passes = p.passes + 1 ∧
+    q.run [.observe (some (limit + 1)), .passCompleted p.incarnation (limit + 1)] =
+      { p with stalled := true } := by
+  simp [PassMonitor.run, PassMonitor.step, old, live, Nat.not_lt.mpr (Nat.le_add_right _ _)]
+
+namespace Waiter
+
+open UPProtocol.Execution.Rpc
+
+/-- The observation edge passed to the runtime is completion, never a queued request.
+A stale tenure is still checked by the runtime even if the acquisition did complete. -/
+def notifyReturn {cfg : ProfileSetup} (rx : Receiver cfg) (i : Nat)
+    (s : Slot) (generation now : Nat) : Slot :=
+  if (complete rx i).isSome then drive s generation now .notify else s
+
+/-- No completion, no notification. Even a real completion cannot wake an old tenure. -/
+theorem stale_or_spurious {cfg : ProfileSetup} (rx : Receiver cfg) (i : Nat)
+    (s : Slot) (g now : Nat) (bad : complete rx i = none ∨ g ≠ s.tenure ∨ now < s.now) :
+    notifyReturn rx i s g now = s := by
+  rcases bad with h | h | h <;> simp [notifyReturn, drive, h]
+
+/-- Timely return wakes exactly the currently registered target. The consumed acquisition
+and a stale timer serial are both inert on replay. -/
+theorem completion_wakes_once {cfg : ProfileSetup} (rx done : Receiver cfg) (i : Nat)
+    (s : Slot) (r : Request) (reg : Registration) (serial : Nat)
+    (completion : complete rx i = some done) (pending : s.outcome = none)
+    (req : s.request = some r) (registered : s.reg = some reg)
+    (timely : s.now ≤ r.start + r.ttl) (old : serial ≠ reg.serial) :
+    let q := notifyReturn rx i s s.tenure s.now
+    q.wakes = s.wakes ++ [reg.target] ∧ q.ready = false ∧ q.outcome = none ∧
+    notifyReturn done i q q.tenure q.now = q ∧ active q r (.fire serial) = q := by
+  have gone := (complete_emits_observation_once rx done i completion).2.2.2
+  have eq : notifyReturn rx i s s.tenure s.now =
+      { s with wakes := s.wakes ++ [reg.target], ready := false } := by
+    simp [notifyReturn, completion, drive, closeIfExpired, pending, req, Nat.not_lt.mpr timely,
+      active, activeCore, Action.async, progress, recheck, registered, wakeRetired]
+  dsimp only
+  rw [eq]
+  exact ⟨rfl, rfl, pending, by simp [notifyReturn, gone], old_timer _ r reg serial registered old⟩
+
+/-- Without a registration, repeated on-time notifications coalesce in the one latch.
+A later registration drains it once and issues a fresh armed generation. -/
+theorem coalesced_registration (s : Slot) (r : Request) (target : Nat)
+    (pending : s.outcome = none) (req : s.request = some r) (empty : s.reg = none)
+    (live : s.forgotten = false) (timely : s.now ≤ r.start + r.ttl) :
+    let a := active s r .notify
+    let b := active a r .notify
+    let c := active b r (.register target)
+    a = b ∧ b.ready = true ∧ b.wakes = s.wakes ∧ c.wakes = s.wakes ++ [target] ∧
+    c.ready = false ∧ c.reg = some ⟨s.serial + 1, target, true⟩ := by
+  simp [active, activeCore, Action.async, waitStep, progress, recheck, wakeRetired,
+    empty, pending, req, live, Nat.not_lt.mpr timely]
+
+/-- Deadline equality still permits cancellation. Strict lateness records expiry instead.
+No subsequent notification or cleanup sequence can reverse the selected decision. -/
+theorem cancellation_cut (s : Slot) (r : Request) (pass : Pass) (now : Nat)
+    (es : List (Nat × Nat × Action)) (pending : s.outcome = none) (req : s.request = some r)
+    (live : s.forgotten = false) (clock : s.now ≤ now) :
+    let t := drive s s.tenure now (.abandon pass)
+    (es.foldl (fun q a => drive q a.1 a.2.1 a.2.2) t).outcome =
+      some (if r.start + r.ttl < now then .delivered (expiry s) else .abandoned) := by
+  apply terminal_trace
+  split
+  · exact strict_past_deadline_always_expires s r now _ pending req clock ‹_›
+  · rename_i timely
+    simp [drive, Nat.not_lt.mpr clock, closeIfExpired, pending, req, timely,
+      active, activeCore, Action.async, live, finish, UPProtocol.Execution.Rpc.release]
+
+end Waiter
+
+/-- For each cause bucket the exact count changes by one or zero. Saturation happens
+after the addition. A prior primitive charge is never counted again by the worker. -/
+theorem counter_delta (r : Route) (s : State) (room : s.occupied.length < r.capacity)
+    (fresh : s.journal s.next = none) (why : UPProtocol.Execution.Streamer.Cause) :
+    let t := receiveFrame r s .malformed .available (some 0) .primitive {}
+    let n := total s fun x => match x with
+      | some (.discarded l) => if bucket l.cause == bucket why then 1 else 0
+      | _ => 0
+    counter (account r t s.next none .full .worker {}) why =
+      (min 0xffffffff (n + if bucket .malformed == bucket why then 1 else 0)).toUInt32 := by
+  obtain ⟨_, _, appended, once⟩ := primitive_row r s room fresh
+  dsimp only
+  rw [once]
+  simp [counter, total, appended]
+  rfl
+
+private def route : Route :=
+  { id := 7, source := ⟨"a", 1, 1, 1, 32768⟩, ingress := .slot, capacity := 1 }
+
+private def setup : Option ProfileSetup := do
+  let h ← Transport.Routes.admitProfileRoute .receive
+    { number := 7, source := ⟨"a", 1, 1, 1, 32768⟩, storage := .zeroCopy, fixed := true }
+    { storage := .zeroCopy }
+  rustSetup h { metadata := 8, payload := 64, alignment := 8 } 64 [] ⟨1, 1, 1⟩
+
+/-- Native storage is required at both ends, irrespective of the direction of crossing.
+For a complete declared representation, this is also sufficient when access is valid. -/
+theorem native_legs_iff (r : Route) (n : NativeIdentity) (size slot : Nat)
+    (declared : n.name ∈ r.names) (aligned : 0 < n.alignment) (access : r.nativePath ≠ .invalid) :
+    checkNative r [n] n n (.native n.name size size slot) = none ↔
+      r.ingress ≠ .bytes ∧ r.egress ≠ .bytes := by
+  cases hi : r.ingress <;> cases he : r.egress <;>
+    simp [checkNative, checkPayload, Route.legs, hi, he, Binding.storage,
+      declared, aligned, access]
+
+/-- Static-route controls cover all four native pairs and both Classic boundaries. -/
+theorem native_controls :
+    let id : NativeIdentity := ⟨5, 8, 4⟩
+    let check := fun (a b : Binding) =>
+      checkNative { route with ingress := a, egress := b, names := [5] }
+        [id] id id (.native 5 4 4 99)
+    check .slot .slot = none ∧ check .owned .slot = none ∧ check .slot .owned = none ∧
+    check .owned .owned = none ∧ check .bytes .slot = some .native ∧
+    check .owned .bytes = some .native := by decide +kernel
+
+private def lossTrace : Bool :=
+  setup.any fun cfg =>
+    let parse := fun (_ : Bytes) => none
+    let (res, rx) := pull cfg parse false { queue := [[], [1]] }
+    let (next, blocked) := pull cfg parse false rx
+    let loss : Input := { event := .receiveFrame .malformed .available .primitive }
+    let s := run route [loss, loss]
+    let t := account route s 0 none .full .worker {}
+    let again := account route t 0 none .full .primitive {}
+    let p := shared route { route with id := 8 } {} {} 1 1
+      [(true, loss), (true, loss), (false, loss)]
+    res == .workLimit && rx.counts == [(7, .envelope)] && rx.pending == [(0, [])] &&
+    next == .ownerLimit && blocked == rx && (complete rx 1).isNone &&
+    s.next == 1 && t.primitive == [0] && again.primitive == [0] &&
+    counter t .malformed == 1 && counter t .full == 0 &&
+    p.spentLeft == 1 && p.spentRight == 1 && p.left.journal 0 != p.right.journal 0 &&
+    counter p.left .malformed == 1 && counter p.right .malformed == 1
+
+/-- One pending refusal blocks further acquisition. A competing reclassification and
+a second left-side dispatch leave the original charges intact. -/
+theorem loss_controls : lossTrace = true := by decide +kernel
+
+open UPProtocol.Transport.LoLa in
+private def orderedTrace (fromPull : Bool) : Option Bool := do
+  let cfg ← setup
+  let msg : UPProtocol.Transport.Message :=
+    { id := ⟨28672, 9223372036854775808⟩, kind := .publish, source := cfg.core.handle.route.source,
+      encoding := some 1, payload := some [9] }
+  let parts := partsOf msg [1]
+  let raw := assemble parts (header parts 64 8)
+  let parse := fun (bs : Bytes) =>
+    if bs == [1] then some ({ attributes := { msg with payload := none }, present := some true } :
+      Transport.Metadata.Decoded) else none
+  let (result, rx) := if fromPull then pull cfg parse false { queue := [raw], next := 3 }
+    else (Result.frame 3 msg, { next := 4, held := [(3, raw)], queue := [] })
+  let .frame 3 m := result | none
+  guard (m == msg)
+  let debt ← release rx 3
+  let frame : Frame :=
+    { id := ⟨28672, 9223372036854775808⟩, kind := .publish, source := route.source,
+      payload := .serialized 1 m.bytes }
+  let s := run route [{ event := .receiveFrame (.message frame) .available .worker },
+    { event := .start 0 }]
+  let future : Receiver cfg := { debt with next := 3 }
+  let excess : Receiver cfg := { debt with pending := (0, []) :: debt.pending }
+  let (done, sent) ← finishAfterReturn debt 3 route s 0 .success (some 1)
+  let (_, failed) ← finishAfterReturn debt 3 route s 0 (.failure .invalidArgument) (some 1)
+  return (finishAfterReturn rx 3 route s 0 .success none).isNone &&
+    (finishAfterReturn future 3 route s 0 .success none).isNone &&
+    (finishAfterReturn excess 3 route s 0 .success none).isNone &&
+    (finishAfterReturn debt 3 { route with id := 9 } s 0 .success none).isNone &&
+    (finishAfterReturn done 3 route sent 0 .success none).isNone &&
+    chargedOwners debt == 1 && chargedOwners done == 0 && debt.releases.binding == 0 &&
+    done.completions == [⟨3, 7⟩] && done.releases.binding == 1 &&
+    s.physical.isEmpty && s.journal 0 == none && sent.physical == [0] &&
+    sent.journal 0 == some (.forwarded (transfer route frame)) && sent.activeSlot 0 == none &&
+    failed.physical.isEmpty && counter failed (.failed .invalidArgument) == 1
+
+/-- The held input and the full pull through the UTF-8 hint parser both exercise distinct
+acquisition and ordinal numbers, success, failure and five blocked finishes. -/
+theorem ordered_controls :
+    orderedTrace false = some true ∧ orderedTrace true = some true := by
+  -- Use the defining equations of String.splitOn for the assembled sample.
+  have same : orderedTrace true = orderedTrace false := by cbv
+  rw [same]
+  decide +kernel
+
+open UPProtocol.Execution.Rpc in
+private def wakeTrace : Option Bool := do
+  let cfg ← setup
+  let rx : Receiver cfg := { next := 1, queue := [], pending := [(0, [])] }
+  let done ← complete rx 0
+  let s := beginCall 1 5 0
+    { source := ⟨"a", 1, 1, 1, 0⟩, method := ⟨"b", 2, 1, 1, 1⟩, micros := 2000 }
+  let latched := drive (drive s 1 0 .notify) 1 0 .notify
+  let first := drive latched 1 0 (.register 9)
+  let second := drive first 1 0 (.register 10)
+  let disarmed := { second with reg := some ⟨2, 10, false⟩ }
+  let woke := Waiter.notifyReturn rx 0 second 1 2
+  let cancel := drive second 1 2 (.abandon {})
+  let late := drive second 1 3 (.abandon {})
+  return first.wakes == [9] && (drive second 1 0 (.fire 1)) == second &&
+    drive disarmed 1 0 (.fire 2) == disarmed &&
+    Waiter.notifyReturn rx 0 second 0 2 == second && woke.wakes == [9, 10] &&
+    Waiter.notifyReturn done 0 woke 1 2 == woke && woke.outcome == none &&
+    cancel.outcome == some .abandoned && late.outcome == some (.delivered (expiry second)) &&
+    (drive cancel 1 3 .notify).outcome == some .abandoned
+
+/-- Two coalesced hints, a replaced registration, replay and cancellation on both sides
+of the deadline. A stale pass cannot reset the monitor before the late observation. -/
+theorem scheduler_controls :
+    let m : PassMonitor := { incarnation := 2, started := 0, threshold := 2 }
+    wakeTrace = some true ∧
+    (m.run [.passCompleted 1 2, .observe (some 3), .passCompleted 2 3]).stalled = true ∧
+    (m.run [.observe (some 2), .passCompleted 2 2, .observe (some 3)]).stalled = false := by
+  decide +kernel
+
+end UPProtocol.Profile.Execution.Pump

@@ -573,4 +573,33 @@ theorem pullLoop_filter_match_unfiltered (cfg : ProfileSetup)
     pullLoop cfg parse true allowed s 1 h = pullLoop cfg parse false allowed s 1 h := by
   simp [pullLoop, hq, hf, same]
 
+/-- Static receiver setup pairs the fixed slot with its exact bound and alignment.
+Every mapping must agree, and a queued return is budgeted for every possible owner. -/
+theorem rustSetup_iff (h : ProfileHandle) (r : Limits) (base : Nat) (others : List Nat)
+    (b : LoLaBudget) :
+    (rustSetup h r base others b).isSome = true ↔
+      h.core.route.storage = .zeroCopy ∧ r.alignment = h.core.route.alignment ∧
+      r.payload = h.core.route.maxBytes ∧ 0 < r.metadata ∧ setupMaps r base others = true ∧
+      h.direction.hasReceiver = true ∧ r.metadataRequired = true ∧
+      h.core.route.fixed = true ∧ 0 < b.ownerLimit ∧ 0 < b.workLimit ∧
+      b.ownerLimit ≤ b.returnLimit := by
+  have iff : (rustSetup h r base others b).isSome = true ↔
+      profileSupported h r base others .rust b := by
+    unfold rustSetup
+    split <;> simp_all <;> assumption
+  rw [iff]
+  cases hm : r.metadataRequired <;> simp [profileSupported, supported, hm, and_assoc]
+
+/-- Increasing physical capacity, changing the mapping residue or offering a variable
+slot cannot silently change the declared fixed route. -/
+theorem static_route_controls :
+    let route : Route :=
+      { number := 7, source := ⟨"a", 1, 1, 1, 32768⟩, storage := .zeroCopy, fixed := true }
+    let check := fun (rt : Route) (n other : Nat) =>
+      (admitProfileRoute .receive rt { storage := .zeroCopy }).bind fun ph =>
+        rustSetup ph { metadata := 8, payload := n, alignment := 8 } 64 [other] ⟨1, 1, 1⟩
+    (check route 64 72).isSome = true ∧ (check route 65 72).isNone = true ∧
+    (check route 64 73).isNone = true ∧
+    (check { route with fixed := false } 64 72).isNone = true := by decide +kernel
+
 end UPProtocol.Profile.Transport.LoLa

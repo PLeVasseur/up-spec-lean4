@@ -1,4 +1,4 @@
-# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.9.1`)
+# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.10.0`)
 
 This project models Eclipse uProtocol in Lean 4.36.0. The [root module](UPProtocol.lean)
 imports the executable definitions, proofs, counterexamples and walkthroughs for the sealed
@@ -27,6 +27,27 @@ The engineering guides connect the model to source clauses and explain the scope
 5. [Safety and composition](docs/05-safety.md) follows a protected Publish route from setup
    through replay checks, timing and cleanup.
 
+## Route diagnostics and scheduled returns in v0.10.0
+
+The [route proofs](UPProtocol/Thm/Profile/Transport/Routes.lean) add exact failure values
+and precedence for directional minima and explicit payloads. They compare Classic adapter
+crossings, Owned copies and Zero-Copy loans. A typed round trip requires a decoder that
+inverts the encoder at the emitted bytes. Opaque forwarding preserves the encoding.
+[LoLa](UPProtocol/Thm/Profile/Transport/LoLa.lean) and
+[iceoryx2](UPProtocol/Thm/Profile/Transport/Iceoryx2.lean) check physical limits at setup.
+
+The same route proofs compose a LoLa pull and return with Streamer accounting, reserved
+worker budgets and RPC notifications. The caller pairs the acquisition with a route and
+ordinal, maps an envelope error to a primitive malformed loss and supplies the egress result.
+The modeled finish follows completion of the return. The scheduler examples cover stale
+generations, coalesced notifications, cancellation and the deadline boundary. These are
+conditional composition laws over the existing transitions. They establish no runtime
+scheduling guarantee or Rust implementation conformance.
+
+All 5,523 v0.9.1 source theorems retain their statements and proofs. This version adds 42
+and keeps the executable Spec unchanged. The targeted v0.10.0 controls are separate from
+the [historical holdout results](#holdout-results).
+
 ## Verification
 
 For the full check, point `UP_SPEC_TREE` at an unpacked copy of the sealed snapshot and run
@@ -50,7 +71,7 @@ commit applies only to the immediately following OID.
 [Lake](lakefile.toml) disables `autoImplicit` and `relaxedAutoImplicit` and enables
 `linter.unusedVariables` and `linter.missingDocs`. The verifier rejects warnings and errors.
 It checks Lean lines against a 100-column limit and scans for forbidden constructs, including
-`sorry`, `admit`, `native_decide`, custom axioms, opaque declarations and kernel-check overrides.
+proof placeholders, native decision tactics, custom axioms, opaque declarations and kernel overrides.
 The shared lexer treats comments as whitespace and shields literal text and quoted identifiers.
 It keeps interpolated expressions visible across whitespace and nested comments.
 
@@ -65,15 +86,15 @@ closure in a fresh kernel environment. The `Lean.collectAxioms` audit covers eve
 defined in the project modules. Its only permitted dependencies on axioms are `propext`,
 `Classical.choice` and `Quot.sound`.
 
-## Verified v0.9.1 counts
+## Verified v0.10.0 counts
 
 | Pinned check | Result |
 | --- | --- |
 | Source and elaborated graph | 160 modules, 430 project edges, acyclic, exact parity |
-| Source | 5,523 theorems and 4,429 `#guard` commands, excluding `#guard_msgs` |
+| Source | 5,565 theorems and 4,429 `#guard` commands, excluding `#guard_msgs` |
 | Snapshot | 9,878 distinct SIDs, 4,505 citations, 0 stale, 0 missing |
-| Kernel declarations | 53,924 total, including compiler-generated declarations |
-| Theorem constants and definitions | 24,084 theorems and 25,798 definitions |
+| Kernel declarations | 54,564 total, including compiler-generated declarations |
+| Theorem constants and definitions | 24,644 theorems and 25,878 definitions |
 | Other kernel declarations | 879 inductives, 2,283 constructors and 880 recursors |
 | Trust audit | 0 project axioms, 0 opaque declarations, 0 disallowed dependencies |
 

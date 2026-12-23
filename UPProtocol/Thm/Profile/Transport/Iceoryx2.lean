@@ -1375,7 +1375,7 @@ theorem shortenTransmit_requires_granted_sender {ph : ProfileHandle} {decode : M
   rename_i allowed
   simpa only [Bool.and_eq_true, beq_iff_eq] using allowed
 
-/-- The route must admit the new extent, even if it is smaller than the current capacity. -/
+/-- The route must allow the new extent, even if it is smaller than the current capacity. -/
 theorem shortenTransmit_admits_extent {ph : ProfileHandle} {decode : MetadataDecoder}
     (st t : TransmitState ph decode) (n : Nat) (ok : shortenTransmit st n = some t) :
     ph.core.route.effectiveExtents.admits ph.core.route.maxBytes n = true := by
@@ -2637,6 +2637,46 @@ theorem claim_evidence_regression :
     profileClaim { ok with patchOrder := some ["p1", "p2"] } e03Limits e03SendHandle.core =
       true ∧
     profileClaim ok e03Limits e03SendHandle.core = true := by
+  decide +kernel
+
+/-- Binding a route requires exact extent agreement, coherent width and sufficient
+address space for the whole aligned layout, including the header. -/
+theorem channel_binding_iff (h : ProfileHandle) (r : Limits) (decode : MetadataDecoder) :
+    (∃ ch, BoundChannel.bind h r decode = .ok ch) ↔
+      r.alignment = h.core.route.alignment ∧ alignmentOk r.alignment = true ∧
+      r.alignment < 2^64 ∧ r.payload = h.core.route.maxBytes ∧ 0 < r.metadata ∧
+      h.core.route.storage = .zeroCopy ∧ r.coherent = true ∧ representable r = true ∧
+      39 + (r.metadata + r.payload + r.alignment - 1) ≤ r.addressMax := by
+  have iff : (∃ ch, BoundChannel.bind h r decode = .ok ch) ↔
+      checkLimitsForHandle r h.core = none := by
+    unfold BoundChannel.bind
+    split <;> simp_all
+  rw [iff]
+  simp [checkLimitsForHandle]
+  grind
+
+/-- The named reason at bind time distinguishes bad alignment from the subsequent
+extent and width checks, even on a request failing all three. -/
+theorem channel_alignment_first (h : ProfileHandle) (r : Limits) (decode : MetadataDecoder) :
+    BoundChannel.bind h r decode = .error .alignment ↔
+      r.alignment ≠ h.core.route.alignment ∨ alignmentOk r.alignment = false ∨
+        2^64 ≤ r.alignment := by
+  have iff : BoundChannel.bind h r decode = .error .alignment ↔
+      checkLimitsForHandle r h.core = some .alignment := by
+    unfold BoundChannel.bind
+    split <;> simp_all
+  rw [iff]
+  simp [checkLimitsForHandle]
+  grind
+
+/-- The matching request binds. A mismatched bound refuses even when larger, and
+alignment takes priority when both differ. -/
+theorem channel_binding_controls :
+    (e03CheckedHandle .bidirectional).any (fun h =>
+      let check := fun (a n : Nat) =>
+        checkLimitsForHandle { e03Limits with alignment := a, payload := n } h.core
+      check 8 32 == none &&
+      check 8 33 == some .extent && check 16 33 == some .alignment) = true := by
   decide +kernel
 
 end UPProtocol.Profile.Transport.Iceoryx2
