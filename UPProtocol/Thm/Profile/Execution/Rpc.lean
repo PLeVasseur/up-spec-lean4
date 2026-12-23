@@ -5089,4 +5089,19 @@ theorem sameInput_serialized_grammarMax
 
 end SameInputSerialized
 
+/-! ### `arrivalCopy` age reading (v0.9.0, HOLD-078) -/
+
+/-- A zero-TTL response copy never carries an age reading, whatever the wall clock. -/
+theorem arrivalCopy_zero_ttl (ev : ArrivalEvidence) (o : Outer) (wall : Option Nat)
+    (serial : Nat) (h : ev.response.ttl = 0) :
+    (arrivalCopy ev o wall serial).ageRead = none := by
+  simp [arrivalCopy, h]
+
+/-- A positive-TTL response copy carries exactly the evidence's age reading at that wall
+clock. -/
+theorem arrivalCopy_ttl (ev : ArrivalEvidence) (o : Outer) (wall : Option Nat) (serial : Nat)
+    (h : ev.response.ttl ≠ 0) :
+    (arrivalCopy ev o wall serial).ageRead = ev.ageWall wall := by
+  simp [arrivalCopy, h]
+
 end UPProtocol.Profile.Execution.Rpc

@@ -699,4 +699,55 @@ theorem tuple_bad_locality (k : RouteKey) (s : RawSource) (bad : context k.local
     tuple k s = none := by
   simp [tuple, bad]
 
+/-! ### `validRouteKey`: fixed-sink conjuncts (v0.9.0, HOLD-031) -/
+
+/-- A valid fixed-sink Request key needs every conjunct at once: an in-range method, a sink
+that canonicalizes (valid authority, in-range fields) and a sink resource naming that same
+method. An in-range method alone never validates the key. -/
+theorem validRouteKey_request_sound (m : Nat) (dest : RawSource) (loc : Locality)
+    (h : validRouteKey ⟨.request, m, some dest, loc⟩ = true) :
+    1 ≤ m ∧ m ≤ 0x7fff ∧ (∃ name, authority dest.authority = some name) ∧
+      1 ≤ dest.instanceId ∧ 0 ≤ dest.resource ∧ dest.resource.toNat = m := by
+  unfold validRouteKey at h
+  cases hc : context loc with
+  | none => simp [hc] at h
+  | some ctx =>
+    simp only [hc] at h
+    split at h
+    · rename_i c hn
+      obtain ⟨⟨-, hi, -, hr⟩, name, ha, rfl⟩ := normalized_fields ctx dest c hn
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      exact ⟨h.1.1, h.1.2, ⟨name, ha⟩, hi, hr, h.2.2⟩
+    · simp at h
+
+/-- A fixed-sink Request key whose sink authority fails canonicalization is refused even
+when the method number is in range. -/
+theorem validRouteKey_request_bad_sink (m : Nat) (dest : RawSource) (loc : Locality)
+    (bad : authority dest.authority = none) :
+    validRouteKey ⟨.request, m, some dest, loc⟩ = false := by
+  cases h : validRouteKey ⟨.request, m, some dest, loc⟩ with
+  | false => rfl
+  | true =>
+    obtain ⟨-, -, ⟨name, ha⟩, -⟩ := validRouteKey_request_sound m dest loc h
+    rw [bad] at ha
+    cases ha
+
+/-- A valid fixed-sink Notification key has an in-range topic and a canonical sink whose
+resource is zero. -/
+theorem validRouteKey_notification_sound (t : Nat) (dest : RawSource) (loc : Locality)
+    (h : validRouteKey ⟨.notification, t, some dest, loc⟩ = true) :
+    0x8000 ≤ t ∧ t < 0xffff ∧ (∃ name, authority dest.authority = some name) ∧
+      1 ≤ dest.instanceId ∧ dest.resource = 0 := by
+  unfold validRouteKey at h
+  cases hc : context loc with
+  | none => simp [hc] at h
+  | some ctx =>
+    simp only [hc] at h
+    split at h
+    · rename_i c hn
+      obtain ⟨⟨-, hi, -, hr⟩, name, ha, rfl⟩ := normalized_fields ctx dest c hn
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      exact ⟨h.1.1, h.1.2, ⟨name, ha⟩, hi, by omega⟩
+    · simp at h
+
 end UPProtocol.Wires.E2E

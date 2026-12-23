@@ -138,7 +138,7 @@ def successPath (name : Name) : List SuccessStep :=
       [.arm 1 [``checkRole], .dep false, .dep false, .dep false,
        .arm 1 [``UPProtocol.Wires.E2E.deriveID], .guardElse, .arm 0 [`start, `entropy],
        .arm 1 [``UPProtocol.Wires.E2E.newSender], .dep true]
-  | _ => [] -- Both E03 records are direct results.
+  | _ => []
 
 partial def parsedResult (t : Syntax) (path : List SuccessStep) : Syntax := Id.run do
   if t.isOfKind ``Parser.Term.let then return parsedResult t[4] path
@@ -182,18 +182,6 @@ def codecGoal (decode : MetadataDecoder) (phase : TransmitPhase)
     (metadata : Option Metadata.Decoded) (n : Nat) (region : Bytes) : Prop :=
   phase = .initialized →
     ∃ dec, metadata = some dec ∧ decode (region.take n) = some dec
-
-def tokenGoal : Prop := tokenBytesValid e03Decoded [0, 0x61, 0x62, 0x63] (some (1, 3)) = true
-def coreGoal : Prop := setup e03Route e03Cap = none
-def profileGoal (p : ProfileHandle) : Prop :=
-  (p.serializedE2E = true → p.declared.wire = .serialized) ∧
-  (normalizePayload p.direction p.declared p.outerMin p.inputSpec p.role).toOption =
-    some p.payload ∧
-  failedSpecMinimum p.direction p.payload.route p.core.capability p.payload.spec p.bindingMin =
-    none ∧
-  p.payload.route =
-    effectiveRouteForSpec p.direction p.declared p.payload.spec p.payload.senderMin ∧
-  Metadata.routeMinimum p.payload.route .sendOnly p.payload.senderMin = p.payload.spec.sendMin
 
 def routeGoal (r : SendingRole) : Prop := UPProtocol.Wires.E2E.validRouteKey r.key = true
 def tupleGoal (r : SendingRole) : Prop := coherent r.key r.sender = true
@@ -264,16 +252,6 @@ def checkState (name : Name) (st : Expr) : MetaM Unit := do
 
 def checkResult (name : Name) (b : Expr) : MetaM Unit := do
   match name with
-  | `e03PrefixedWitness =>
-    let token ← fieldArg b ``MetadataEncodingWitness `tokenOk
-    unless (← inferType b) == mkApp2 (mkConst ``MetadataEncodingWitness)
-        (mkConst ``e03Route) (mkConst ``e03PrefixedDecoder) do
-      throwError "Wrong witness indices"
-    checkGoal token (mkConst ``tokenGoal)
-  | `e03SendHandle =>
-    let core ← fieldArg b ``ProfileHandle `core
-    checkGoal (← fieldArg core ``Handle `admitted) (mkConst ``coreGoal)
-    checkGoal (← fieldArg b ``ProfileHandle `admitted) (mkApp (mkConst ``profileGoal) b)
   | _ =>
     let ctor := if [`returnUnsent, `writeTransmit].contains name then
         ``Option.some else ``Except.ok
@@ -342,9 +320,6 @@ def evidenceAt (name : Name) (result : Syntax) (pos : String.Pos.Raw) : Bool := 
   let ctorArg := fun (t : Syntax) (i : Nat) =>
     t.isOfKind ``Parser.Term.anonymousCtor && direct t[1][2*i]
   match name with
-  | `e03PrefixedWitness => return direct (recordField result `tokenOk)
-  | `e03SendHandle =>
-    return ctorArg (recordField result `core) 2 || direct (recordField result `admitted)
   | `openBoundSender =>
     let `(.ok $sender) := result | return false
     return ctorArg sender 5 || ctorArg sender 6

@@ -23,7 +23,7 @@ codec round-trip, full `L`-byte region retention, lossless atomic pool writer su
 `linked`, `wipeUnsent`, `MappedPool.step`, `MappedPool.advance`,
 `tokenBytesValid`, `MetadataEncodingWitness`, `SubmitPreflightError`, `SubmitOutcome`,
 `grantTransmit`, `writeTransmit`, `writeTransmitWithWitness`, `publishTransmit`,
-`returnUnsent`, `e03CheckedHandle`, `e03PrefixedDecoder`, `e03PrefixedWitness`,
+`returnUnsent`, `e03CheckedHandle`, `e03PrefixedDecoder`,
 `ReleaseEvidence`, `nonBlank`, `ReleaseEvidence.recorded`, `profileClaim`.
 
 ## Main theorems
@@ -958,33 +958,6 @@ def e03CheckedHandle (dir : Direction) (senderMin : Option Nat := none) :
 UTF-8 `"abc"` (`[0, 97, 98, 99]`), rejecting unprefixed `[97, 98, 99]`. -/
 def e03PrefixedDecoder : MetadataDecoder :=
   fun bs => if bs == [0, 0x61, 0x62, 0x63] then some e03Decoded else none
-
-/-- Checked E03 `MetadataEncodingWitness` for `e03PrefixedDecoder` on `e03Route`
-(token `"abc"` located at byte span `(1, 3)` inside `[0, 97, 98, 99]`). -/
-def e03PrefixedWitness : MetadataEncodingWitness e03Route e03PrefixedDecoder :=
-  { decoded := e03Decoded
-    metaBytes := [0, 0x61, 0x62, 0x63]
-    tokenSpan := some (1, 3)
-    decodesTo := rfl
-    formatOk := rfl
-    tokenOk := by decide }
-
-/-- Checked send-only E03 `ProfileHandle` with `core.route = e03Route` definitionally,
-supplied for downstream examples and regression tests. -/
-def e03SendHandle : ProfileHandle :=
-  { direction := .sendOnly
-    declared := e03Route
-    core := ⟨e03Route, e03Cap, by decide⟩
-    routeEq := rfl
-    admitted := by decide }
-
-/-- Checked E03 `BoundChannel` pairing `e03SendHandle`, `e03Limits`, and
-`e03PrefixedDecoder`. -/
-def e03CheckedChannel : BoundChannel :=
-  { profile := e03SendHandle
-    limits := e03Limits
-    decode := e03PrefixedDecoder
-    limitsMatched := rfl }
 
 /-- Qualification-record facts that an iceoryx2 profile claim is judged against. This is a
 local premise: BP1 `W1C-01` (`TargetLayout`) re-homes the target ABI width, after which

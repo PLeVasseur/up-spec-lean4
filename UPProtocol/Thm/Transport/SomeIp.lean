@@ -3623,6 +3623,33 @@ theorem cookie_false_of_nonempty_body (ctx : Context) (w : Wire) (b : UInt8) (bs
     cookie ctx w = false := by
   simp [cookie, h]
 
+/-- A client-to-server magic cookie is exactly one frame: association present, service
+`0xFFFF`, resource `0`, length 8, client `0xDEAD`, session `0xBEEF`, protocol and interface 1,
+message type `REQUEST_NO_RETURN` (1), code 0 and no body. Every field is required
+(v0.9.0, HOLD-045). -/
+theorem cookie_client_iff (ctx : Context) (w : Wire) (hdir : ctx.fromServer = false) :
+    cookie ctx w = true ↔ ctx.association.isSome = true ∧
+      w = ⟨65535, 0, 8, 0xDEAD, 0xBEEF, 1, 1, 1, 0, []⟩ := by
+  obtain ⟨sv, rs, ln, cl, se, pr, mj, kd, cd, bd⟩ := w
+  cases ha : ctx.association <;> simp [cookie, hdir, ha, List.isEmpty_iff]
+  constructor
+  · rintro ⟨⟨⟨⟨⟨⟨⟨⟨h1, h3⟩, h10⟩, h4⟩, h5⟩, h6⟩, h7⟩, h9⟩, h2, h8⟩
+    exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩
+  · rintro ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨h1, h3⟩, h10⟩, h4⟩, h5⟩, h6⟩, h7⟩, h9⟩, h2, h8⟩
+
+/-- A client-direction frame that is exact except for the server-direction resource `0x8000`
+is not a cookie. -/
+theorem cookie_client_resource_required (ctx : Context) (hdir : ctx.fromServer = false) :
+    cookie ctx ⟨65535, 0x8000, 8, 0xDEAD, 0xBEEF, 1, 1, 1, 0, []⟩ = false := by
+  simp [cookie, hdir]
+
+/-- A client-direction frame with resource `0` but the server-direction message type is not a
+cookie. -/
+theorem cookie_client_kind_required (ctx : Context) (hdir : ctx.fromServer = false) :
+    cookie ctx ⟨65535, 0, 8, 0xDEAD, 0xBEEF, 1, 1, 2, 0, []⟩ = false := by
+  simp [cookie, hdir]
+
 -- 15. declaredLength?
 
 /-- Buffers shorter than 8 bytes have no `declaredLength?`. -/

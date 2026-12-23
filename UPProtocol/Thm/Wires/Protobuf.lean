@@ -2819,4 +2819,13 @@ theorem writeStatus?_eq_some_iff (s : UStatus) (b : Bytes) :
 theorem statusCodec_encodingId : statusCodec.encoding = encodingId ∧ encodingId = 2 :=
   ⟨rfl, rfl⟩
 
+/-! ### `anyEnvelope` fuel exhaustion (v0.9.0, HOLD-026) -/
+
+/-- Exhausted fuel refuses every nonempty buffer: only the empty envelope is accepted with
+no fuel left, so a truncated walk never admits unread bytes. (`anyValid` supplies one unit of
+fuel per byte and every step consumes a key byte, so this branch is the walk's fail-closed
+bound rather than an observable `anyValid` path.) -/
+theorem anyEnvelope_zero_fuel_iff (bs : Bytes) : anyEnvelope 0 bs = true ↔ bs = [] := by
+  cases bs <;> simp [anyEnvelope]
+
 end UPProtocol.Wires.Protobuf

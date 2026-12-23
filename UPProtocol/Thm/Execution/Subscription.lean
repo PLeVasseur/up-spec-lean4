@@ -2075,4 +2075,19 @@ theorem cl3b_mixed_expiry_regression :
     s2.holders = [] ∧ (s2.calls.filter (fun c => c.kind == .stop)).length = 1 := by
   decide
 
+/-! ### `supersede` (v0.9.0, HOLD-058) -/
+
+/-- Only a live stop is superseded, and only its phase changes. -/
+theorem supersede_live_stop (c : Call) (hk : c.kind = .stop) (hp : c.phase = .live) :
+    supersede c = { c with phase := .superseded } := by
+  simp [supersede, hk, hp]
+
+/-- A start call is never superseded by `supersede`, whatever its phase. -/
+theorem supersede_start (c : Call) (hk : c.kind = .start) : supersede c = c := by
+  simp [supersede, hk]
+
+/-- A stop that is no longer live keeps its phase. -/
+theorem supersede_not_live (c : Call) (hp : c.phase ≠ .live) : supersede c = c := by
+  simp [supersede, hp]
+
 end UPProtocol.Execution.Subscription

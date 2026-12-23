@@ -64,6 +64,41 @@ open UPProtocol.Profile.Transport.Metadata
 open UPProtocol.Profile.Transport.Routes
 open UPProtocol.Profile.Transport.Iceoryx2
 
+/-! ### E03 proof-carrying fixtures
+
+`e03PrefixedWitness`, `e03SendHandle` and `e03CheckedChannel` carry closed proofs that reduce
+Spec definitions (`tokenBytesValid`, `setup`, `normalizePayload`, `failedSpecMinimum`,
+`effectiveRouteForSpec`, `routeMinimum`, `profileLimits`). They live in this proof module so
+the Spec module holds only data and executable definitions, and an edit of any of those Spec
+definitions is refuted here rather than breaking Spec elaboration (v0.9.0, HOLD-086). -/
+
+/-- Checked E03 `MetadataEncodingWitness` for `e03PrefixedDecoder` on `e03Route`
+(token `"abc"` located at byte span `(1, 3)` inside `[0, 97, 98, 99]`). -/
+def e03PrefixedWitness : MetadataEncodingWitness e03Route e03PrefixedDecoder :=
+  { decoded := e03Decoded
+    metaBytes := [0, 0x61, 0x62, 0x63]
+    tokenSpan := some (1, 3)
+    decodesTo := rfl
+    formatOk := rfl
+    tokenOk := by decide }
+
+/-- Checked send-only E03 `ProfileHandle` with `core.route = e03Route` definitionally,
+supplied for downstream examples and regression tests. -/
+def e03SendHandle : ProfileHandle :=
+  { direction := .sendOnly
+    declared := e03Route
+    core := ⟨e03Route, e03Cap, by decide⟩
+    routeEq := rfl
+    admitted := by decide }
+
+/-- Checked E03 `BoundChannel` pairing `e03SendHandle`, `e03Limits`, and
+`e03PrefixedDecoder`. -/
+def e03CheckedChannel : BoundChannel :=
+  { profile := e03SendHandle
+    limits := e03Limits
+    decode := e03PrefixedDecoder
+    limitsMatched := rfl }
+
 /-- A transmit state that has not reached `.initialized` fails preflight cleanly without
 invoking `ZeroCopy.submit`. -/
 theorem uninitialized_cannot_publish {ph : ProfileHandle} {decode : MetadataDecoder}

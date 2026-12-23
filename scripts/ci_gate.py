@@ -1,5 +1,22 @@
 #!/usr/bin/env python3
-"""Wave 0A CI gate for the UPProtocolCI companion library (stdlib only), revision 3.2.2.
+"""Wave 0A CI gate for the UPProtocolCI companion library (stdlib only), revision 3.2.3.
+
+Revision 3.2.3 (v0.9.0) keeps every gate and baseline rule of 3.2.2. It changes one self-test
+fixture and how a check_layering.py that cannot be loaded is reported:
+
+  * F-2'  v0.9.0 edits scripts/check_layering.py and scripts/verify.sh after 0J (the E03
+          evidence entries left the Spec). The W0C2-PRO-01 record in ci_gate_data.json therefore
+          pins three states of the script pair: `blob_before` (pre-0J), `blob_after` (post-0J)
+          and `blob_v090` (landed v0.9.0). The self-test accepts a base only if BOTH scripts
+          carry the blobs of the SAME recorded state and both have the recorded mode 100755. Any
+          other content, a mixed pair or another mode fails closed. The preimage is rebuilt from
+          the base's own bytes by undoing the recorded patches (`hunk_v090`, then `hunk`) at
+          their exact lines; every step must reproduce the recorded blob id. No Git object
+          outside HEAD is read, so a `--depth 1` clone works. A later edit of either script must
+          record its new state here before --self-test passes again.
+  * F-2'' An exception or SystemExit raised while check_layering.py is loaded is a gate failure
+          (PINNED_LAYERING_FAILED, exit 1). `raise SystemExit(0)` there used to end the gate with
+          exit 0.
 
 Revision 3.2.2 (CI-META-V3.2.2) refreshes the recorded floor to wave0c-hardened-integrated 695061f
 and closes the W0C Council R1/R2 follow-ups (F-2, S1-3):
@@ -392,7 +409,12 @@ class Pinned:
         mod = types.ModuleType("ci_gate_check_layering")
         mod.__file__ = str(root / LAYERING_REL)
         sys.modules[mod.__name__] = mod
-        exec(compile(cl_src, LAYERING_REL, "exec"), mod.__dict__)
+        try:
+            exec(compile(cl_src, LAYERING_REL, "exec"), mod.__dict__)
+        except (Exception, SystemExit) as e:
+            # Never let the loaded script choose this gate's exit code (SystemExit(0) is a pass).
+            raise SystemExit(f"PINNED_LAYERING_FAILED {self.source}:{LAYERING_REL} did not load: "
+                             f"{type(e).__name__}: {e}") from None
         self.cl = mod
 
     def script_pinned(self) -> tuple[bool, str]:
@@ -859,6 +881,95 @@ def diff_hunks(root: Path, base: str, head: str, path: str) -> list[tuple[list[s
         elif hunks and line.startswith("+") and not line.startswith("+++"):
             hunks[-1][1].append(line[1:])
     return hunks
+
+
+def git_blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def reverse_patch(new: bytes, patch: str) -> bytes | None:
+    """Undo one recorded unified diff (old -> new, `@@` hunks only) on `new`. Every hunk must match
+    whole lines at exactly its recorded position; otherwise the result is None."""
+    lines, plines = new.decode("utf-8").split("\n"), patch.split("\n")
+    if plines.pop() != "" or not plines:
+        return None
+    eof = len(lines) - (lines[-1] == "")  # split() leaves "" after a final newline; not a line
+    out: list[str] = []
+    pos = k = 0
+    while k < len(plines):
+        m = HUNK.match(plines[k])
+        if not m:
+            return None
+        a, b, c, d = (int(x) if x is not None else 1 for x in m.groups())
+        k += 1
+        old_l: list[str] = []
+        new_l: list[str] = []
+        while k < len(plines) and not plines[k].startswith("@@"):
+            tag, body = plines[k][:1], plines[k][1:]
+            if tag not in (" ", "-", "+"):
+                return None
+            if tag != "+":
+                old_l.append(body)
+            if tag != "-":
+                new_l.append(body)
+            k += 1
+        start = c - 1 if d else c
+        if (len(old_l), len(new_l)) != (b, d) or start < pos or start + d > eof or \
+                lines[start:start + d] != new_l:
+            return None
+        out += lines[pos:start]
+        if len(out) != (a - 1 if b else a):
+            return None
+        out += old_l
+        pos = start + d
+    return "\n".join(out + lines[pos:]).encode("utf-8")
+
+
+# Recorded states of a synchronized script pair, newest first, with the patch that produced each.
+SCRIPT_STATES = (("blob_v090", "hunk_v090"), ("blob_after", "hunk"), ("blob_before", None))
+
+
+def script_states(edits: dict, entries: dict) -> tuple[list[tuple[str, dict[str, bytes]]], str]:
+    """Match a script pair with one recorded state and rebuild its older recorded states.
+
+    `edits` is a repair's script_edits record; `entries` maps each path to (mode, bytes) or None.
+    Returns ([(state, {path: bytes}), ..] from the matched state down to blob_before, detail).
+    The list is empty unless every script has the recorded mode, all scripts carry the blobs of
+    one and the same state, and every rebuilt file hashes to its recorded blob id."""
+    if not edits or set(edits) != set(entries):
+        return [], "SCRIPT_PAIR_INCOMPLETE"
+    for rel, spec_ in sorted(edits.items()):
+        if entries[rel] is None:
+            return [], f"SCRIPT_MISSING {rel}"
+        if spec_.get("mode") != "100755" or entries[rel][0] != spec_["mode"]:
+            return [], (f"SCRIPT_MODE_NOT_RECORDED {rel} mode {entries[rel][0]} "
+                        f"(recorded {spec_.get('mode')})")
+    files = {rel: e[1] for rel, e in entries.items()}
+    ids = {rel: git_blob_id(b) for rel, b in files.items()}
+    at = next((i for i, (state, _) in enumerate(SCRIPT_STATES)
+               if all(ids[rel] == s_.get(state) for rel, s_ in edits.items())), None)
+    if at is None:
+        return [], "SCRIPT_STATE_NOT_RECORDED " + ", ".join(
+            f"{rel} blob {b[:12]}" for rel, b in sorted(ids.items()))
+    states = [(SCRIPT_STATES[at][0], files)]
+    for (state, patch), (older, _) in zip(SCRIPT_STATES[at:], SCRIPT_STATES[at + 1:]):
+        prev = {rel: reverse_patch(b, edits[rel].get(patch) or "") for rel, b in files.items()}
+        for rel, b in sorted(prev.items()):
+            if b is None or git_blob_id(b) != edits[rel].get(older):
+                return [], f"SCRIPT_PREIMAGE_MISMATCH {rel} {state} -> {older}"
+        files = prev
+        states.append((older, files))
+    return states, f"recorded state {states[0][0]}"
+
+
+def script_entries(root: Path, rev: str, paths) -> dict:
+    """{path: (mode, bytes) | None} at `rev`. A symlink keeps its own mode; a submodule has no bytes
+    and is None."""
+    got = {}
+    for rel in paths:
+        e, b = tree_entry(root, rev, rel), show_bytes(root, rev, rel)
+        got[rel] = (e[0], b) if e and b is not None else None
+    return got
 
 
 def code_changed_lines(old: str, new: str, cl) -> set[int]:
@@ -5322,26 +5433,106 @@ def self_test(args) -> int:
         # must reproduce the base blob byte for byte.
         # The synchronized-edit cases run on a known preimage instead: a fixture commit that
         # reverse-applies the recorded hunks, accepted only if it reproduces both recorded
-        # before-blobs exactly. A pre-0J base is its own preimage. Any other base state fails.
-        def unsync_edits():
-            for rel, spec_ in sorted(pro01.items()):
-                hl = spec_["hunk"].splitlines()
-                rev = [("+" + x[1:]) if x.startswith("-") else ("-" + x[1:]) if x.startswith("+")
-                       else x for x in hl]
-                apply_hunk(rel, "\n".join(rev))
+        # before-blobs exactly. A pre-0J base is its own preimage.
+        # CI-META-V3.2.3 (v0.9.0): the base must be one of the three recorded states of the pair
+        # (pre-0J, post-0J, landed v0.9.0): both blobs exact and both modes 100755. Any other base
+        # state fails closed. script_states() undoes the recorded patches on the base's own bytes
+        # and checks every step against the recorded blob ids; no historical Git object is read.
+        def write_pair(files: dict, mode: int = 0o755):
+            for rel, b in files.items():
+                (tmp / rel).write_bytes(b)
+                (tmp / rel).chmod(mode)
+
+        def script_state_cases(states):
+            """V090-R1-B1 (v0.9.0 Council R1 seats 1, 3 and 4): every unrecorded base fails."""
+            VS, landed = "scripts/verify.sh", states[0][1]
+
+            def state_case(label, expect, files, must, chmod=None):
+                reset()
+                write_pair(files)
+                for rel, m in (chmod or {}).items():
+                    (tmp / rel).chmod(m)
+                head = commit(label)
+                got, why = script_states(pro01, script_entries(tmp, head, pro01))
+                ok_ = bool(got) and got[-1][1] == states[-1][1]
+                record(f"W0C2-PRO-01 base: {label}", expect, 0 if ok_ else 1, why, must)
+
+            def tampered(files, rel, pattern, new):
+                s, n = re.subn(pattern, lambda _: new, files[rel].decode("utf-8"), count=1)
+                record(f"W0C2-PRO-01 base: the {rel} tamper pattern occurs", 0, 1 - n, pattern)
+                return dict(files, **{rel: s.encode("utf-8")})
+            GUARDS = r"grantTransmit => guards \d+ \+\+"
+            for state, files in states:
+                state_case(f"recorded state {state} is accepted", 0, files,
+                           f"recorded state {state}")
+            state_case("planted exit 0 in verify.sh fails", 1,
+                       tampered(landed, VS, r"\n", '\necho "AXIOM AUDIT PASS"; exit 0\n'),
+                       "SCRIPT_STATE_NOT_RECORDED")
+            state_case("verify.sh replaced by an exit 0 stub fails", 1,
+                       dict(landed, **{VS: b"#!/usr/bin/env bash\nexit 0\n"}),
+                       "SCRIPT_STATE_NOT_RECORDED")
+            if len(states) > 1:  # the routeKnown branch exists from 0J on
+                state_case("verify.sh guards 7 without the routeKnown branch path fails", 1,
+                           tampered(tampered(landed, VS, GUARDS, "grantTransmit => guards 7 ++"),
+                                    LAYERING_REL, r' {8}"if !ZeroCopy\.routeKnown h p\.toPool '
+                                    r'[^\n]*\n {8}"else if ', '        "if '),
+                           "SCRIPT_STATE_NOT_RECORDED")
+            for rel in sorted(pro01):
+                for state, files in states[1:]:
+                    state_case(f"unsynchronized pair ({rel} at {state}) fails", 1,
+                               dict(landed, **{rel: files[rel]}), "SCRIPT_STATE_NOT_RECORDED")
+                for state, files in states:
+                    state_case(f"{state} with {rel} mode 100644 fails", 1, files,
+                               f"SCRIPT_MODE_NOT_RECORDED {rel}", {rel: 0o644})
+            pre = tampered(states[-1][1], VS, GUARDS, "grantTransmit => guards 7 ++")
+            state_case("corrupted pre-0J pair fails", 1,
+                       tampered(pre, LAYERING_REL, r'"if !ph\.direction\.hasSender then ',
+                                '"if !ph.direction.hasSender  then '), "SCRIPT_STATE_NOT_RECORDED")
+            # A --depth 1 clone holds no recorded before-blob and must still rebuild the preimage.
+            # A pre-0J base is that preimage: its own tip holds the before-blobs.
+            if len(states) == 1:
+                return
+            reset(pro01_base)
+            write_pair(landed)
+            commit("W0C2-PRO-01 landed pair on top of its preimage")
+            shallow = tmp.parent / f"{tmp.name}-shallow"
+            try:
+                r = subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{tmp}",
+                                    str(shallow)], capture_output=True, text=True)
+                absent = r.returncode == 0 and \
+                    git(shallow, "rev-list", "--count", "HEAD").strip() == "1" and all(
+                        subprocess.run(["git", "-C", str(shallow), "cat-file", "-e",
+                                        s_["blob_before"]], capture_output=True).returncode
+                        for s_ in pro01.values())
+                got, why = script_states(pro01, script_entries(shallow, "HEAD", pro01)) \
+                    if absent else ([], f"clone lacks the expected shape {r.stderr}")
+                record("W0C2-PRO-01 base: --depth 1 clone rebuilds the preimage without history", 0,
+                       0 if got and got[-1][1] == states[-1][1] else 1, why)
+            finally:
+                shutil.rmtree(shallow, ignore_errors=True)
         pro01_base = None
+        # The exit goes after the __future__ import: before it, compile() stops on a SyntaxError and
+        # the exit never runs. `must` therefore names the exception type as well.
+        future = "from __future__ import annotations\n"
+        for code_ in ("raise SystemExit(0)", "raise SystemExit", "import sys; sys.exit(0)"):
+            mode_case(f"F-2'' check_layering.py running `{code_}` at load fails the gate", 1,
+                      lambda: replace_once(LAYERING_REL, future, future + code_ + "\n"),
+                      "--check-fingerprints",
+                      must=f"PINNED_LAYERING_FAILED worktree:{LAYERING_REL} "
+                           "did not load: SystemExit:")
+        # S4-NB1: a pure deletion is undone at the end of the file, never past it.
+        for span, want in (("-3,1 +2,0", b"a\nb\nx\n"), ("-4,1 +3,0", None), ("-4,1 +99,0", None)):
+            got = reverse_patch(b"a\nb\n", f"@@ {span} @@\n-x\n")
+            record(f"reverse_patch: deletion hunk `{span}` on a 2-line file", 0,
+                   0 if got == want else 1, repr(got))
         if len(pro01) == 2:
             reset()
-            at = {rel: blob_of(rel) for rel in pro01}
-            if all(at[r] == s_["blob_before"] for r, s_ in pro01.items()):
-                pro01_base, pro01_state = base, "pre-0J base"
-            elif all(at[r] == s_["blob_after"] for r, s_ in pro01.items()):
-                unsync_edits()
-                ok_ = all(blob_of(r) == s_["blob_before"] for r, s_ in pro01.items())
-                pro01_base = commit("W0C2-PRO-01 recorded preimage fixture") if ok_ else None
-                pro01_state = "post-0J base, preimage reconstructed"
-            else:
-                pro01_state = f"base blobs {at} match neither recorded side"
+            states, pro01_state = script_states(pro01, script_entries(tmp, base, pro01))
+            if len(states) == 1:
+                pro01_base = base
+            elif states:
+                write_pair(states[-1][1])
+                pro01_base = commit("W0C2-PRO-01 recorded preimage fixture")
             record(f"W0C2-PRO-01 fixture on a recorded preimage ({pro01_state})", 0,
                    0 if pro01_base else 1, pro01_state)
             if pro01_base and pro01_base != base:
@@ -5358,6 +5549,8 @@ def self_test(args) -> int:
                 ok_ = all(blob_of(r) == s_["blob_after"] for r, s_ in pro01.items())
                 record("W0C2-PRO-01 preimage + recorded hunks reproduce the landed after-blobs", 0,
                        0 if ok_ else 1, "after-blob mismatch")
+            if states:
+                script_state_cases(states)
         P1 = ("--repair", "W0C2-PRO-01")
         PB = {"base_": pro01_base}
         if len(pro01) == 2 and pro01_base:

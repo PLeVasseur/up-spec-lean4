@@ -2281,11 +2281,13 @@ private def absentReply : Message :=
     rawMembershipRequired { m with kind := .notification } &&
     rawMembershipRequired { m with source.authority := "" }
 
-#guard let ph := pa5AdmittedHandle.get (by decide +kernel)
-  let m := protectedReply 48 7
-  let e := timelyEvidence ph.core.route m
-  countedExit ph m e == (.unprotected, 0) &&
-    countedExit ph m { e with wallNow := some 2001 } == (.expired, 0)
+#guard match pa5AdmittedHandle with
+  | none => false
+  | some ph =>
+    let m := protectedReply 48 7
+    let e := timelyEvidence ph.core.route m
+    countedExit ph m e == (.unprotected, 0) &&
+      countedExit ph m { e with wallNow := some 2001 } == (.expired, 0)
 
 -- Only the uncompleted source can trigger membership for a tied response.
 private def localReplyExit (localSource : Bool) (sender : Option Uri) : ReadEvent × Nat :=
@@ -2396,10 +2398,15 @@ theorem zero_ttl_request_receive_order :
       run e2e loc { base with ttl := some 0, source := loc } true = (.zeroTtl, 0) := by
   decide +kernel
 
+/-- Checked admission of the protected Zero-Copy response fixture. Evaluated checks read
+this `Option`, so a Spec change that refuses the fixture fails them cleanly instead of
+evaluating `Option.get` on `none`. -/
+private def zcResponse? : Option ProfileHandle :=
+  admitProfileSpec .rpcResponse .receive { pa5ResponseRoute with storage := .zeroCopy }
+    { topicCap with storage := .zeroCopy } (protectedNativeResponseSpec 8 16)
+
 private def zcResponse : ProfileHandle :=
-  (admitProfileSpec .rpcResponse .receive { pa5ResponseRoute with storage := .zeroCopy }
-    { topicCap with storage := .zeroCopy } (protectedNativeResponseSpec 8 16)).get
-    (by decide +kernel)
+  zcResponse?.get (by decide +kernel)
 
 private def transferExit (m : Message) (ev : ReadEvidence) (d : Option Decoded)
     (n : Nat) (ph : ProfileHandle := zcResponse) : ReadEvent × Nat :=
@@ -2409,13 +2416,17 @@ private def transferExit (m : Message) (ev : ReadEvidence) (d : Option Decoded)
     (fun bs => do modify (· + 1); pure (.ok bs)) { ev with decoded := none }).run 0
   (obs.event, calls)
 
+private def checkedReplyWith (ph : ProfileHandle) (m : Message) : ReadEvent × Nat :=
+  let ev := timelyEvidence ph.core.route m
+  transferExit m ev ev.decoded m.bytes.length ph
+
 private def checkedReply (m : Message) : ReadEvent × Nat :=
-  let ev := timelyEvidence zcResponse.core.route m
-  transferExit m ev ev.decoded m.bytes.length
+  checkedReplyWith zcResponse m
 
 -- CE14b. A valid physical length can be outside the wire's admitted shape set.
-#guard [absentReply, protectedReply 56 7, protectedReply 56 0, protectedReply 48 7,
-    protectedReply 48 0, protectedReply 64 0].map checkedReply ==
+#guard zcResponse?.any fun ph =>
+  [absentReply, protectedReply 56 7, protectedReply 56 0, protectedReply 48 7,
+    protectedReply 48 0, protectedReply 64 0].map (checkedReplyWith ph) ==
     [(.unprotected, 0), (.unprotected, 0), (.nativeShape, 0), (.unprotected, 0),
      (.accepted, 1), (.accepted, 1)]
 
@@ -2511,11 +2522,15 @@ private theorem wire_setup : setupNativeProfile rpcContext rpcAgreement 48 = non
   rw [ok]
   decide +kernel
 
-private def nativeHandle : ProfileHandle :=
-  (admitProfileSpec .rpcResponse .receive
+/-- Checked admission of the protected native response fixture, read as an `Option` by every
+evaluated check (see `zcResponse?`). -/
+private def nativeHandle? : Option ProfileHandle :=
+  admitProfileSpec .rpcResponse .receive
     { pa5ResponseRoute with storage := .zeroCopy, encoding := rpcAgreement.encoding }
-    { pa5Capability with storage := .zeroCopy } (protectedNativeResponseSpec 8 16)).get
-    (by decide +kernel)
+    { pa5Capability with storage := .zeroCopy } (protectedNativeResponseSpec 8 16)
+
+private def nativeHandle : ProfileHandle :=
+  nativeHandle?.get (by decide +kernel)
 
 private def descriptorExit (n layoutId : Nat) (formatId : Nat := 0) :
     Visits × ReadEvent × Nat :=
@@ -2548,16 +2563,20 @@ private def nativeFrame (m : Message) (w : Option Writer) (base : Nat) : Frame :
 private def goodWriter : Option Writer := some ⟨identity2, 9, none⟩
 private def badABI : Option Writer := some ⟨{ identity2 with abi := "abi2" }, 9, none⟩
 
-private def nativeExits (n : Nat) (w : Option Writer) (base : Nat := 256) :
-    (ReadEvent × Nat) × (ReadEvent × Nat) :=
+private def nativeExitsWith (ph : ProfileHandle) (n : Nat) (w : Option Writer)
+    (base : Nat := 256) : (ReadEvent × Nat) × (ReadEvent × Nat) :=
   let m := protectedReply n rpcAgreement.encoding
-  let r := nativeHandle.core.route
+  let r := ph.core.route
   let ev := { timelyEvidence r m with
     nativePreflight := fun rt msg =>
       if rt == r && msg == m then
         .ofPrecheck (precheck rpcContext nativeMode rpcAgreement (nativeFrame msg w base))
       else .unavailable }
-  (countedExit nativeHandle m ev, transferExit m ev ev.decoded n nativeHandle)
+  (countedExit ph m ev, transferExit m ev ev.decoded n ph)
+
+private def nativeExits (n : Nat) (w : Option Writer) (base : Nat := 256) :
+    (ReadEvent × Nat) × (ReadEvent × Nat) :=
+  nativeExitsWith nativeHandle n w base
 
 -- The actual wire precheck supplies a single counter debit on a Value disagreement.
 #guard (setupNativeProfile rpcContext rpcAgreement 48).isNone &&
@@ -2568,18 +2587,20 @@ private def nativeExits (n : Nat) (w : Option Writer) (base : Nat := 256) :
       c.counter == .nativeAgreement && c.count == 1 && c.cause == .writer
     | .ok _ => false
 
-#guard let changed := some (Writer.mk { identity2 with typeID := "other" } 9 none)
+#guard nativeHandle?.any fun ph =>
+  let changed := some (Writer.mk { identity2 with typeID := "other" } 9 none)
   let stale := some (Writer.mk identity2 8 none)
   let denied := ((ReadEvent.nativeAgreement, 0), (ReadEvent.nativeAgreement, 0))
-  nativeExits 64 changed == denied && nativeExits 64 stale == denied &&
-    nativeExits 48 badABI == ((.accepted, 1), (.accepted, 1))
+  nativeExitsWith ph 64 changed == denied && nativeExitsWith ph 64 stale == denied &&
+    nativeExitsWith ph 48 badABI == ((.accepted, 1), (.accepted, 1))
 
-#guard nativeExits 64 badABI == ((.nativeAgreement, 0), (.nativeAgreement, 0)) &&
-  nativeExits 64 none == ((.nativeAgreement, 0), (.nativeAgreement, 0)) &&
-  nativeExits 56 badABI == ((.nativeShape, 0), (.nativeShape, 0)) &&
-  nativeExits 64 badABI 0 == ((.nativeShape, 0), (.nativeShape, 0)) &&
-  nativeExits 64 goodWriter == ((.accepted, 1), (.accepted, 1)) &&
-  nativeExits 48 none == ((.accepted, 1), (.accepted, 1))
+#guard nativeHandle?.any fun ph =>
+  nativeExitsWith ph 64 badABI == ((.nativeAgreement, 0), (.nativeAgreement, 0)) &&
+  nativeExitsWith ph 64 none == ((.nativeAgreement, 0), (.nativeAgreement, 0)) &&
+  nativeExitsWith ph 56 badABI == ((.nativeShape, 0), (.nativeShape, 0)) &&
+  nativeExitsWith ph 64 badABI 0 == ((.nativeShape, 0), (.nativeShape, 0)) &&
+  nativeExitsWith ph 64 goodWriter == ((.accepted, 1), (.accepted, 1)) &&
+  nativeExitsWith ph 48 none == ((.accepted, 1), (.accepted, 1))
 
 set_option maxRecDepth 4096 in
 /-- A real native RPC precheck drives both typed entry points. Access and extent
@@ -2593,7 +2614,7 @@ theorem native_agreement_regression :
     nativeExits 48 none = ((.accepted, 1), (.accepted, 1)) := by
   have setup : setupNativeProfile rpcContext rpcAgreement (header nativeMode.core) = none :=
     wire_setup
-  simp only [nativeExits, precheck, setup]
+  simp only [nativeExits, nativeExitsWith, precheck, setup]
   decide +kernel
 
 end NativeRegression
@@ -3015,8 +3036,9 @@ private def reusable : Handle :=
      storage := .zeroCopy, fixed := true, slots := 1, maxBytes := 8 },
    { storage := .zeroCopy, generationLimit := 2 }, by decide⟩
 
-private def cycles (count : Nat) : TrackedPool :=
-  let start := (initTracked reusable).get (by decide)
+/-- `count` tenures from the initial tracked pool, or `none` when the pool cannot start. -/
+private def cycles (count : Nat) : Option TrackedPool :=
+  (initTracked reusable).map fun start =>
   let m : Message :=
     { id := ⟨0x03E87000, 0x8000000000000001⟩, source := reusable.route.source, kind := .publish }
   (List.range count).foldl (fun p i =>
@@ -3029,7 +3051,7 @@ private def cycles (count : Nat) : TrackedPool :=
     es.foldl (stepTracked reusable) p) start
 
 -- Forty tenures past low-word rollover. No stale or duplicate observation survives.
-#guard let p := cycles 40
+#guard (cycles 40).any fun p =>
   p.counts == ⟨40, 40⟩ && p.pool.returns == 40 && p.pool.port.tickets.isEmpty &&
     p.completions.map (·.ticket.key.generation) == ((List.range 40).map (· + 1)).reverse &&
     p.completions.all fun e =>
@@ -3075,5 +3097,57 @@ theorem rpcResponse_rejects_topic_source (r : Route) (h : 32767 < r.source.resou
     routeMatchesRole .rpcResponse r = false := by
   have : ¬ r.source.resource ≤ 32767 := by omega
   simp [routeMatchesRole, this]
+
+/-! ### Directional minimum checks, characterized (v0.9.0, HOLD-086, HOLD-089) -/
+
+/-- An `if` returning `some` in its true branch is `none` exactly when the condition fails and
+the alternative is `none`. -/
+private theorem ite_some_eq_none_iff {p : Prop} [Decidable p] (a : Nat) (b : Option Nat) :
+    ((if p then some a else b) = none) ↔ (¬p ∧ b = none) := by
+  by_cases h : p <;> simp [h]
+
+/-- No directional minimum fails exactly when every used direction's minimum fits the route
+bound and the capability bound and covers the binding floor. Each of the six comparisons is
+required on its own. -/
+theorem failedMinimum_none_iff (dir : Direction) (r : Route) (c : Capability)
+    (senderMin bindingMin : Option Nat) :
+    failedMinimum dir r c senderMin bindingMin = none ↔
+      (dir.hasReceiver = true →
+        receiveMinimum r.wire ≤ r.maxBytes ∧ receiveMinimum r.wire ≤ c.maxBytes ∧
+          effectiveBindingMin c bindingMin ≤ receiveMinimum r.wire) ∧
+      (dir.hasSender = true →
+        sendMinimum r.wire senderMin ≤ r.maxBytes ∧ sendMinimum r.wire senderMin ≤ c.maxBytes ∧
+          effectiveBindingMin c bindingMin ≤ sendMinimum r.wire senderMin) := by
+  cases dir <;> simp [failedMinimum, Direction.hasReceiver, Direction.hasSender,
+    ite_some_eq_none_iff, and_assoc]
+
+/-- `minimumSupported` holds exactly under the same directional conditions. -/
+theorem minimumSupported_iff (dir : Direction) (r : Route) (c : Capability)
+    (senderMin bindingMin : Option Nat) :
+    minimumSupported dir r c senderMin bindingMin = true ↔
+      (dir.hasReceiver = true →
+        receiveMinimum r.wire ≤ r.maxBytes ∧ receiveMinimum r.wire ≤ c.maxBytes ∧
+          effectiveBindingMin c bindingMin ≤ receiveMinimum r.wire) ∧
+      (dir.hasSender = true →
+        sendMinimum r.wire senderMin ≤ r.maxBytes ∧ sendMinimum r.wire senderMin ≤ c.maxBytes ∧
+          effectiveBindingMin c bindingMin ≤ sendMinimum r.wire senderMin) := by
+  rw [minimumSupported, Option.isNone_iff_eq_none, failedMinimum_none_iff]
+
+/-- For an explicit `PayloadSpec`, no minimum fails exactly when the spec is well formed, its
+required bound fits both bounds, and every used direction's minimum fits the route bound and
+the capability bound and covers the binding floor. -/
+theorem failedSpecMinimum_none_iff (dir : Direction) (r : Route) (c : Capability)
+    (spec : PayloadSpec) (bindingMin : Option Nat) :
+    failedSpecMinimum dir r c spec bindingMin = none ↔
+      spec.wellFormed = true ∧ spec.requiredBound ≤ r.maxBytes ∧
+        spec.requiredBound ≤ c.maxBytes ∧
+      (dir.hasReceiver = true →
+        spec.receiveMin ≤ r.maxBytes ∧ spec.receiveMin ≤ c.maxBytes ∧
+          effectiveBindingMin c bindingMin ≤ spec.receiveMin) ∧
+      (dir.hasSender = true →
+        spec.sendMin ≤ r.maxBytes ∧ spec.sendMin ≤ c.maxBytes ∧
+          effectiveBindingMin c bindingMin ≤ spec.sendMin) := by
+  cases dir <;> simp [failedSpecMinimum, Direction.hasReceiver, Direction.hasSender,
+    ite_some_eq_none_iff, and_assoc]
 
 end UPProtocol.Profile.Transport.Routes

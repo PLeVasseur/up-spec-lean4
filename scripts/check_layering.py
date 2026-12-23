@@ -702,12 +702,6 @@ SPEC_EVIDENCE_TACTIC_ALLOWLIST = {
         "match wipeUnsent st with | none => none | some clean => match ZeroCopy.giveBack ph.core "
         "clean.pool.toPool clean.grantKey with | none => none | some q => some { clean with pool "
         ":= clean.pool.retain q phase := .returnedWiped codecVerified := fun hc => by cases hc }",
-    (_ICE, f"{_ICE_NS}.e03PrefixedWitness"):
-        "{ decoded := e03Decoded metaBytes := [0, 0x61, 0x62, 0x63] tokenSpan := some (1, 3) "
-        "decodesTo := rfl formatOk := rfl tokenOk := by decide }",
-    (_ICE, f"{_ICE_NS}.e03SendHandle"):
-        "{ direction := .sendOnly declared := e03Route core := ⟨e03Route, e03Cap, by decide⟩ "
-        "routeEq := rfl admitted := by decide }",
     (_SENDER, "UPProtocol.Profile.Wires.Sender.openBoundSender"):
         "match start, entropy with | some st, some en => match newSender expected st en with | "
         ".error e => .error (.widthError e) | .ok snd => if hEq : snd.dataID.toNat = expected "
@@ -1211,29 +1205,9 @@ def _expected_result(name: str, prefix: str) -> bool:
         _, found, body = text.partition(f" : {result} :=")
         return bool(found) and body.strip() == path
 
-    # Direct E03 records can follow ordinary lets. The parser follows let bodies
-    # only, never the initializers, and independently requires a direct constructor.
-    types = {
-        "e03PrefixedWitness": "MetadataEncodingWitness e03Route e03PrefixedDecoder",
-        "e03SendHandle": "ProfileHandle",
-    }
-    if short not in types:
-        return False
-    expected = r"\s+".join(types[short].split())
-    signature = re.match(rf"def\s+{short}\s*:\s*{expected}\s*:=\s*", prefix)
-    if not signature:
-        return False
-    bindings = prefix[signature.end():]
-    if not bindings:
-        return True
-    # Match ordinary let declarations, one per line or separated by semicolons.
-    # Indented continuation lines may contain e.g. a local record initializer.
-    indent = signature.end() - prefix.rfind("\n", 0, signature.end()) - 1
-    parts = re.split(r";\s*|\n(?= {0,%d}(?:\S|\Z))" % indent, bindings)
-    return (not parts[-1].strip() and all(
-        re.fullmatch(r"\s*let\s+.+?:=\s*\S.*", part, re.DOTALL)
-        for part in parts[:-1]
-    ))
+    # v0.9.0: the closed E03 fixtures moved to the Thm layer, so every remaining Spec
+    # evidence site is reached through its recorded branch path.
+    return False
 
 
 def evidence_sites(path: str, code: str) -> tuple[dict[int, str], list[dict]]:

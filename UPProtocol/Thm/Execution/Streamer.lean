@@ -2677,6 +2677,21 @@ theorem passMonitor_regression :
     (p.run [.restart 2 5, .passCompleted 2 6]).passes = 1 := by
   decide
 
+
+/-! ### `authorityOnly`: every conjunct (v0.9.0, HOLD-055) -/
+
+/-- A Publish sink authority filter requires every conjunct: a valid, non-empty, non-wildcard
+host and the wildcard service, instance, major and resource. -/
+theorem authorityOnly_iff (u : Uri) :
+    authorityOnly u = true ↔ validHost u.host = true ∧ u.host ≠ "" ∧ u.host ≠ "*" ∧
+      u.service = 65535 ∧ u.instanceId = 65535 ∧ u.major = 255 ∧ u.resource = 65535 := by
+  simp [authorityOnly, and_assoc]
+
+/-- A valid named host with a non-wildcard service is not an authority-only sink. -/
+theorem authorityOnly_service_required (u : Uri) (h : u.service ≠ 65535) :
+    authorityOnly u = false := by
+  simp [authorityOnly, h]
+
 end UPProtocol.Execution.Streamer
 
 namespace UPProtocol.Execution

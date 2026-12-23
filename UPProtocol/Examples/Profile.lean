@@ -1303,6 +1303,10 @@ private def setupTab :=
   rustTable ⟨topic,[⟨"pub",src,topic,.unconfigured⟩],.unconfigured⟩
     (fun _ => .nonIncreasing) ⟨.qm,.e2e,.off⟩ (fun _ => (pol false).limit)
 private def tab : RustTable := setupTab.toOption.get (by decide +kernel)
+/-- Evaluated checks over `tab` first test that the fixture table is admitted. `&&` short-circuits,
+so a Spec change that refuses `setupTab` fails these checks cleanly instead of evaluating
+`Option.get` on `none`. -/
+private def tabReady : Bool := setupTab.toOption.isSome
 private def one : Identity := ⟨"byte",1,1,.scalar .u8 1 1,"abi",true⟩
 private def zero : Identity := ⟨"empty",0,1,.empty,"abi",true⟩
 private def direct : UPProtocol.Wires.Native.Path := .direct ⟨some 1,1,false,1⟩
@@ -1335,52 +1339,59 @@ private def t4 := nextTable tab (topicFrame 0 4)
 private def t6 := nextTable t4 (topicFrame 0 6)
 
 -- the join at 4 records coordinates and contributes to neither adoption figure.
-#guard (t4.table.cells idVal).figures.join == some ⟨4,1⟩
-#guard (t4.table.cells idVal).figures.notDelivered == .exact 0
-#guard (t4.table.cells idVal).figures.neverArrived.isNone
-#guard (t6.table.cells idVal).figures.pending == 1
+#guard tabReady && ((t4.table.cells idVal).figures.join == some ⟨4,1⟩)
+#guard tabReady && ((t4.table.cells idVal).figures.notDelivered == .exact 0)
+#guard tabReady && ((t4.table.cells idVal).figures.neverArrived.isNone)
+#guard tabReady && ((t6.table.cells idVal).figures.pending == 1)
 
 -- refusals keep the committed receipt on both paths, matching the core.
 private def late := prof t6 (topicFrame 0 5)
 private def lateC := (assessCopy c3 (.ingress t6) (ag cp) (topicFrame 0 5)).1
 private def core5 :=
   Native.assess (.ingress t6.table) (ag direct) (topicFrame 0 5) none (fun _ => true)
-#guard why late == some (.replay .lateTopic) && late.update.isSome
-#guard why lateC == some (.replay .lateTopic) && lateC.update.isSome
-#guard ((nextTable t6 (topicFrame 0 5)).table.cells idVal).figures.pending == 0
-#guard ((nextTable t6 (topicFrame 0 5)).table.cells idVal).figures.late == 1
-#guard ((nextTable t6 (topicFrame 0 5)).table.cells idVal).state ==
-  ((coreTable core5 t6.table).cells idVal).state
-#guard why (prof (nextTable t6 (topicFrame 0 5)) (topicFrame 0 5)) == some (.replay .duplicate)
+#guard tabReady && (why late == some (.replay .lateTopic) && late.update.isSome)
+#guard tabReady && (why lateC == some (.replay .lateTopic) && lateC.update.isSome)
+#guard tabReady && (((nextTable t6 (topicFrame 0 5)).table.cells idVal).figures.pending == 0)
+#guard tabReady && (((nextTable t6 (topicFrame 0 5)).table.cells idVal).figures.late == 1)
+#guard tabReady && (
+  ((nextTable t6 (topicFrame 0 5)).table.cells idVal).state ==
+  ((coreTable core5 t6.table).cells idVal).state)
+#guard tabReady && (
+  why (prof (nextTable t6 (topicFrame 0 5)) (topicFrame 0 5)) == some (.replay .duplicate))
 private def held := RustTable.resume (Replay.acquire t4.table idVal ⟨6,1⟩).table
   (.lock idVal ⟨6,1⟩ t4.checked)
 private def lost := prof held (topicFrame 0 5)
-#guard why lost == some (.replay .contended) && lost.update.isSome
-#guard ((nextTable held (topicFrame 0 5)).table.cells idVal).figures.refused .contended == 1
+#guard tabReady && (why lost == some (.replay .contended) && lost.update.isSome)
+#guard tabReady && (
+  ((nextTable held (topicFrame 0 5)).table.cells idVal).figures.refused .contended == 1)
 private def pfNext (t : RustTable) (n : Nat) := nextTable t (topicFrame 7 n)
 private def cfNext (t : Replay.Table) (n : Nat) :=
   coreTable (Native.assess (.ingress t) (ag direct) (topicFrame 7 n) none (fun _ => true)) t
-#guard [0,1,2].all fun n => why (prof t4 (topicFrame 7 n)) == some (.replay .stale) &&
-  (prof t4 (topicFrame 7 n)).update.isSome
-#guard (([0,1,2].foldl pfNext t4).table.cells idVal).figures.resyncs == 1
-#guard (([0,1,2].foldl pfNext t4).table.cells idVal).state ==
-  (([0,1,2].foldl cfNext t4.table).cells idVal).state
-#guard (([0,1,2].foldl (fun t n => nextTable t (topicFrame 7 n) cp)
-  t4).table.cells idVal).figures.resyncs == 1
-#guard ((nextTable (nextTable tab (topicFrame 0 0)) (topicFrame 0 (2^32 + 64)) cp).table.cells
-  idVal).figures.lost == 2^32 - 1
+#guard tabReady && (
+  [0,1,2].all fun n => why (prof t4 (topicFrame 7 n)) == some (.replay .stale) &&
+  (prof t4 (topicFrame 7 n)).update.isSome)
+#guard tabReady && ((([0,1,2].foldl pfNext t4).table.cells idVal).figures.resyncs == 1)
+#guard tabReady && (
+  (([0,1,2].foldl pfNext t4).table.cells idVal).state ==
+  (([0,1,2].foldl cfNext t4.table).cells idVal).state)
+#guard tabReady && (
+  (([0,1,2].foldl (fun t n => nextTable t (topicFrame 7 n) cp)
+  t4).table.cells idVal).figures.resyncs == 1)
+#guard tabReady && (
+  ((nextTable (nextTable tab (topicFrame 0 0)) (topicFrame 0 (2^32 + 64)) cp).table.cells
+  idVal).figures.lost == 2^32 - 1)
 
 -- The tenure tie precedes admission and copying.
 private def val : Reply := ⟨(deriveID key server).getD 0,1,⟨1,1⟩,0,.ok,0⟩
 private def resp := frame ((Native.emitReply (ag direct) val (some [7])).toOption.getD []) server
 private def rm := ProfileMode.reply client ⟨client.tenure,true,true⟩
 private def wrong := ProfileMode.reply client ⟨{client.tenure with generation := 2},true,true⟩
-#guard (assessCopy c3 (.ingress tab) (ag cp) (frame [1,2])).2 == []
-#guard why (assessCopy c3 (.ingress tab) (ag cp) (frame [1,2])).1 == some .length
+#guard tabReady && ((assessCopy c3 (.ingress tab) (ag cp) (frame [1,2])).2 == [])
+#guard tabReady && (why (assessCopy c3 (.ingress tab) (ag cp) (frame [1,2])).1 == some .length)
 private def badEnc := {topicFrame 0 4 with packet := {(topicFrame 0 4).packet with encoding := 1}}
-#guard (assessCopy c3 (.ingress tab) (ag cp) badEnc).2 == []
+#guard tabReady && ((assessCopy c3 (.ingress tab) (ag cp) badEnc).2 == [])
 -- On a protected route another identifier is unprotected traffic, refused before any copy.
-#guard why (assessCopy c3 (.ingress tab) (ag cp) badEnc).1 == some .unprotected
+#guard tabReady && (why (assessCopy c3 (.ingress tab) (ag cp) badEnc).1 == some .unprotected)
 #guard (assessCopy c3 wrong (ag cp) resp (some 90)).2 == []
 #guard
   let r := (assessCopy c3 wrong (ag cp) resp (some 90)).1
@@ -1390,7 +1401,7 @@ private def badEnc := {topicFrame 0 4 with packet := {(topicFrame 0 4).packet wi
   some (.value .responseValue)
 
 -- A refused frame cannot debit another plan, or debit the correct plan twice.
-#guard
+#guard tabReady && (
   let mode := ProfileMode.ingress tab
   let t := transition c3 mode (ag cp) badEnc none (fun _ => true)
   (transitionCharge c3 mode (ag cp) badEnc none (fun _ => true) none none .stable t rfl).any
@@ -1400,20 +1411,22 @@ private def badEnc := {topicFrame 0 4 with packet := {(topicFrame 0 4).packet wi
       let once := wrongPlan.post charge.frame mode.plan "r" charge
       let twice := once.post charge.frame mode.plan "r" charge
       wrongPlan.posted.isEmpty && once.posted.length == 1 &&
-        twice.count mode.plan "r" .unprotected == 1
+        twice.count mode.plan "r" .unprotected == 1)
 
 -- A corrupted image yields no view, so no typed read of the altered byte exists.
 private def badCRC := frame ((topicFrame 0 4).packet.bytes.set 32 43)
-#guard why (assessCopy c3 (.ingress tab) (ag cp) badCRC).1 == some (.wire .corrupt)
+#guard tabReady && (why (assessCopy c3 (.ingress tab) (ag cp) badCRC).1 == some (.wire .corrupt))
 private def topicStore (f : Frame) : LeaseStore :=
   ((borrow (.ingress tab.table) (ag cp) f .idle).loan.map Prod.snd).elim
     (fun _ => none) (installLease (fun _ => none))
-#guard (acquireCopy c3 (.ingress tab) (ag cp) badCRC).any fun x =>
-  (validateImage (topicStore badCRC) c3 (.ingress tab) (ag cp) x badCRC.writer).isNone
-#guard (acquireCopy c3 (.ingress tab) (ag cp) (topicFrame 0 4)).any fun x =>
+#guard tabReady && (
+  (acquireCopy c3 (.ingress tab) (ag cp) badCRC).any fun x =>
+  (validateImage (topicStore badCRC) c3 (.ingress tab) (ag cp) x badCRC.writer).isNone)
+#guard tabReady && (
+  (acquireCopy c3 (.ingress tab) (ag cp) (topicFrame 0 4)).any fun x =>
   let store := topicStore (topicFrame 0 4)
   (validateImage store c3 (.ingress tab) (ag cp) x (topicFrame 0 4).writer).any fun v =>
-    readImageIn store v [] 0 == some ⟨.u8,42⟩
+    readImageIn store v [] 0 == some ⟨.u8,42⟩)
 
 -- Age refusals keep the call pending. A failed clock read is uncharged.
 private def opFail := assessProfile c3 rm (ag direct) resp (some 90) (fun _ => false) none (some 0)
