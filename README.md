@@ -1,4 +1,4 @@
-# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.7.0`)
+# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.9.1`)
 
 This project models Eclipse uProtocol in Lean 4.36.0. The [root module](UPProtocol.lean)
 imports the executable definitions, proofs, counterexamples and walkthroughs for the sealed
@@ -8,7 +8,7 @@ Stage 5 `up-spec` snapshot (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`
 
 - [Spec](UPProtocol/Spec/) defines computable data types, validators and transitions.
   There are no standalone proofs, tutorial commands or `noncomputable` declarations in Spec.
-  Ten `by` terms discharge evidence obligations in seven definitions. The
+  Seven `by` terms discharge evidence obligations in five definitions. The
   [source checker](scripts/check_layering.py) binds each site to a unique qualified definition
   and the relevant field or subterm. The verifier follows the expected success branches
   in Lean's parsed syntax and elaborated definitions. It checks each returned constructor,
@@ -65,17 +65,30 @@ closure in a fresh kernel environment. The `Lean.collectAxioms` audit covers eve
 defined in the project modules. Its only permitted dependencies on axioms are `propext`,
 `Classical.choice` and `Quot.sound`.
 
-## Verified v0.7.0 counts
+## Verified v0.9.1 counts
 
 | Pinned check | Result |
 | --- | --- |
 | Source and elaborated graph | 160 modules, 430 project edges, acyclic, exact parity |
-| Source | 5,449 theorems and 4,429 `#guard` commands, excluding `#guard_msgs` |
-| Snapshot | 9,878 distinct SIDs, 4,486 citations, 0 stale, 0 missing |
-| Kernel declarations | 53,771 total, including compiler-generated declarations |
-| Theorem constants and definitions | 23,962 theorems and 25,775 definitions |
-| Other kernel declarations | 877 inductives, 2,279 constructors and 878 recursors |
+| Source | 5,523 theorems and 4,429 `#guard` commands, excluding `#guard_msgs` |
+| Snapshot | 9,878 distinct SIDs, 4,505 citations, 0 stale, 0 missing |
+| Kernel declarations | 53,924 total, including compiler-generated declarations |
+| Theorem constants and definitions | 24,084 theorems and 25,798 definitions |
+| Other kernel declarations | 879 inductives, 2,283 constructors and 880 recursors |
 | Trust audit | 0 project axioms, 0 opaque declarations, 0 disallowed dependencies |
+
+## Holdout results
+
+| Evaluation | Overall | HIGH | HOLD-089 |
+| --- | --- | --- | --- |
+| v0.9.0 original blind holdout | 89/90 | 83/84 | Sole survivor |
+| v0.9.1 exposed regression replay | 90/90 | 84/84 | Killed |
+
+Both runs used the same 90 cases. There was no new draw. The original blind score stands.
+HOLD-089 replaced `&&` with `||` at `UPProtocol/Spec/Profile/Transport/Iceoryx2.lean:599`.
+The new proofs and examples require both a granted phase and sender permission.
+The unwritten-writer guarantee covers successful profile grants followed by any number
+of successful cuts. It excludes raw pool edits and arbitrary record updates.
 
 ## Scope
 
@@ -83,3 +96,7 @@ The model and proofs cover protocol semantics and safety contracts under their s
 assumptions. They do not certify an SDK, a runtime, compiler or ABI layout, a hardware fault
 model or a cryptographic primitive. The [wire identity model](UPProtocol/Spec/Wires/Identity.lean)
 computes SHA-256 over bounded tuples without establishing its cryptographic security.
+
+PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO
+
+QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false

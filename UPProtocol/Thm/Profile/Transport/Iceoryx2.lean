@@ -46,6 +46,8 @@ Proves:
   `receive_requires_matching_limits`, `p04_mismatched_alignment_refused`,
   `grant_fixes_layout_in_write`, `unsent_return_wipes_region`,
   `tokens_indistinguishable_after_return`.
+* `shortenTransmit_requires_granted_sender`, `shortenTransmit_admits_extent`,
+  `reachableGrant_unwritten` and `writeTransmit_ends_grant`.
 * `published_exclusive`, `published_no_early_regrant`, `grant_skips_interest`,
   `channel_fits_both`, `mapped_disjoint`, `physical_disjoint`, `published_disjoint`,
   `custody_controls` and `disjoint_controls`.
@@ -1362,6 +1364,28 @@ theorem foreign_limits (ch : BoundChannel) (st : TransmitState ch.profile ch.dec
     BoundChannel.shortenTransmit, BoundChannel.publishTransmit, BoundChannel.returnUnsent,
     foreign]
 
+/-- Only a sender holding a grant may shorten it before initialization. -/
+theorem shortenTransmit_requires_granted_sender {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st t : TransmitState ph decode) (n : Nat) (ok : shortenTransmit st n = some t) :
+    st.phase = .granted ∧ ph.direction.hasSender = true := by
+  simp only [shortenTransmit, Bind.bind, Option.bind_eq_some_iff] at ok
+  obtain ⟨_, gate, _⟩ := ok
+  unfold guard at gate
+  split at gate <;> try contradiction
+  rename_i allowed
+  simpa only [Bool.and_eq_true, beq_iff_eq] using allowed
+
+/-- The route must admit the new extent, even if it is smaller than the current capacity. -/
+theorem shortenTransmit_admits_extent {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st t : TransmitState ph decode) (n : Nat) (ok : shortenTransmit st n = some t) :
+    ph.core.route.effectiveExtents.admits ph.core.route.maxBytes n = true := by
+  simp only [shortenTransmit, Bind.bind, Option.bind, guard, pure] at ok
+  iterate 3 split at ok <;> try contradiction
+  rename_i checked
+  split at checked <;> try contradiction
+  rename_i allowed
+  exact (Bool.and_eq_true_iff.mp allowed).2
+
 /-- Physical shortening cannot grow a grant, move the payload, or change logical length. -/
 theorem shortened_extent {ph : ProfileHandle} {decode : MetadataDecoder}
     (st t : TransmitState ph decode) (n : Nat) (ok : shortenTransmit st n = some t) :
@@ -1556,6 +1580,38 @@ private def variableGrant : Bool :=
 
 #guard variableGrant
 
+-- The same cut fits before and after a two-byte write, but only the grant may shrink.
+private def shortenBeforeWrite : Bool :=
+  (admitProfileRoute .bidirectional { e03Route with fixed := false } e03Cap).any fun ph =>
+    (ZeroCopy.initial ph.core).any fun p =>
+      (BoundChannel.bind ph e03Limits e03PrefixedDecoder).toOption.any fun ch =>
+        (ch.grantTransmit p 64 128 4 1 e03RequestMsg).toOption.any fun g =>
+          (ch.shortenTransmit g 4).any fun cut =>
+            cut.currentPayloadLen == 4 &&
+              (ch.writeTransmit g e03Decoded [0, 97, 98, 99] [9, 8] (some (1, 3))).any fun t =>
+                t.phase == .initialized && t.currentPayloadLen == 32 && t.recorded == some 2 &&
+                  (ch.shortenTransmit t 4).isNone
+
+example : shortenBeforeWrite = true := by decide
+
+-- Move the same grant to a receive-only handle with matching geometry and writer custody.
+-- A successful sender cut and an eligible writer isolate the missing permission.
+private def receiveOnlyCutRefused : Bool :=
+  let route := { e03Route with fixed := false }
+  (admitProfileRoute .bidirectional route e03Cap).any fun tx =>
+    (admitProfileRoute .receive route e03Cap).any fun rx =>
+      (ZeroCopy.initial tx.core).any fun p =>
+        (grantTransmit tx e03PrefixedDecoder p e03Limits 64 128 4 1 e03RequestMsg).toOption.any
+          fun g =>
+            let s : TransmitState rx e03PrefixedDecoder :=
+              { g with phase := .granted, codecVerified := fun h => by cases h }
+            !rx.direction.hasSender && (shortenTransmit g 4).isSome &&
+              (ZeroCopy.lookup rx.core s.pool.toPool s.grantKey).any fun
+                | .writer w => grantMatches s w && (shortenTransmit s 4).isNone
+                | _ => false
+
+example : receiveOnlyCutRefused = true := by decide
+
 private def fixedZero (present : Bool) (requested : Nat) : Bool :=
   let attrs := { e03RequestMsg with payload := none, encoding := if present then some 1 else none }
   let d := { e03Decoded with attributes := attrs, present := some present }
@@ -1586,6 +1642,138 @@ private theorem lookup_cell (h : Handle) (p : ZeroCopy.Pool) (k : Key) (owner : 
     split at gen <;> try contradiction
     rename_i same
     rw [same, found]
+
+/-- A grant history consists of a checked allocation followed by zero or more successful
+profile cuts. Raw `ZeroCopy.edit` operations and public record updates are outside this history. -/
+inductive ReachableGrant {ph : ProfileHandle} {decode : MetadataDecoder} :
+    TransmitState ph decode → Prop where
+  /-- The allocator creates a new writer, even on a pool with other occupied cells. -/
+  | grant {p : MappedPool} {r : Limits} {hb base m n : Nat} {attrs : Message}
+      {st : TransmitState ph decode} (ok : grantTransmit ph decode p r hb base m n attrs = .ok st) :
+      ReachableGrant st
+  /-- Each cut uses the exact result of the preceding transition. -/
+  | shorten {st t : TransmitState ph decode} {n : Nat}
+      (prior : ReachableGrant st) (ok : shortenTransmit st n = some t) : ReachableGrant t
+
+/-- Even a present empty payload differs from an unwritten slot. No byte has write evidence. -/
+def UnwrittenWriter (w : ZeroCopy.Slot) : Prop :=
+  w.length = none ∧ w.sample.message.payload = none ∧ w.sample.message.bytes = [] ∧
+    w.sample.library = [] ∧ w.nativeWritten = false
+
+private theorem allocated_writer (h : Handle) (p q : ZeroCopy.Pool) (n : Nat)
+    (attrs : Message) (k : Key) (w : ZeroCopy.Slot)
+    (ok : ZeroCopy.grant h p n attrs = .ok (k, q))
+    (found : ZeroCopy.lookup h q k = some (.writer w)) : UnwrittenWriter w := by
+  simp only [ZeroCopy.grant, Bind.bind, Except.bind, pure, Except.pure] at ok
+  iterate 3 split at ok <;> try contradiction
+  rename_i c i free
+  have cell := List.mem_zipIdx_iff_getElem?.mp (List.mem_of_find?_eq_some free)
+  have lt := List.getElem?_eq_some_iff.mp cell
+  cases ok
+  have same := lookup_cell _ _ _ _ found
+  simp only [List.getElem?_set_self lt.1] at same
+  cases same
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem cut_writer (h : Handle) (p q : ZeroCopy.Pool) (k : Key) (n : Nat)
+    (w : ZeroCopy.Slot) (found : ZeroCopy.lookup h p k = some (.writer w))
+    (empty : UnwrittenWriter w) (ok : ZeroCopy.edit h p k (.shortenTo n) = some q) :
+    ∃ v, ZeroCopy.lookup h q k = some (.writer v) ∧ UnwrittenWriter v := by
+  have lt := lookup_cell_lt _ _ _ _ found
+  have gate : (p.bound == (h.route, h.capability) && k.route == h.route.number) = true := by
+    cases bad : (p.bound == (h.route, h.capability) && k.route == h.route.number)
+    · simp only [ZeroCopy.lookup, guard, bad, Bool.false_eq_true, ↓reduceIte, Bind.bind,
+        Option.bind, failure, Alternative.failure] at found
+      contradiction
+    · rfl
+  simp only [ZeroCopy.edit, found, ZeroCopy.editSlot, ZeroCopy.shorten, Bind.bind,
+    Option.bind, guard, pure] at ok
+  iterate 2 split at ok <;> try contradiction
+  rename_i v cut
+  cases ok
+  refine ⟨v, ?_, ?_⟩
+  · simp only [ZeroCopy.lookup, gate, guard, ↓reduceIte, pure, Bind.bind, Option.bind,
+      List.getElem?_set_self lt, beq_self_eq_true]
+  · split at cut <;> try contradiction
+    cases cut
+    obtain ⟨len, absent, _, evidence, native⟩ := empty
+    refine ⟨len, ?_, ?_, ?_, native⟩ <;> simp [absent, Message.bytes, evidence]
+
+/-- Every profile-reachable grant is uninitialized, with no recorded length and a live
+unwritten writer at its actual key. A phase tag alone cannot establish this invariant.
+Reinserting a raw `ZeroCopy.edit` result into the public record bypasses the profile history. -/
+theorem reachableGrant_unwritten {ph : ProfileHandle} {decode : MetadataDecoder}
+    {st : TransmitState ph decode} (history : ReachableGrant st) :
+    st.phase = .granted ∧ st.recorded = none ∧ st.elementInitialized = false ∧
+    st.region = List.replicate st.regionLen 0 ∧
+    ∃ w, ZeroCopy.lookup ph.core st.pool.toPool st.grantKey = some (.writer w) ∧
+      UnwrittenWriter w := by
+  induction history with
+  | grant ok =>
+    have live := grantTransmit_live ok
+    dsimp only [grantTransmit] at ok
+    rw [ite_eq_right_of_eq_false _ _ (by simp [live])] at ok
+    iterate 9 split at ok <;> try contradiction
+    rename_i k q granted
+    split at ok <;> try contradiction
+    rename_i w found
+    split at ok <;> try contradiction
+    cases ok
+    exact ⟨rfl, rfl, rfl, rfl, w, found, allocated_writer _ _ _ _ _ _ _ granted found⟩
+  | shorten _ ok ih =>
+    obtain ⟨phase, len, init, region, w, found, empty⟩ := ih
+    simp only [shortenTransmit, found, Bind.bind, Option.bind, guard, pure] at ok
+    iterate 3 split at ok <;> try contradiction
+    rename_i q edited
+    cases ok
+    exact ⟨phase, len, init, region, cut_writer _ _ _ _ _ _ found empty edited⟩
+
+/-- A successful profile write ends the grant history, even for absent or empty payloads.
+No physical cut at any length is then possible. -/
+theorem writeTransmit_ends_grant {ph : ProfileHandle} {decode : MetadataDecoder}
+    (st t : TransmitState ph decode) (d : Metadata.Decoded) (raw body : Bytes)
+    (span : Option (Nat × Nat)) (ok : writeTransmit st d raw body span = some t) :
+    t.phase = .initialized ∧ ¬ ReachableGrant t ∧ ∀ n, shortenTransmit t n = none := by
+  have initialized : t.phase = .initialized := by
+    have peel {c : Prop} [Decidable c] {v : Option (TransmitState ph decode)}
+        (h : (if c then none else v) = some t) : v = some t := by
+      split at h <;> first | contradiction | exact h
+    unfold writeTransmit at ok
+    by_cases len : raw.length = st.metaLen <;> by_cases roundtrip : decode raw = some d <;>
+      simp only [len, roundtrip, ↓reduceDIte] at ok
+    all_goals repeat' first | contradiction | replace ok := peel ok | split at ok
+    all_goals cases ok
+    all_goals rfl
+  refine ⟨initialized, ?_, ?_⟩
+  · intro history
+    exact TransmitPhase.noConfusion (initialized.symm.trans (reachableGrant_unwritten history).1)
+  · intro n
+    cases cut : shortenTransmit t n with
+    | none => rfl
+    | some u =>
+      have granted := (shortenTransmit_requires_granted_sender t u n cut).1
+      rw [initialized] at granted
+      contradiction
+
+-- The 32 → 4 → 3 trace inhabits both constructors, including a repeated cut.
+private def twoCuts : Bool :=
+  (admitProfileRoute .bidirectional { e03Route with fixed := false } e03Cap).any fun ph =>
+    (ZeroCopy.initial ph.core).any fun p =>
+      (grantTransmit ph e03PrefixedDecoder p e03Limits 64 128 4 1 e03RequestMsg).toOption.any
+        fun g => (shortenTransmit g 4).any fun t => (shortenTransmit t 3).any fun u =>
+          u.initialPayloadLen == 32 && u.currentPayloadLen == 3
+
+example : ∃ (ph : ProfileHandle) (st : TransmitState ph e03PrefixedDecoder),
+    ReachableGrant st ∧ st.initialPayloadLen = 32 ∧ st.currentPayloadLen = 3 := by
+  have trace : twoCuts = true := by decide
+  simp only [twoCuts, Option.any_eq_true, Bool.and_eq_true, beq_iff_eq] at trace
+  obtain ⟨ph, _, p, _, g, allocated, t, first, u, second, sizes⟩ := trace
+  cases run : grantTransmit ph e03PrefixedDecoder p e03Limits 64 128 4 1 e03RequestMsg with
+  | error _ => simp [run, Except.toOption] at allocated
+  | ok s =>
+    simp only [run, Except.toOption, Option.some.injEq] at allocated
+    subst s
+    exact ⟨ph, u, .shorten (.shorten (.grant run) first) second, sizes⟩
 
 private def pinned (p : ZeroCopy.Pool) : Prop :=
   ∀ t ∈ p.port.tickets, ∃ m, p.cells[t.key.index]? = some ⟨t.key.generation, .shared m⟩
