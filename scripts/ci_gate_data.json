@@ -8401,12 +8401,12 @@
  "guard_census_baseline": {
   "schema": "ci-guard-census/2",
   "totals": {
-   "files": 165,
-   "guards": 4655,
-   "upprotocol_guards": 4429,
+   "files": 185,
+   "guards": 4780,
+   "upprotocol_guards": 4554,
    "upprotocolci_guards": 226
   },
-  "census_sha256": "3e0188ce32734b7b85876f2e929f816911c4ae4772ecb2099b73bcf9bc3e7d69",
+  "census_sha256": "37b130138a6611778316195d26704b0c2a32c3e4b1ae1fc08ff6f33984f78b34",
   "files": {
    "UPProtocol.lean": {
     "guard_hashes": [],
@@ -9253,6 +9253,137 @@
     ],
     "guards": 360,
     "guards_sha256": "d93c871e7e0761b20bed0d413e1f5baaa54ddd9edd14939b6cddea74cf11cea6"
+   },
+   "UPProtocol/Examples/Platform/Contract.lean": {
+    "guard_hashes": [
+     "0093bb4d4a7c2dc4c7c398ef0e3216887d774fb539320dab8337a696c5c31b1a",
+     "012462cb0e03477fbc5d70941a2be489cf99f87a6c83e0a117fa1cf088418de1",
+     "0b5134aba7d9ab70b71aba859c053b27ef7a0ca1cd0ebe1986df34918e9362b3",
+     "0c6bdb5cc65ad56b1c2487d27acf72f72faf16017300c297cfd8759a2f57f501",
+     "0f434d6a46be1d0ce091dd1a2b34b708df2735b4398d84fecfe0c7bc277da260",
+     "105c9adff132c0d6589635105c071376049309d1cd77fa75bf3235427a358d4d",
+     "1176556046ba7c0e5168d68d5099f4b6455b1fbc20ad7e54898044f1adc387ff",
+     "12077c1b98fbb3d0f29695883eb57f0e58b38d121123dd13fd91043038cd4158",
+     "12ce1ea2f7c7c7dcab2b65e33e48bfaa2a93be3852fc27481e015a9a20a7e3e4",
+     "14c2c7e97c3fc685ce2d48c9e13b270d28094fab7f610d624661f8af2f1459a7",
+     "1570db8eeaa4c5d0b5a5f74028075193a2ba8a9e359c23bb5264eac82ef5456c",
+     "1903c639fa8aa565fad6fba246db41e0f487d6a43a8a4a89f17f28c716c8e53b",
+     "192b8f5d5e5671986bfb226be0d5c032fafde14234eaa614f354d430fd38cbea",
+     "1b2e6a23a5acfc6b0d7542eef3744128925dfadf121597e43ebc42e8f8c2d239",
+     "1c01fa4b4d1975ef99b3f1381733587615b5b2090b7a7c5249a90b5c61362a84",
+     "1ca97a16e25f19b8a483217c324187e42d62d64d040bc81850c0e02262c5323d",
+     "1d6612324e7d5261e4885c5c49b1e69505d71b4fb9b7e00455a07f3d6c5a57ee",
+     "1f0a862db4eb7dc1861750608050f527d06cc9cf34324dc9584f41e446d58ae3",
+     "1f5fca7a9aead2b64f3dd47841e86ea068d2fd853ddd3aad85e00b9940794853",
+     "200e3065a6c81e453ea276f2d836af9295274f016b1bbe1f80810a06142e8239",
+     "20207439f60c1900a424f3b62cb609e96cc6cf6b5bc945135f794cd74ebc1afd",
+     "23d6897c813292ded4fe771a48fc4c24afb99dd0ef0fddf3810ab1159c548698",
+     "24cfdd96f088df77a49f90c5854ee5c88b5e482affce8607ea9987ad4d5dac65",
+     "2987b1a44bc0099d628659a31f7f2523c21dbeda2cd4d8df85699503b69a2a0b",
+     "2a070adf529c7260eb1aabe3bfeb5071b45376777f7daa46349c2a153e682cdb",
+     "2c1a8be38e2a97eb52ba9af3630ca0dd43a5b259e478333f24ada5f7e8c4d7d9",
+     "2c77b29ac1d85484a1107ba46ff5feb092476f56a3ee89e7f01c030f16f7fb50",
+     "2dd71da100dbc152a43d5f8c5272966b1346464fd5985580c1f662169da4cbf5",
+     "2f93bc1e91d0828ea51fc4ecb79fc344d600fa924dc9c32aadd4cf1c98e1088c",
+     "30a0877f7a1113039e48bffbe33f03b70feef5d89bab93a6eea3175de55144dd",
+     "30bd8f217795c0043c1ca8d779467c43a3d32578c9a959ed381ed076b37e2be2",
+     "30fc5a617da44c8de6294a5db6deb4cafba12ca87be24269620ff94e7f000e01",
+     "312a62409e41b16de58c19af44f003376818153c60db208b96d12411fd2087ba",
+     "358f88f8e43389e6876d198710d6f573cece311dfcc8d91a340194d779cea9cf",
+     "35e8dea4f9582d310e062b7f1621e343f0066418b384ed4555eae94674eee993",
+     "39d52b86156bbaec8f51d102269c3d7c4062322fbbecb41aa1c2dd7e8fd58992",
+     "3c5fbb97dff4f3660dce354976509773535d8349e90e7a51f94d031f4e66e787",
+     "3e46106022c92afaa31d2b1abe78d7cc6273c2887dcbc7a1eabfbf402183c495",
+     "3f11cb55f3fa390f6341cf8b15cba5178cda3206247d76c50923da771a6acf24",
+     "3f872181de968a258f302263b16cf30989bd206637b83e2c81ddd37fddc65676",
+     "421cfe4ce159ca2b395098cb71f6da7fc217437b7997d873cb02bad5ad625d77",
+     "4309450cdff3cfec8cab14bc8e786930d2754e1c498679454227994763f53fcd",
+     "4463b016d70fa270ea5e9f3423a4ebe98f679776aef662a41fc77b87b49782e0",
+     "44cb219086f3c775c7430693ff1a66057f095f3a293d11cb01a6daa7d7a736d3",
+     "49859d05a9cb30396cf81ab465f6b920353761d4f9ad1128d205e645c0c8d5c7",
+     "4dd39a74b78281432332c542e5fb58f47ca63b6bc441d45b8d944a34a423a9a2",
+     "5038dfa3e077eabec386e930741fd5f4c9e22c29281941df7e7e7f0bf14dc1a9",
+     "503e1f7c3c03e1db7a58a26d0fab055825660392883fa94cdff815f678d43e8a",
+     "5075ce5e46d644e0c9474184a26ecc3b897776fe34eb45f7cbda571a0ccf6666",
+     "5207bb17195f224e6e4439a34a568d4b67fe37369f67ec9c3f60d2b6a7c7070b",
+     "524e6133a94495ae67cfba7eb3ae512186e7d675728cc99fe858a2b972dcfc8c",
+     "575f4419785262237c30aece8b935b4ac0da13bd3e330064aed47790a7d17f74",
+     "5ac49dd1b5c9449af1d48daed53cfd6a8d3edd2d9d1214954f8c24efbab5a9e0",
+     "5bf4d314b8d044eef2127232576c058b90e522d9b8e1b6284ab59e902d2a6f36",
+     "5cb64f00efb49b598768ac4bcbb35fa433bbd51376e667500f267e9aeaa5f36c",
+     "5d6dee0910e8cc96742e2886bcda30c15f02639756a241277fed6a578d06cf22",
+     "5fc94463e35867e356056d54cac8a9b8415f401360395e22bed9d02982bf8322",
+     "61357b81651f9d15070a3b6f034093d87bce65672e8d2788d67f0f8daed7ce54",
+     "625b8447ff51dfe069aade11132b6bbf62a7bf0c2a7a42237ca66585b6ea119a",
+     "63b42182bf10843cd4217a7d17cfc0886487c1f60430081a32934eb0a810dba5",
+     "642314fc2af3c5aa5c445f7c529fc8da209e6e50bce45e09bd51b1948cee2491",
+     "69ce6e0b6e11e2d69b41c1bdaa0ba2f8eb52ef42535b10025959c1553da114f5",
+     "6aaf7a79fc6b4950d2010a49d82b95291563a1e2516595a40261d77ea03eab2e",
+     "6afcde46d7666937bed8bbf84ce52c5e2b9fd28564a282db71398a293c194ffe",
+     "6b26cffd1ce4071a25475bfd9114b102904861cd496778b2a67fef0d42f47bb4",
+     "6e577625abd13d052ef396ed719d631d95224c1857e46471fe7ad00e399401b0",
+     "7308448f1e5e43b5b8e46912a6e2aed2d8c0c62dd9364038fffe3500505d6ce1",
+     "74b72aec314c52ee9537204cec7a503851ade19525757ec40e12b88064389842",
+     "750475fcd7f857b9bb0cf25644288b0a59e448dd6c7a6e8c9c2a56becfcf9bc1",
+     "761a024be74eb2ee32aedb70b6a64cc8df0ad0536d414655b266e89e0525b216",
+     "79d82edbbfaae9490fae04d1cce2950333c4ddfbac8efae327cb267c2ebb4134",
+     "7c025b7604b8b4da7a5e684782451bca2007cced02d3ba793f36d9abd88ced8d",
+     "7e38ce7b632096727a7b4f0ec3f0bedd0d6d11a26c8a2cae9f5ece0dd0d75b0e",
+     "7f7d9482131b702494ec62378e3b13cbbfafde1adf5e6947c18c4931218b04ae",
+     "83dbe8f6dac3540b3b2abee46a7a3f49039f441f3ed4f092f2723ec79f1bb8b9",
+     "866b198187806bd33ee0e69e3423579ff72f386842c0edcaa668b2b1cfa04c54",
+     "8b8a8670746734a17e9abc9f738cff725f81efe74293aaef4027340fd8eb683f",
+     "8c46217b00bf11aaf546c8eb8fb162ab72c6c83416ecdf927eaccfd9b9cdfad1",
+     "90e63713c3be9cdee80ad30a0523715cecf06c54d7b74cc80a4048ba917cd55a",
+     "9321a1fe82ddecac35dae45be0104e55633f544c08703f1f60c85c7f16e56521",
+     "942ccab8134047b66fd9c785dac5bc632809a502250ae866d7575ed3b3498aca",
+     "9571d57849c27e972739a5c9d799dab79a32acb2237d1f1b59ecf459991c080f",
+     "96140a445bec33cef47b209dff2b645a2143f1197d88b6044806462eb7c6fd9d",
+     "96425645566c61ab9706816c3ab0b9507541f63c254e941ea3e5757918809164",
+     "9950f732356cdc8c76c16e4816e3119331c1be517cd93192626d78de2eebbbb6",
+     "9a3718fbb4d88d7ceac48214758b50469a3af0c785c5c5e4561468b48543140e",
+     "9cec4c839e017937c1164e00f2f5ce914eb50c6d40a75ad1e2b564724214e96d",
+     "9ef662cbe5e5ae3299c3eb9600338efbeac44567a96ec8b5076158ef08d6dd07",
+     "a14a2d3d180403599b6cdb6f1ceb60d0233c1ffbb28bf4881ae0e87fe46191bc",
+     "a4be43a3f8115c577638a7138ed65cfdeba0816677b5e8d3e091e909c0d025f0",
+     "a8685742e496c9e50288d26a6452aba2c8580d5e7734da723b8aa5aa831861b7",
+     "ab089bdff4b29bf4c7c373d3babbcfd95d6ed73089ab9272f512cb4c3b61b7e1",
+     "abc80e693a25e0ae3586e0e5d264457dfa954010c1b8d3a45fd75b93765da526",
+     "ac91cbc1444500950453e9c4caed45c183bd0b438377afd0e35309cdddc8d5d6",
+     "ada774a59aec0f1ec2eb4d9658afb9550c81bd907fb34e498465de5b96807f60",
+     "b03ad422551ae4f86495bc451eb9fe5c8b3e12b9ff4184545cf843e3ca335c9b",
+     "b33580dbe572bb6fb03c470ca1bcebd0ab35c71b32ba515375823a143a793ae0",
+     "b46557a7c8ae86a578e539a7a92212eb29d11a2608b7a67d1920572dafd64480",
+     "b4a92b7580d5b4a924bc2e8181f972d19524800e356c3aa9d2b3c3db9c27f0e2",
+     "b9a14039f0a0544226afed5b6bcb578bcb1b28684e7e6791e25cf7e2a076f10f",
+     "be5054b85b3840d5f8604751937927ce8bcefabf4cce42b065b7402b697bdc59",
+     "c0b917468c47ad795ac8464adaa7d7c26ea93a5c81b67660cbfdb253ad775c0f",
+     "c5b2e0a1b486efcaaa195c47bda208cb8f13850112b378ce77f3c025b880fdcf",
+     "cf5f42560caef361c301af8b70657d62402347a8a9e956d78cf0c2668068bec2",
+     "d04bf261bb2ea5ac578a21c32bb823383ea1a794e19c2f9c5c16c28e62106c82",
+     "d11407a0ae97bca22ee5ac3b4fad3fcb1d8c5bfbc6ee091f542e7f3f16a13fe9",
+     "d69ba0a4a3919232ad63d9419594a61682615c8b26828429c1408a0bfd79e88c",
+     "d6be4fe0e6c24f0c86abe21181ae466fe53c2764808f4f70f77f84ce82fa7ac3",
+     "d96a4befe0abee0318802e3af876bcc97d6ba45f216085549ecd02951b3e4742",
+     "d9da143d5928bca41d01cd6b0e15e6d49a63e91a993dbb05372c65db25d7ee8e",
+     "dc9cfb8237f8d0cd1e1e971a77f133fde66299abb90e40c1d28ded08c09d4fdf",
+     "dfceaae89b032cb858abf1c0fb0ffe140874f0a7a7e460c96d43b9d7f58232b2",
+     "e22e74517b2aed3c3ee510d482031279b83e25cd2265890ae2bdfd9ddd8a74c7",
+     "e575c840a038a1e56426e924e1f7833ab3d4427de0316e9b6824cfb24b5bb2a1",
+     "e8c01f489d77761b651581e4165b2bb9c5d25708bc8e6c1d418ea98317e7b7c2",
+     "eaa5da4bef1cee61b8faaf97fe85c92e949b7f74475caa77dbf0bc07c6aecdb3",
+     "ee8d56319db8df5826a532492a7846a8700f0056a366e77a62783d0c95f54b16",
+     "f0aed3394d72f320250fc24b026b4a50b0ecd72bd1390416596c8bf3f2c3e367",
+     "f2df2be1410abc2a078c9514d44510b68ac07ac7ce93d0ff6116d518779b2f77",
+     "f45887c4d7dc7689bb5e0f0aa20922a2a15c3b5debbbab5c5a8e97c3da708ec1",
+     "f8adf914bfaf08341deea1ffd26a22783358723199f78a9050367f2208d4e4b0",
+     "f9258c80f57cacd902c1c5763a208e7f0f12cfe978eb0e5912a634d77ef60b23",
+     "fa68dbfe55da7944342e919d0cd984c2a828416ff4697303e8b7738e35b51972",
+     "fd6fa77c9dcb548183c9498524f12030df0e1b1564111337fbcd4ca17fc1b339",
+     "ff3abc4cae3b612f8d902318080681a86a3ccc13a69e120da8ff86cb5f2aabe1"
+    ],
+    "guards": 125,
+    "guards_sha256": "5cb446d5c62595430cbae452d5effd26e371a10bd3f7b86a298888486eac4e60"
    },
    "UPProtocol/Examples/Profile.lean": {
     "guard_hashes": [
@@ -11154,6 +11285,11 @@
     "guards": 577,
     "guards_sha256": "ddb82ed305204a26f8beef185bc9cf75b09152fe22a900d26cbb151409ff2966"
    },
+   "UPProtocol/Proof/Platform/AeneasBridge.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
    "UPProtocol/Spec/Basics.lean": {
     "guard_hashes": [],
     "guards": 0,
@@ -11274,6 +11410,46 @@
     "guards": 0,
     "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
    },
+   "UPProtocol/Spec/Platform/Arch.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Clock.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Contract.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Dma.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Entropy.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Faults.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Memory.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Platform/Ordering.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
    "UPProtocol/Spec/Prelude.lean": {
     "guard_hashes": [],
     "guards": 0,
@@ -11380,6 +11556,11 @@
     "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
    },
    "UPProtocol/Spec/Safety/Replay.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Spec/Safety/RpcClock.lean": {
     "guard_hashes": [],
     "guards": 0,
     "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -12192,6 +12373,46 @@
     "guards": 0,
     "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
    },
+   "UPProtocol/Thm/Platform/Arch.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Clock.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Contract.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Dma.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Entropy.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Faults.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Memory.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   "UPProtocol/Thm/Platform/Ordering.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
    "UPProtocol/Thm/Prelude.lean": {
     "guard_hashes": [],
     "guards": 0,
@@ -12577,6 +12798,11 @@
     ],
     "guards": 15,
     "guards_sha256": "fa613916750007cee7560f07fd9c30270213fef40348282bd0dd855541f92abb"
+   },
+   "UPProtocol/Thm/Safety/RpcClock.lean": {
+    "guard_hashes": [],
+    "guards": 0,
+    "guards_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
    },
    "UPProtocol/Thm/Safety/Startup.lean": {
     "guard_hashes": [
@@ -13946,8 +14172,8 @@
     "guards_sha256": "f09ec8b6150106b008b3aba7f465356302a6376fa0211a13da62bda8214a9600"
    }
   },
-  "tree": "UPProtocol + UPProtocolCI at v0.9.0 (pre-holdout-freeze-v090; UPProtocol tree 5dd6560f17e060d2aa499d4aea152cfe49b7a956, UPProtocolCI tree 595a0f02514d35a52dea501c732f43f73d70fc36)",
-  "commit": "v0.9.0"
+  "tree": "UPProtocol + UPProtocolCI at v0.11.0 (platform contract, UPProtocol tree 8149e5f94430c7f9c6193c8feda2f68cabe01c86, UPProtocolCI tree 595a0f02514d35a52dea501c732f43f73d70fc36)",
+  "commit": "v0.11.0"
  },
  "wave0c_repairs": {
   "RTFIX-A": {
@@ -14619,7 +14845,10 @@
      "hunk_v090": "@@ -704,8 +704,2 @@ SPEC_EVIDENCE_TACTIC_ALLOWLIST = {\n         \":= clean.pool.retain q phase := .returnedWiped codecVerified := fun hc => by cases hc }\",\n-    (_ICE, f\"{_ICE_NS}.e03PrefixedWitness\"):\n-        \"{ decoded := e03Decoded metaBytes := [0, 0x61, 0x62, 0x63] tokenSpan := some (1, 3) \"\n-        \"decodesTo := rfl formatOk := rfl tokenOk := by decide }\",\n-    (_ICE, f\"{_ICE_NS}.e03SendHandle\"):\n-        \"{ direction := .sendOnly declared := e03Route core := \u27e8e03Route, e03Cap, by decide\u27e9 \"\n-        \"routeEq := rfl admitted := by decide }\",\n     (_SENDER, \"UPProtocol.Profile.Wires.Sender.openBoundSender\"):\n@@ -1213,25 +1207,5 @@ def _expected_result(name: str, prefix: str) -> bool:\n \n-    # Direct E03 records can follow ordinary lets. The parser follows let bodies\n-    # only, never the initializers, and independently requires a direct constructor.\n-    types = {\n-        \"e03PrefixedWitness\": \"MetadataEncodingWitness e03Route e03PrefixedDecoder\",\n-        \"e03SendHandle\": \"ProfileHandle\",\n-    }\n-    if short not in types:\n-        return False\n-    expected = r\"\\s+\".join(types[short].split())\n-    signature = re.match(rf\"def\\s+{short}\\s*:\\s*{expected}\\s*:=\\s*\", prefix)\n-    if not signature:\n-        return False\n-    bindings = prefix[signature.end():]\n-    if not bindings:\n-        return True\n-    # Match ordinary let declarations, one per line or separated by semicolons.\n-    # Indented continuation lines may contain e.g. a local record initializer.\n-    indent = signature.end() - prefix.rfind(\"\\n\", 0, signature.end()) - 1\n-    parts = re.split(r\";\\s*|\\n(?= {0,%d}(?:\\S|\\Z))\" % indent, bindings)\n-    return (not parts[-1].strip() and all(\n-        re.fullmatch(r\"\\s*let\\s+.+?:=\\s*\\S.*\", part, re.DOTALL)\n-        for part in parts[:-1]\n-    ))\n+    # v0.9.0: the closed E03 fixtures moved to the Thm layer, so every remaining Spec\n+    # evidence site is reached through its recorded branch path.\n+    return False\n \n",
      "reason": "check_layering.py _BRANCH_PATHS['grantTransmit'] gains the routeKnown NOT_FOUND gate ahead of hasSender",
      "reason_v090": "v0.9.0 drops the two E03 SPEC_EVIDENCE_TACTIC_ALLOWLIST entries and their direct-record parser (HOLD-086 moved the fixtures to Thm)",
-     "source": "overnight-20261221/wave0c-overnight-addendum/part2-late-overnight/WAVE0C-PART2-LEDGER.json#WAVE_0C2_POLICY_FREE_LEAN_REPAIR[W0C2-PRO-01].fix_specification; overnight-20261221/adversarial-stats-and-redteam/redteam-10batches-astra/REDTEAM-REPORT.md RT-02"
+     "source": "overnight-20261221/wave0c-overnight-addendum/part2-late-overnight/WAVE0C-PART2-LEDGER.json#WAVE_0C2_POLICY_FREE_LEAN_REPAIR[W0C2-PRO-01].fix_specification; overnight-20261221/adversarial-stats-and-redteam/redteam-10batches-astra/REDTEAM-REPORT.md RT-02",
+     "blob_v0110": "7101259f4d83af57f6ab557db892cf10be408b44",
+     "hunk_v0110": "@@ -19,2 +19,3 @@ Source-role direction within and across layers:\n   Root     -> imports Spec, Thm, Examples, Root\n+  Proof    -> only the platform arithmetic bridge, importing Spec.Platform.Arch alone\n \n@@ -115,2 +116,3 @@ ALLOWED_IMPORT_ROLES = {\n     \"Examples\": {\"Spec\", \"Thm\", \"Examples\"},\n+    \"Proof\": {\"Spec\"},\n     \"Root\": {\"Spec\", \"Thm\", \"Examples\", \"Root\"},\n@@ -831,2 +833,9 @@ _BRANCH_PATHS = {\n \n+PLATFORM_RANK = {\n+    \"Arch\": \"Basics\", \"Clock\": \"Safety\", \"Entropy\": \"Safety\", \"Memory\": \"Profile\",\n+    \"Ordering\": \"Profile\", \"Dma\": \"Profile\", \"Faults\": \"Profile\", \"Contract\": \"Safety\",\n+}\n+BRIDGE = \"UPProtocol.Proof.Platform.AeneasBridge\"\n+\n+\n def classify_module(mod: str) -> tuple[str, str]:\n@@ -837,2 +846,4 @@ def classify_module(mod: str) -> tuple[str, str]:\n         raise ValueError(f\"Unclassified UPProtocol module: {mod}\")\n+    if mod == BRIDGE:\n+        return \"Basics\", \"Proof\"\n     role = parts[1]\n@@ -841,2 +852,7 @@ def classify_module(mod: str) -> tuple[str, str]:\n     domain = parts[2]\n+    if domain == \"Platform\":\n+        if (len(parts) != 4 or parts[3] not in PLATFORM_RANK or\n+                (role == \"Examples\" and parts[3] != \"Contract\")):\n+            raise ValueError(f\"Unknown Platform leaf: {mod}\")\n+        return PLATFORM_RANK[parts[3]], role\n     if domain == \"Prelude\":\n@@ -1447,2 +1463,4 @@ def main() -> int:\n         ext_imps = [i for i in imps if i not in local_imps]\n+        if mod == BRIDGE and imps != [\"UPProtocol.Spec.Platform.Arch\"]:\n+            import_violations.append({\"from\": mod, \"reason\": \"Bridge requires only Arch\"})\n         for ext in ext_imps:\n@@ -1537,2 +1555,12 @@ def main() -> int:\n \n+    # Keep the entire dependency closure clean, including indirect profile imports.\n+    protobuf = \"UPProtocol.Spec.Wires.Protobuf\"\n+    reaches_wire = {protobuf}\n+    for mod in topo_order:\n+        if reaches_wire.intersection(modules[mod][\"local_imports\"]):\n+            reaches_wire.add(mod)\n+            if mod == BRIDGE or mod.split(\".\")[2:3] == [\"Platform\"]:\n+                import_violations.append({\"from\": mod, \"to\": protobuf,\n+                                          \"reason\": \"Platform reaches Protobuf\"})\n+\n     # Check neutral layer citation and vocabulary purity\n",
+     "reason_v0110": "v0.11.0 classifies the exact platform paths and excludes transitive Protobuf imports."
     },
     "scripts/verify.sh": {
      "blob_before": "11a919147f564ecf50ea25f9dfab54674c5c6e73",
@@ -14630,7 +14859,10 @@
      "hunk_v090": "@@ -140,3 +140,3 @@ def successPath (name : Name) : List SuccessStep :=\n        .arm 1 [``UPProtocol.Wires.E2E.newSender], .dep true]\n-  | _ => [] -- Both E03 records are direct results.\n+  | _ => []\n \n@@ -185,14 +185,2 @@ def codecGoal (decode : MetadataDecoder) (phase : TransmitPhase)\n \n-def tokenGoal : Prop := tokenBytesValid e03Decoded [0, 0x61, 0x62, 0x63] (some (1, 3)) = true\n-def coreGoal : Prop := setup e03Route e03Cap = none\n-def profileGoal (p : ProfileHandle) : Prop :=\n-  (p.serializedE2E = true \u2192 p.declared.wire = .serialized) \u2227\n-  (normalizePayload p.direction p.declared p.outerMin p.inputSpec p.role).toOption =\n-    some p.payload \u2227\n-  failedSpecMinimum p.direction p.payload.route p.core.capability p.payload.spec p.bindingMin =\n-    none \u2227\n-  p.payload.route =\n-    effectiveRouteForSpec p.direction p.declared p.payload.spec p.payload.senderMin \u2227\n-  Metadata.routeMinimum p.payload.route .sendOnly p.payload.senderMin = p.payload.spec.sendMin\n-\n def routeGoal (r : SendingRole) : Prop := UPProtocol.Wires.E2E.validRouteKey r.key = true\n@@ -266,12 +254,2 @@ def checkResult (name : Name) (b : Expr) : MetaM Unit := do\n   match name with\n-  | `e03PrefixedWitness =>\n-    let token \u2190 fieldArg b ``MetadataEncodingWitness `tokenOk\n-    unless (\u2190 inferType b) == mkApp2 (mkConst ``MetadataEncodingWitness)\n-        (mkConst ``e03Route) (mkConst ``e03PrefixedDecoder) do\n-      throwError \"Wrong witness indices\"\n-    checkGoal token (mkConst ``tokenGoal)\n-  | `e03SendHandle =>\n-    let core \u2190 fieldArg b ``ProfileHandle `core\n-    checkGoal (\u2190 fieldArg core ``Handle `admitted) (mkConst ``coreGoal)\n-    checkGoal (\u2190 fieldArg b ``ProfileHandle `admitted) (mkApp (mkConst ``profileGoal) b)\n   | _ =>\n@@ -344,5 +322,2 @@ def evidenceAt (name : Name) (result : Syntax) (pos : String.Pos.Raw) : Bool :=\n   match name with\n-  | `e03PrefixedWitness => return direct (recordField result `tokenOk)\n-  | `e03SendHandle =>\n-    return ctorArg (recordField result `core) 2 || direct (recordField result `admitted)\n   | `openBoundSender =>\n",
      "reason": "verify.sh successPath grantTransmit guards 8 -> 9 (the nine-guard success path)",
      "reason_v090": "v0.9.0 drops the E03 tokenGoal/coreGoal/profileGoal audit cases (HOLD-086 moved the fixtures to Thm)",
-     "source": "overnight-20261221/wave0c-overnight-addendum/part2-late-overnight/WAVE0C-PART2-LEDGER.json#WAVE_0C2_POLICY_FREE_LEAN_REPAIR[W0C2-PRO-01].fix_specification; overnight-20261221/adversarial-stats-and-redteam/redteam-10batches-astra/REDTEAM-REPORT.md RT-02"
+     "source": "overnight-20261221/wave0c-overnight-addendum/part2-late-overnight/WAVE0C-PART2-LEDGER.json#WAVE_0C2_POLICY_FREE_LEAN_REPAIR[W0C2-PRO-01].fix_specification; overnight-20261221/adversarial-stats-and-redteam/redteam-10batches-astra/REDTEAM-REPORT.md RT-02",
+     "blob_v0110": "0269554427234f71c517b67677ad7e4e86714879",
+     "hunk_v0110": "@@ -35,3 +35,3 @@ run_clean() {\n \n-run_clean lake build UPProtocol\n+run_clean lake --wfail build UPProtocol +UPProtocol.Proof.Platform.AeneasBridge\n \n@@ -39,2 +39,3 @@ echo \"[4/6] Running independent full kernel replay (lake env leanchecker --fresh\n run_clean lake env leanchecker --fresh UPProtocol\n+run_clean lake env leanchecker --fresh UPProtocol.Proof.Platform.AeneasBridge\n echo \"LEANCHECKER_REPLAY=PASS\"\n@@ -90,2 +91,3 @@ import Lean\n import UPProtocol\n+import UPProtocol.Proof.Platform.AeneasBridge\n \n",
+     "reason_v0110": "v0.11.0 builds, replays and audits the separate arithmetic bridge alongside the public root."
     }
    },
    "authorization_required": [
@@ -17979,6 +18211,162 @@
      "removed_or_rewritten": 5,
      "added_or_rewritten": 5,
      "reason": "v0.9.0 evaluation safety (HOLD-041, HOLD-086): 5 #guard checks read the `pa5AdmittedHandle`, `zcResponse?`, `nativeHandle?` and `cycles` fixtures as `Option` (`match` / `Option.any`) instead of evaluating `Option.get` on a possibly refused fixture; guard meaning unchanged"
+    }
+   }
+  },
+  {
+   "schema": "ci-guard-census/2",
+   "totals": {
+    "files": 165,
+    "guards": 4655,
+    "upprotocol_guards": 4429,
+    "upprotocolci_guards": 226
+   },
+   "census_sha256": "3e0188ce32734b7b85876f2e929f816911c4ae4772ecb2099b73bcf9bc3e7d69",
+   "tree": "UPProtocol + UPProtocolCI at v0.9.0 (pre-holdout-freeze-v090; UPProtocol tree 5dd6560f17e060d2aa499d4aea152cfe49b7a956, UPProtocolCI tree 595a0f02514d35a52dea501c732f43f73d70fc36)",
+   "commit": "v0.9.0",
+   "superseded_by": "v0.11.0 (platform contract, UPProtocol tree 8149e5f94430c7f9c6193c8feda2f68cabe01c86, UPProtocolCI tree 595a0f02514d35a52dea501c732f43f73d70fc36)",
+   "reason": "Additional platform source modules and executable controls. All prior guard hashes retained.",
+   "changes": {
+    "UPProtocol/Examples/Platform/Contract.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      125
+     ]
+    },
+    "UPProtocol/Proof/Platform/AeneasBridge.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Arch.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Clock.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Contract.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Dma.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Entropy.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Faults.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Memory.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Platform/Ordering.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Spec/Safety/RpcClock.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Arch.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Clock.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Contract.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Dma.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Entropy.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Faults.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Memory.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Platform/Ordering.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
+    },
+    "UPProtocol/Thm/Safety/RpcClock.lean": {
+     "kind": "added",
+     "guards": [
+      0,
+      0
+     ]
     }
    }
   }

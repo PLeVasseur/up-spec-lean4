@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Wave 0A CI gate for the UPProtocolCI companion library (stdlib only), revision 3.2.3.
+"""Wave 0A CI gate for the UPProtocolCI companion library (stdlib only), revision 3.2.4.
+
+Revision 3.2.4 (v0.11.0) checks the 180-module, 488-edge graph and adds one recorded
+script pair. Reverse hunk_v0110 before hunk_v090 to reconstruct the same pre-0J fixture.
+The synchronized edit permission still applies only from blob_before to blob_after.
 
 Revision 3.2.3 (v0.9.0) keeps every gate and baseline rule of 3.2.2. It changes one self-test
 fixture and how a check_layering.py that cannot be loaded is reported:
@@ -926,7 +930,8 @@ def reverse_patch(new: bytes, patch: str) -> bytes | None:
 
 
 # Recorded states of a synchronized script pair, newest first, with the patch that produced each.
-SCRIPT_STATES = (("blob_v090", "hunk_v090"), ("blob_after", "hunk"), ("blob_before", None))
+SCRIPT_STATES = (("blob_v0110", "hunk_v0110"),
+                 ("blob_v090", "hunk_v090"), ("blob_after", "hunk"), ("blob_before", None))
 
 
 def script_states(edits: dict, entries: dict) -> tuple[list[tuple[str, dict[str, bytes]]], str]:
@@ -2959,14 +2964,14 @@ def check_all(args) -> int:
     try:
         rc, out = run(py + [layering], root, env, log)
         line = next((x for x in out.splitlines() if x.startswith("LAYERING_CHECK=")), "")
-        step("check_layering.py", rc == 0 and "MODULES=160 " in line and "EDGES=430 " in line,
+        step("check_layering.py", rc == 0 and "MODULES=180 " in line and "EDGES=488 " in line,
              line[:90])
         rc, out = run(py + [layering, "--source-scan"], root, env, log)
     finally:
         if pinned_layering:
             pinned_layering.unlink(missing_ok=True)
     line = next((x for x in out.splitlines() if x.startswith("SOURCE_SCAN_FILES=")), "")
-    step("check_layering.py --source-scan", rc == 0 and line.startswith("SOURCE_SCAN_FILES=160 "),
+    step("check_layering.py --source-scan", rc == 0 and line.startswith("SOURCE_SCAN_FILES=180 "),
          line[:90])
     step("ci-layering", ci_layering(root, pin) == 0, "UPProtocolCI tree rules")
     rc, out = run(["lake", "build", "--wfail", "UPProtocol", "UPProtocolCI"], root, env, log)
@@ -5434,8 +5439,8 @@ def self_test(args) -> int:
         # The synchronized-edit cases run on a known preimage instead: a fixture commit that
         # reverse-applies the recorded hunks, accepted only if it reproduces both recorded
         # before-blobs exactly. A pre-0J base is its own preimage.
-        # CI-META-V3.2.3 (v0.9.0): the base must be one of the three recorded states of the pair
-        # (pre-0J, post-0J, landed v0.9.0): both blobs exact and both modes 100755. Any other base
+        # The base must be one recorded pair (pre-0J, post-0J, v0.9.0 or v0.11.0).
+        # Both blobs must match exactly and both modes must be 100755. Any other base
         # state fails closed. script_states() undoes the recorded patches on the base's own bytes
         # and checks every step against the recorded blob ids; no historical Git object is read.
         def write_pair(files: dict, mode: int = 0o755):

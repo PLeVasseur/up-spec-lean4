@@ -17,6 +17,7 @@ Source-role direction within and across layers:
   Thm      -> imports ONLY Spec, Thm (never Examples or Root)
   Examples -> imports ONLY Spec, Thm, Examples (never Root)
   Root     -> imports Spec, Thm, Examples, Root
+  Proof    -> only the platform arithmetic bridge, importing Spec.Platform.Arch alone
 
 The code checks share the Lean lexer `lex_lean`. It preserves lines and offsets, treats comments
 as whitespace, shields quoted names and literal text and exposes interpolated expressions.
@@ -113,6 +114,7 @@ ALLOWED_IMPORT_ROLES = {
     "Spec": {"Spec"},
     "Thm": {"Spec", "Thm"},
     "Examples": {"Spec", "Thm", "Examples"},
+    "Proof": {"Spec"},
     "Root": {"Spec", "Thm", "Examples", "Root"},
 }
 
@@ -829,16 +831,30 @@ _BRANCH_PATHS = {
 }
 
 
+PLATFORM_RANK = {
+    "Arch": "Basics", "Clock": "Safety", "Entropy": "Safety", "Memory": "Profile",
+    "Ordering": "Profile", "Dma": "Profile", "Faults": "Profile", "Contract": "Safety",
+}
+BRIDGE = "UPProtocol.Proof.Platform.AeneasBridge"
+
+
 def classify_module(mod: str) -> tuple[str, str]:
     if mod == "UPProtocol":
         return "Root", "Root"
     parts = mod.split(".")
     if len(parts) < 3 or parts[0] != "UPProtocol":
         raise ValueError(f"Unclassified UPProtocol module: {mod}")
+    if mod == BRIDGE:
+        return "Basics", "Proof"
     role = parts[1]
     if role not in ("Spec", "Thm", "Examples"):
         raise ValueError(f"Unknown source role '{role}' in module '{mod}'")
     domain = parts[2]
+    if domain == "Platform":
+        if (len(parts) != 4 or parts[3] not in PLATFORM_RANK or
+                (role == "Examples" and parts[3] != "Contract")):
+            raise ValueError(f"Unknown Platform leaf: {mod}")
+        return PLATFORM_RANK[parts[3]], role
     if domain == "Prelude":
         return "Prelude", role
     if domain == "Basics":
@@ -1445,6 +1461,8 @@ def main() -> int:
         malformed_imports.extend(bad)
         local_imps = [i for i in imps if i == "UPProtocol" or i.startswith("UPProtocol.")]
         ext_imps = [i for i in imps if i not in local_imps]
+        if mod == BRIDGE and imps != ["UPProtocol.Spec.Platform.Arch"]:
+            import_violations.append({"from": mod, "reason": "Bridge requires only Arch"})
         for ext in ext_imps:
             if not external_import_allowed(path, ext):
                 import_violations.append(
@@ -1534,6 +1552,16 @@ def main() -> int:
             if indegree[v] == 0:
                 q.append(v)
     cycles_detected = len(topo_order) != len(modules)
+
+    # Keep the entire dependency closure clean, including indirect profile imports.
+    protobuf = "UPProtocol.Spec.Wires.Protobuf"
+    reaches_wire = {protobuf}
+    for mod in topo_order:
+        if reaches_wire.intersection(modules[mod]["local_imports"]):
+            reaches_wire.add(mod)
+            if mod == BRIDGE or mod.split(".")[2:3] == ["Platform"]:
+                import_violations.append({"from": mod, "to": protobuf,
+                                          "reason": "Platform reaches Protobuf"})
 
     # Check neutral layer citation and vocabulary purity
     for mod, info in sorted(modules.items()):

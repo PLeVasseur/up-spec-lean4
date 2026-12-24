@@ -1,4 +1,4 @@
-# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.10.0`)
+# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.11.0`)
 
 This project models Eclipse uProtocol in Lean 4.36.0. The [root module](UPProtocol.lean)
 imports the executable definitions, proofs, counterexamples and walkthroughs for the sealed
@@ -26,6 +26,21 @@ The engineering guides connect the model to source clauses and explain the scope
 4. [Execution](docs/04-execution.md) covers RPC, streaming, subscriptions, discovery and uTwin.
 5. [Safety and composition](docs/05-safety.md) follows a protected Publish route from setup
    through replay checks, timing and cleanup.
+6. [Platform](docs/06-platform.md) maps installation checks to proofs and deployment evidence.
+
+## Platform contract in v0.11.0
+
+The [platform modules](UPProtocol/Spec/Platform/) state what a binding must supply for
+one installation. [Admission](UPProtocol/Spec/Platform/Contract.lean) checks the target,
+placement, providers, access, ordering, recovery and evidence identity in order.
+The [installation theorem](UPProtocol/Thm/Platform/Contract.lean) also requires the
+original checked installer and linked-image release gate. The
+[examples](UPProtocol/Examples/Platform/Contract.lean) exercise eight modeled installations
+across five target families. Hardware, timers, device completion and actual scheduling
+remain external obligations. See the [traceability matrix](docs/06-platform.md).
+
+The 5,565 existing source theorems keep their statements, proofs and locations.
+The new leaves add 143 theorems and 125 executable controls.
 
 ## Route diagnostics and scheduled returns in v0.10.0
 
@@ -44,8 +59,8 @@ generations, coalesced notifications, cancellation and the deadline boundary. Th
 conditional composition laws over the existing transitions. They establish no runtime
 scheduling guarantee or Rust implementation conformance.
 
-All 5,523 v0.9.1 source theorems retain their statements and proofs. This version adds 42
-and keeps the executable Spec unchanged. The targeted v0.10.0 controls are separate from
+All 5,523 v0.9.1 source theorems retain their statements and proofs. Version 0.10.0 added 42
+and kept the executable Spec unchanged. The targeted v0.10.0 controls are separate from
 the [historical holdout results](#holdout-results).
 
 ## Verification
@@ -79,23 +94,24 @@ The source checker parses split and comment-separated imports, checks the layer 
 dependency graph and rejects late imports. Direct external imports may use `Std` or its
 submodules anywhere. Only the [Safety example](UPProtocol/Examples/Safety.lean) may also import
 `Lean` itself. The verifier compares the project and external edges with Lean's module headers,
-excluding implicit `Init`, and checks that the root reaches every source module.
+excluding implicit `Init`. The public root and the isolated arithmetic bridge together reach
+every source module. No public module imports the bridge.
 
-After `lake build UPProtocol`, `lake env leanchecker --fresh UPProtocol` replays the entire import
-closure in a fresh kernel environment. The `Lean.collectAxioms` audit covers every declaration
+Lake builds both roots by default. The verifier runs `lake env leanchecker --fresh` separately
+on `UPProtocol` and `UPProtocol.Proof.Platform.AeneasBridge`. The `Lean.collectAxioms` audit covers every declaration
 defined in the project modules. Its only permitted dependencies on axioms are `propext`,
 `Classical.choice` and `Quot.sound`.
 
-## Verified v0.10.0 counts
+## Verified v0.11.0 counts
 
 | Pinned check | Result |
 | --- | --- |
-| Source and elaborated graph | 160 modules, 430 project edges, acyclic, exact parity |
-| Source | 5,565 theorems and 4,429 `#guard` commands, excluding `#guard_msgs` |
+| Source and elaborated graph | 180 modules, 488 project edges, acyclic, exact parity |
+| Source | 5,708 theorems and 4,554 `#guard` commands, excluding `#guard_msgs` |
 | Snapshot | 9,878 distinct SIDs, 4,505 citations, 0 stale, 0 missing |
-| Kernel declarations | 54,564 total, including compiler-generated declarations |
-| Theorem constants and definitions | 24,644 theorems and 25,878 definitions |
-| Other kernel declarations | 879 inductives, 2,283 constructors and 880 recursors |
+| Kernel declarations | 56,546 total, including compiler-generated declarations |
+| Theorem constants and definitions | 25,557 theorems and 26,754 definitions |
+| Other kernel declarations | 923 inductives, 2,388 constructors and 924 recursors |
 | Trust audit | 0 project axioms, 0 opaque declarations, 0 disallowed dependencies |
 
 ## Holdout results

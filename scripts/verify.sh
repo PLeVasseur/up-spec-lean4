@@ -33,10 +33,11 @@ run_clean() {
   fi
 }
 
-run_clean lake build UPProtocol
+run_clean lake --wfail build UPProtocol +UPProtocol.Proof.Platform.AeneasBridge
 
 echo "[4/6] Running independent full kernel replay (lake env leanchecker --fresh UPProtocol)..."
 run_clean lake env leanchecker --fresh UPProtocol
+run_clean lake env leanchecker --fresh UPProtocol.Proof.Platform.AeneasBridge
 echo "LEANCHECKER_REPLAY=PASS"
 
 echo "[5/6] Kernel-level Lean.collectAxioms audit and elaborated import-graph parity check..."
@@ -88,6 +89,7 @@ PY3
 cat <<'LEAN'
 import Lean
 import UPProtocol
+import UPProtocol.Proof.Platform.AeneasBridge
 
 open Lean
 
