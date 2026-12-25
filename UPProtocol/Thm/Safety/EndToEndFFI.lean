@@ -781,7 +781,7 @@ theorem install_requires_operation (b : Boundaries) (p actual : Package) (s : Se
     missing_operation_not_established s d x op analysis mem missing]
 
 /-- (`req~ssr-qos-ttl-checked-at-arrival~1`, `req~ssr-qos-ttl-one-cause~1`,
-`req~ssr-qos-ttl-refused-no-e2e-header-check~1`, LRC-83): a push offer refused by expiry
+`req~ssr-qos-ttl-refused-no-e2e-header-check~1`): a push offer refused by expiry
 or clock check stops its execution trace at `.ttl` and never lists `.protection`. -/
 theorem push_offer_expired_stops_at_ttl (p : Package) (s : Receiver p) (e : Envelope)
     (wall : Option Nat) (a : QueueArrival) (why : Fault)
@@ -794,7 +794,7 @@ theorem push_offer_expired_stops_at_ttl (p : Package) (s : Receiver p) (e : Enve
     AdmissionStage.protection ∉ out.admissionStages := by
   simp [step, planStep, offerPlan, arrivalCheckTrace, hPush, pushCheckTrace, hPre, hExp, commit]
 
-/-- (`req~ssr-qos-ttl-checked-at-arrival~1`, LRC-83): a push offer refused at preflight stops
+/-- (`req~ssr-qos-ttl-checked-at-arrival~1`): a push offer refused at preflight stops
 its execution trace at `.preflight` and lists neither `.ttl` nor `.protection`. -/
 theorem push_offer_preflight_stops_at_preflight (p : Package) (s : Receiver p) (e : Envelope)
     (wall : Option Nat) (a : QueueArrival) (why : Fault)
@@ -805,7 +805,7 @@ theorem push_offer_preflight_stops_at_preflight (p : Package) (s : Receiver p) (
     out.admissionStages = [.preflight] := by
   simp [step, planStep, offerPlan, arrivalCheckTrace, hPush, pushCheckTrace, hPre, commit]
 
-/-- (LRC-83): a zero metadata text-byte charge (`metadataWorkBytes = 0`, e.g., an empty-authority
+/-- A zero metadata text-byte charge (`metadataWorkBytes = 0`, e.g., an empty-authority
 push with no traceparent/token/sink) is independent of whether admission checks ran: a passing
 push offer still records `[.preflight, .ttl, .protection]`. -/
 theorem push_offer_zero_meta_still_records_stages (p : Package) (s : Receiver p) (e : Envelope)
@@ -829,7 +829,7 @@ theorem push_offer_zero_meta_still_records_stages (p : Package) (s : Receiver p)
   · split <;> simp
 
 /-- (`req~ssr-qos-ttl-checked-at-take~1`, `req~ssr-qos-ttl-one-cause~1`,
-`req~ssr-qos-ttl-refused-no-e2e-header-check~1`, LRC-83): an expired push take stops its trace
+`req~ssr-qos-ttl-refused-no-e2e-header-check~1`): an expired push take stops its trace
 at `.ttl`, debits a single refusal loss, and lists neither `.protection` nor `.e2eDecode`. -/
 theorem push_take_expired_stops_at_ttl (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
     (wall : Option Nat) (busy : Bool) (why : Fault)
@@ -850,7 +850,7 @@ theorem push_take_expired_stops_at_ttl (p : Package) (s : Receiver p) (i : Nat) 
     takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, commit, lossEvent,
     Plan.work, pushIdWork]
 
-/-- (LRC-83): an unprotected push take stops its trace at `.protection` without `.e2eDecode`
+/-- An unprotected push take stops its trace at `.protection` without `.e2eDecode`
 and debits a single refusal loss. -/
 theorem push_take_unprotected_stops_at_protection (p : Package) (s : Receiver p) (i : Nat)
     (e : Envelope) (wall : Option Nat) (busy : Bool) (why : Fault)
@@ -871,7 +871,7 @@ theorem push_take_unprotected_stops_at_protection (p : Package) (s : Receiver p)
     takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, hProt, commit, lossEvent,
     Plan.work, pushIdWork]
 
-/-- (`req~ssr-qos-ttl-checked-at-take~1`, `req~ssr-qos-ttl-one-cause~1`, LRC-83): an expired
+/-- (`req~ssr-qos-ttl-checked-at-take~1`, `req~ssr-qos-ttl-one-cause~1`): an expired
 pull take stops its trace at `[.preflight, .ttl]` and lists neither `.protection` nor
 `.e2eDecode`. -/
 theorem pull_take_expired_stops_at_ttl (p : Package) (s : Receiver p) (i : Nat) (e : Envelope)
@@ -910,7 +910,7 @@ theorem push_take_passing_stages_once (p : Package) (s : Receiver p) (i : Nat) (
     takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, hProt, commit, Plan.work,
     pushIdWork]
 
--- Concrete LRC-83 (`E05-13`) and Stage 5 SID guards on short-circuit admission traces:
+-- Concrete Stage 5 SID guards on short-circuit admission traces:
 private def lrc83Channel : Channel :=
   { source := { authorityName := "", typeId := 0x1234, instanceId := 1, major := 1,
                 resourceId := 0x8001 },
@@ -960,16 +960,16 @@ private def lrc83ZeroTextEnv : Envelope :=
 #guard (receiveTrace lrc83Channel {} lrc83ZeroTextEnv (some 16) false).2 == [.preflight, .ttl]
 
 
-/-! ## Image-bound strict-lock qualification and installation (`W0C-SAF-02` hardening, `CL-4A`) -/
+/-! ## Image-bound strict-lock qualification and installation -/
 
 /-- Image-bound qualification requires the setup lock to equal the image lock, on top of every
-governed `qualified` gate (`req~ssr-strict-lock~1`, `CL-4A`). -/
+governed `qualified` gate (`req~ssr-strict-lock~1`). -/
 theorem qualifiedLocked_spec (p : Package) (s : Setup) :
     qualifiedLocked p s = true ↔ s.locked = p.image.locked ∧ qualified p s = true := by
   simp [qualifiedLocked]
 
 /-- A setup whose lock differs from the package image's lock is never image-bound qualified, even
-though the governed `qualified` is invariant to `Setup.locked` (`CL-4A`). -/
+though the governed `qualified` is invariant to `Setup.locked`. -/
 theorem qualifiedLocked_rejects_drift (p : Package) (s : Setup)
     (drift : s.locked ≠ p.image.locked) :
     qualifiedLocked p s = false := by
@@ -987,7 +987,7 @@ theorem installImageBound_eq (b : Boundaries) (p actual : Package) (s : Setup) (
 /-- On a locked image, a non-`Locked` deployment state is never installed and never masked as
 `.notQualified`: once the preceding package, serial, boundary, channel and access gates pass, the
 refusal is the named setup refusal carrying the strict-lock finding
-(`req~ssr-strict-lock-deployment-data-refused~1`, `CL-4A`). -/
+(`req~ssr-strict-lock-deployment-data-refused~1`). -/
 theorem installImageBound_lock_refused (b : Boundaries) (p actual : Package) (s : Setup)
     (serial : Nat) (lockedImage : p.image.locked = true) (nonLocked : s.mode ≠ .locked) :
     (∀ r, installImageBound b p actual s serial ≠ .ok r) ∧
@@ -1013,10 +1013,10 @@ theorem installImageBound_lock_refused (b : Boundaries) (p actual : Package) (s 
             · simp
             · simp [hErr]
 
-/-! ## `HAMMER-FIX-B` `H3-01`: timely pull reports are never blocked
+/-! ## Timely pull reports are never blocked
 
-The governed report path (`reportOK`, `freshCredit`, `planStep`, `track`, `updateReports`;
-OQ-84) stays byte-identical. `stepTimely` is the receiver step that accepts and records timely
+The report path (`reportOK`, `freshCredit`, `planStep`, `track`, `updateReports`)
+stays unchanged. `stepTimely` is the receiver step that accepts and records timely
 pull reports independently of interleaved service points and later queue boundaries. -/
 
 /-- Every report the governed `reportOK` accepts is still accepted. -/
@@ -1035,7 +1035,7 @@ theorem reportAccepted_iff (p : Package) (s : Receiver p) (a : QueueReport) :
     Bool.or_eq_true, decide_eq_true_eq, Bool.false_eq_true, false_and, true_and] <;>
     constructor <;> intro h <;> omega
 
-/-- (`H3-01` prongs A, B and C, `req~ssr-binding-arrival-reports~1`): neither any monitor state
+/-- (`req~ssr-binding-arrival-reports~1`): neither any monitor state
 with the same last recorded emission (service points, publications, reads, reactions) nor any
 later queue boundary can make a fresh, stamp-valid report unacceptable. -/
 theorem timely_report_unblocked (p : Package) (s : Receiver p) (a : QueueReport)
@@ -1047,7 +1047,7 @@ theorem timely_report_unblocked (p : Package) (s : Receiver p) (a : QueueReport)
     simpa [freshCredit] using fresh
   exact (reportAccepted_iff _ _ a).2 ⟨f, stamp, .inl anchored⟩
 
-/-- (`H3-01`, `req~ssr-qos-arrival-pull~2`): every pending pull credit can be discharged: the
+/-- (`req~ssr-qos-arrival-pull~2`): every pending pull credit can be discharged: the
 report of its own queue tick stamped no earlier than the last recorded emission is accepted. -/
 theorem pending_report_dischargeable (p : Package) (s : Receiver p) (i t : Nat)
     (pull : p.timing.binding = .pull true) (acquired : i < s.binding.acquired)
@@ -1056,7 +1056,7 @@ theorem pending_report_dischargeable (p : Package) (s : Receiver p) (i t : Nat)
   refine (reportAccepted_iff p s _).2 ⟨?_, Nat.le_max_right _ _, .inl (Nat.le_max_left _ _)⟩
   simp [freshCredit, pull, acquired, pending]
 
-/-- (`H3-01`, Wave 0D `P4-X10` R2): an accepted report is committed exactly once: no refusal or
+/-- An accepted report is committed exactly once: no refusal or
 loss, one monitor advance with a monotone clock, its credit spent and every other credit, the
 queue, the owner table and the queue boundary unchanged. The next gap is anchored at the
 report's own emission tick, so the last real emission stays the ordering key for the next
@@ -1084,7 +1084,7 @@ theorem stepTimely_report_accepted (p : Package) (s : Receiver p) (a : QueueRepo
       first | rfl | exact spec.1 | exact spec.2.1 | exact spec.2.2.1 |
         (intro i hi; simp [hi]) | simp)
 
-/-- (`H3-01`): a refused report changes no monitor, credit or queue state and is named exactly:
+/-- A refused report changes no monitor, credit or queue state and is named exactly:
 `.arrivalReport` for a fresh credit with invalid stamps, `.staleReport` otherwise. -/
 theorem stepTimely_report_refused (p : Package) (s : Receiver p) (a : QueueReport)
     (bad : reportAccepted p s a = false) :
@@ -1112,7 +1112,7 @@ theorem planStep_report_none (p : Package) (s : Receiver p) (x : Input)
     all_goals rfl
   | _ => rfl
 
-/-- (`H3-01`, conservative extension): on every input whose report, if any, is not behind the
+/-- (conservative extension): on every input whose report, if any, is not behind the
 monitor or the latest queue boundary, `stepTimely` is exactly the governed `step`. -/
 theorem stepTimely_eq_step (p : Package) (s : Receiver p) (x : Input)
     (ordered : ∀ a, x = .report a → s.monitor.now ≤ a.recorded ∧ s.lastBoundary ≤ a.recorded) :
@@ -1150,7 +1150,7 @@ theorem stepTimely_eq_step (p : Package) (s : Receiver p) (x : Input)
       · rfl
     simp only [stepTimely, step, commitTimely, commit, hplan, htrack]
 
-/-- (`H3-01` deadlock freedom, Wave 0D `P4-X8`): from a state whose queue is empty, whose owner
+/-- (deadlock freedom): from a state whose queue is empty, whose owner
 cells are free and which still owes exactly one report, any accepted report makes same-backing
 reinstallation exactly a fresh installation at the next serial. The typed reinstallation is the
 image-bound installation. -/
@@ -1169,7 +1169,7 @@ theorem stepTimely_report_reinstall (b : Boundaries) (p actual : Package) (cfg :
   · simp [reinstall, serial, binding, cells, inst, empty, BindingQueue.sample, free, owed]
   · simp [reinstallChecked, serial, binding, cells, inst, empty, free, owed]
 
-/-- (`H3-01` flipped, non-vacuous, for every pull package): on the exact deadlock shape of the
+/-- (flipped, non-vacuous, for every pull package): on the exact deadlock shape of the
 probe (one credit pending at tick `10`, monitor clock and queue boundary both at `35`), the
 governed `reportOK` refuses the timely report stamped `20`, `reportAccepted` accepts it, and the
 committed step brings the gap serial up to the acquisition count. -/
@@ -1191,7 +1191,7 @@ theorem hammer_b_h3_01_blocked (p : Package) (pull : p.timing.binding = .pull tr
   obtain ⟨none_, _, _, serial, _, _, _, _, binding, _⟩ := stepTimely_report_accepted p s a ok
   exact ⟨refused, ok, none_, by rw [serial, binding]⟩
 
-/-! ## `SPW-4-SAFETY`: universal laws for `qualified`, `refusalLoss`, `lossEvent`,
+/-! ## Universal laws for `qualified`, `refusalLoss`, `lossEvent`,
 `installChecked`, `pushCheck`, `arrivalCheckTrace`, `offerPlan`, `takePlan`,
 `commit`, `commitTimely`, `runTimely`, and `observedWork` -/
 
@@ -1657,7 +1657,7 @@ theorem observedWork_take_empty_and_service (p : Package) (s : Receiver p) (i : 
       observedWork p s (.service i) out = ⟨1, 0, 0⟩ := by
   simp [observedWork, hempty]
 
-/-! ## Wave 0D `P4-X8`: every installer is closed against the image lock
+/-! ## Every installer is closed against the image lock
 
 `install` and `installChecked` keep their governed source. After the capacity correction
 (`requiredCapacity_lock_drift`) neither can succeed outside the image binding: a successful
@@ -1675,7 +1675,7 @@ theorem qualified_image_mode (p : Package) (s : Setup) (ok : qualified p s = tru
   simp only [qualified, Bool.and_eq_true] at ok
   exact ok.1.1.1.1.1.1.2
 
-/-- (`P4-X8`, requested by the Council): a successful governed installation on a locked image
+/-- A successful governed installation on a locked image
 ran the `Locked` state. -/
 theorem installChecked_locked_image_mode (b : Boundaries) (p actual : Package) (s : Setup)
     (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r)
@@ -1684,7 +1684,7 @@ theorem installChecked_locked_image_mode (b : Boundaries) (p actual : Package) (
   intro nonLocked
   exact (strict_lock_no_install b p actual s serial (.inl lockedImage) nonLocked).2 r ok
 
-/-- (`P4-X8`): a successful governed installation was prepared without refusal and qualified. -/
+/-- A successful governed installation was prepared without refusal and qualified. -/
 theorem installChecked_ok_gates (b : Boundaries) (p actual : Package) (s : Setup)
     (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r) :
     (prepare s).errors = [] ∧ qualified p s = true := by
@@ -1709,7 +1709,7 @@ theorem installChecked_ok_gates (b : Boundaries) (p actual : Package) (s : Setup
       · rename_i hQual
         exact ⟨by simpa using hEmpty, by simpa using hQual⟩
 
-/-- (`P4-X8`, governed installer closed): every successful `installChecked` is a successful
+/-- (governed installer closed): every successful `installChecked` is a successful
 image-bound installation of the same receiver. A setup whose lock flag drifted from its image
 is prepared, sized and qualified exactly as the image-bound setup, so no success escapes the
 binding (`req~ssr-strict-lock~1`). -/
@@ -1734,7 +1734,7 @@ theorem installChecked_success_image_bound (b : Boundaries) (p actual : Package)
   simp only [same, qualified_lock_irrelevant]
   exact ok
 
-/-- (`P4-X8`): every successful `install` is a successful image-bound installation. -/
+/-- Every successful `install` is a successful image-bound installation. -/
 theorem install_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
     (serial : Nat) (r : Receiver p) (ok : install b p actual s serial = some r) :
     installImageBound b p actual s serial = .ok r := by
@@ -1746,7 +1746,7 @@ theorem install_success_image_bound (b : Boundaries) (p actual : Package) (s : S
     have same : r' = r := by simpa [h, Except.toOption] using opt
     exact installChecked_success_image_bound b p actual s serial r (same ▸ h)
 
-/-- (`P4-X8`): a non-quiescent prior installation refuses typed reinstallation by name. -/
+/-- A non-quiescent prior installation refuses typed reinstallation by name. -/
 theorem reinstallChecked_not_quiescent (b : Boundaries) (p actual : Package) (s : Setup)
     (prior : Receiver p)
     (busy : (prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
@@ -1755,7 +1755,7 @@ theorem reinstallChecked_not_quiescent (b : Boundaries) (p actual : Package) (s 
       .error (.reinstallNotQuiescent prior.binding.queued.isSome) := by
   simp only [reinstallChecked, busy, ite_true]
 
-/-- (`P4-X8`, `reinstallChecked` closed): on a quiescent prior installation, typed
+/-- (`reinstallChecked` closed): on a quiescent prior installation, typed
 reinstallation is exactly the image-bound installation at the next serial. -/
 theorem reinstallChecked_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
     (prior : Receiver p)
@@ -1765,7 +1765,7 @@ theorem reinstallChecked_image_bound (b : Boundaries) (p actual : Package) (s : 
       installImageBound b p actual s (prior.instanceId + 1) := by
   simp [reinstallChecked, quiet]
 
-/-- (`P4-X8`): a successful typed reinstallation followed a quiescent prior installation and is
+/-- A successful typed reinstallation followed a quiescent prior installation and is
 an image-bound installation whose setup carried the image's own lock. -/
 theorem reinstallChecked_ok (b : Boundaries) (p actual : Package) (s : Setup)
     (prior r : Receiver p) (ok : reinstallChecked b p actual s prior = .ok r) :
@@ -1784,7 +1784,7 @@ theorem reinstallChecked_ok (b : Boundaries) (p actual : Package) (s : Setup)
     exact installChecked_locked_image_mode b p actual { s with locked := p.image.locked }
       (prior.instanceId + 1) r ok lockedImage
 
-/-- (`P4-X8`, named refusal): on a locked image, typed reinstallation with a non-`Locked`
+/-- (named refusal): on a locked image, typed reinstallation with a non-`Locked`
 deployment state never installs and is never masked as `.notQualified`
 (`req~ssr-strict-lock-deployment-data-refused~1`). -/
 theorem reinstallChecked_lock_refused (b : Boundaries) (p actual : Package) (s : Setup)
@@ -1798,7 +1798,7 @@ theorem reinstallChecked_lock_refused (b : Boundaries) (p actual : Package) (s :
   · exact ⟨fun r h => (by cases h), fun h => (by cases h)⟩
   · exact bound
 
-/-- (`P4-X8`, `reinstall` closed): every successful `reinstall` is a successful image-bound
+/-- (`reinstall` closed): every successful `reinstall` is a successful image-bound
 typed reinstallation of the same receiver. -/
 theorem reinstall_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
     (prior r : Receiver p) (ok : reinstall b p actual s prior = some r) :
@@ -1817,7 +1817,7 @@ theorem reinstall_success_image_bound (b : Boundaries) (p actual : Package) (s :
     exact bound
   · contradiction
 
-/-! ## Wave 0D `P4-X10`: reports drained before a gap check -/
+/-! ## Reports drained before a gap check -/
 
 /-- A probe checks the open gap at its own stamp. -/
 theorem checkStamp_probe (x : Probe) : (Input.observe (.probe x)).checkStamp = some x.stamp :=
@@ -1908,7 +1908,7 @@ theorem stepTimely_service_monitor (p : Package) (s : Receiver p) (stamp : Nat) 
   simp [stepTimely, planStepTimely, planStep, commitTimely, trackTimely, track, Plan.emitted,
     Movement.boundary]
 
-/-- (`P4-X10`, receiver level, drained): a service point that first dispatches the already
+/-- (receiver level, drained): a service point that first dispatches the already
 emitted report of a timely arrival charges nothing to the receiver's deadline counter. -/
 theorem runDraining_timely_no_false_miss (p : Package) (s : Receiver p) (a : QueueReport)
     (stamp : Nat) (ok : reportAccepted p s a = true) (open_ : s.monitor.credited = false)
@@ -1928,7 +1928,7 @@ theorem runDraining_timely_no_false_miss (p : Package) (s : Receiver p) (a : Que
   show stamp - a.recorded ≤ p.timing.bandEnd
   omega
 
-/-- (`P4-X10` R2, receiver level, no double count): an accepted report committed after a credited
+/-- (receiver level, no double count): an accepted report committed after a credited
 miss charges nothing and keeps its own emission tick as the next gap origin, and a service point
 up to one full band past that tick charges nothing either. The published count is never
 lowered. -/
@@ -1960,7 +1960,7 @@ theorem runTimely_late_report_no_double_count (p : Package) (s : Receiver p) (a 
   · rw [stepTimely_service_monitor, known]
     exact again.2
 
-/-- (`P4-X10` R2, receiver level, Seat 1's two-report trace): two pull credits pending at ticks
+/-- (receiver level, two-report trace): two pull credits pending at ticks
 `10` and `20`, a service point at `2000` that credits a miss before either report is recorded,
 then the reports `(10, 10)` and `(20, 20)`. The governed `reportOK` refuses both (they are behind
 the monitor clock), while `reportAccepted` accepts both because each emission is not before the

@@ -1,6 +1,6 @@
 # Transport from validation to release
 
-This chapter of the v0.7.0 model targets the sealed Stage 5 `up-spec` tree
+This chapter of the model targets the sealed Stage 5 `up-spec` tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Start with the
 [executable rules](../UPProtocol/Spec/Transport.lean),
 [proofs](../UPProtocol/Thm/Transport.lean),
@@ -18,7 +18,7 @@ Follow the [validation and listener traces](../UPProtocol/Examples/Transport.lea
 [Message.valid](../UPProtocol/Spec/Transport/Message.lean#L273) distinguishes absent payload
 from present empty bytes. The encoding must agree with presence. MQTT 5 and CloudEvents
 preserve raw `commstatus` as `Option Int32`, including negative and unrecognized values.
-`providerReply` requires a canonical `UCode` (`0..16`).
+`providerReply` requires a distinct answer ID and an explicit canonical `UCode` (`0..16`).
 `raw_priority_rejected` isolates invalid priorities. `raw_kind_rejected` covers
 unrecognized kinds. The example rejects kind 5 even with valid priority 2.
 
@@ -68,14 +68,20 @@ An error can follow exposure.
 
 ### Listener lifetime and session recovery
 
-Pull scans in arrival order. Call `startUnregister` once. On `.waiting p`, pass that
+In v0.11.2, `receive` checks pull support, filter validity, authorization and
+representability before purging denied entries and scanning in arrival order.
+Use `registerChecked`, `arriveChecked`, `startUnregisterDraining` and
+`resumeUnregisterDraining` together. The generation fence prevents registration
+from racing a drain. The following token rules also describe the compatibility
+operations used in the original controls. Call `startUnregister` once. On `.waiting p`, pass that
 exact token to `resumeUnregister`. It fixes the tuple, generation and origin. An
 unmatched caller number becomes an outside origin. Outside callers wait for all
 running invocations of that generation, including marked ones. An inside caller skips
 itself and peers that have called `unregisterListener`. Resuming checks current marks.
 After a competing removal and drainage, the old call returns `NotFound` and leaves a
 replacement intact (`outside_pending_resume_preserves_replacement`). The convenience
-wrapper `unregister` discards the token on a wait.
+wrapper `unregister` records the waiting token in `pendingUnregister`. Pass that
+same token to `resumePending` until completion. The finished call removes its token.
 
 The [filter and reconnect examples](../UPProtocol/Examples/Transport.lean#L258) exercise
 five source levels for in-vehicle Publish and ten source and sink levels for directed
@@ -169,7 +175,10 @@ A native writer initializes the value once per tenure. The next grant can initia
 again. Serialized writers can rewrite bytes (`native_write_once_history_regression`).
 Before exposure, link failure frees the grant for reuse on the same open route.
 
-A pool binds its route and capability. Generations are unbounded, with an epoch and tag
+A pool binds its route and capability. Both `step` and `stepChecked` compare the full pair
+before dispatching any event. A mismatch leaves the entire pool unchanged, including queued
+tickets and the return count. The checked result is `NotFound`.
+Generations are unbounded, with an epoch and tag
 projection. Logical byte addresses pair a route arena with a relative offset. Logical offsets
 start one stride in, so they are not zero-based byte offsets. `physicalByte` subtracts the
 leading stride and adds the backing base, and `physical_in_backing` shows that every mapped
@@ -178,9 +187,9 @@ embedding must allocate disjoint arenas and avoid reusing a live identity. A sta
 fails lookup. An unknown receiver on an open route gives `InvalidArgument`.
 Pending cleanup and each remaining receiver ticket keep backing pinned through close.
 
-[raw_history_pins](../UPProtocol/Thm/Transport/ZeroCopy.lean#L473) preserves the borrowed
+[raw_history_pins](../UPProtocol/Thm/Transport/ZeroCopy.lean#L547) preserves the borrowed
 callback invariant through raw events.
-[callback_progress](../UPProtocol/Thm/Transport/ZeroCopy.lean#L258)
+[callback_progress](../UPProtocol/Thm/Transport/ZeroCopy.lean#L319)
 shows that a running borrowed return on a consistent pool moves its ticket to pending.
 `step_consistent` and `step_evolves` show that the raw `step` keeps the full ledger from a
 consistent pool. There `history_consistent` equates checked `advance` histories with raw ones and
@@ -193,13 +202,13 @@ sequence under its premises. Fairness and real memory isolation require separate
 The binding first validates the physical envelope. Only metadata bytes and verified
 payload length cross the
 [transfer boundary](../UPProtocol/Spec/Profile/Transport/Metadata.lean#L129).
-[Admission](../UPProtocol/Spec/Profile/Transport/Metadata.lean#L262) stops at the first
+[Admission](../UPProtocol/Spec/Profile/Transport/Metadata.lean#L258) stops at the first
 failed check. It checks decoding and format, required fields, consistency of presence
 with length, route descriptors and address filters in order. The decoder is external.
 A failed decision produces no payload view. The receive path compares wire, family
 and layout once. A typed read checks the response tie where applicable, required
 sender membership and freshness before the payload and wire checks. The
-[read examples](../UPProtocol/Thm/Profile/Transport/Routes.lean#L723) call the decoder
+[read examples](../UPProtocol/Thm/Profile/Transport/Routes.lean#L725) call the decoder
 once for matching present-empty bytes and skip it for absence or an encoding mismatch.
 
 [ProfileHandle](../UPProtocol/Spec/Profile/Transport/Routes.lean#L680) binds its core to
@@ -253,8 +262,8 @@ guarantee of delivery. Setup reserves `ownerLimit ≤ returnLimit`.
 
 ### iceoryx2 samples and transmit grants
 
-The [neutral header examples](../UPProtocol/Examples/Transport.lean#L725) use a 40-byte
-native-order header. In [the boundary cases](../UPProtocol/Examples/Transport.lean#L757),
+The [neutral header examples](../UPProtocol/Examples/Transport.lean#L742) use a 40-byte
+native-order header. In [the boundary cases](../UPProtocol/Examples/Transport.lean#L774),
 `objectMax` bounds metadata length `m`, payload offset `o`, length `n` and `o + n`.
 `alignmentMax` bounds the alignment. All four fields and the mapped end must fit the
 unsigned address space. A base above the object ceiling can be legal. Padding and
@@ -272,7 +281,7 @@ the physical grant and final logical length. Shortening cannot enlarge the grant
 A fixed absent or present-empty target requires a zero request. Initialize all `L` bytes
 and write the final logical length in the header.
 
-[published_frame_self_admits](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L790)
+[published_frame_self_admits](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L827)
 starts from a successful grant, write and submission with the same decoder. It recovers
 the materialized message through `receive` under the grant's limits. The write checks
 the codec round trip, token span, attributes, format and sender floor. A preflight
@@ -293,7 +302,7 @@ Independently reserved sender storage needs separate capacity evidence. A call t
 `receiveBudgeted` examines at most one head. Pending returns and forgotten owners
 still count against receiver capacity. Reserve
 `receiverLimit ≤ returnLimit`. In the
-[shared-slot example](../UPProtocol/Thm/Profile/Transport/Routes.lean#L2829) two
+[shared-slot example](../UPProtocol/Thm/Profile/Transport/Routes.lean#L3025) two
 `stepTracked` completions increment the element and binding counts once per
 ticket, with one physical reclaim. A request or repeated observation adds no completion.
 
@@ -304,7 +313,7 @@ and `E ≥ 2H` extra endpoints. There are `S = A + E` endpoint records. With sub
 capacity `Q`, publisher slots `N` and completion capacity `Kc ≥ N`, reserve `S × Q`
 and `S × Kc` separately. Arithmetic must fit 64 bits. Budgeted routes have distinct
 identities and positive limits whose sum fits `H`. The
-[manager-only case](../UPProtocol/Thm/Profile/Transport/Routes.lean#L1429) with `H = 0`
+[manager-only case](../UPProtocol/Thm/Profile/Transport/Routes.lean#L1535) with `H = 0`
 is a separate setup path. Retired membership is bounded by `E` independently of
 physical occupancy (`raw_retired_limit_history`).
 
@@ -355,7 +364,7 @@ Endpoint mappings, allocator overhead, activation resources, ABI and the iceoryx
 
 ## SOME/IP
 
-Follow the [wire traces](../UPProtocol/Examples/Transport.lean#L770) for one deployed address.
+Follow the [wire traces](../UPProtocol/Examples/Transport.lean#L787) for one deployed address.
 [deploy](../UPProtocol/Spec/Transport/Correlation.lean#L386) checks delivery support,
 the RPC reuse boundary and identifier tables. Answer affinity selects association.
 The table includes deployed direct identifiers and sibling uses. Failure identifies
@@ -366,7 +375,7 @@ Request preparation needs a checked deployment. `assign` checks full capacity an
 held or excluded candidates first (`row6Blocked`). Then it checks for a known absent
 peer or connection. Finally `reserved` prevents reassigning a private draft or an
 unsettled assignment. It never skips a candidate. The
-[restart examples](../UPProtocol/Examples/Transport.lean#L863) contrast activated entries
+[restart examples](../UPProtocol/Examples/Transport.lean#L880) contrast activated entries
 and private drafts.
 
 The first four bytes identify an SD candidate. The stack checks framing and header
@@ -389,7 +398,7 @@ committed push until it starts or expires at dispatch. Pass the original waiting
 token to `resumeUnregisterPush`. An inside call exempts itself and marked peers.
 An outside continuation drains every running invocation of its original generation.
 A duplicate after removal returns `NotFound` and leaves any replacement intact.
-The [outside wait example](../UPProtocol/Examples/Transport.lean#L981) follows one
+The [outside wait example](../UPProtocol/Examples/Transport.lean#L1000) follows one
 history through dispatch, self-removal, re-registration and return.
 
 `retry_claims` demonstrates two attempts for one UUID.
@@ -398,7 +407,7 @@ sequence state. An FW8 refusal is re-offered on its own schedule, without backda
 due time until a terminal outcome or the deadline
 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`, `fw8_reoffer_stops_on_terminal`,
 `fw8_reoffer_schedule_terminates`, `ingest_tick_reoffers`). FW11 makes a single offer.
-[settleRequest](../UPProtocol/Spec/Transport/Translator.lean#L562) and `tick` drain
+[settleRequest](../UPProtocol/Spec/Transport/Translator.lean#L563) and `tick` drain
 pending FW11 offers through actual delivery. A full FIFO gives one counted failure.
 [timeout_not_retried](../UPProtocol/Thm/Transport/SomeIp.lean#L350) proves a second
 offer for that tenure leaves the resulting service unchanged.
@@ -474,7 +483,7 @@ Each `path:line` above is the `oft-sid` declaration line in the Stage 5 sealed t
   payload or an unachievable promise by route. Every named route encoding must occur
   in the service slots. The deployment allowlist must separately cover those slots.
   Compare `.encoding` and `.slotEncoding` in the
-  [deployment checks](../UPProtocol/Examples/Transport.lean#L933). Missing affinity
+  [deployment checks](../UPProtocol/Examples/Transport.lean#L952). Missing affinity
   and a connectionless association each name the method, server endpoint and every
   affected Client ID. Conflicting affinity is refused.
 * Zenoh maps the effective priority, so an unspecified priority becomes `DATA_LOW`
@@ -562,7 +571,7 @@ individual proofs below.
   See `set_length_after_consume_refused` and `clear_after_consume_preserved`
   (`req~utransport-zerocopy-loan-set-length-after-consume-refused~1`,
   `req~utransport-zerocopy-loan-clear-after-consume-preserved~1`).
-* The [SOME/IP-SD example](../UPProtocol/Examples/Transport.lean#L1389) uses a
+* The [SOME/IP-SD example](../UPProtocol/Examples/Transport.lean#L1391) uses a
   selector policy that correlates each admitted result by peer, service, instance,
   major version, event group and echoed counter against the complete attempt
   history (`dsn~up-transport-someip-sub-selector-correlation~2`). An ambiguous
@@ -571,3 +580,19 @@ individual proofs below.
   (`sd_ingest_attribution`).
 * Every transport SID and `path:line` citation in this chapter resolves in the Stage 5 sealed
   tree `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`.
+
+
+## Checked delivery and return in v0.11.2
+
+[Owned.receiveChecked](../UPProtocol/Spec/Transport/Owned.lean) requires a bound route.
+[Owned.takeBudgeted](../UPProtocol/Spec/Profile/Transport/Owned.lean) also checks receiver
+credit before taking a delivery. Use `returnBound` to settle it on its original binding.
+Both ZeroCopy steps use `takeNextChecked`. Legacy `Owned.receive`, `receiveBudgeted`
+and `Classic.register` remain compatibility functions for held controls.
+
+[closePort](../UPProtocol/Spec/Safety/Custody.lean) puts queued tickets into pending
+returns. Repeating a close leaves that debt unchanged. The closed flag stops ingress.
+Joining also requires callback completion and an empty physical ticket ledger.
+[The conservation proofs](../UPProtocol/Thm/Safety/Custody.lean) count quarantined
+items once inside the pending total. Sealing each direction captures its own last
+ordinal. Confirmation releases occupancy while lifetime issuance stays spent.

@@ -3,7 +3,7 @@
 This guide follows a message from its typed representation to a checked send, an RPC outcome and
 the release of its storage. The model is wire-format agnostic: byte-level readers and writers are
 wire formats, and the Protobuf one is described in the
-[Wires chapter](03-wires.md#protobuf-wire-format). This v0.7.0 model targets the sealed Stage 5
+[Wires chapter](03-wires.md#protobuf-wire-format). This model targets the sealed Stage 5
 `up-spec` tree `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Line numbers beside specification IDs
 locate the declarations in that tree. Lean links point to the source of each result.
 
@@ -56,7 +56,7 @@ logging and runtime authorization are external inputs or duties.
 Service type zero is eligible for a core assignment. Eligibility alone grants no identity. Method
 IDs run from `0001` to `7FFF` and topic IDs from `8000` to `FFFE`. See
 `up-core-api/uprotocol/uoptions.proto:55–63,104–110,240–245`.
-[`option_options`](../UPProtocol/Examples/Basics.lean#L1194) tests zero independently for service,
+[`option_options`](../UPProtocol/Examples/Basics.lean#L1199) tests zero independently for service,
 method and released major. [`option_roles`](../UPProtocol/Thm/Basics/UUri.lean#L165) relates
 eligible triples to address roles. The concrete major range is 0–254 and releases start at 1. At 254
 a breaking change requires a new identity, as shown by
@@ -100,7 +100,7 @@ they are in [`Spec/Wires/Protobuf.lean`](../UPProtocol/Spec/Wires/Protobuf.lean)
 
 Absent attributes and an absent payload remain distinct from present values. A present zero-length
 payload is `some []`. A fieldless success payload is the selected codec's `encodeEmpty`, which need
-not be empty ([`outcome_bytes_empty`](../UPProtocol/Thm/Basics/Rpc.lean#L661)). An omitted TTL and
+not be empty ([`outcome_bytes_empty`](../UPProtocol/Thm/Basics/Rpc.lean#L670)). An omitted TTL and
 explicit zero have the same meaning.
 [`ttl_presence_loss`](../UPProtocol/Thm/Basics/UAttributes.lean#L87) demonstrates the lost
 distinction and [`ttl_semantics`](../UPProtocol/Thm/Basics/UAttributes.lean#L91) proves equal expiry
@@ -169,13 +169,13 @@ type. The body is the selected codec's `encodeEmpty`: in
 [`fieldless_codec_governs`](../UPProtocol/Examples/Basics.lean#L278) a framed codec's eight-octet
 body conforms, while a zero-length or absent body fails that contract. The Protobuf case, whose
 `encodeEmpty` is empty, is in the [Wires chapter](03-wires.md#protobuf-wire-format).
-[`clientKey_control`](../UPProtocol/Examples/Basics.lean#L1099) instead uses an omitted status and
+[`clientKey_control`](../UPProtocol/Examples/Basics.lean#L1104) instead uses an omitted status and
 no payload. The accepted client result preserves that absence. Operations with other body contracts
 follow their own representation rules.
 
 [`reply_passes`](../UPProtocol/Thm/Basics/Rpc.lean#L53) assumes a valid request, a v7 response ID
-and a well-formed outcome. [`production_fresh`](../UPProtocol/Thm/Basics/Rpc.lean#L63) additionally
-shows that successful [`produce?`](../UPProtocol/Spec/Basics/Rpc.lean#L121) extends the history with
+and a well-formed outcome. [`production_fresh`](../UPProtocol/Thm/Basics/Rpc.lean#L64) additionally
+shows that successful [`produce?`](../UPProtocol/Spec/Basics/Rpc.lean#L124) extends the history with
 an ID distinct from the request and prior issues.
 
 > - `basics/error_model.adoc`
@@ -187,18 +187,18 @@ an ID distinct from the request and prior issues.
 ### Error details
 
 A nonzero outer signed code determines failure.
-[`failure_preserved`](../UPProtocol/Thm/Basics/Rpc.lean#L139) keeps that code even when unknown.
+[`failure_preserved`](../UPProtocol/Thm/Basics/Rpc.lean#L140) keeps that code even when unknown.
 With extraction enabled for the status codec's announced encoding (2 for Protobuf), the receiver
 labels equal codes as `.matched`. A different
 code, including implicit zero from an empty status, is `.diagnosticOnly`. Malformed bytes,
 unsupported encoding, disabled extraction or a missing body give `.absent`. See
-[`interpret_mismatch_diagnostic`](../UPProtocol/Thm/Basics/Rpc.lean#L155) and
-[`admitted_error_status_exact`](../UPProtocol/Thm/Basics/Rpc.lean#L348).
+[`interpret_mismatch_diagnostic`](../UPProtocol/Thm/Basics/Rpc.lean#L156) and
+[`admitted_error_status_exact`](../UPProtocol/Thm/Basics/Rpc.lean#L357).
 
 For the offline outcome with a supplied detail and any lawful codec,
-[`produced_error_decodes_matching`](../UPProtocol/Thm/Basics/Rpc.lean#L84) connects successful
+[`produced_error_decodes_matching`](../UPProtocol/Thm/Basics/Rpc.lean#L85) connects successful
 production to a decodable status matching the header.
-[`malformed_detail_refused`](../UPProtocol/Thm/Basics/Rpc.lean#L73) rules out production of a
+[`malformed_detail_refused`](../UPProtocol/Thm/Basics/Rpc.lean#L74) rules out production of a
 status the codec cannot represent. The Protobuf status codec, its round trips and its length
 limits are in the [Wires chapter](03-wires.md#protobuf-wire-format).
 
@@ -214,25 +214,25 @@ limits are in the [Wires chapter](03-wires.md#protobuf-wire-format).
 
 ### Correlation, delivery and acceptance
 
-[`clientKey_iff`](../UPProtocol/Thm/Basics/Rpc.lean#L195) requires response type, a present matching
+[`clientKey_iff`](../UPProtocol/Thm/Basics/Rpc.lean#L204) requires response type, a present matching
 request ID and exactly reversed endpoints in the client's address space. The caller supplies any
-configured address translation. [`clientKey_ignores_copies`](../UPProtocol/Thm/Basics/Rpc.lean#L202)
+configured address translation. [`clientKey_ignores_copies`](../UPProtocol/Thm/Basics/Rpc.lean#L211)
 separates the response's own ID, status, priority and TTL from that key.
-[`consumeWith`](../UPProtocol/Spec/Basics/Rpc.lean#L187) checks admission and correlation before
-interpreting status. [`neutralAdmission`](../UPProtocol/Spec/Basics/Rpc.lean#L182) permits every
+[`consumeWith`](../UPProtocol/Spec/Basics/Rpc.lean#L190) checks admission and correlation before
+interpreting status. [`neutralAdmission`](../UPProtocol/Spec/Basics/Rpc.lean#L185) permits every
 message at the admission step.
-[`uncorrelated_keeps_pending`](../UPProtocol/Thm/Basics/Rpc.lean#L402) assumes the active call is
+[`uncorrelated_keeps_pending`](../UPProtocol/Thm/Basics/Rpc.lean#L411) assumes the active call is
 within its deadline.
 
-[`deliver_iff`](../UPProtocol/Thm/Basics/Rpc.lean#L218) gives the wall-clock delivery test for a
+[`deliver_iff`](../UPProtocol/Thm/Basics/Rpc.lean#L227) gives the wall-clock delivery test for a
 message with attributes. Zero TTL skips the ID lookup. A positive TTL requires a v7 timestamp with
-`wall ≤ timestamp + ttl`. In [`clientKey_noOwnId`](../UPProtocol/Examples/Basics.lean#L1113) the
+`wall ≤ timestamp + ttl`. In [`clientKey_noOwnId`](../UPProtocol/Examples/Basics.lean#L1118) the
 positive-TTL reply lacks a timestamp, so delivery fails and the later observation times out. The
 neutral transition does not invoke send validation.
-[`clientKey_deadline`](../UPProtocol/Examples/Basics.lean#L1118) crosses absent, v4 and v7 IDs with
+[`clientKey_deadline`](../UPProtocol/Examples/Basics.lean#L1123) crosses absent, v4 and v7 IDs with
 both TTL cases at the call deadline.
-[`v4_zero_ttl_response_commits`](../UPProtocol/Thm/Basics/Rpc.lean#L484) gives a neutral zero-TTL
-control. [`expired_not_delivered`](../UPProtocol/Thm/Basics/Rpc.lean#L258) proves rejection strictly
+[`v4_zero_ttl_response_commits`](../UPProtocol/Thm/Basics/Rpc.lean#L493) gives a neutral zero-TTL
+control. [`expired_not_delivered`](../UPProtocol/Thm/Basics/Rpc.lean#L267) proves rejection strictly
 beyond a positive TTL. Admission can still enforce additional requirements.
 
 > - `basics/uattributes.adoc`
@@ -240,27 +240,27 @@ beyond a positive TTL. Admission can still enforce additional requirements.
 >   - L357 · `dsn~up-attributes-ttl~2`
 >   - L946 · `dsn~up-attributes-client-response-match~2`
 
-[`classifyArrival`](../UPProtocol/Spec/Basics/Rpc.lean#L292) takes an admission policy, arrival
+[`classifyArrival`](../UPProtocol/Spec/Basics/Rpc.lean#L295) takes an admission policy, arrival
 kind, wall time and message.
-[`classifyArrival_received_iff`](../UPProtocol/Thm/Basics/Rpc.lean#L429) requires admission,
+[`classifyArrival_received_iff`](../UPProtocol/Thm/Basics/Rpc.lean#L438) requires admission,
 delivery and an explicitly accepted terminal response to produce `.received`. Correlation and the
-separate invocation deadline remain for [`advanceWith`](../UPProtocol/Spec/Basics/Rpc.lean#L303) to
-check. [`classified_refusal_held`](../UPProtocol/Thm/Basics/Rpc.lean#L447) maps a failed admission
-to a held event. [`nonterminal_pending`](../UPProtocol/Thm/Basics/Rpc.lean#L311) equates a held
+separate invocation deadline remain for [`advanceWith`](../UPProtocol/Spec/Basics/Rpc.lean#L306) to
+check. [`classified_refusal_held`](../UPProtocol/Thm/Basics/Rpc.lean#L456) maps a failed admission
+to a held event. [`nonterminal_pending`](../UPProtocol/Thm/Basics/Rpc.lean#L320) equates a held
 event with observation under neutral admission.
-[`rpcState_advisory`](../UPProtocol/Examples/Basics.lean#L1140) holds status 10 fixed across
+[`rpcState_advisory`](../UPProtocol/Examples/Basics.lean#L1145) holds status 10 fixed across
 advisory, provisional, unaccepted, refused and accepted paths.
-[`rpcState_cancelBeforeAcceptance`](../UPProtocol/Examples/Basics.lean#L1152) shows cancellation
+[`rpcState_cancelBeforeAcceptance`](../UPProtocol/Examples/Basics.lean#L1157) shows cancellation
 winning between arrival and acceptance.
 
-[`admitted_response_commits`](../UPProtocol/Thm/Basics/Rpc.lean#L336) includes equality at the
+[`admitted_response_commits`](../UPProtocol/Thm/Basics/Rpc.lean#L345) includes equality at the
 deadline, using the selected wall or monotonic clock.
-[`admitted_ok_payload_preserved`](../UPProtocol/Thm/Basics/Rpc.lean#L364) retains the exact
-successful payload. [`deadline_past_expires`](../UPProtocol/Thm/Basics/Rpc.lean#L294) covers any
-event strictly past the deadline. [`clock_failure_expires`](../UPProtocol/Thm/Basics/Rpc.lean#L303)
+[`admitted_ok_payload_preserved`](../UPProtocol/Thm/Basics/Rpc.lean#L373) retains the exact
+successful payload. [`deadline_past_expires`](../UPProtocol/Thm/Basics/Rpc.lean#L303) covers any
+event strictly past the deadline. [`clock_failure_expires`](../UPProtocol/Thm/Basics/Rpc.lean#L312)
 covers a failed required clock read under neutral admission.
-[`stop_not_ok`](../UPProtocol/Thm/Basics/Rpc.lean#L318) excludes a successful stop code.
-[`commit_survives`](../UPProtocol/Thm/Basics/Rpc.lean#L265) protects an already committed result
+[`stop_not_ok`](../UPProtocol/Thm/Basics/Rpc.lean#L327) excludes a successful stop code.
+[`commit_survives`](../UPProtocol/Thm/Basics/Rpc.lean#L274) protects an already committed result
 against a finite suffix of events.
 
 > - `up-l2/api.adoc`
@@ -283,7 +283,7 @@ traces from empty, assuming authenticated principals and tokens.
 
 [`reusable`](../UPProtocol/Spec/Basics/Ownership.lean#L100) requires an idle slot, no queued holds,
 no live leases and no pending physical returns. In
-[`m11_queue`](../UPProtocol/Examples/Basics.lean#L1547) the queue drains while the lease is still
+[`m11_queue`](../UPProtocol/Examples/Basics.lean#L1552) the queue drains while the lease is still
 readable. A new grant fails until the receiver releases it. The other branches isolate a queued hold
 and a pending return. [`lease_protects`](../UPProtocol/Thm/Basics/Ownership.lean#L72) gives the
 general exclusion. [`failed_reuse`](../UPProtocol/Thm/Basics/Ownership.lean#L152) starts in the
@@ -294,7 +294,7 @@ eviction exchanges one queued hold for a unique pending return under the slot in
 [`evict_after_failure_regression`](../UPProtocol/Thm/Basics/Ownership.lean#L244) exercises a failed
 send. [`evict_complete_unblocks`](../UPProtocol/Thm/Basics/Ownership.lean#L233) assumes an idle
 slot, a single queue entry and no other holds.
-[`m11_eviction`](../UPProtocol/Examples/Basics.lean#L1560) checks the matching token when a deferred
+[`m11_eviction`](../UPProtocol/Examples/Basics.lean#L1565) checks the matching token when a deferred
 lease return also exists. Synchronous discard creates no pending return. For the lease rules see
 `basics/ownership.adoc:166–195`. The failed-send rules are in
 `up-l1/utransport-zerocopy/overview-slots-and-send.adoc:1018–1043`.
@@ -468,7 +468,7 @@ Every used Class 2 part needs a covering permit.
 the binding alone. [`unused_no_permit`](../UPProtocol/Thm/Basics/HeapClasses.lean#L218) assumes an
 unused site with both direct and shared permits omitted.
 [`all_supplied_permits_valid`](../UPProtocol/Thm/Basics/HeapClasses.lean#L924) includes unused sites
-too. [`withEncoderPermit`](../UPProtocol/Examples/Basics.lean#L1467) contrasts a binding permit with
+too. [`withEncoderPermit`](../UPProtocol/Examples/Basics.lean#L1472) contrasts a binding permit with
 one scoped to the encoder. See the refusal cases in
 `basics/resources/heap-refusals-and-reports.adoc:163–172`.
 
@@ -642,9 +642,9 @@ under `basics/resources/memory-provider-usage.adoc:757–759`.
 [`stale_refused`](../UPProtocol/Thm/Basics/Ledger.lean#L661) and
 [`operate_in_records`](../UPProtocol/Thm/Basics/Ledger.lean#L792) cover the book checks. A fresh
 operation may retry a refused release. See
-[`ledger_staleRefused`](../UPProtocol/Examples/Basics.lean#L1270),
-[`ledger_currentAccepted`](../UPProtocol/Examples/Basics.lean#L1284) and
-[`ledger_spentRemembered`](../UPProtocol/Examples/Basics.lean#L1299).
+[`ledger_staleRefused`](../UPProtocol/Examples/Basics.lean#L1275),
+[`ledger_currentAccepted`](../UPProtocol/Examples/Basics.lean#L1289) and
+[`ledger_spentRemembered`](../UPProtocol/Examples/Basics.lean#L1304).
 
 > - `basics/resources/memory-providers.adoc`
 >   - L95 · `req~sdk-owned-frame-provider-selection~1`
@@ -696,3 +696,14 @@ scheduling or provider availability guarantee.
 
 > - `basics/resources/resource-guarantees.adoc`
 >   - L248 · `req~sdk-guarantee-nonwaiting-release-pending-charged~1`
+
+
+## Checked inputs in v0.11.2
+
+[Envelope](../UPProtocol/Spec/Basics/Envelope.lean) checks the token byte count before
+decoding UTF-8. NUL, controls and direction-changing markers are invalid. The fixed
+registry recognizes assignments 1 through 7. A supported subset may narrow that set.
+Resolve both endpoints before authorization, and compare claimed permission and token
+with authenticated values. `observeIngress` removes both from a non-owner observation.
+`Registry.permits` treats a missing threshold as the ceiling and preserves explicit zero.
+The historical Discovery comparison is a separate service rule pending erratum HF-001.

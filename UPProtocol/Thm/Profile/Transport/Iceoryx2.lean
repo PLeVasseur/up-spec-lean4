@@ -25,9 +25,9 @@ Proves:
 * Grant-fixed layout geometry and unsent wipe-before-return with physical observation
   separation (`grant_fixes_layout_in_write`, `unsent_return_wipes_region`,
   `tokens_indistinguishable_after_return`).
-* RTFIX-A `RT-22`: receive-only slot requests stop at the direction preflight whatever their
+* receive-only slot requests stop at the direction preflight whatever their
   size (`receive_only_direction_precedence`, `receive_only_grant_size_independent`).
-* RTFIX-A `CL-2C`: a locally closed pool fails `linked`, a `.frameInvalid` preflight that never
+* a locally closed pool fails `linked`, a `.frameInvalid` preflight that never
   submits, so the slot leaves only through the wiping `returnUnsent`
   (`publish_closed_never_submits`, `publish_closed_frame_invalid`,
   `publish_closed_uninitialized`).
@@ -72,7 +72,7 @@ open UPProtocol.Profile.Transport.Iceoryx2
 Spec definitions (`tokenBytesValid`, `setup`, `normalizePayload`, `failedSpecMinimum`,
 `effectiveRouteForSpec`, `routeMinimum`, `profileLimits`). They live in this proof module so
 the Spec module holds only data and executable definitions, and an edit of any of those Spec
-definitions is refuted here rather than breaking Spec elaboration (v0.9.0, HOLD-086). -/
+definitions is refuted here rather than breaking Spec elaboration. -/
 
 /-- Checked E03 `MetadataEncodingWitness` for `e03PrefixedDecoder` on `e03Route`
 (token `"abc"` located at byte span `(1, 3)` inside `[0, 97, 98, 99]`). -/
@@ -771,7 +771,7 @@ theorem published_link {ph : ProfileHandle} {decode : MetadataDecoder}
   cases ok
   exact ⟨d, hm, hf, by simpa using agrees, Decidable.of_not_not link⟩
 
-/-! ### RTFIX-A `CL-2C`: a closed pool is a preflight refusal, never an unwiped return -/
+/-! ### A closed pool is a preflight refusal, never an unwiped return -/
 
 /-- `req~ssr-binding-iceoryx2-frame-wipe~1`: once the pool is closed locally, publication
 never executes `ZeroCopy.submit`, whose closed-pool path would hand the slot back unwiped. -/
@@ -1454,8 +1454,8 @@ private def setupOk (r : Limits) : Bool :=
 
 /-- E03 limits rebuilt at width `w` under declared unsigned displacements: coherent, with the
 object ceiling at `w` and the alignment ceiling at `(w + 1) / 2`. The address-interval controls
-use these so that a narrow width tests address arithmetic, not an incoherent signed cap
-(RTFIX-A `RT-07`). -/
+use these so that a narrow width tests address arithmetic under a coherent
+unsigned displacement limit. -/
 private def unsignedAt (w : Nat) : Limits :=
   ({ e03Limits with signedDisplacements := false } : Limits).withAddressMax w
 
@@ -2367,7 +2367,7 @@ private def rawWriterChecks : Bool :=
       (grantTransmit twoSlot e03PrefixedDecoder p3 e03Limits 64 128 4 2
         e03RequestMsg).toOption.any fun g => g.phase == .granted && g.grantKey.index == 0
 
-/-- H1-01 regression on the two-slot E03 pool with an empty placement ledger: raw `grant`,
+/-- The two-slot E03 pool with an empty placement ledger: raw `grant`,
 `edit` and `giveBack` change nothing through `step` or `advance`. No slot is taken, no return is
 counted, the pool stays covered, and the checked `grantTransmit` still succeeds afterwards. -/
 theorem raw_writer_controls : rawWriterChecks = true := by decide +kernel
@@ -2397,7 +2397,7 @@ private def wipedReturnChecks : Bool :=
             next.grantKey.index == g.grantKey.index &&
               next.grantKey.generation == g.grantKey.generation + 1
 
-/-- H1-02 regression on the single-slot E03 pool: after the public `wipeUnsent` the slot is
+/-- The single-slot E03 pool: after the public `wipeUnsent` the slot is
 still held (`RESOURCE_EXHAUSTED` for another grant), the wipe repeats to the same zero region,
 and the checked `returnUnsent` frees the slot with one neutral return, exactly as a direct
 return of the unwiped state does. A returned state cannot be returned twice, and the same slot
@@ -2427,7 +2427,7 @@ private def e03FullCodes (size : Nat) : Option (UCode × UCode × UCode) := do
     grantCode (ZeroCopy.grant e03SendHandle.core g2.pool.toPool size e03RequestMsg),
     grantCode (e03CheckedChannel.grantTransmit z 320 384 4 size e03RequestMsg))
 
-/-- DEEP11-01 regression (case `ZERR3`): on the closed E03 pool, whose slots held at most
+/-- On the closed E03 pool, whose slots held at most
 32 bytes, a 33-byte request fails with `NOT_FOUND` (5) at the checked profile layer exactly
 as at the neutral layer, never with `INVALID_ARGUMENT` (3). Controls: 2 bytes on the closed
 pool is `NOT_FOUND`. On the open pool 33 bytes is still `INVALID_ARGUMENT` and 2 bytes is
@@ -2446,7 +2446,7 @@ theorem closed_oversize_not_found :
     UCode.notFound.toNat = 5 ∧ UCode.invalidArgument.toNat = 3 := by
   decide +kernel
 
-/-! ### RTFIX-A `RT-22`: receive-only slot requests stop at the direction preflight -/
+/-! ### Receive-only slot requests stop at the direction preflight -/
 
 /-- Receive-only E03 handle (same route and capability as `e03SendHandle`). -/
 private def e03RecvHandle : ProfileHandle :=
@@ -2466,7 +2466,7 @@ private def e03DirectionCodes (closed : Bool) (size : Nat) : Option (UCode × UC
     grantCode (e03CheckedChannel.grantTransmit q 64 128 4 size e03RequestMsg),
     grantCode (ZeroCopy.grant e03SendHandle.core q size e03RequestMsg))
 
-/-- RTFIX-A `RT-22` precedence, decided. A receive-only profile handle holds no transmit
+/-- Precedence, decided. A receive-only profile handle holds no transmit
 authority, so its slot request never reaches the binding's slot contract: on a known live route
 it is the direction preflight `FAILED_PRECONDITION`, whether the request fits (2 bytes), sits
 exactly at the slot maximum (32) or exceeds it (33). Only a sender-capable handle reaches the
@@ -2484,7 +2484,7 @@ theorem receive_only_direction_precedence :
     UCode.failedPrecondition.toNat = 9 := by
   decide +kernel
 
-/-- RTFIX-A `RT-22` universally: on a known route a receive-only handle's grant is
+/-- Universally: on a known route a receive-only handle's grant is
 `FAILED_PRECONDITION` for every requested size, so its oversize result never depends on the
 size; on an unknown route it is `NOT_FOUND` for every size. -/
 theorem receive_only_grant_size_independent (ph : ProfileHandle) (decode : MetadataDecoder)
@@ -2528,15 +2528,15 @@ theorem no_label_only_profile_claim (e : ReleaseEvidence) (r : Limits) (h : Hand
   rcases labelOnly with none | none <;>
     simp [profileClaim, ReleaseEvidence.recorded, none]
 
-/-! #### RTFIX-A `CL-2A` / `RT-07` / `RT-08`: the claim names its evidence and its ceilings -/
+/-! #### The claim names its evidence and its ceilings -/
 
-/-- RTFIX-A `RT-08`: an empty or whitespace-only lockfile identity never carries the claim
+/-- An empty or whitespace-only lockfile identity never carries the claim
 (`req~ssr-binding-iceoryx2-lockfile-recorded~1`). -/
 theorem blank_lockfile_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle) (l : String)
     (lock : e.lockfile = some l) (blank : nonBlank l = false) : profileClaim e r h = false := by
   simp [profileClaim, ReleaseEvidence.recorded, lock, blank]
 
-/-- RTFIX-A `CL-2A`: a blank patch name anywhere in the recorded order never carries the claim
+/-- A blank patch name anywhere in the recorded order never carries the claim
 (`req~ssr-binding-iceoryx2-patch-order-recorded~1`). The empty order of an unpatched build is
 not blank. -/
 theorem blank_patch_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
@@ -2547,23 +2547,23 @@ theorem blank_patch_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
     exact ⟨q, mem, by simp [blank]⟩
   simp [profileClaim, ReleaseEvidence.recorded, order, bad]
 
-/-- RTFIX-A `CL-2A`: a blank release label never carries the claim. -/
+/-- A blank release label never carries the claim. -/
 theorem blank_label_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
     (blank : nonBlank e.label = false) : profileClaim e r h = false := by
   simp [profileClaim, ReleaseEvidence.recorded, blank]
 
-/-- RTFIX-A `CL-2A`: declared unsigned displacements never carry the 64-bit Rust claim, whose
+/-- Declared unsigned displacements never carry the 64-bit Rust claim, whose
 single objects stop at `isize::MAX = 2^63 - 1`. -/
 theorem unsigned_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
     (unsigned : r.signedDisplacements = false) : profileClaim e r h = false := by
   simp [profileClaim, unsigned]
 
-/-- RTFIX-A `CL-2A` / `RT-07`: incoherent limits never carry the claim. -/
+/-- Incoherent limits never carry the claim. -/
 theorem incoherent_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
     (bad : r.coherent = false) : profileClaim e r h = false := by
   simp [profileClaim, bad]
 
-/-- RTFIX-A `CL-2A`: once alignment, payload, metadata and storage pair with the handle,
+/-- Once alignment, payload, metadata and storage pair with the handle,
 incoherent limits are refused exactly as `.width`, so `BoundChannel.bind` refuses them. -/
 theorem incoherent_limits_width (r : Limits) (h : Handle)
     (align : r.alignment = h.route.alignment) (pow : alignmentOk r.alignment = true)
@@ -2619,7 +2619,7 @@ theorem limits_pass_not_profile_claim :
     by decide +kernel, by decide +kernel, by decide +kernel⟩
   simp [profileClaim, Limits.withAddressMax]
 
-/-- RTFIX-A `CL-2A` / `RT-08` regressions on E03: incoherent and unsigned 64-bit limits, blank
+/-- Regressions: incoherent and unsigned 64-bit limits, blank
 evidence (empty or whitespace lockfile, empty label, blank patch name) never claim; the exact
 recorded unpatched build does. -/
 theorem claim_evidence_regression :

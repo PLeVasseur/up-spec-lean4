@@ -13,7 +13,7 @@ Proves:
   overflow, four-octet `Length` capacity `2^32 - 1`, and composition `P_max`),
 * `req~ssr-e2e-client-refusal-named~3` (Stage 1–4b client response refusal precedence),
 * Numeric `u32` bounds on saturating per-sender profile counters distinct from preserved 48/80-bit
-  join coordinates (`LRC-64`), and
+  join coordinates, and
 * Arbitrated serialized reply reception with separately judged clocks.
 
 ## Main theorems
@@ -222,7 +222,7 @@ theorem serialized_age_required {α : Type} (c : UPProtocol.Wires.Rpc.Client) (t
     UPProtocol.Wires.Rpc.Screen.trace]
 
 /-- Every updated saturating per-sender counter of a profile slot under `rustCeiling` is bounded
-numerically by `2^32 - 1` (`LRC-64`, `03:W17`). -/
+numerically by `2^32 - 1`. -/
 theorem rust_account_counters_bounded (x : Slot) (s : Stamp) (j : Result)
     (hCeil : x.figures.ceiling = rustCeiling)
     (hRef : ∀ c, x.figures.refused c ≤ 2^32 - 1) :
@@ -263,7 +263,7 @@ theorem rust_reading_exact_lt_u32 (n m : Nat) (h : readingAt rustCeiling n = .ex
   · contradiction
 
 /-- Unlike saturating `u32` counters, join coordinates retain the full 48-bit counter and 80-bit
-incarnation without narrowing or saturation (`LRC-64`, `03:W17`). -/
+incarnation without narrowing or saturation. -/
 theorem rust_join_preserves_full_stamp (x : Slot) (s : Stamp) (j : Result)
     (hJoin : j.event = .join) :
     (account x s j).figures.join = some s := by
@@ -271,7 +271,7 @@ theorem rust_join_preserves_full_stamp (x : Slot) (s : Stamp) (j : Result)
 
 -- Concrete Stage 5 `#guard` checks for `req~ssr-e2e-max-length-stated~3` (WR9),
 -- `req~ssr-e2e-serialized-maximum-setup-refused~1` (WR9A), `req~ssr-e2e-client-refusal-named~3`,
--- and `LRC-64` (48/80-bit join stamp preserved alongside u32 loss saturation).
+-- and the 48/80-bit join stamp preserved alongside u32 loss saturation.
 private def pRawFmt : Format := ⟨.raw, 0xf002, 1, false, false⟩
 private def pRawDep : UPProtocol.Wires.Rpc.Deployment :=
   ⟨none, [(0xf006, ⟨0xf002, 2, 1, none, none⟩)]⟩
@@ -298,7 +298,7 @@ private def pErrOf {ε α : Type} : Except ε α → Option ε
 #guard pErrOf (profileSetupCheck (pBounded .topic 69 100 200) none) == some .exceedsCompositionMax
 #guard (profileSetupCheck (pBounded .topic 68 100 200) none).isOk
 #guard (profileSetupCheck (pBounded .topic 68 100 60) none).isOk
--- ODD-B-B11: profile setup requires the policy-registered `(outer, P_max)`: with one policy fixing
+-- Profile setup requires the policy-registered `(outer, P_max)`: with one policy fixing
 -- `P_max = 100` for `0xF006`, `48` is refused, `100` passes, and the local `B` stays free.
 #guard pErrOf (profileSetupCheck (pUnbounded .topic 48 100 (pPolicy 100)) none) ==
   some .ceilingPolicyMismatch
@@ -326,13 +326,13 @@ private def pBadEchoAndStatus : Bytes :=
   writeBE 4 0xd3bf92a1 ++ writeBE 4 48 ++ writeBE 6 43 ++ writeBE 10 99 ++
   writeBE 4 0x7bf89893 ++ [3, 1] ++ writeBE 2 5 ++ [0] ++ List.replicate 15 0
 #guard UPProtocol.Wires.Rpc.checkEcho pEchoCall pBadEchoAndStatus == some .wrongCall
--- LRC-64: join keeps 48-bit counter (2^48 - 1) & 80-bit incarnation (2^80 - 1),
+-- Join keeps 48-bit counter (2^48 - 1) & 80-bit incarnation (2^80 - 1),
 -- while `lost` saturates at u32.
 private def pWideStamp : Stamp := ⟨2^48 - 1, 2^80 - 1⟩
 private def pJoinRes : Result := ⟨.init, none, .join, 2^40, false⟩
 #guard (account rustSlot pWideStamp pJoinRes).figures.join == some pWideStamp
 #guard (account rustSlot pWideStamp pJoinRes).figures.lost == 2^32 - 1
--- ODD-C-09: the profile slot's cumulative figure follows the sealed sequence at `rustCeiling`.
+-- The profile slot's cumulative figure follows the sealed sequence at `rustCeiling`.
 #guard ([.exact 5, .unknown, .exact 2].foldl (Cumulative.add rustCeiling) {value := 2^32 - 3}) ==
   ({value := 2^32 - 1, saturated := true, incomplete := true} : Cumulative)
 
@@ -411,7 +411,7 @@ private def wrongErrorBody (n : Nat) : UPProtocol.Wires.Rpc.Packet :=
 #guard named (wrongErrorBody 1) (.wire .corrupt) &&
   named (wrongErrorBody 16) (.wire .corrupt) && named (wrongErrorBody 17) .encoding
 
-/-! ## W0D PP2-W1 (S1-2): the checked bounded receive -/
+/-! ## The checked bounded receive -/
 
 /-- The checked bounded receive keeps the receipt of `receiveValueBounded` (one replay update,
 the same table history) and agrees with it on every frame within the inner input bound. -/
@@ -440,7 +440,7 @@ theorem receiveValueBoundedChecked_history {α : Type} (d : Composition α) (t :
   rw [receiveValueBoundedChecked_receipt]
   exact serialized_history d t a outer present available
 
-/-- S1-2: a committed, refusal-free bounded frame beyond the inner input bound is refused as
+/-- A committed, refusal-free bounded frame beyond the inner input bound is refused as
 `.invalidInput` with one element debit, and the result is that of every decoder: no decoder,
 relabeled or permissive, is consulted. -/
 theorem receiveValueBoundedChecked_over_inner_bound {α : Type} (d : Composition α)
@@ -460,7 +460,7 @@ theorem receiveValueBoundedChecked_over_inner_bound {α : Type} (d : Composition
   exact ⟨hrb, hch, receiveValueChecked_over_decoder_free dec d t.table _ outer present
     available j hc hr hb⟩
 
-/-! ## W0D P4-X1: the claim-threaded arbitrated reply -/
+/-! ## The claim-threaded arbitrated reply -/
 
 /-- The claim-threaded arbitrated reply is observationally `receiveReplyArbitrated`: the tie
 publishes the reservation, the frame is judged under the held claim, and the due-first commit on

@@ -172,6 +172,8 @@ theorem span_correspondence (a : Agreement) (h : Nat) (protectedRoute : h ≠ 0)
   · contradiction
   split at ok
   · contradiction
+  split at ok
+  · contradiction
   rename_i fs hf
   split at ok
   · contradiction
@@ -267,7 +269,7 @@ theorem excluded_gap_control :
 /-- A sparse two-field Value of `size` bytes at `align`, released under profile name `name`. -/
 private def sparseFrame (size align : Nat) (name : String) : Agreement :=
   let layout := Layout.pair (.field "flag" 0 1 1 (.scalar .u8 1 1))
-    (.field "word" 8 8 8 (.scalar .u64 1 8))
+    (.field "samples" 8 8 1 (.scalar .u8 8 8))
   let i := Identity.mk "Frame" size align layout "le64" true
   ⟨"Camera",i,i,0xf0e2,some ⟨i,0xf0e2,[⟨0,1⟩,⟨8,8⟩],name⟩,1,⟨some 0xf0e2,[]⟩,
     .direct ⟨some 2,2,true,2⟩,none,none⟩
@@ -590,7 +592,7 @@ private def errOf {α : Type} : Except SendError α → Option SendError
 private def prose : Agreement := geometry 8 4 [⟨0,1⟩,⟨4,4⟩]
 private def value8 : Bytes := List.replicate 8 0
 
--- ODD-B-B12: the named tuple check precedes body dispatch in the native producer.
+-- The named tuple check precedes body dispatch in the native producer.
 #guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 4, .ok, 0⟩ (some value8)) ==
   some (.fieldOutOfRange .result)
 #guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 1, .ok, 0⟩ none) == some (.fieldOutOfRange .status)
@@ -601,14 +603,14 @@ private def value8 : Bytes := List.replicate 8 0
 #guard errOf (emitReply prose ⟨1, 1, ⟨0, 1⟩, 0, .ok, 0⟩ none) == some .response
 #guard (emitReply prose ⟨1, 1, ⟨0, 1⟩, 0, .ok, 0⟩ (some value8)).isOk
 
--- ODD-B-B10 / P12: the shared registry check refuses protected native setup when the native
+-- The shared registry check refuses protected native setup when the native
 -- identifier is reused as a serialized inner identifier; an unrelated registry is accepted.
 #guard setup {prose with deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf0e2, 3, 2, none, none⟩)]⟩}
   48 == some ⟨"RPC", "Padded", .identifier⟩
 #guard setup {prose with deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf001, 3, 2, none, none⟩)]⟩}
   48 == none
 
--- PRECHECK B07: a definite 56-byte Value with no writer evidence on a copy route is refused by
+-- A definite 56-byte Value with no writer evidence on a copy route is refused by
 -- the pre-copy admission itself; a header-only response with no writer is not.
 private def noWriter (a : Agreement) (n : Nat) : Frame := {at65 a 4096 n with writer := none}
 private def copyProse : Agreement := boundary (.copy 1024 128 true true)
@@ -623,8 +625,11 @@ private def replyMode : Mode := .reply ⟨⟨1,1,1⟩, ⟨⟨.response,1,none,.e
 
 -- Setup checks use the largest Value on the route, even if a short reply would fit.
 private def limitCase (n : Nat) : Agreement :=
-  let i : Identity := ⟨"Extent", n, 8, .empty, "abi", true⟩
-  { prose with expected := i, built := i, release := some ⟨i,prose.encoding,[],"e2e-native-v1"⟩ }
+  let i : Identity := ⟨"Extent", n, 8, .field "tag" 0 1 1 (.scalar .u8 1 1),
+    "abi", true⟩
+  { prose with
+    expected := i, built := i
+    release := some ⟨i,prose.encoding,[⟨0,1⟩],"e2e-native-v1"⟩ }
 
 #guard [32, 48].all fun h =>
   let a := limitCase (8192 - h)
@@ -654,7 +659,7 @@ theorem acquire_records_iff (n : Nat) (ctl md : Span) (reserved safe : Bool) :
 #guard (acquireRecords 7 ⟨0,8⟩ ⟨0,0⟩ true true).isNone
 #guard (acquireRecords 32 ⟨0,8⟩ ⟨8,24⟩ true false).isNone
 
-/-! ## Systemic property wave SPW-1: released spans, extent classification and named refusals -/
+/-! ## Released spans, extent classification and named refusals -/
 
 /-- One-step characterization of the span check: the head starts at or after the cursor, is
 nonempty and contained, and the tail starts at least one unreleased octet later. -/
@@ -1424,7 +1429,7 @@ theorem timedReply_completes (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
     subst img
     simp [timedReply, tied, h, hadm, Except.toOption]
 
-/-! ## W0D P4-X1: the claim-threaded timed reply -/
+/-! ## The claim-threaded timed reply -/
 
 /-- The claim-threaded timed reply is observationally the timed reply: acquiring the claim,
 judging under it and committing the held token on the claimed state yield exactly the report,
@@ -1462,5 +1467,36 @@ theorem timedReplyClaimed_storage_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a
         (.error .storage : Except Rpc.Failure (Rpc.Outcome Shape)))) := by
   rw [timedReplyClaimed_eq, Rpc.commitHeld_refines_step]
   exact timedReply_storage_refused c tie a f now op created ttl token tied h
+
+theorem nested_padding_zero (i : Identity) (xs : Bytes) (fs : List Leaf) (k : Nat)
+    (good : i.structured) (shape : flatten [] 0 i.size i.layout = some fs)
+    (size : xs.length = i.size) (inside : k < i.size) (pad : k ∉ readable fs) :
+    (emitNative i (some xs))[k]? = some 0 := by
+  simp [emitNative, good, shape, size, inside, pad]
+
+theorem failed_native_clear (i : Identity) :
+    emitNative i none = List.replicate i.size 0 := by
+  unfold emitNative
+  split <;> simp
+
+private def padded : Identity :=
+  ⟨"Nested", 8, 4, .field "outer" 0 8 4
+    (.pair (.field "flag" 0 1 1 (.scalar .u8 1 1))
+      (.field "value" 4 4 4 (.scalar .u32 1 4))), "v1", true⟩
+
+#guard emitNative padded (some [1,170,170,170,2,3,4,5]) == [1,0,0,0,2,3,4,5]
+#guard emitNative padded (some [1,85,85,85,2,3,4,5]) == [1,0,0,0,2,3,4,5]
+#guard emitNative padded (some [1]) == List.replicate 8 0
+#guard !({ padded with alignment := 6 } : Identity).structured
+#guard !({ padded with layout := .empty } : Identity).structured
+#guard !({ padded with layout := .field "inner" 2 4 2 (.scalar .u32 1 4) } : Identity).structured
+#guard let a := Layout.field "a" 0 4 4 (.scalar .u32 1 4)
+       (footprint 8 4 (.pair a a)).isNone
+
+theorem recursive_layout (i : Identity) (ok : Identity.structured i) :
+    0 < i.alignment ∧ i.size % i.alignment = 0 ∧
+    (footprint i.size i.alignment i.layout).isSome := by
+  simp only [Identity.structured, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨ok.1.1.1, eq_of_beq ok.1.2, ok.2⟩
 
 end UPProtocol.Wires.Native

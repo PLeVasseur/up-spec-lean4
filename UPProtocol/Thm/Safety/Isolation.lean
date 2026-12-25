@@ -49,11 +49,14 @@ theorem deferred_coverage (g : Graph) (ok : servicesReady g = true) (op : Operat
   | release owner => cases owner <;> grind
   | _ => grind
 
+/-- A missing slot table cannot witness release service. -/
+theorem zero_slots_refused (g : Graph) : coversSlots g 0 = false := by simp [coversSlots]
+
 /-- Every reserved slot has a dispatch path for its acquisition-time owner. -/
 theorem slot_service (g : Graph) (slots i : Nat) (o : Owner) (h : coversSlots g slots = true)
     (bound : i < slots) :
     ∃ p ∈ g.paths, p.operation = .release o ∧ p.index = i := by
-  have all := List.all_eq_true.mp h i (List.mem_range.mpr bound)
+  have all := List.all_eq_true.mp (Bool.and_eq_true _ _ |>.mp h).2 i (List.mem_range.mpr bound)
   have one := List.all_eq_true.mp all o (by cases o <;> simp)
   simpa [List.any_eq_true] using one
 

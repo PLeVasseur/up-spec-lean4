@@ -652,7 +652,7 @@ theorem openBoundSender_ok (role : SendingRole) (sid : Option Nat) (expected st 
 
 /-- Serialized `.committed` acceptance whose checked bounded readback is `some (.ok val)` yields
 `some (a.payload, none)` (no mandatory refusal row). The readback is that of the checked receive
-`receiveValueBoundedChecked`, which `screenRequest` runs (PP2-W1). -/
+`receiveValueBoundedChecked`, which `screenRequest` runs. -/
 theorem screenRequest_serialized_ok {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (j : Replay.Result) (val : α)
@@ -685,7 +685,7 @@ theorem screenRequest_serialized_decode_error {α : Type} (t : Rpc.RustTable)
   simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, he]
   rfl
 
-/-- PP2-W1: a committed, refusal-free serialized request beyond the inner input bound
+/-- A committed, refusal-free serialized request beyond the inner input bound
 (`d.branchMax d.inner.effectiveMaxInput`) prescribes the `invalidRow` reply without entering any
 decoder, so no relabeled or permissive decoder can turn it into an accepted request. -/
 theorem screenRequest_serialized_over_inner_bound {α : Type} (t : Rpc.RustTable)

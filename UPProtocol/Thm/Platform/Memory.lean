@@ -106,3 +106,28 @@ theorem header_placement (t : TargetParams) (g : Transport.Iceoryx2.Limits)
       exact ⟨base, header, last, separate⟩
 
 end UPProtocol.Platform
+
+namespace UPProtocol.Platform
+
+/-- Even equality at startup says nothing about publication. -/
+theorem unpublished_snapshot (after : Nat) (xs : List (Nat × Nat)) :
+    stableSnapshot 0 after xs = false := by simp [stableSnapshot]
+
+/-- A concurrent change rejects the entire image. -/
+theorem primary_torn (a b : Nat) (xs : List (Nat × Nat)) (h : a ≠ b) :
+    stableSnapshot a b xs = false := by simp [stableSnapshot, h]
+
+/-- Every dependent region must be covered by the very same valid publication. -/
+theorem published_snapshot (n : Nat) (xs : List (Nat × Nat)) (pos : n ≠ 0)
+    (even : n % 2 = 0) (bound : n < 2 ^ 32 - 2) (agree : ∀ p ∈ xs, p = (n, n)) :
+    stableSnapshot n n xs = true := by
+  simp [stableSnapshot, pos, even, bound, List.all_eq_true]
+  intro x y hp
+  simpa using agree (x, y) hp
+
+#guard !stableSnapshot 0 0 []
+#guard !stableSnapshot 2 4 []
+#guard !stableSnapshot 2 2 [(2, 4)]
+#guard stableSnapshot 2 2 [(2, 2)]
+
+end UPProtocol.Platform

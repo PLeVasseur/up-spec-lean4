@@ -67,7 +67,7 @@ theorem deadline_past (now deadline : MonotonicMs) (late : deadline < now) :
     isWithinDeadline now deadline = false := by
   simp [isWithinDeadline, Nat.not_le.mpr late]
 
-/-! ## Systemic property wave SPW-1: exact priority guide table -/
+/-! ## Exact priority guide table -/
 
 /-- Only the unspecified class lacks guidance. -/
 theorem priorityGuide_none_iff (p : UPriority) : priorityGuide p = none ↔ p = .unspecified := by

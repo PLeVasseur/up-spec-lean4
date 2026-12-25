@@ -46,6 +46,12 @@ arena, slot 1 has both return paths and slot 2 has no reservation in the two-cel
 package. The index check does not establish that a cell is free. A snapshot additionally
 needs an actual coherent acquisition.
 
+For native channels, `typedRead` requires the installed receive grant and ABI. At stride
+64, an eight-byte value in slot 1 needs a prefix of 72 bytes. The route reservation
+starts its slots at the first aligned address after the entire header. With a 72-byte
+header at offset zero and two 16-byte slots aligned to 16, the arena begins at 80
+and needs 112 bytes in all. The provider must guarantee the route alignment.
+
 The Cortex snapshot fixture also installs separate data and descriptor grants. For
 noncoherent DMA the device handoff requires a clean of each range before the system
 barrier and doorbell. After the IRQ a pair of barriers brackets invalidation of both
@@ -53,6 +59,11 @@ ranges. Both public noncoherent predicates require ordered inclusive line ranges
 a common installation, the same complete attempt and the same shareability domain.
 The backing and range may differ. Completion and exposure each recheck the plan.
 The deployment must show that the observed trace belongs to the same physical transfer.
+
+In v0.11.2, placement checks the measured cache line and the installation generation.
+The QNX fixture uses separate 128-byte strides. [bootWait](../UPProtocol/Spec/Safety/Deadlines.lean)
+projects an already anchored boot deadline into the wait loop. Rechecking requires the
+same clock domain, including the distinction between boot and awake elapsed time.
 
 Platform admission requires every requested source to have a positive maximum
 duration covered by its reading range. A separate call to `openWait` checks the
@@ -80,18 +91,20 @@ The old native header order stays intact through two inverse maps. A neutral obj
 end precisely at the address limit. The iceoryx2 receiver applies its stricter bound on
 the one-past payload address.
 
-After the governed header check, the platform's
-[`canonicalFrame`](../UPProtocol/Spec/Platform/Memory.lean) and the iceoryx2 profile's
-[`mapped`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean) both require disjoint
-half-open intervals for the 40-byte header and the region. They may touch at either end
-(`headerBase + 40 <= base || base + region.length <= headerBase`).
-The platform also requires `0 < base` and `0 < headerBase`. The profile permits either
-address to be zero and requires `0 < region.length`. With that nonempty region premise,
-a frame accepted by `canonicalFrame` satisfies `mapped` under the same projected limits.
+Compare the platform's [`canonicalFrame`](../UPProtocol/Spec/Platform/Memory.lean#L121)
+with the profile's [`mapped`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L122).
+The platform checks the frame using `iceLimits t g`. It requires positive base
+addresses and disjoint half-open intervals for the 40-byte header and the region.
+The two intervals may touch. The region length must fit the projected object limit,
+including any gap and trailing padding.
 
-Both last bytes must fit the address space. The projected object limit applies
-to the full region, including gap and trailing padding. A valid header still needs
-a stable initialized capture.
+The profile checks header alignment, the last byte of each interval and their separation.
+It permits a zero base address but requires a nonempty region. With `0 < region.length`,
+`base + region.length ≤ addressMax + 1` and `base + (region.length - 1) ≤ addressMax`
+express the same end bound. To apply the profile check, supply that positive length,
+use the same projected address and object limits, and check `mapped` on the actual
+addresses. The model has no theorem transferring frame acceptance between these checks.
+A valid header still needs a stable initialized capture.
 
 The owner retains a pending ticket across suspension. A sweep can revoke it before
 judgment. Once settled, even a decoding refusal retains the accepted counter change.
@@ -112,16 +125,15 @@ requires measured costs.
 
 Import [AeneasBridge](../UPProtocol/Proof/Platform/AeneasBridge.lean) directly in a consumer
 proof. This separate Lake root depends only on the pure target arithmetic module.
-Under `OWNER-LIFT-STOP4-UP-SPEC-LEAN4-V0110-R4-20261223`, this repository keeps a
-pure Lean 4 interface with no external dependencies. Each consumer Rust repository
+The bridge is written in Lean 4 with no external dependencies. Each consumer repository
 binds `Matches` to `Aeneas.Std.UScalarTy.Usize.numBits` and the list lemmas to
 `Aeneas.Std.Slice` in its own `proofs/` workspace.
 Rewrite scalar operations to their natural-number equations and provide width,
 representation and configuration correspondence for the extracted functions. The eleven
 arithmetic lemmas cover modulus, maxima, slice length, wrapping addition and casts.
 Tier A compares two implementations of one specification on the intersection of their
-admitted inputs. Tier B retains target-dependent refusal order. The examples exercise
-mathematical width models. Extraction-specific correspondence, generated code and physical
+admitted inputs. Tier B retains target-dependent refusal order. The equality-based examples are proof templates.
+They compare mathematical width models and do not contain an extracted function. Extraction-specific correspondence, generated code and physical
 binding evidence remain separate obligations. No external proof package is required here.
 
 PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO · QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false

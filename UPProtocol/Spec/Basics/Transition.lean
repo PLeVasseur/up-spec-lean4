@@ -20,7 +20,7 @@ exclusively on runtime entry.
 admission, joint physical backing, origin reconciliation and report emission to runtime entry.
 
 ## up-spec References
-basics/resources/modes-and-lifetimes.adoc:444–472, `req~sdk-mode-no-setup-at-runtime~1`,
+basics/resources/modes-and-lifetimes.adoc:375–379,528–545, `req~sdk-mode-no-setup-at-runtime~1`,
 `req~sdk-mode-stale-init-setup-refusal-named~1`,
 `req~sdk-mode-stale-init-setup-refusal-no-change~1`,
 basics/resources/startup-memory.adoc:88–100,174–196,335–350,400–403,
@@ -112,10 +112,10 @@ structure Fleet where
   routes : List (Nat × Heap.Route) := []
   /-- Checked preparations. Schedule-only identifiers cannot supply this evidence. -/
   preparations : List Preparation := []
-  /-- Persisted worst-case load commitments of entered owners (`CA-02-B01`). -/
+  /-- Persisted worst-case load commitments of entered owners. -/
   admittedLoads : List (Input × Load) := []
-  /-- Startup reports emitted upon successful runtime entry, retained across later calls
-  (`CA-02-B05`). -/
+  /-- Startup reports emitted upon successful runtime entry, retained across later calls.
+  -/
   emittedReports : List (Input × TransportReport) := []
 
 /-- Named setup outcomes. A failed call leaves the fleet unchanged and preserves full heap refusal
@@ -162,8 +162,8 @@ def heapOk (r : Heap.Route) : Bool := (Heap.prepare r).toOption.isSome
 
 /-- Checked route preparation evaluated against co-resident routes `coresidents`: records the
 route only when `Heap.prepareIn coresidents r` admits it, preserving the full `Heap.Refusal`
-(route name, causes and keyed diagnostic rows) on refusal and leaving the fleet unchanged
-(`CA-02-B04`, `CA-02-B07`). -/
+(route name, causes and keyed diagnostic rows) on refusal and leaving the fleet unchanged.
+-/
 def prepareRouteIn (f : Fleet) (h : Handle .setup) (r : Heap.Route)
     (coresidents : List Heap.Peer) : Fleet × SetupResult :=
   let (g, res) := prepare f h r.id
@@ -199,7 +199,7 @@ def targets (f : Fleet) (p : Plan) : List Nat :=
   ((taken p).map (·.memory)).filter fun m =>
     p.multi || !(f.live.any fun x => x.memory == m && !(taken p).contains x)
 
-/-- Schedule-only transition call. Cannot return `Handle .runtime` (`CA-02-B03`). -/
+/-- Schedule-only transition call. Cannot return `Handle .runtime`. -/
 structure Call where
   /-- Fleet after consuming the prefix. -/
   fleet : Fleet
@@ -218,7 +218,7 @@ def start (f : Fleet) (p : Plan) : Call :=
      memory }, ms, p⟩
 
 /-- Schedule-only validation: single successful transition or a multi-call with a nonempty,
-distinct consumed prefix. Produces a schedule `Call`, never runtime handles (`CA-02-B03`). -/
+distinct consumed prefix. Produces a schedule `Call`, never runtime handles. -/
 def start? (f : Fleet) (p : Plan) : Option Call :=
   let inputs := taken p ++ p.later
   if taken p ≠ [] ∧ inputs.Nodup ∧ (∀ i ∈ inputs, i ∈ f.live) ∧
@@ -232,7 +232,7 @@ def complete (c : Call) : Call :=
     if m ∈ c.required then advance (c.fleet.memory m) .complete else c.fleet.memory m
   { c with fleet := { c.fleet with memory } }
 
-/-- Schedule-only return: yields plain schedule identities, never runtime handles (`CA-02-B03`). -/
+/-- Schedule-only return: yields plain schedule identities, never runtime handles. -/
 def scheduleReturn? (c : Call) :
     Option (List Input × Option Input × List Input × List Input) :=
   if c.required.all (fun m => decide ((c.fleet.memory m).phase = .frozen)) then
@@ -286,7 +286,7 @@ def committedLoad (f : Fleet) (load : Nat → Load) (y : Input) : Load :=
   | none => load y.setup
 
 /-- Simultaneous joint demand on memory `m` across already-entered owners and `pending` setups
-(`CA-02-B01`, `def~sdk-memory-capacity-sufficiency~1`,
+(`def~sdk-memory-capacity-sufficiency~1`,
 `req~sdk-memory-computed-storage-from-load~2`). -/
 def jointLoad (f : Fleet) (load : Nat → Load) (pending : List Input) (m : Nat) : Load :=
   let existing := (f.entered.filter (·.memory == m)).map (committedLoad f load)
@@ -321,7 +321,7 @@ def compositionRoutes (f : Fleet) (pending : List Input) : List (Input × Heap.P
 def peersFor (comp : List (Input × Heap.Peer)) (x : Input) (r : Heap.Route) : List Heap.Peer :=
   (comp.filter fun p => p.1 != x || p.2.route != some r.id).map (·.2)
 
-/-- Named refusal causes at checked runtime transition (`CA-02-B01`, `B02`, `B04`, `B06`, `B07`). -/
+/-- Named refusal causes at checked runtime transition. -/
 inductive TransitionError where
   /-- Plan failed schedule validation (`start?` returned `none`). -/
   | invalidPlan
@@ -335,7 +335,7 @@ inductive TransitionError where
   | unreconciledSetupSource (setup memory : Nat) (provider : Option Nat) (routes : List Nat)
   /-- The intended route inventory is missing, ambiguous or lacks checked preparation. -/
   | unprepared (setup : Nat)
-  /-- A required composition survival claim fails across co-resident routes (`CA-02-B07`). -/
+  /-- A required composition survival claim fails across co-resident routes. -/
   | survivalExposed (setup route process : Nat) (claim : Heap.SurvivalClaim)
       (exposed : List Heap.Exposed)
   deriving DecidableEq
@@ -423,13 +423,13 @@ def checkPlan (f : Fleet) (load : Nat → Load) (p : Plan) :
 /-- Composed admission predicate for one setup `x` within `pending` (for single-setup queries pass
 `pending := [x]`): prepared route records exist and pass `Heap.prepare`, startup backing sources
 reconcile with the transport, co-resident survival claims hold, and usable backing on
-`x.memory` covers `jointLoad f load pending x.memory` (`CA-02-B01`, `B02`, `B06`, `B07`). -/
+`x.memory` covers `jointLoad f load pending x.memory`. -/
 def admissible (f : Fleet) (load : Nat → Load) (x : Input) (pending : List Input := [x]) : Bool :=
   (checkSetup f load pending (compositionRoutes f pending) x).toOption.isSome
 
 /-- Checked transition call minted exclusively by `startAdmitted`. Preserves admission evidence,
-committed loads and emitted startup reports across `completeAdmitted` and `return?`
-(`CA-02-B03`, `CA-02-B05`). -/
+committed loads and emitted startup reports across `completeAdmitted` and `return?`.
+-/
 structure AdmittedCall where
   private mk ::
   /-- Underlying schedule call, with committed loads and emitted reports recorded on `fleet`. -/
@@ -447,8 +447,8 @@ structure AdmittedCall where
 
 /-- Checked runtime transition entry point: validates schedule, joint simultaneous physical backing,
 heap admission, setup-source reconciliation and co-resident survival; persists admitted loads and
-emitted startup reports on success, or returns a named `TransitionError` with zero state change
-(`CA-02-B01`–`CA-02-B07`). -/
+emitted startup reports on success, or returns a named `TransitionError` with zero state change.
+-/
 def startAdmitted (f : Fleet) (load : Nat → Load) (p : Plan) :
     Except TransitionError AdmittedCall :=
   match hStart : start? f p with
@@ -479,7 +479,7 @@ emitted startup reports, optional failed setup, untaken suffix and all still-liv
 structure AdmittedReturn where
   /-- Admitted runtime handles minted solely from `plan.succeeded`. -/
   handles : List (Handle .runtime)
-  /-- Emitted startup reports for exactly `plan.succeeded` (`CA-02-B05`). -/
+  /-- Emitted startup reports for exactly `plan.succeeded`. -/
   reports : List (Input × TransportReport)
   /-- Consumed failed setup, if any (receives neither handle nor report). -/
   failed : Option Input
@@ -489,7 +489,7 @@ structure AdmittedReturn where
   live : List Input
 
 /-- Return checked runtime handles and emitted startup reports once every required sealing cut has
-completed (`CA-02-B03`, `CA-02-B05`). Only an `AdmittedCall` can mint `Handle .runtime`. -/
+completed. Only an `AdmittedCall` can mint `Handle .runtime`. -/
 def return? (c : AdmittedCall) : Option AdmittedReturn :=
   if c.call.required.all (fun m => decide ((c.call.fleet.memory m).phase = .frozen)) then
     some ⟨c.call.plan.succeeded.map (fun x => ⟨x⟩), c.reports, c.call.plan.failed,

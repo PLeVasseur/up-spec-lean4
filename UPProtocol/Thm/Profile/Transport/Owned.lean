@@ -21,7 +21,7 @@ charged against `receiverLimit`.
   `ids_distinct_release`, `ids_distinct_forget`, `ids_distinct_complete`, and the
   conservation theorems under it, `release_conserves_charge`, `forget_conserves_charge`,
   `complete_frees_one_charge`.
-* RTFIX-A `CL-2B` route binding: `init_binds_route`, `receive_unbound_not_found`,
+* route binding: `init_binds_route`, `receive_unbound_not_found`,
   `receive_ok_bound`.
 -/
 
@@ -1032,7 +1032,7 @@ theorem complete_frees_one_charge (s s' : BudgetedArena) (id : Nat) (inv : idsDi
   rw [hp, hf, g1]
   omega
 
-/-! ### RTFIX-A `CL-2B`: a receive charge only lands on a route-bound arena -/
+/-! ### A receive charge only lands on a route-bound arena -/
 
 /-- Setup binds the arena to the admitted route, receive-only profiles included. -/
 theorem init_binds_route (h : ProfileHandle) (b : OwnedBudget) (s : BudgetedArena)
@@ -1339,7 +1339,7 @@ private def borrowedForgetChecks : Bool :=
             done.arena.port.pending.isEmpty && done.arena.live.isEmpty &&
             done.forgottenOwners.isEmpty && chargedReceivers done == 0 && next
 
-/-- H1-08 regression, running borrowed callback: while the push callback runs, the frame it
+/-- Running borrowed callback: while the push callback runs, the frame it
 borrows can be neither released nor forgotten (`FAILED_PRECONDITION` on both). When the callback
 returns, the binding frees the frame, no charge is left behind and the single receiver credit is
 available again. -/
@@ -1367,7 +1367,7 @@ private def senderAbandonChecks : Bool :=
             (allocateBudgeted s3 borrowedMsg).toOption.any fun (again, s4) =>
               again != sid && liveSenders s4 == 1
 
-/-- H1-08 regression, failed send: the refused sender block stays live and holds the single
+/-- Failed send: the refused sender block stays live and holds the single
 sender credit, and neither receiver path takes it. `releaseSenderBudgeted` abandons it once,
 restores the credit without touching the port or the receiver ledgers, and a new allocation
 then succeeds under a fresh identity. Abandonment also works after the route is closed. -/
@@ -1384,7 +1384,7 @@ private def closedRouteChecks : Bool :=
       refusedWith .notFound (forgetOwner foreign 0) &&
       (allocateBudgeted s0 borrowedMsg).toOption.any fun (_, s) => liveSenders s == 1
 
-/-- H1-08 regression, closed route: allocation, send and receive status all answer `NOT_FOUND`
+/-- Closed route: allocation, send and receive status all answer `NOT_FOUND`
 on a torn-down route, and an arena that is not bound to the route answers `NOT_FOUND` to sender
 abandonment and to forgetting. The open route still allocates. -/
 theorem closed_route_controls : closedRouteChecks = true := by decide +kernel
@@ -1463,5 +1463,36 @@ theorem forward_foreign_encoding_regression :
         (Except.ok ([], UCode.invalidArgument, UCode.ok, [⟨0,1,2⟩], some (Block.middleware m)) :
           Except BudgetError (List Copy × UCode × UCode × List Copy × Option Block)) := by
   exact ⟨rfl, rfl⟩
+
+theorem foreign_return (s : BudgetedArena) (id : Nat) (complete : Bool)
+    (foreign : s.arena.bound ≠ some s.handle.core.route) :
+    returnBound s id complete = .error (.transportError .notFound) := by
+  simp [returnBound, foreign]
+
+theorem checked_delivery_budget (s q : BudgetedArena) (i n : Nat) (push : Bool)
+    (ev : Signal) (id : Option Nat) (hit : takeBudgeted s i push ev = (n, .ok (id,q))) :
+    n = 1 ∧ withinBudget q := by
+  simp only [takeBudgeted] at hit
+  split at hit
+  · cases hit
+  split at hit
+  · cases hit
+  split at hit
+  · cases hit
+  split at hit
+  · cases hit
+    exact ⟨rfl, by assumption⟩
+  · cases hit
+
+theorem delivery_denied (s : BudgetedArena) (i : Nat) (push : Bool)
+    (ev : Signal) (bad : receiveStatus s push ≠ .ok) :
+    takeBudgeted s i push ev = (0, .error (.transportError (receiveStatus s push))) := by
+  simp [takeBudgeted, bad]
+
+theorem delivery_full (s : BudgetedArena) (i : Nat) (push : Bool)
+    (ev : Signal) (ok : receiveStatus s push = .ok)
+    (full : chargedReceivers s ≥ s.budget.receiverLimit) :
+    takeBudgeted s i push ev = (0, .error .receiverBudgetExhausted) := by
+  simp [takeBudgeted, ok, full]
 
 end UPProtocol.Profile.Transport.Owned

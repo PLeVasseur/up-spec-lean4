@@ -1,3 +1,4 @@
+import UPProtocol.Spec.Profile.Execution.Clock
 import UPProtocol.Spec.Execution.Rpc
 import UPProtocol.Spec.Profile.Wires.Rpc
 import UPProtocol.Spec.Profile.Wires.Serialized
@@ -59,37 +60,6 @@ namespace UPProtocol.Profile.Execution.Rpc
 
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
-
-/-! ## Clock samples -/
-
-/-- Dual clock sample separating monotonic time from wall time.
-`wall = none` represents a failed required wall-clock read (expiring pending RPC calls);
-`mono = none` represents a failed monotonic read. An ordinary wall-clock adjustment is never
-reinterpreted as monotonic rollback. A raw monotonic value below the last valid reading is a
-failed monotonic read, made explicit by `ClockSample.normalize`. -/
-structure ClockSample where
-  /-- Monotonic clock reading (`none` = monotonic read failure, including rollback). -/
-  mono : Option Nat
-  /-- Wall clock reading (`none` = wall clock unreadable/unavailable). -/
-  wall : Option Nat
-  deriving DecidableEq, Repr
-
-/-- Convenience constructor when both clocks read the same valid millisecond sample. -/
-def ClockSample.both (t : Nat) : ClockSample := ⟨some t, some t⟩
-
-/-- Convenience constructor when wall clock reading fails while monotonic clock is valid. -/
-def ClockSample.wallFailed (monoMs : Nat) : ClockSample := ⟨some monoMs, none⟩
-
-/-- A sample is well-formed against the last valid monotonic reading `monoNow` when its monotonic
-value, if any, does not step back. -/
-def ClockSample.wellFormed (monoNow : Nat) (clk : ClockSample) : Bool :=
-  clk.mono.all (monoNow ≤ ·)
-
-/-- Checked sample constructor: a monotonic value that steps back below `monoNow` is a failed
-monotonic read (`mono = none`, `req~ssr-clock-failure-expired~1`); the wall read is kept
-unchanged, so a failed wall read is never hidden by a monotonic anomaly. -/
-def ClockSample.normalize (monoNow : Nat) (clk : ClockSample) : ClockSample :=
-  { clk with mono := clk.mono.filter (monoNow ≤ ·) }
 
 /-- Source of the wall reading used for a response's own age (message-TTL) check. -/
 inductive AgeRead where
@@ -2135,14 +2105,23 @@ def closeAllDue (m : ProfileSystem) (clk : ClockSample) : ProfileSystem :=
 ID never names one of its own requests (`dsn~up-attributes-id~3`). -/
 def ProfileSystem.freshAnswerId (m : ProfileSystem) : Nat := 2 * m.answerNext + 1
 
+/-- Skip the candidate when a remote issuer used that same odd identifier. -/
+def ProfileSystem.answerIndex (m : ProfileSystem) (req : Nat) : Nat :=
+  if Nat.beq m.freshAnswerId req then m.answerNext + 1 else m.answerNext
+
+/-- The selected odd ID always lies below the next allocator threshold. -/
+def ProfileSystem.answerFor (m : ProfileSystem) (req : Nat) : Nat :=
+  2 * m.answerIndex req + 1
+
 /-- Record a server answer (sent or unsent) without counting. This is the sole allocation point
-for response IDs: the answer receives `freshAnswerId` and the allocator advances. Success,
+for response IDs: the answer receives `answerFor` and the allocator advances. Success,
 ordinary error, `InvalidArgument` and control answers therefore never share an ID. The
 `reqid` echo, tag and wire disposition are unchanged. -/
 def addAnswer (m : ProfileSystem) (a : ServerAnswer) : ProfileSystem :=
   { m with
-    serverAnswers := m.serverAnswers ++ [{ a with response.id := m.freshAnswerId }]
-    answerNext := m.answerNext + 1 }
+    serverAnswers := m.serverAnswers ++
+      [{ a with response.id := m.answerFor a.response.reqid }]
+    answerNext := m.answerIndex a.response.reqid + 1 }
 
 /-- Only submitted owners authorize refusal transmission. The answer uses saved fields
 alone. Its send failure is a distinct event, never a second request refusal. -/
@@ -2383,5 +2362,22 @@ def runProfile (es : List (ClockSample × ProfileEvent)) : ProfileSystem :=
 /-- Execute a finite trace of instants. -/
 def runProfileInstants (instants : List (ClockSample × List ProfileEvent)) : ProfileSystem :=
   instants.foldl (fun m inst => stepInstant m inst.1 inst.2) {}
+
+/-- Only ordinary error rows have a diagnostic grammar. Reject oversize details before
+reading any bytes. A control row never runs the application decoder. -/
+def readDetail (decode : UPProtocol.Execution.Bytes → Option ReceivedStatus)
+    (bound row : Nat) (body : Option UPProtocol.Execution.Bytes) : Option ReceivedStatus :=
+  if row = 1 then body.bind fun bs => if bs.length ≤ bound then decode bs else none
+  else none
+
+/-- Plain admission with a negotiated diagnostic reader. Ordinary non-OK rows use
+only their outer status and the retained, bounded detail. -/
+def checkPlainWith (decode : UPProtocol.Execution.Bytes → Option ReceivedStatus)
+    (bound : Nat) (binding : Binding) (r : Request) (ev : ArrivalEvidence)
+    (wall : Option Nat) : ResponseVerdict :=
+  if ev.response.code.getD 0 != 0 then
+    if ev.response.parsed == readDetail decode bound 1 ev.response.body then .terminal
+    else .refused .wireCorrupt
+  else checkPlain binding r ev wall
 
 end UPProtocol.Profile.Execution.Rpc

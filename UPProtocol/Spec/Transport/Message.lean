@@ -295,7 +295,7 @@ A provider originates a canonical `UCode` (`0..16`), whereas transport validatio
 unrecognized signed values on forwarded responses. -/
 def providerReply (q r : Message) : Bool :=
   q.valid && r.valid && q.kind == .request && r.kind == .response &&
-    r.requestId == some q.id && r.priority == q.priority && r.ttl == q.ttl &&
+    r.id != q.id && r.requestId == some q.id && r.priority == q.priority && r.ttl == q.ttl &&
     r.source == q.sink.getD q.source && r.sink == some q.source && r.statusCode.isSome
 
 end UPProtocol.Transport

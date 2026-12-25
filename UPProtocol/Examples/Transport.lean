@@ -721,7 +721,7 @@ private def optionalCfg : Setup := ⟨loan,optional,64,[8,16],by decide⟩
 #guard (emit optionalCfg (some 3) [1]).isNone
 
 
-/-! ### W0C-HAMMERFIX-A1 `H2-06c`: checked inspection refuses a wildcard source hint
+/-! ### Checked inspection refuses a wildcard source hint
 
 Assembled at base 8: the held diagnostic round-trips the all-wildcard source hint, the checked
 diagnostic refuses it and keeps the concrete one, and the null base or alignment `3` is refused. -/
@@ -917,6 +917,8 @@ private def timedState :=
   { response with source := { method.address with authority := "other" } }).2.counts ==
   [.responseRefused]
 #guard reconstructed.any (providerReply · response)
+#guard !reconstructed.any (providerReply · { response with status := none })
+#guard !reconstructed.any fun q => providerReply q { response with id := q.id }
 #guard !reconstructed.any (providerReply · { response with ttl := some 1 })
 #guard (reverseClaim method active (runtime 1100) response).1.toOption ==
   some (generated stock 0)
@@ -1438,7 +1440,7 @@ namespace UPProtocol.Transport
 #guard UPProtocol.Basics.priorityInDomain 2 && decodeRawKindPriority? 5 2 == none
 #guard decodeRawKindPriority? 2 5 = some (.request, .cs4)
 
-/-! ## Shared cross-layer authority regression table (`S4-2`) -/
+/-! ## Shared cross-layer authority regression table -/
 
 private def sharedAuthorityCases : List (String × Bool) :=
   [ ("", true), ("*", true), ("a*b", false), ("**", false),

@@ -1127,7 +1127,7 @@ private def bothTimeouts (reason : TimeoutReason) :=
   let d : Delivery := { code := 4, timeout := some reason }
   (some d, some d)
 
-/-- PC-01. One bodyless application Aborted cannot be relabeled as either refusal class
+/-- One bodyless application Aborted cannot be relabeled as either refusal class
 by delivery or by re-presenting the same local reply to the direct ingress. Independent
 verified refusal answers retain their final or advisory semantics. -/
 theorem ordinary_aborted_is_bound :
@@ -1144,7 +1144,7 @@ theorem ordinary_aborted_is_bound :
     readAt (direct localSent final) 103 = some { code := 10, finalRefusalKind := some 1 } ∧
     timeoutPair (direct localSent advisory) = bothTimeouts (.advisory 1) := by decide +kernel
 
-/-- PC-02. The creation timestamp, ingress age read and acceptance sample are independent.
+/-- The creation timestamp, ingress age read and acceptance sample are independent.
 Both entry points keep the same age refusal. An unrelated timestamp cannot extend the TTL. -/
 theorem internal_response_clocks :
     let fresh := arrivalAt (.ordinary .aborted) (some 101)
@@ -1162,7 +1162,7 @@ theorem internal_response_clocks :
     (routed remote).refusals = [.failedPrecondition] ∧ readAt (routed remote) 103 = none := by
   decide +kernel
 
-/-- PC-N1. An empty protected source needs membership before age. A fully named protected
+/-- An empty protected source needs membership before age. A fully named protected
 source bypasses lookup even when no membership proof was supplied. -/
 theorem applicable_membership_before_age :
     let bad := arrivalAt (.ordinary .aborted) (some 111) 1 (some 100) false
@@ -1174,7 +1174,7 @@ theorem applicable_membership_before_age :
     (drive (sentCall true) 0 102 (.response bypass)).outcome =
       some (.delivered (consume aborted)) := by decide +kernel
 
-/-- PC-03. Both expiry paths name the last ordinary cause. A later ordinary failure
+/-- Both expiry paths name the last ordinary cause. A later ordinary failure
 updates refusal history without displacing an admitted advisory. -/
 theorem distinct_observed_refusals :
     let mismatch := arrivalAt (.ordinary .internal)
@@ -1194,7 +1194,7 @@ theorem distinct_observed_refusals :
     wireClass (req true) (packet (req true) 102 w4Ans .header .unchecked).packet
       (.final .aborted 8) = .refused .corrupt := by decide +kernel
 
-/-- PC-04. A replay, including one that changes verdict, is inert. A second physical
+/-- A replay, including one that changes verdict, is inert. A second physical
 copy at the same sample counts independently and a fresh valid retry can complete. -/
 theorem per_copy_refusal_count :
     let bad := arrivalAt (.ordinary .internal)
@@ -1211,7 +1211,7 @@ theorem per_copy_refusal_count :
     readAt (direct first (arrivalAt (.ordinary .aborted) (serial := 2))) 103 =
       some { code := 10 } := by decide +kernel
 
-/-- PC-05. A duplicate request copy still fails its own first gate. Neither failed nor
+/-- A duplicate request copy still fails its own first gate. Neither failed nor
 successful later copies can replace the first receipt or dispatch a second handler. -/
 theorem check_each_request_copy :
     let bad := { localReceipt with gates := { passes with envelope := false } }
@@ -1287,7 +1287,7 @@ private def history (m : System) :=
 #guard resolveLocal "*" rawServer == rawServer
 #guard resolveLocal "Server-A.example" rawServer == rawServer
 
-/-- R2-PC-01. The named-only method sees a tied raw empty sender at 40 ms. Membership
+/-- The named-only method sees a tied raw empty sender at 40 ms. Membership
 refuses it before the unchecked wire. Advice at 20 ms outranks this refusal at expiry. -/
 theorem configured_local_membership :
     let m := issued namedServer.host
@@ -1352,7 +1352,7 @@ private def wrongOuter (serial : Nat := 1) (code : Option RawCode := some 0) :=
 #guard history (routed (wrongOuter 1 none)) == (some 1, some .statusMismatch)
 #guard history (routed (wrongOuter 1 (some (-1)))) == (some 1, some .statusMismatch)
 
-/-- R2-PC-02. The same ordinary Aborted handoff with explicit outer OK is refused once
+/-- The same ordinary Aborted handoff with explicit outer OK is refused once
 on either entry. Both expiry paths name it, including after an earlier age refusal. -/
 theorem queued_outer_status_mismatch :
     let m := completedAt 100
@@ -1394,7 +1394,7 @@ theorem queued_outer_controls :
 #guard RefusalCause.identityMismatch != RefusalCause.undeclaredID
 #guard RefusalCause.undeclaredID != RefusalCause.undeclaredSource
 
-/-- R2-PC-03. A declared wrong server and an undeclared ID remain distinct all the way
+/-- A declared wrong server and an undeclared ID remain distinct all the way
 to observation. Each fresh copy counts once. A later valid reply can still complete. -/
 theorem data_id_refusal_history :
     let m := issued namedServer.host
@@ -1417,7 +1417,7 @@ theorem data_id_refusal_history :
     readAt (at40 a ok) 40 = some { code := 10 } ∧
     readAt (at40 b ok) 40 = some { code := 10 } := by decide +kernel
 
-/-- R2-PC-N1. A second issuer may reuse the first issuer's ID on another request.
+/-- A second issuer may reuse the first issuer's ID on another request.
 Direct ingress succeeds. The unrelated local queue cannot supply a delivery for it. -/
 theorem reply_id_scoped_to_request :
     let other : Uri := ⟨"other", 8, 1, 1, 1⟩
@@ -1466,7 +1466,7 @@ theorem bind_without_diagnostic (m : System) (x : Arrival) (q : HandlerReply)
   simp only [bindAction, queued, age]
   simp [code, omitted, payload, method, client, ttl, priority, ← ids.1, ← ids.2]
 
--- R3-PC-01. Serialized response, server 21, echo 40 and (1,1), ordinary Aborted.
+-- Serialized response, server 21, echo 40 and (1,1), ordinary Aborted.
 -- The CRC-64/XZ covers the first 40 octets followed by [8,10]. The verifier runs
 -- separately from this neutral model. Only the trimmed payload reaches Response.
 private def diagnosticFrame : Bytes :=
@@ -1608,7 +1608,7 @@ def queuedDiagnosticHolds (c : UPProtocol.Basics.StatusCodec) : Bool :=
 theorem queued_diagnostic_holds_fixture : queuedDiagnosticHolds diagnosticCodec = true := by
   decide +kernel
 
-/-! ## Fieldless responses follow the registered codec (`OPT1B-R2-1`) -/
+/-! ## Fieldless responses follow the registered codec -/
 
 /-- Fixture fieldless serialization: an eight-octet frame, nonempty as in formats whose empty
 message still carries a header. -/
@@ -1645,7 +1645,7 @@ def fieldlessObserved (c : UPProtocol.Basics.StatusCodec) (body : Option Bytes) 
   let m := step q 40 (.deliver false 0 1 (fieldlessCopy body))
   (q.replies.map (·.response.body), readAt m 40, m.refusals)
 
-/-- `OPT1B-R2-1`. A codec whose fieldless message is nonempty is respected end to end: the
+/-- A codec whose fieldless message is nonempty is respected end to end: the
 provider queues exactly `framedEmpty`, the caller receives it as a present OK payload, and the
 zero-length body or an absent body is refused as a substitution of the queued reply. -/
 theorem fieldless_framed_codec_delivered :
@@ -1655,7 +1655,7 @@ theorem fieldless_framed_codec_delivered :
     fieldlessObserved framedCodec none = ([some framedEmpty], none, [.failedPrecondition]) := by
   decide +kernel
 
-/-! ## W0C-HAMMERFIX-A1 `H1-07`: a held handle keeps its slot -/
+/-! ## A held handle keeps its slot -/
 
 /-- Reuse needs a terminal outcome, released resources, and a handle the caller gave up by
 dropping it or abandoning the call; a forgotten handle never gives it up
@@ -1695,7 +1695,7 @@ private def answer (r : Request) : Arrival :=
                   gates := ⟨true, true, true, true⟩, wire := .plainChecked } }
 private def allPass : Pass := { ready := [.request, .result, .callback] }
 
-/-- `H1-07` regression on the Hammer-1 trace: after observe and cleanup with the handle still
+/-- Regression: after observe and cleanup with the handle still
 held the slot is not available, so the second invoke is refused with `ResourceExhausted` and
 tenure 0 survives. -/
 theorem h1_07_held_handle_regression :

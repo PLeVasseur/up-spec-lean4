@@ -894,7 +894,7 @@ theorem report_survival_in (coresidents : List Peer) (w : PreparedIn coresidents
       (c, exposuresIn r coresidents c) ∈ (startupReportIn coresidents r w).compositionExposures :=
   ⟨List.mem_map.mpr ⟨c, mem, rfl⟩, List.mem_map.mpr ⟨c, mem, rfl⟩⟩
 
-/-- Every supplied permit of an admitted Class 2 part is justified for its exact scope (LRC-19):
+/-- Every supplied permit of an admitted Class 2 part is justified for its exact scope:
 a valid shared reference never masks an unjustified direct attachment, nor the converse. -/
 theorem supplied_permits_valid (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
     (used : site.used) (level : actual site.entry = .class2PermittedMiddleware) :
@@ -940,7 +940,7 @@ private theorem agreement_at (refs : List (Shared × Scope)) (sh : Shared) (sc :
   simp only [sharedAgreement, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hr
   exact ⟨fun x hx => hr.1 x hx (sh, sc) hp, hr.2 (sh, sc) hp⟩
 
-/-- Each shared name on an admitted route resolves to one reconciled record (LRC-18): every
+/-- Each shared name on an admitted route resolves to one reconciled record: every
 actual referencing participant cites the identical record, and that record's members are exactly
 the participants' scopes from the independent inventory. -/
 theorem shared_reconciled (w : Prepared r) (site : Site) (mem : site ∈ inventory r)
@@ -972,7 +972,7 @@ theorem shared_bounds (w : Prepared r) (site : Site) (mem : site ∈ inventory r
     sh.peak = .derived (actual.map fun m => m.config.limit * m.config.unitBytes).sum :=
   (reconciled_bounds _ _ (shared_reconciled w site mem c hc sh hs).2).2
 
-/-- The refusal returned to the caller is observably complete (LRC-25,
+/-- The refusal returned to the caller is observably complete (
 `def~sdk-guarantee-refusal-record~1`,
 `def~sdk-guarantee-scope-status~3`): it names the route, carries every issue (setup conflicts and
 transition faults together), and holds a `(true, false, false)` entry for every failing scope. -/
@@ -1396,7 +1396,7 @@ def partialB : Shared := ⟨"S", [scB, scX], .derived 1152, .derived 1408⟩
 /-- A record accurate only about the encoder, padded with another fictitious member. -/
 def partialE : Shared := ⟨"S", [scE, scY], .derived 1152, .derived 1408⟩
 
--- LRC-18 / L01: two different records named `S`, each accurate only about its citing part, are
+-- Two different records named `S`, each accurate only about its citing part, are
 -- refused by name; one record for both actual participants is admitted.
 #guard partialB.covers scB && partialE.covers scE
 #guard issues (route (part none (some partialB)) (part none (some partialE))
@@ -1411,14 +1411,14 @@ def partialE : Shared := ⟨"S", [scE, scY], .derived 1152, .derived 1408⟩
 /-- A shared record covering only the binding. -/
 def soloB : Shared := ⟨"S", [scB], .derived 1024, .derived 1280⟩
 
--- LRC-19 / L06: an unjustified direct permit is no longer masked by a valid shared reference.
+-- An unjustified direct permit is no longer masked by a valid shared reference.
 #guard (soloB.covers scB && !matchesScope scB measuredOnly)
 #guard issues (route (part (some measuredOnly) (some soloB)) quiet [.binding 1]) .eachPart =
   [⟨1, some (.binding 1), .permit⟩]
 #guard issues (route (part (some good) (some soloB)) quiet [.binding 1]) .eachPart = []
 #guard issues (route (part none (some soloB)) quiet [.binding 1]) .eachPart = []
 
--- LRC-26 / L07: a used part with no stated class leaves the maximum unavailable, so only the
+-- A used part with no stated class leaves the maximum unavailable, so only the
 -- attributed missing class is reported, with no spurious route-level mismatch.
 #guard derived (route (part (some good) none none) quiet [.binding 1]) = .class1NoHeap
 #guard derived? (route (part (some good) none none) quiet [.binding 1]) = none
@@ -1428,7 +1428,7 @@ def soloB : Shared := ⟨"S", [scB], .derived 1024, .derived 1280⟩
 /-- The admitted base route. -/
 def base : Route := route (part (some good) none) quiet [.binding 1]
 
--- LRC-27 / L08: a domain member absent from the route inventory is exposed as unresolved, so the
+-- A domain member absent from the route inventory is exposed as unresolved, so the
 -- composition fails until the member resolves to an explicit part.
 #guard exposures base ⟨[.binding 1, .encode 2, .provider 3], true⟩ = [.unresolved (.provider 3)]
 #guard survives base ⟨[.binding 1, .encode 2], true⟩
@@ -1451,7 +1451,7 @@ def startupOnly : Route :=
                 service := some (isolated 777) }]
     guarantees := [⟨.provider 3, .part, .release, true, none⟩] }
 
--- LRC-23 / L04: startup-only evidence never establishes the runtime release row; an explicit
+-- Startup-only evidence never establishes the runtime release row; an explicit
 -- runtime-scoped mechanism does, and a startup-scoped one does not.
 #guard !keyEstablished startupOnly releaseKey
 #guard issues startupOnly .eachPart = [⟨1, some (.provider 3), .conflict releaseKey⟩]
@@ -1479,7 +1479,7 @@ def refusalSummary (r : Route) : Option (List Issue × List (ScopeKey × Bool ×
   | .error e => some (e.issues, e.diagnostic.map fun c =>
       (c.request.key, c.request.required, c.established, c.admitted))
 
--- LRC-25 / L05 and `def~sdk-guarantee-scope-status~3`,
+-- `def~sdk-guarantee-scope-status~3`,
 -- `req~sdk-heap-startup-report-guarantee-status~3`:
 -- the caller receives the missing class and the conflict together, plus a `(true, false, false)`
 -- diagnostic entry for the failing scope.
@@ -1512,7 +1512,7 @@ def demanded : Route :=
   rep.scopes.any fun c =>
     c.request.key == acquireKey && !c.request.required && c.established && !c.admitted
 
--- CA-02-B07 (CP2 / SG1): explicit survival domain covering a co-resident decoder fails when
+-- Explicit survival domain covering a co-resident decoder fails when
 -- co-resident Route A uses that decoder under a terminating Class 2 permit, naming process and
 -- affected operation; unresolved or ambiguous members fail closed; safe co-resident succeeds;
 -- local-only Route B preserves route-local Recoverable Exhaustion while A discloses exposure.
@@ -1576,7 +1576,7 @@ def routeBLocal : Route :=
 #guard (prepare routeBLocal).toOption.isSome &&
   survivesIn routeBLocal [routeA] ⟨[.binding 21, .encode 2], true⟩
 
--- CA-02-B08: startup recovery checks allocations made by failure cleanup without conflating
+-- Startup recovery checks allocations made by failure cleanup without conflating
 -- acquisition-only or release-only queries.
 /-- Startup source 5: recoverable acquisition, allocating cleanup with `processLoss=true`. -/
 def badCleanupSite : SetupSite :=
@@ -1598,7 +1598,7 @@ def slowAcqSite : SetupSite :=
 #guard setupSupports ⟨.source 5, .startup, .release, true, some 1⟩ slowAcqSite
 #guard !setupSupports ⟨.source 5, .startup, .acquire, true, some 1⟩ slowAcqSite
 
--- CA-02-B09: independent deferred frame return in `independentEndings` preserves the no-teardown
+-- Independent deferred frame return in `independentEndings` preserves the no-teardown
 -- rule for `.decoded` destruction, while remaining observable at `.part` and `.trigger` scopes.
 /-- A waiting deferred frame-return ending path. -/
 def deferredReturn : Path :=
@@ -1621,7 +1621,7 @@ def returnRoute (gs : List Requirement) : Route :=
 #guard !established (returnRoute []) ⟨.decode 2, .trigger 55, .release, true, some 1⟩
 #guard !established (returnRoute []) ⟨.decode 2, .decoded, .acquire, true, some 1⟩
 
--- CA-02-B10: omission at an unused Class 2 site is allowed; a present invalid permit (wrong scope
+-- Omission at an unused Class 2 site is allowed; a present invalid permit (wrong scope
 -- or measured-only) is refused on both unused Class 2 and used Class 1 sites; a valid scoped
 -- permit on an unused Class 2 site is accepted.
 /-- Scope of unused Class 2 decoder 2 on route 1. -/
@@ -1688,7 +1688,7 @@ private def unusedShared (sh : Shared) : Route :=
          issues { d with transport := (1, part none (some soloB)) } .eachPart ==
            [⟨1, none, .sharedRecord "S"⟩]
 
--- R2-02 and R2-03. Keep allocation and release evidence separate in both phases.
+-- Keep allocation and release evidence separate in both phases.
 private def acquire5 : Requirement := { recovery with property := .acquire }
 private def cleanup5 : Requirement := { recovery with property := .cleanup }
 private def slow71 : Policy := { calm with acquisition := .waits (some 71) (some true) }
@@ -1705,7 +1705,7 @@ private def disposing (p : Policy) : SetupSite := { badCleanupSite with disposit
   (setupSupports acquire5 { direct with acquisitionPaths := [dep] } == (op == .ending))
 #guard setupSupports recovery { disposing calm with dispositionPaths := [releaseOnly] }
 
--- C4, C9. Unknown or adverse evidence on either loss dimension defeats cleanup.
+-- Unknown or adverse evidence on either loss dimension defeats cleanup.
 private def losses : List Policy :=
   [terminating, { calm with abnormalLoss := some true }, { calm with abnormalLoss := none },
     { calm with processLoss := none }]
@@ -1755,7 +1755,7 @@ private def destructorRoute (p : SetupPath) (independent : Bool := false) : Rout
 
 end Regression
 
-/-! ## Systemic property wave SPW-1: exact reported permit identities -/
+/-! ## Exact reported permit identities -/
 
 /-- Exact membership: a reported identity is keyed by a used Class 2 part with validated
 middleware, and is either that part's direct permit under the permit's own configuration or its

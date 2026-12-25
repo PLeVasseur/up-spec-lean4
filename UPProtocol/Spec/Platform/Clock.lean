@@ -7,7 +7,9 @@ namespace UPProtocol.Platform
 inductive ClockDomain where
   /-- Unix milliseconds. -/
   | unixMs
-  /-- Elapsed milliseconds. -/
+  /-- Suspend-inclusive elapsed milliseconds from the current boot. -/
+  | bootMs
+  /-- Awake elapsed milliseconds. -/
   | monoMs
   /-- Monitor-specific scale. -/
   | monitorTicks
@@ -81,6 +83,8 @@ structure AdmittedWait where
   private mk ::
   /-- Full source contract at admission, including its scale, range and incarnation. -/
   admitted : ClockSource
+  /-- In particular, suspend-inclusive and awake milliseconds never interchange. -/
+  domain : ClockDomain
   /-- The original bounded wait machine, including the last held reading. -/
   loop : Safety.WaitLoop
 
@@ -91,7 +95,7 @@ def openWait (s : Safety.WaitSetup) (c : ClockSource) (d : ClockDomain)
       duration ≤ c.scale.maxDuration ∧ now + duration ≤ c.maxReading then
     let kind := if d = .unixMs then Safety.ClockKind.wall else .monotonic
     (Safety.admitWait s (now + duration)).map fun loop =>
-      ⟨c, { loop with clock := ⟨c.source, kind, some now⟩ }⟩
+      ⟨c, d, { loop with clock := ⟨c.source, kind, some now⟩ }⟩
   else none
 
 /-- Compare against admission before sampling. Feed the event to the existing wait machine. -/
@@ -100,7 +104,7 @@ def recheck (w : AdmittedWait) (current : ClockSource) (r : Reading) (ready : Bo
   let clock := w.loop.clock
   let event : Safety.WaitEvent :=
     if w.admitted = current ∧ clock.source = current.source then
-      let d := if clock.kind = .wall then ClockDomain.unixMs else .monoMs
+      let d := w.domain
       match sample? d current r with
       | none => .clockFail
       | some t =>
@@ -111,6 +115,6 @@ def recheck (w : AdmittedWait) (current : ClockSource) (r : Reading) (ready : Bo
           | .done _ => .signal
           | _ => .check t ready
     else .clockFail
-  (⟨w.admitted, Safety.stepWait w.loop event⟩, event)
+  (⟨w.admitted, w.domain, Safety.stepWait w.loop event⟩, event)
 
 end UPProtocol.Platform

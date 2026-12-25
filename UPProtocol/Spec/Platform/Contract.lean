@@ -160,7 +160,9 @@ def admitPlatform (r : Requirements) (p : PlatformContract) : Option PlatformRef
       p.region r.key == some r.mapping && r.mapping.mapping == r.key &&
       r.descriptor.extent ≤ r.extent &&
       r.descriptor.alignment == r.mapping.alignment &&
-      placed p.target r.mapping r.extent 1 r.grant) then some .capacityPlacement
+      r.mapping.generation == p.installation &&
+      placed p.target r.mapping r.extent (p.target.cacheLineBytes.getD 1) r.grant) then
+    some .capacityPlacement
   else if !sourcesReady r p then some .sources
   else if !(r.mapping.permission == .rx && match r.path with
     | .sealed writers => writers == 0
@@ -299,5 +301,38 @@ def platformInstalled (p : PlatformContract) (e : EvidenceModel) (b : Safety.Bou
   Safety.installChecked b e.package e.actual s p.installation = .ok result ∧
     admitPlatform e.requirements p = none ∧
     releaseEligible p e e.package.image e.package.route.sources
+
+/-- Independently requested facilities and observations for one deployment. -/
+structure InstallEvidence where
+  /-- Every use expected by the subject, including setup-only consumers. -/
+  uses : List EntropyUse
+  /-- Fallible provider samples indexed by purpose. -/
+  samples : List Draw
+  /-- Lock-free operations actually required by the subject. -/
+  needs32 : Bool
+  /-- Native double-word atomics are an independent capability. -/
+  needs64 : Bool
+  /-- Number of other regions sampled in the same acquisition. -/
+  secondary : Nat
+  /-- Initial and final version, with both readings for each other region. -/
+  window : Option (Nat × Nat × List (Nat × Nat))
+
+/-- Preserve the static refusal order and require a successful observation for every
+configured use. One version must cover the entire acquired image. -/
+def admitObserved (r : Requirements) (p : PlatformContract) (e : InstallEvidence) :
+    Option PlatformRefusal :=
+  match admitPlatform r p with
+  | some issue => some issue
+  | none =>
+    if !(e.uses.all fun u => r.draws.any fun entry => entry.1 == u) ||
+        !(r.draws.all fun (u,id,g) => e.samples.any fun s => (draw? u id g s).isSome) then
+      some .sources
+    else if (e.needs32 && !p.target.atomic32) || (e.needs64 && !p.target.atomic64) then
+      some .pathExclusion
+    else match r.path, e.window with
+      | .sealed _, none => if e.secondary = 0 then none else some .pathExclusion
+      | .snapshot _, some (a,b,xs) =>
+        if xs.length == e.secondary && stableSnapshot a b xs then none else some .pathExclusion
+      | _, _ => some .pathExclusion
 
 end UPProtocol.Platform

@@ -917,11 +917,11 @@ def routeBudget (peers : List Route) (id : Nat) : Option Nat :=
 def endpointBound (r : Route) (t : Timing) : EndpointBound :=
   ⟨r.key, t.deadline, t.latency, t.resolution, t.publication, t.detection, t.clock.nsPerTick⟩
 
-/-- An endpoint fails the budget when it declares a deadline and has no finite bound or one
-strictly over the budget. Equality passes. A deadline-less endpoint contributes nothing. -/
+/-- A deadline requires a positive time scale and a finite bound at most the budget.
+A deadline-less endpoint contributes nothing. -/
 def failsBudget (limit : Nat) (r : Route) : Bool :=
   r.requested.timing.any fun t =>
-    !(t.detection.any (fun ticks => ticks * t.clock.nsPerTick ≤ limit))
+    t.clock.nsPerTick == 0 || !(t.detection.any (fun ticks => ticks * t.clock.nsPerTick ≤ limit))
 
 /-- Every failing endpoint of one route, sorted by key so the finding does not depend on
 endpoint declaration order. -/

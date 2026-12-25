@@ -22,7 +22,7 @@ and `composition_reconciled`.
 `emitted_route` links each report to its prepared route and actual co-resident composition.
 
 ## up-spec References
-basics/resources/modes-and-lifetimes.adoc:444–472, `req~sdk-mode-no-setup-at-runtime~1`,
+basics/resources/modes-and-lifetimes.adoc:375–379,528–545, `req~sdk-mode-no-setup-at-runtime~1`,
 `req~sdk-mode-stale-init-setup-refusal-named~1`,
 `req~sdk-mode-stale-init-setup-refusal-no-change~1`,
 basics/resources/startup-memory.adoc:88–100,174–196,335–350,400–403,
@@ -203,7 +203,7 @@ theorem refused_route_unchanged (f : Fleet) (h : Handle .setup) (r : Heap.Route)
 
 /-- Setup refusal propagates the complete `Heap.Refusal` without erasure: fleet state stays
 unchanged, the route name and all issues are preserved, and every failing required scope carries
-its keyed `(true, false, false)` diagnostic entry (`CA-02-B04`,
+its keyed `(true, false, false)` diagnostic entry (
 `req~sdk-guarantee-setup-refusal-status~4`, `def~sdk-guarantee-refusal-record~1`,
 `req~sdk-guarantee-setup-refusal-diagnostic~1`). -/
 theorem prepareRoute_refusal_diagnostic (f : Fleet) (h : Handle .setup) (r : Heap.Route)
@@ -249,8 +249,8 @@ theorem route_recorded (f : Fleet) (h : Handle .setup) (r : Heap.Route)
     | error _ => simp [hprep] at ok
   · simp [hr] at ok
 
-/-- Simultaneous joint load on memory `m` is invariant under any reordering of the pending setups
-(`CA-02-B01`). -/
+/-- Simultaneous joint load on memory `m` is invariant under any reordering of the pending setups.
+-/
 theorem jointLoad_perm (f : Fleet) (load : Nat → Load) {p₁ p₂ : List Input} (h : p₁.Perm p₂)
     (m : Nat) : jointLoad f load p₁ m = jointLoad f load p₂ m := by
   unfold jointLoad
@@ -420,7 +420,7 @@ theorem empty_memory_not_admissible (f : Fleet) (load : Nat → Load) (x : Input
 
 /-- An admitted call witnesses schedule acceptance, exact plan identity, persisted load
 commitments, emitted startup reports matching `p.succeeded`, and joint admission for every entered
-setup (`CA-02-B01`, `CA-02-B03`, `CA-02-B05`). -/
+setup. -/
 theorem admitted_evidence (f : Fleet) (load : Nat → Load) (p : Plan) (c : AdmittedCall)
     (h : startAdmitted? f load p = some c) :
     (start? f p).isSome ∧ c.call.plan = p ∧ c.before = f ∧ c.load = load ∧
@@ -648,7 +648,7 @@ theorem emitted_grant (c : AdmittedCall) (entry : Input × TransportReport)
   exact ⟨rec, h, grant, outcome, src, hc, hi, ho, key, pol⟩
 
 /-- Emitted startup reports are produced for exactly the entered transports and never for any
-failed or untaken setup (`CA-02-B05`). -/
+failed or untaken setup. -/
 theorem no_report_for_failed_or_later (c : AdmittedCall) (y : Input)
     (hy : y ∈ c.call.plan.failed.toList ++ c.call.plan.later) :
     y ∉ c.reports.map (·.1) := by
@@ -667,7 +667,7 @@ theorem no_report_for_failed_or_later (c : AdmittedCall) (y : Input)
   · simp at hStart
 
 /-- Prior emitted startup reports survive any later admitted transition, including one ending in a
-partial multi-transport failure (`CA-02-B05`). -/
+partial multi-transport failure. -/
 theorem earlier_reports_survive (f : Fleet) (load : Nat → Load) (p : Plan) (c : AdmittedCall)
     (h : startAdmitted f load p = .ok c) (entry : Input × TransportReport)
     (old : entry ∈ f.emittedReports) :
@@ -693,16 +693,16 @@ def connected : Heap.Route :=
     id := 6
     wires := [⟨2, { declaration := { stated := some .class1NoHeap } },
       { declaration := { stated := some .class1NoHeap } }, true, false⟩] }
-/-- A connected route requiring unestablished binding acquisition (`CA-02-B04`). -/
+/-- A connected route requiring unestablished binding acquisition. -/
 def unestablishedAcq : Heap.Route :=
   { connected with
     id := 7
     guarantees := [⟨.binding 1, .part, .acquire, true, none⟩] }
 /-- One live setup on memory 0. -/
 def x : Input := ⟨1, 1, 0⟩
-/-- A second live setup sharing memory 0 (`CA-02-B01`). -/
+/-- A second live setup sharing memory 0. -/
 def x2 : Input := ⟨2, 2, 0⟩
-/-- A third live setup on memory 1 (`CA-02-B05`). -/
+/-- A third live setup on memory 1. -/
 def x3 : Input := ⟨3, 3, 1⟩
 /-- A light declared load. -/
 def light : Load := ⟨1, 1, 1, 1, 1, 1, 0⟩
@@ -710,21 +710,21 @@ def light : Load := ⟨1, 1, 1, 1, 1, 1, 0⟩
 def fourFrames : Load := ⟨4, 0, 0, 0, 0, 0, 0⟩
 /-- Eight disjoint queued 256-byte frames (`placedBudget = 2128`). -/
 def eightFrames : Load := ⟨8, 0, 0, 0, 0, 0, 0⟩
-/-- Empty memory with a budget only — no placed regions or objects (`CA-02-B02`). -/
+/-- Empty memory with a budget only — no placed regions or objects. -/
 def emptyFleet : Fleet := { live := [x], memory := fun _ => { linked := { budget := 4096 } } }
-/-- Genuinely backed memory covering `light` (`CA-02-B02`). -/
+/-- Genuinely backed memory covering `light`. -/
 def backedFleet : Fleet :=
   { live := [x], memory := fun _ => backedMemory light }
-/-- Shared memory 0 backed for four frames (`1,104 B`) with two live setups (`CA-02-B01`). -/
+/-- Shared memory 0 backed for four frames (`1,104 B`) with two live setups. -/
 def shared4Fleet : Fleet :=
   { live := [x, x2], memory := fun _ => backedMemory fourFrames }
-/-- Shared memory 0 backed for eight frames (`2,128 B`) with two live setups (`CA-02-B01`). -/
+/-- Shared memory 0 backed for eight frames (`2,128 B`) with two live setups. -/
 def shared8Fleet : Fleet :=
   { live := [x, x2], memory := fun _ => backedMemory eightFrames }
 /-- The single-entry plan for `x`. -/
 def one : Plan := { succeeded := [x], multi := false }
 
--- CA-02-B02: empty storage with a nonzero budget (and `Memory.initial`) is refused even for an
+-- Empty storage with a nonzero budget (`Memory.initial`) is refused even for an
 -- admitted route; genuinely placed aligned disjoint backing passes and returns a runtime handle.
 #guard placedBudget fourFrames = 1104 && placedBudget eightFrames = 2128
 #guard !coversLoad (Memory.initial fourFrames).linked fourFrames
@@ -744,7 +744,7 @@ def one : Plan := { succeeded := [x], multi := false }
   | .error (.insufficientBacking 0 _ _) => true
   | _ => false
 
--- CA-02-B01: two setups sharing 1,104-byte (4-frame) memory fail both simultaneously (in both
+-- Two setups sharing 1,104-byte (4-frame) memory fail both simultaneously (in both
 -- orders) and staggered (in both orders); 2,128-byte (8-frame) backing admits both orders.
 private def prepTwo (base : Fleet) : Fleet :=
   let (f1, _) := prepareRoute base (Handle.setup x) connected
@@ -784,7 +784,7 @@ private def prepTwo (base : Fleet) : Fleet :=
       { succeeded := [x2], multi := false }).isSome
   | .error _ => false
 
--- CA-02-B03: schedule-only `prepare`/`start?`/`scheduleReturn?` returns plain `Input`s, never
+-- Schedule-only `prepare`/`start?`/`scheduleReturn?` returns plain `Input`s, never
 -- `Handle .runtime`; checked `startAdmitted` rejects a bare-prepared disconnected route.
 #guard !heapOk disconnected && heapOk connected
 #guard ((start? (prepare backedFleet (Handle.setup x) disconnected.id).1 one).bind
@@ -796,7 +796,7 @@ private def prepTwo (base : Fleet) : Fleet :=
   | .error (.missingRouteRecord 1 5) => true
   | _ => false
 
--- CA-02-B04: `prepareRoute` preserves full `Heap.Refusal` (route name, causes, and keyed
+-- `prepareRoute` preserves full `Heap.Refusal` (route name, causes, and keyed
 -- `(true, false, false)` diagnostic entries) and distinguishes distinct failing routes.
 #guard match prepareRoute backedFleet (Handle.setup x) disconnected,
              prepareRoute backedFleet (Handle.setup x) unestablishedAcq with
@@ -811,7 +811,7 @@ private def prepTwo (base : Fleet) : Fleet :=
       row.request.required && !row.established && !row.admitted
   | _, _ => false
 
--- CA-02-B05: pure preview `Heap.Regression.report?` produces content for `connected`, yet
+-- Pure preview `Heap.Regression.report?` produces content for `connected`, yet
 -- transition refusal on an 8-frame load emits no report; partial multi-transport failure emits
 -- reports strictly for the entered prefix and never for failed or untaken inputs.
 #guard (Heap.Regression.report? connected).isSome
@@ -830,7 +830,7 @@ private def partialFleet : Fleet :=
   ret.handles.map (·.input) == [x] && ret.reports.map (·.1) == [x] &&
     ret.failed == some x2 && ret.later == [x3]
 
--- CA-02-B06: startup intake relying on declared provider 998 requires matching setup disclosure
+-- Startup intake relying on declared provider 998 requires matching setup disclosure
 -- in `r.setup` at transition and exposes that policy in the emitted startup report.
 private def p998End : Heap.Ending := ⟨some false, some false⟩
 private def p998Pol : Heap.Policy :=
@@ -864,7 +864,7 @@ private def connectedWith998 : Heap.Route :=
     rep.setup.any fun ss => ss.actor == .provider 998 && ss.acquisition == p998Pol
   | _ => false
 
--- CA-02-B07: fleet-level co-resident survival refuses Route B + adverse Route A in process 7
+-- Fleet-level co-resident survival refuses Route B + adverse Route A in process 7
 -- (naming process 7 and trigger 41) in both simultaneous orders and staggered entry, while safe
 -- co-resident Route A' allows both to enter via `prepareRouteIn` with survival verified.
 private def coresidentFleet (r1 r2 : Heap.Route) : Fleet :=
@@ -963,7 +963,7 @@ private def collision : Fleet :=
            rep.scopes.any fun row => row.request.key == ⟨.binding 21, .part, .recover⟩ &&
              row.request.required && row.established && row.admitted
 
--- R2-01 to R2-03. Request actual backing through intake, then exercise checked admission.
+-- Request actual backing through intake, then exercise checked admission.
 section NamedIntake
 open Heap.Regression
 
@@ -1059,7 +1059,7 @@ private def peerBank (actual stated : Heap.Policy) : Fleet :=
   | .error (.unreconciledSetupSource 1 0 (some 8) []) => true
   | _ => false
 
--- C3, C4 and C9. Require the precise cause and diagnostic on a matched heap grant.
+-- Require the precise cause and diagnostic on a matched heap grant.
 private def keyed (s : Heap.SetupSite) (prop : Heap.Guarantee) : Bool :=
   let m := supplied ⟨5, .heapSource 5, calm, s.disposition⟩
   let q : Heap.Requirement := ⟨.source 5, .startup, prop, true, some 2⟩
@@ -1305,7 +1305,7 @@ private def checkedScope (tag : Heap.SetupOp) : Heap.Scope :=
 private def attempt : Heap.Request :=
   ⟨8, 9, last bad, .active 3, [73], ⟨(34, 39), 1, true, true, false⟩, 4⟩
 
-/-- R4-01. Identical contracts yield different scopes. The exact allocator is callable,
+/-- Identical contracts yield different scopes. The exact allocator is callable,
 but only a deployment admitting acquisition grants authority or needs both checks. -/
 theorem ending_authority :
     (checkedScope .ending).contracts = (checkedScope .both).contracts ∧
@@ -1316,7 +1316,7 @@ theorem ending_authority :
     Heap.conflicts (combinedRoute .both) = (allocations .part).map Heap.Requirement.key := by
   decide +kernel
 
-/-- R4-01. Even from the exact initialized book, reserve cannot grant ticket 9 or byte 73.
+/-- Even from the exact initialized book, reserve cannot grant ticket 9 or byte 73.
 A local rejection neither dispatches to the provider nor consumes an operation. -/
 theorem ending_no_grant (b : Heap.Book (checkedScope .ending) (license .ending))
     (fresh : Heap.duplicate b attempt = false) (openOp : b.operations.closed attempt = false)
@@ -1373,7 +1373,7 @@ theorem ending_no_grant (b : Heap.Book (checkedScope .ending) (license .ending))
 private def nonalloc (p : Heap.Policy) : Heap.Entry :=
   { quiet with teardown := .code p, teardownAllocates := false }
 
-/-- R4-02. Reviewed code that only ends a decoded value supplies real whole-part ending
+/-- Reviewed code that only ends a decoded value supplies real whole-part ending
 evidence. Neither reporting nor admission invents a heap path, trigger or allocation. -/
 theorem nonallocating_rows :
     (let e := nonalloc calm
@@ -1419,7 +1419,7 @@ private def exact (e : Heap.Entry) (sc : Heap.CoverageScope) : Heap.Route :=
   { routeFor e with scopedMechanisms := (allocations sc).map fun q =>
       ⟨q.actor, q.scope, q.property, 97⟩ }
 
-/-- R4-03. Two verified direct destructor allocations establish acquisition and recovery
+/-- Two verified direct destructor allocations establish acquisition and recovery
 at decoded scope. Exact decoded evidence does not establish the broader rows. -/
 theorem decoded_rows :
     (let e := two calm
@@ -1514,7 +1514,7 @@ private theorem licensed : Heap.matchesScope split permit := by
   rw [ids.1, ids.2.1, ids.2.2.1, ids.2.2.2]
   decide +kernel
 
-/-- R5-01. The separate allocation and ending are checked in one Class 2 permit. -/
+/-- The separate allocation and ending are checked in one Class 2 permit. -/
 theorem splitPrepared : Heap.issues route .eachPart = [] := by
   let s : Heap.Site := ⟨.decode 2, true, decoder⟩
   have a : Heap.attachmentsValid 1 s = true := by
@@ -1671,7 +1671,7 @@ private def fixture (e : Heap.Entry) (qs lower : List Heap.Requirement) (ask : B
 private def reports (r : Heap.Route) := (checked r).map (·.reports)
 private def narrow := allocations .decoded ++ allocations (.trigger 51) ++ allocations (.trigger 31)
 
-/-- R5-02. Moving the same evidence off the requests preserves the complete emitted reports,
+/-- Moving the same evidence off the requests preserves the complete emitted reports,
 with and without additional demands for covered operations. -/
 theorem sameDeployedEvidence (ask : Bool) :
     let a := fixture (nonalloc calm) (endings .part) (endings .decoded) ask
@@ -1755,7 +1755,7 @@ end DirectTeardown
 
 end Regression
 
-/-! ## Systemic property wave SPW-1: setup-only preparation and named transition refusals -/
+/-! ## Setup-only preparation and named transition refusals -/
 
 /-- A handle that already entered, or is no longer live, is stale; the fleet is unchanged. -/
 theorem prepareSetupOnly_stale (f : Fleet) (h : Handle .setup) (process : Nat)

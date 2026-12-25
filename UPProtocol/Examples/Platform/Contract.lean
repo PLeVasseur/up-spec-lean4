@@ -41,6 +41,11 @@ def s390x : TargetParams :=
 /-- Read-only, two-slot receiver. -/
 def rx : Region := ⟨13, 21, 1, .rx, 0, 8192, 128, 64, 2, 64⟩
 
+/-- The two-slot arena separates physical cache lines on the 128-byte QNX target. -/
+def targetRx (t : TargetParams) : Region :=
+  let stride := max rx.stride (t.cacheLineBytes.getD 1)
+  { rx with stride, bytes := stride * rx.slots }
+
 /-- One receiver publication. -/
 def key : OrderScope := ⟨1, (8, 0, 1, 42), 13, 0, 0, 3⟩
 
@@ -60,7 +65,7 @@ def site (id : ProfileId) (t : TargetParams) : PlatformContract :=
     registryRevision := 2, native := pkg.channel.formats.native, capacityId := 17
     clock := fun d => if d = .monitorTicks then some ticks else none
     entropy := fun u => if u = .wireStart then some (5, 1) else none
-    region := fun k => if k = 21 then some rx else none }
+    region := fun k => if k = 21 then some (targetRx t) else none }
 
 /-- The field layout has an eight-byte payload and an alignment-rounded extent. -/
 def descriptor (t : TargetParams) : NativeAbiDescriptor :=
@@ -69,7 +74,7 @@ def descriptor (t : TargetParams) : NativeAbiDescriptor :=
 /-- A sealed reader with an independent, closed prior generation. -/
 def request (id : ProfileId) (t : TargetParams) : Requirements :=
   { family := id, target := t, descriptor := descriptor t, registry := [descriptor t]
-    capacity := 17, stack := 2048, key := 21, mapping := rx, extent := 64, grant := 64
+    capacity := 17, stack := 2048, key := 21, mapping := targetRx t, extent := 64, grant := 64
     clocks := [(.monitorTicks, ticks)], draws := [(.wireStart, 5, 1)], path := .sealed 0
     scope := publicationKey t
     publication := [(publicationKey t, .cpuRelease), (publicationKey t, .cpuAcquire)]
@@ -142,8 +147,11 @@ theorem model_assumptions (id : ProfileId) (t : TargetParams) (h : admissible id
       simp [model, ownerRun]
     · intro b
       cases b
-      · exact ⟨⟨13, 21, 1, 0, 0, true, 1, 0, 0, 0, false⟩, rfl⟩
-      · exact ⟨⟨13, 21, 1, 0, 64, true, 1, 0, 0, 0, false⟩, rfl⟩
+      · refine ⟨⟨13, 21, 1, 0, 0, true, 1, 0, 0, 0, false⟩, ?_⟩
+        simp [model, trials, packageView, request, stableView, targetRx, rx, publicationKey, key]
+      · refine ⟨⟨13, 21, 1, 0, 64, true, 1, 0, 0, 0, false⟩, ?_⟩
+        simp [model, trials, packageView, request, stableView, targetRx, rx, publicationKey, key]
+        <;> simp [pkg] <;> omega
   · refine ⟨rfl, fun _ _ => rfl, ?_, ?_⟩
     · intro b
       cases b
@@ -229,6 +237,10 @@ def reencoded (n : Nat) : Requirements :=
   let d := { req.descriptor with encoding := n }
   { req with descriptor := d, registry := [d] }
 
+#guard admitPlatform { request .aarch64RtosQnx qnx with mapping := rx }
+  { site .aarch64RtosQnx qnx with region := fun _ => some rx } == some .capacityPlacement
+#guard admitPlatform req { mcu with entropy := fun _ => none } == some .sources
+#guard admitPlatform req { mcu with installation := 2 } == some .capacityPlacement
 #guard admitPlatform (reencoded 61441) mcu == some .targetAbi
 #guard admitPlatform (reencoded 65536) mcu == some .targetAbi
 #guard !nativeAbi demo32 (reencoded 65536).registry (reencoded 65536).descriptor
@@ -563,6 +575,7 @@ def readResult (d : ClockDomain) (start : Nat) (c : ClockSource) (n : Option Nat
     (ready : Bool) : Option (Option Nat × Safety.WaitEvent) :=
   (firstRead d start c n ready).map fun x => (x.1.loop.clock.held, x.2)
 
+#guard readResult .bootMs 5 wall (some 15) true == some (some 15, .check 15 true)
 #guard readResult .monoMs 5 wall (some 4) false == some (some 5, .clockFail)
 #guard readResult .unixMs 5 wall (some 4) false == some (some 4, .check 4 false)
 #guard readResult .monoMs 7 { wall with maxReading := 32767 } (some 3) false ==
@@ -618,5 +631,18 @@ theorem every_family_installs :
 theorem s390x_installs :
     platformInstalled (site .bigEndian s390x) (model .bigEndian s390x) platform setup rx0 :=
   example_install _ _ big_admitted.2
+
+private def observed : InstallEvidence :=
+  ⟨[.wireStart], [⟨5,1,.wireStart,some 7⟩], true, false, 0, none⟩
+
+#guard admitObserved req mcu observed == none
+#guard admitObserved req mcu { observed with samples := [] } == some .sources
+#guard admitObserved { req with draws := [] } mcu observed == some .sources
+#guard admitObserved req mcu { observed with needs64 := true } == some .pathExclusion
+#guard let good := { observed with secondary := 1, window := some (2,2,[(2,2)]) }
+       admitObserved snapshotReq snapshotSite good == none &&
+         admitObserved snapshotReq snapshotSite observed == some .pathExclusion &&
+         admitObserved snapshotReq snapshotSite { good with window := some (2,2,[(2,4)]) } ==
+           some .pathExclusion
 
 end UPProtocol.Platform.Examples

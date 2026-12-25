@@ -620,7 +620,9 @@ def dropLive (live : DestinationLedger) (k : Key) (immediate : Bool) : Destinati
 otherwise install it and record its destination. -/
 def installExclusive (store : LeaseStore) (live : DestinationLedger) (l : Lease) :
     Option (LeaseStore × DestinationLedger) :=
-  if admitsDestination live l then some (installLease store l, addLive store live l) else none
+  if admitsDestination live l && (store l.identity).isNone then
+    some (installLease store l, addLive store live l)
+  else none
 
 /-- Single-use initialized-storage bookkeeping transitions starting from a granted slot.
 Every initialization requires a setup-checked agreement (`setup a h = none`). For the full

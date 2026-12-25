@@ -18,11 +18,11 @@ The checked transitions and raw proposals have separate preservation results.
   `occupancy_preserved_history`, `raw_occupancy_preserved`.
 * `second_fault_rejected`, `rollback_custody`, `uncertain_retains`.
 * `debit_requires_route`, `debit_unknown_route_refused`, `history_attributed`,
-  `route_charges_partition` (eval-02 T10, eval-05 E05-08).
+  `route_charges_partition`.
 * `retire_blocked_at_capacity`, `raw_retired_limit_preserved`, `raw_retired_limit_history`,
-  `history_retired_bound` (eval-02 T04).
+  `history_retired_bound`.
 * `pullCall_valid`, `pullCall_entry_exhaustion`, `pullCall_route_exhaustion`,
-  `pullCall_refusal_advances`, `exhaustion_distinct` (eval-02 T11).
+  `pullCall_refusal_advances`, `exhaustion_distinct`.
 * Not behavioural: `advance_repeat_zero` (formerly `pullCall_no_peek`), the `Nat.repeat`
   identity at zero iterations. It mentions neither `pullCall` nor `pullTrace`.
 * `provision_completion_queue` (Stage 5 completion-queue items).
@@ -1316,7 +1316,7 @@ private theorem transfer_retiredCount (b q : Bank) (v : Event) (c : Owner) (e : 
       | exact ⟨rfl, rfl⟩
       | exact ⟨filter_set_same b.endpoints _ e _ (·.membership.retired) ep rfl, rfl⟩
 
-/-- Raw proposals preserve the retired-membership bound `retiredCount ≤ E` (eval-02 T04):
+/-- Raw proposals preserve the retired-membership bound `retiredCount ≤ E`:
 retirement is refused at bounded preflight once retired membership reaches `E`, every other
 lifecycle step keeps or reduces retired membership, and queue and worker steps never change
 membership. -/
@@ -1361,7 +1361,7 @@ theorem raw_retired_limit_history (b : Bank) (es : List Event)
       exact ⟨hfin, hlim2.trans hlim⟩
 
 /-- Bounded preflight stop: once retired membership reaches `E`, retirement is disabled and
-nothing is retired (eval-02 T04). -/
+nothing is retired. -/
 theorem retire_blocked_at_capacity (b : Bank) (l : Lease) (e : Endpoint)
     (full : b.extraLimit ≤ retiredCount b) :
     lifecycle b { actor := .transport, action := .retire, endpoint := l } e = none := by
@@ -1935,8 +1935,8 @@ theorem raw_occupancy_preserved (b q : Bank) (v : Event)
               rfl rfl rfl (fun _ h => h)
         · simp at hGuard
 
-/-- A budgeted receiver never acquires without a route charge: an unrouted debit is disabled
-(eval-02 T10 / eval-05 E05-08). -/
+/-- A budgeted receiver never acquires without a route charge: an unrouted debit is disabled.
+-/
 theorem debit_requires_route (b : Bank) (i : Nat) (c : Owner)
     (budgeted : b.routeBudgets.isEmpty = false) :
     localStep b { actor := .transport, action := .debit, cell := i } c = none := by
@@ -2046,8 +2046,8 @@ private theorem partition (keys : List Nat) (nd : keys.Nodup) (cs : List Owner)
       rw [zero]
       simp only [List.filter_cons, hcf, Bool.false_eq_true, ↓reduceIte]; simp
 
-/-- Exact attribution partitions aggregate use among configured routes (eval-02 T10, eval-05
-E05-08): on a valid budgeted bank every charged owner, including refused, forgotten and faulted
+/-- Exact attribution partitions aggregate use among configured routes.
+On a valid budgeted bank every charged owner, including refused, forgotten and faulted
 ones, is counted against exactly one configured route, so the route charges sum to `used`. -/
 theorem route_charges_partition (b : Bank) (ok : valid b) (budgeted : b.routeBudgets ≠ []) :
     (b.routeBudgets.map fun p => routeUsed b p.1).sum = used b := by

@@ -513,6 +513,16 @@ def payloadContained (ctx : ProfileContext) (f : Frame) : Bool :=
     fits && decide (recordEnd c m ≤ start ∧ start + n ≤ enclosing ∧ enclosing ≤ ctx.addressLimit ∧
       start ≤ f.base ∧ f.base - start + enclosing ≤ ctx.addressLimit)
 
+/-- Exclude the complete acquired allocation, including records and unused capacity. -/
+def backingFree (ctx : ProfileContext) (f : Frame) (addr cap : Nat) : Bool :=
+  match f.records with
+  | .owned => decide (addr + cap ≤ f.base ∨ f.base + f.capacity ≤ addr)
+  | .acquired enclosing c m _ _ _ _ =>
+    let off := ctx.sharedPayloadOffset.getD (recordEnd c m)
+    decide (off ≤ f.base ∧ addr ≠ f.base - off ∧
+      (addr + cap ≤ f.base ∨ f.base + f.capacity ≤ addr) ∧
+      (addr + cap ≤ f.base - off ∨ f.base - off + enclosing ≤ addr))
+
 /-- Legal stable byte access on control data only. The source allocation is non-null, fits the
 platform address space and holds the initialized frame; on `.copy` paths the private
 destination is reserved, stable, non-null, representable, large enough and disjoint. Its
@@ -527,7 +537,7 @@ def legalAccessOK (ctx : ProfileContext) (a : Agreement) (f : Frame) : Bool :=
   | .copy addr cap reserved stable =>
     baseOK && reserved && stable &&
       decide (addr ≠ 0 ∧ addr < ctx.addressLimit ∧ addr + cap ≤ ctx.addressLimit ∧
-        addr ≠ f.base ∧ n ≤ cap ∧ (addr + cap ≤ f.base ∨ f.base + f.capacity ≤ addr))
+        addr ≠ f.base ∧ n ≤ cap) && backingFree ctx f addr cap
 
 /-- Full profile native report carrying verified shape, explicit `ValueEvidence`, unified
 `ChargeDetail`, any exact setup cause, the preserved replay receipt, the arbitrated client
@@ -779,7 +789,7 @@ def admitFrame (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Fra
       { report := { r with probes := mergeProbes m x true r.probes }, trace := [img.image.length],
         image := some img }
 
-/-! ### Checked admission: peer ABI and copy destination before the copy (CP10, P4-X6)
+/-! ### Checked admission: peer ABI and copy destination before the copy
 
 `admitFrame` copies a definite Value before `judge` compares the independent peer fingerprint,
 so a frame refused for a missing or mismatched peer ABI still costs one private copy pass. The
@@ -1307,7 +1317,7 @@ inductive CustodyReachable : ProfileCustodyHistory → ProfileCustodyHistory →
   | step {h i j : ProfileCustodyHistory} :
       CustodyReachable h i → CustodyStep i j → CustodyReachable h j
 
-/-! ### Checked end-to-end acquisition, view and custody (P4-X6, CP10)
+/-! ### Checked end-to-end acquisition, view and custody
 
 `transitionChecked` judges the definite-Value peer ABI and the copy-destination exclusion before
 the copy pass, but only `assessRouteChecked` used it. The entry points below carry the live
@@ -1336,7 +1346,8 @@ be the acquisition's storage identity and its writable destination must be free 
 copy destination (`CustodyStep.install`). -/
 def installAcquired (hist : ProfileCustodyHistory) {ctx : ProfileContext} {m : ProfileMode}
     {a : Agreement} (x : Acquired ctx m a) (l : Lease) : Option ProfileCustodyHistory :=
-  if l.identity = x.key ∧ admitsDestination hist.liveDest l = true then
+  if l.identity = x.key ∧ admitsDestination hist.liveDest l = true ∧
+      (hist.leases l.identity).isNone then
     some { hist with leases := installLease hist.leases l
                      liveDest := addLive hist.leases hist.liveDest l }
   else none
@@ -1396,5 +1407,62 @@ def acquireShared (enclosing : Nat) (control metadata : Span) (reserved raceSafe
     (project : (src : MetadataSource) → {f : Frame // f.records = src}) : Option Frame := do
   let src ← acquireRecords enclosing control metadata reserved raceSafe
   return (project src).val
+
+/-- All inputs to a single checked arrival, including the pre-copy live lease table. -/
+structure Arrival where
+  /-- Immutable pre-state for this observation. -/
+  before : ProfileCustodyHistory
+  /-- Independently provisioned peer. -/
+  ctx : ProfileContext
+  /-- Includes the receiving plan. -/
+  mode : ProfileMode
+  /-- Exact route contract. -/
+  agreement : Agreement
+  /-- Complete physical identity and bytes. -/
+  frame : Frame
+  /-- Fallible arrival clock. -/
+  now : Option Nat
+  /-- Observed operation authorization. -/
+  operation : Bool
+  /-- UUID creation time when present. -/
+  created : Option Nat
+  /-- Positive time limit when present. -/
+  ttl : Option Nat
+  /-- Observation from the single private copy. -/
+  copy : CopyObservation
+  /-- Route-local receive ordinal, fresh per arrival and stable across reports of that arrival.
+  Used only when a refused null base supplies no physical identity. -/
+  arrivalId : Nat
+
+/-- Exactly one route transition supplies the report and any debit. -/
+def Arrival.run (x : Arrival) : Transition :=
+  transitionChecked x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
+    x.created x.ttl x.copy x.before.liveDest
+
+/-- The index is the full invocation, never just an allocation address. -/
+structure CheckedCharge (x : Arrival) where
+  private mk ::
+  /-- Diagnostic projected from the checked refusal. -/
+  detail : ChargeDetail
+  /-- Exact checked origin including live destinations and generation. -/
+  issued : x.run.report.charge = some detail
+
+/-- Posting is possible only on the originating transition. -/
+def chargeChecked (x : Arrival) : Option (CheckedCharge x) :=
+  match h : x.run.report.charge with
+  | none => none
+  | some d => if d.route = x.agreement.route ∧ d.count = 1 ∧
+      d.counter = profileCounterFor d.cause then some ⟨d, h⟩ else none
+
+/-- Retain the invocation with its debit, making an unrelated frame unrepresentable. -/
+abbrev DebitHistory := List ((x : Arrival) × CheckedCharge x)
+
+/-- Scope physical identities by route. For null addresses, distinguish new refusals
+by receive ordinal while retaining idempotence for repeated reports. -/
+def postChecked (xs : DebitHistory) (x : Arrival) (debit : CheckedCharge x) : DebitHistory :=
+  if xs.any (fun y => y.1.agreement.route == x.agreement.route &&
+      y.1.frame.base == x.frame.base && y.1.frame.generation == x.frame.generation &&
+      (x.frame.base != 0 || y.1.arrivalId == x.arrivalId)) then xs
+  else ⟨x, debit⟩ :: xs
 
 end UPProtocol.Profile.Wires.Native

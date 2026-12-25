@@ -300,7 +300,8 @@ def reserve (c : Contract) (s : Cache) (r : Runtime) (w : Wire)
   | .silent why => count s why
   | .reply code => offerGenerated s (generated w code) result
   | .reserve client body k =>
-    match makeId r.now (2 * s.next) with
+    if blocked c s (.incoming k) r.now then count s .repeated
+    else match makeId r.now (2 * s.next) with
     | none => count s .capacity
     | some id =>
       let m : Message := { id, source := client.uri, sink := some c.address, kind := .request

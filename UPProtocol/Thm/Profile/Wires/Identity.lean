@@ -235,7 +235,7 @@ theorem locality_coverage (rp : ReceivingPlan) (e : ReceivingIssue) (rs : List R
   · contradiction
   · cases err; simp [origin, IssueOrigin.sendingRole]
 
-/-! ## Executable verification checks (`LRC-12` / `03:W15` / `05:E05-18`) -/
+/-! ## Executable verification checks (wire and safety boundaries) -/
 
 private def sampleKey : RouteKey := ⟨.publish, 0x8001, none, .explicitNone⟩
 private def sampleSrc : RawSource := ⟨"pub.example", 1, 1, 1, 0x8001⟩

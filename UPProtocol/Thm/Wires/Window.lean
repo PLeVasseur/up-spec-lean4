@@ -194,7 +194,7 @@ theorem restart_immediate (p : Policy) (ref : Reference) (run : Option Run) (s :
       .synced ⟨s.incarnation, start s.counter, s.incarnation, some ref.incarnation⟩ := by
   simp [against, classify, inc, newer, show s.incarnation ≠ ref.incarnation by omega]
 
-/-! ## Systemic property wave SPW-1: exact window-age refusal boundary -/
+/-! ## Exact window-age refusal boundary -/
 
 /-- A counter at or above the floor and at least 64 behind the high-water mark is refused as
 `outOfWindow`, leaving the window unchanged. -/

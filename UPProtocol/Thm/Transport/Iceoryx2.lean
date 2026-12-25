@@ -17,7 +17,7 @@ import UPProtocol.Spec.Transport.Iceoryx2
   `object_max_rejects_payload`, `object_max_rejects_extent`,
   `alignment_max_rejects`, `extract_rejects_object_or_alignment_overflow`,
   `object_and_alignment_ceiling_regression`.
-* RTFIX-A `CL-1A` / `RT-07`: `withAddressMax_coherent`, `withAddressMax_objectMax`,
+* `withAddressMax_coherent`, `withAddressMax_objectMax`,
   `validated_spec`, `checked_incoherent_width`, `checked_coherent_same`,
   `width_update_regression`.
 
@@ -187,7 +187,7 @@ theorem neutral_long_gap_accepted :
     checkLayout { lim with enclosingMax := some 9 } 8 17 ⟨1, 16, 1, 8⟩ = some .extent := by
   decide +kernel
 
-/-- Regression for `DMC1-C3-02` (`def~up-transport-iceoryx2-receive-envelope~2`): narrowing only
+/-- Regression (`def~up-transport-iceoryx2-receive-envelope~2`): narrowing only
 `addressMax` to `255` now describes a signed 8-bit receiver. It refuses offset `128` and extent
 `129`, separately and together, and accepts the last extent `127` and the alignment `128`. A
 target that declares unsigned displacements is coherent with the ceiling `255` and accepts the
@@ -226,7 +226,7 @@ theorem metadata_required_rejects_zero :
     checkLayout { lim with metadataRequired := true } 8 0 ⟨0, 0, 0, 8⟩ = some .extent := by
   decide +kernel
 
-/-- Regression for `CA-04-B01` (`def~up-transport-iceoryx2-receive-envelope~2`):
+/-- Regression (`def~up-transport-iceoryx2-receive-envelope~2`):
 tests equality and first overflow for `m`, `o`, `n`, `o + n`, and `a` under distinct
 unsigned-address (`255`), single-object (`127`), and alignment (`8`) ceilings, preserves
 legal high mappings above `objectMax` and empty-payload end alignment, and checks the
@@ -268,7 +268,7 @@ theorem object_and_alignment_ceiling_regression :
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-! ### RTFIX-A `CL-1A` / `RT-07`: a width change cannot widen the signed ceilings -/
+/-! ### A width change cannot widen the signed ceilings -/
 
 /-- Rebuilding limits for any width yields coherent ceilings, signed or unsigned. -/
 theorem withAddressMax_coherent (r : Limits) (w : Nat) :
@@ -308,7 +308,7 @@ private def wide : Limits := { metadata := 1, payload := 1, alignment := 8 }
 /-- Default signed 64-bit limits admitting a 127-byte payload. -/
 private def wide127 : Limits := { metadata := 8, payload := 127, alignment := 8 }
 
-/-- RTFIX-A `RT-07` regression. The structure update `{ wide with addressMax := 255 }` keeps
+/-- Regression. The structure update `{ wide with addressMax := 255 }` keeps
 `objectMax = 2^63 - 1` (incoherent) and its raw `checkLayout` still accepts offset 128 > 127,
 but every checked entry refuses it with `.width`. The rebuilt `wide.withAddressMax 255` is
 coherent and refuses offset 128; at 8 bits `o + n = 127` passes and `o + n = 128` is `.width`. -/

@@ -35,7 +35,7 @@ theorem admitted_mapping (r : Requirements) (p : PlatformContract)
     · contradiction
     · next accepted =>
       simp at accepted
-      exact ⟨accepted.1.1.1.1.2, accepted.1.1.1.2⟩
+      exact ⟨accepted.1.1.1.1.1.2, accepted.1.1.1.1.2⟩
 
 /-- Every required source has a positive range covering its advertised duration. -/
 theorem source_range (r : Requirements) (p : PlatformContract) (d : ClockDomain)
@@ -217,5 +217,19 @@ theorem device_trials (e : EvidenceModel) (p : PlatformContract) (plan : DmaPlan
     e.observe [] (.device .cpuExclusive .prepare) = .device (some .prepared) ∧
     e.observe [] (.device .deviceOwned (.expose [])) = .device none :=
   fun sound => (sound.2.2.2 plan h).2
+
+theorem observation_preserves_refusal (r : Requirements) (p : PlatformContract)
+    (e : InstallEvidence) (why : PlatformRefusal) (bad : admitPlatform r p = some why) :
+    admitObserved r p e = some why := by simp [admitObserved, bad]
+
+theorem snapshot_requires_window (r : Requirements) (p : PlatformContract)
+    (e : InstallEvidence) (n : Nat) (path : r.path = .snapshot n)
+    (h : admitObserved r p e = none) : e.window.isSome := by
+  cases win : e.window with
+  | some _ => rfl
+  | none =>
+    simp [admitObserved, path, win] at h
+    split at h <;> simp_all
+    split at h <;> contradiction
 
 end UPProtocol.Platform

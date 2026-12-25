@@ -627,7 +627,7 @@ private def badBoolFrame : Bytes := [0, 9, 0, 3, 1, 0, 0, 0, 2, 0, 0, 0]
 #guard decode evolEp badBoolFrame == none
 
 -- ============================================================================
--- SPW-3: Universal branch and boundary theorems for XCDR2 helpers
+-- Universal branch and boundary theorems for XCDR2 helpers
 -- ============================================================================
 
 -- 1. wellFormed

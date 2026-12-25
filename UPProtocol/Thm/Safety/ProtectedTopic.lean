@@ -439,7 +439,7 @@ private theorem checkChannel_of_validate_error (c : Channel)
     simp [checkChannel, hFmt, hEnd, hVR]
   exact ⟨hChk, by simp [channelReady, hChk, Except.isOk, Except.toBool]⟩
 
-/-- (`req~ssr-e2e-authority-context-checked~1`, LRC-85): when an empty-authority source uses a
+/-- (`req~ssr-e2e-authority-context-checked~1`): when an empty-authority source uses a
 declared locality that disagrees with the receiver's independently configured authority,
 `checkChannel` refuses with `.authorityMismatch` naming the receiving role (and `channelReady`
 is `false`), even when `locality = peer`. -/
@@ -475,7 +475,7 @@ theorem receiver_authority_mismatch_refused (c : Channel) (here peerCtx : String
   simpa [Profile.Wires.Identity.IssueOrigin.sendingRole] using
     checkChannel_of_validate_error c hFmt hEnd _ .receiver hVal hOrig
 
-/-- (`req~ssr-e2e-authority-context-checked~1`, LRC-85): when the receiver's independently
+/-- (`req~ssr-e2e-authority-context-checked~1`): when the receiver's independently
 configured authority matches `locality` but the publisher's independently configured authority
 disagrees with `peer` on an empty-authority source, `checkChannel` refuses with
 `.authorityMismatch` naming `"publisher"`. -/
@@ -510,8 +510,8 @@ theorem peer_authority_mismatch_refused (c : Channel) (here peerCtx : String)
   simpa [Profile.Wires.Identity.IssueOrigin.sendingRole] using
     checkChannel_of_validate_error c hFmt hEnd _ (.senderRelation "publisher") hVal hOrig
 
-/-- (`req~ssr-e2e-locality-agreement-checked~1`, `req~ssr-e2e-receiving-contexts-compared~1`,
-LRC-85): sender-versus-receiver locality disagreement is kept strictly separate from
+/-- (`req~ssr-e2e-locality-agreement-checked~1`, `req~ssr-e2e-receiving-contexts-compared~1`):
+sender-versus-receiver locality disagreement is kept strictly separate from
 configuration-versus-declaration checks; when both configured authorities match their own
 declarations but `peer ≠ locality` on an empty-authority source, `checkChannel` refuses with
 `.localityConflict`. -/
@@ -548,7 +548,7 @@ theorem locality_conflict_separate_from_config (c : Channel) (here peerCtx : Str
   simpa [Profile.Wires.Identity.IssueOrigin.sendingRole] using
     checkChannel_of_validate_error c hFmt hEnd _ (.senderRelation "publisher") hVal hOrig
 
--- Concrete LRC-85 (`E05-17`) guards separating configured deployment authorities from declared
+-- Concrete guards separating configured deployment authorities from declared
 -- localities on an empty-source named-locality channel:
 private def lrc85Base : Channel :=
   { source := { authorityName := "", typeId := 0x1234, instanceId := 1, major := 1,

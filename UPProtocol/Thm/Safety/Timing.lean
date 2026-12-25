@@ -161,7 +161,7 @@ theorem service_point_publishes (t : Timing) (limit : Nat) (s : Monitor) (stamp 
     m.visible = s.count.bump limit ∧ m.serial = s.serial ∧ m.origin = s.origin := by
   simp [monitorStep, checkGap, Nat.not_lt.mpr ordered, open_, miss]
 
-/-- (`req~ssr-qos-arrival-pull~2`, CA-14-B04 interface): a fresh, stamp-valid pull report
+/-- (`req~ssr-qos-arrival-pull~2`): a fresh, stamp-valid pull report
 advances the monitor exactly once at its emitted report tick, with no latency or actual-time
 order premise. -/
 theorem report_recorded_at_emission (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
@@ -289,7 +289,7 @@ private theorem decideWait_charges (s : WaitLoop) (e : WaitEvent)
       WaitEvent.recheck, hs] <;>
     (repeat' split) <;> simp_all <;> omega
 
-/-- (`req~ssr-bound-work-iterations~4`, CA-14-B02): on every admitted trace the pass counter
+/-- (`req~ssr-bound-work-iterations~4`): on every admitted trace the pass counter
 charges exactly the actual rechecks, so no recheck can be treated as an unobserved signal. -/
 theorem passes_count_rechecks (s : WaitLoop) (es : List WaitEvent)
     (h : admittedWaitTrace s es = true) :
@@ -352,7 +352,7 @@ theorem time_only_filters_wakes_preserves_peer_death (s : WaitLoop) (t : Nat)
   simp [WaitLoop.normalize, WaitEvent.reading, decideWait, stepTimeOnly, resumeTimeOnly,
     hStage, h1, h2, h3, Nat.not_lt.mpr hTimely]
 
-/-- (`req~ssr-wait-returns~5`, CA-14-B02): every spelling of the time-only recheck (`check`,
+/-- (`req~ssr-wait-returns~5`): every spelling of the time-only recheck (`check`,
 `wake`, `timerResume`) takes the same charged decision: still false at `D` enters
 `.atDeadline`, at `D + 1` expires. -/
 theorem time_only_resumption_spellings (s : WaitLoop) (ready : Bool)
@@ -381,7 +381,7 @@ theorem time_only_absorbs_interruptions (s : WaitLoop) (t : Nat) (hStage : s.sta
     stepWait s (.timerInterrupt t) = s :=
   stepWait_eq_self s _ rfl (by simp [decideWait, stepTimeOnly, hStage])
 
-/-- (`req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-returns~5`, LRC-81):
+/-- (`req~ssr-wait-wake-pass-limit-time-only~1`, `req~ssr-wait-returns~5`):
 an early false timer resumption strictly before `D` in the time-only continuation is absorbed
 internally: it neither commits premature expiry nor consumes the final resumption pass; only its
 successful reading is held. -/
@@ -392,7 +392,7 @@ theorem early_false_timer_resume_absorbed (s : WaitLoop) (t : Nat)
   simp [decideWait, stepTimeOnly, resumeTimeOnly, DeadlineClock.observe, WaitEvent.reading,
     admittedDecision, hStage, hEarly]
 
-/-- (`req~ssr-wait-returns-on-peer-death~4`, `req~ssr-wait-returns~5`, LRC-81):
+/-- (`req~ssr-wait-returns-on-peer-death~4`, `req~ssr-wait-returns~5`):
 an early false resumption strictly before `D` in `timeOnly` cannot suppress a subsequent timely
 peer death (or terminal send failure) read on the same clock without rollback. -/
 theorem early_resume_preserves_peer_death (s : WaitLoop) (t1 t2 : Nat)
@@ -513,7 +513,7 @@ theorem done_immutable (s : WaitLoop) (o : WaitOutcome) (es : List WaitEvent)
     rw [stepWait_stage]
     simp [decideWait, hDone]
 
-/-- (`req~ssr-platform-monotonic-rollback~1`, `req~ssr-clock-failure-expired~1`, CA-14-B03):
+/-- (`req~ssr-platform-monotonic-rollback~1`, `req~ssr-clock-failure-expired~1`):
 in every pending stage a monotonic reading earlier than the held one of the same instance is a
 failed read. The wait expires before any readiness or terminal event is considered, and the
 rollback reading is not held. -/
@@ -626,7 +626,7 @@ private theorem decideWait_no_early_expiry (s : WaitLoop) (e : WaitEvent)
     repeat' split
     all_goals first | omega | (intro h; cases h) | (intro h; exact hNotExp (hs.trans h))
 
-/-- (`req~ssr-wait-returns~5`, LRC-81, CA-14-B03): temporal outcome correctness over
+/-- (`req~ssr-wait-returns~5`): temporal outcome correctness over
 normalized successful reads — no sequence of timely events (`t ≤ D`, no `clockFail`) whose
 readings never roll back the held monotonic reading can commit `.expired`. -/
 theorem no_early_expiry (deadline wakeLimit : Nat) (es : List WaitEvent)
@@ -663,9 +663,9 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
     by_cases hr : s.clock.rollback t = true <;>
       simp [hr, decideWait, stepTimeOnly, hs, hLate]
 
--- Concrete Stage 5 SID, LRC-81 & S08 regression guards:
--- LRC-81 (`req~ssr-wait-returns~5`, `req~ssr-wait-returns-on-peer-death~4`):
--- W=0, D=10, early false timerResume at t=2 is absorbed and peerDeath at t=3 commits peerDead.
+-- The wait loop handles early timer resumes and peer death under
+-- `req~ssr-wait-returns~5` and `req~ssr-wait-returns-on-peer-death~4`.
+-- With W=0 and D=10, it ignores timerResume at t=2 and commits peerDead at t=3.
 #guard
   let init : WaitLoop := { deadline := 10, wakeLimit := 0 }
   let tr := [ .check 0 false, .wake 1 false, .timerResume 2 false, .peerDeath 3 ]
@@ -722,14 +722,14 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
 #guard (admitWait
   { wakeLimit := 2, absorbsInterruptions := true, boundedFinalization := true } 10).isSome
 
--- CA-14-B02 (P03): a wake recheck at `D + 1` in timeOnly now expires with one charged pass.
+-- A wake recheck at `D + 1` in timeOnly now expires with one charged pass.
 #guard
   let init : WaitLoop := { deadline := 10, wakeLimit := 0 }
   let tr := [ .check 0 false, .wake 1 false, .wake 11 false ]
   let r := runWait init tr
   admittedWaitTrace init tr && r.stage == .done .expired && r.passes == 3 &&
     passRechecks init tr == 3
--- CA-14-B02 (P04, P53): both spellings of a still-false recheck at `D` enter `.atDeadline`
+-- Both spellings of a still-false recheck at `D` enter `.atDeadline`
 -- with one charged pass; any further still-false wake, interruption or resumption is rejected,
 -- while a timely ready wake is the acceptance event (`req~ssr-wait-acceptance-event~1`).
 #guard
@@ -745,7 +745,7 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   admittedWaitTrace init (pre ++ [ .wake 10 false, .wake 10 true ]) &&
   admittedWaitTrace init (pre ++ [ .timerResume 10 false, .wake 10 true ]) &&
   admittedWaitTrace init (pre ++ [ .wake 10 false, .check 10 true ])
--- CA-14-B02 (P60): 100 still-false wake rechecks before `D` are not admitted, whereas 100
+-- 100 still-false wake rechecks before `D` are not admitted, whereas 100
 -- filtered signals are admitted and cost zero passes and zero rechecks.
 #guard
   let init : WaitLoop := { deadline := 10, wakeLimit := 0 }
@@ -757,10 +757,10 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   !admittedWaitTrace init flood && admittedWaitTrace init quiet &&
     r.stage == .done .expired && r.passes == 3 && passRechecks init quiet == 3 &&
     r.finalizationSteps == 1
--- CA-14-B02: a still-false check strictly before `D` in timeOnly is a rejected recheck.
+-- A still-false check strictly before `D` in timeOnly is a rejected recheck.
 #guard !admittedWaitTrace { deadline := 10, wakeLimit := 0 }
   [ .check 0 false, .wake 1 false, .check 5 false ]
--- CA-14-B03 (P06, P52): a comparable monotonic rollback is a failed read before readiness, in
+-- A comparable monotonic rollback is a failed read before readiness, in
 -- the notifying and the `.atDeadline` stage; the outcome stays expired on later readiness.
 #guard
   let init : WaitLoop := { deadline := 10, wakeLimit := 0 }
@@ -772,7 +772,7 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   d.stage == .done .expired && a.clock.held == some 8 &&
   admittedWaitTrace init [ .check 8 false, .wake 7 true ] &&
   admittedWaitTrace init [ .check 10 false, .check 9 true ]
--- CA-14-B03 controls: an explicit clockFail expires; equal readings are not rollback; a prior
+-- An explicit clockFail expires; equal readings are not rollback; a prior
 -- commitment survives a later rollback; a wall-clock backward adjustment is processed normally.
 #guard
   let init : WaitLoop := { deadline := 10, wakeLimit := 0 }
@@ -782,7 +782,7 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   (runWait init [ .check 5 true, .check 3 true ]).stage == .done .ready &&
   (runWait wall [ .check 8 false, .wake 7 true ]).stage == .done .ready &&
   (runWait wall [ .check 10 false, .check 9 true ]).stage == .done .ready
--- CA-14-B03 identity: only a held reading of the same clock instance is comparable.
+-- Only a held reading of the same clock instance is comparable.
 #guard
   let base : DeadlineClock := { source := 1 }
   let same : WaitLoop := { deadline := 10, wakeLimit := 0, clock := base.adopt 1 8 }
@@ -790,12 +790,12 @@ theorem late_terminal_expires (s : WaitLoop) (t : Nat)
   (runWait same [ .check 7 true ]).stage == .done .expired &&
   (runWait other [ .check 7 true ]).stage == .done .ready &&
   ((base.adopt 1 8).adopt 1 3).held == some 8
--- CA-14-B03: internal interruptions and filtered signals carry no clock reading.
+-- Internal interruptions and filtered signals carry no clock reading.
 #guard
   let s : WaitLoop := runWait { deadline := 10, wakeLimit := 0 } [ .check 0 false, .wake 6 false ]
   (stepWait s (.timerInterrupt 2)).clock == s.clock && (stepWait s .signal).clock == s.clock &&
   (stepWait s (.timerInterrupt 2)).stage == .timeOnly
--- CA-14-B04 interface (P31, P32, P56, P65): a fresh report recorded one tick after its latency
+-- A fresh report recorded one tick after its latency
 -- promise still advances the monitor at emission; the late report is a separate claim, and the
 -- later service at 1051 finds no false miss. Reversed actual times advance twice.
 private def reportTiming : Timing :=
@@ -810,33 +810,33 @@ private def reportTiming : Timing :=
   deadlineError t == none && m.serial == 1 && m.origin == 26 &&
     lateReport t { actual := 1, recorded := 26 } && served.count.value == 0 && r.serial == 2
 
-/-! ## `HAMMER-FIX-B` `H2-11a`: sticky fault-counter saturation -/
+/-! ## Sticky fault-counter saturation -/
 
-/-- (`H2-11a`, `req~ssr-fault-counter-stays-saturated~1`): a saturated count stays exactly where
+/-- (`req~ssr-fault-counter-stays-saturated~1`): a saturated count stays exactly where
 it saturated under every further credit and every ceiling. -/
 theorem bump_saturated_fixed (c : Count) (limit : Nat) (sat : c.saturated = true) :
     c.bump limit = c := by
   simp [Count.bump, sat]
 
-/-- (`H2-11a`, `req~ssr-qos-miss-count-saturates~1`): the saturation flag is the monotone
+/-- (`req~ssr-qos-miss-count-saturates~1`): the saturation flag is the monotone
 disjunction of the prior flag and reaching the ceiling, so no credit can ever clear it. -/
 theorem bump_saturated_flag (c : Count) (limit : Nat) :
     (c.bump limit).saturated = (c.saturated || decide (limit ≤ c.value + 1)) := by
   cases h : c.saturated <;> simp [Count.bump, h]
 
-/-- (`H2-11a`): an unsaturated count increments up to the ceiling exactly as before. -/
+/-- An unsaturated count increments up to the ceiling exactly as before. -/
 theorem bump_unsaturated (c : Count) (limit : Nat) (fresh : c.saturated = false) :
     c.bump limit = ⟨min limit (c.value + 1), decide (limit ≤ c.value + 1)⟩ := by
   simp [Count.bump, fresh]
 
-/-- (`H2-11a`): any number of further credits leaves a saturated count unchanged. -/
+/-- Any number of further credits leaves a saturated count unchanged. -/
 theorem bump_iterate_saturated (c : Count) (limit n : Nat) (sat : c.saturated = true) :
     Nat.repeat (fun x : Count => x.bump limit) n c = c := by
   induction n with
   | zero => rfl
   | succ n ih => simp only [Nat.repeat, ih, bump_saturated_fixed c limit sat]
 
-/-- (`H2-11a` flipped, non-vacuous): the probe's saturated `⟨0, true⟩` stays saturated, and a
+/-- (flipped, non-vacuous): the probe's saturated `⟨0, true⟩` stays saturated, and a
 ceiling-`0` counter reports saturation on its first credit (the end of its range). -/
 theorem hammer_b_h2_11a_blocked :
     Count.bump ⟨0, true⟩ 10 = ⟨0, true⟩ ∧ (Count.bump ⟨0, true⟩ 10).saturated = true ∧
@@ -844,9 +844,9 @@ theorem hammer_b_h2_11a_blocked :
   refine ⟨bump_saturated_fixed _ _ rfl, by rw [bump_saturated_fixed _ _ rfl], ?_, ?_⟩ <;>
     simp [Count.bump]
 
-/-! ## `HAMMER-FIX-B` `H3-02`: rejected wait events are inert; ready observations at `D` -/
+/-! ## Rejected wait events are inert; ready observations at `D` -/
 
-/-- (`H3-02`, `req~ssr-wait-acceptance-event~1`, `req~ssr-clock-failure-expired~1`): an
+/-- (`req~ssr-wait-acceptance-event~1`, `req~ssr-clock-failure-expired~1`): an
 unadmitted step is completely inert. Neither its stage, its pass and finalization counters nor
 its held clock reading change, so no rejected event can poison a later decision. -/
 theorem unadmitted_step_inert (s : WaitLoop) (e : WaitEvent)
@@ -861,14 +861,14 @@ theorem unadmitted_step_inert (s : WaitLoop) (e : WaitEvent)
       simp_all
   rw [hd]
 
-/-- (`H3-02` prongs A1/A2): a trace with any rejected event behaves exactly as the trace without
+/-- A trace with any rejected event behaves exactly as the trace without
 it, so a rejected out-of-phase reading can never turn a timely reading into a rollback. -/
 theorem unadmitted_event_erased (s : WaitLoop) (e : WaitEvent) (es : List WaitEvent)
     (rejected : admittedWaitStep s e = false) : runWait s (e :: es) = runWait s es := by
   show runWait (stepWait s e) es = runWait s es
   rw [unadmitted_step_inert s e rejected]
 
-/-- (`H3-02` prong B, `req~ssr-wait-acceptance-event~1`, `req~ssr-wait-returns~5`): at
+/-- (`req~ssr-wait-acceptance-event~1`, `req~ssr-wait-returns~5`): at
 `.atDeadline` a ready observation at or before `D`, whether a check or a wake recheck, is
 admitted and commits `.ready` in the single bounded finalization step with zero extra passes. -/
 theorem atDeadline_ready_observation_accepted (s : WaitLoop) (t : Nat)
@@ -883,7 +883,7 @@ theorem atDeadline_ready_observation_accepted (s : WaitLoop) (t : Nat)
     simp [admittedWaitStep, admittedDecision, stepWait, decideWait, WaitLoop.normalize,
       WaitEvent.reading, hAt, hRead, Nat.not_lt.mpr hLe]
 
-/-- (`H3-02` prong B, `req~ssr-clock-wall-adjustment-not-rollback~1`): on a wall-clock wait at
+/-- (`req~ssr-clock-wall-adjustment-not-rollback~1`): on a wall-clock wait at
 `.atDeadline`, an ordinary backward adjustment to any `t ≤ D` neither fails the read nor traps
 the wait. A still-false reading is inert (no re-entry, no pass, no held reading); a ready
 observation at that reading commits `.ready`; any reading past `D` commits `.expired`. -/
@@ -906,7 +906,7 @@ theorem wall_backward_adjustment_at_deadline (s : WaitLoop) (t u : Nat)
   · exact ((atDeadline_ready_observation_accepted s t hAt hLe (hr t)) _ (by simp)).2.1
   · simp [stepWait, decideWait, WaitLoop.normalize, WaitEvent.reading, hAt, hr, hLate]
 
-/-- (`H3-02` flipped, non-vacuous): the three probe traces now end `.ready`; the rejected
+/-- (flipped, non-vacuous): the three probe traces now end `.ready`; the rejected
 readings are never held. -/
 theorem hammer_b_h3_02_blocked :
     let mono : WaitLoop := { deadline := 100, wakeLimit := 2 }
@@ -921,9 +921,9 @@ theorem hammer_b_h3_02_blocked :
     (stepWait b2 (.wake 95 true)).stage = .done .ready := by
   decide
 
-/-! ## `HAMMER-FIX-B` `H3-01` monitor side: delayed pull reports -/
+/-! ## Monitor side: delayed pull reports -/
 
-/-- (`H3-01` monitor side): a delayed report that is not behind the monitor is recorded exactly
+/-- (monitor side): a delayed report that is not behind the monitor is recorded exactly
 as the governed `recordReport` records it. -/
 theorem recordDelayedReport_eq_recordReport (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (ordered : s.now ≤ a.recorded) :
@@ -931,7 +931,7 @@ theorem recordDelayedReport_eq_recordReport (t : Timing) (limit : Nat) (s : Moni
   simp only [recordDelayedReport, recordReport, monitorStep, creditCarried, decide_false,
     Bool.and_false, Bool.false_and, Nat.not_lt.mpr ordered, ite_false, Nat.max_eq_right ordered]
 
-/-- (`H3-01` monitor side, `req~ssr-qos-arrival-pull~2`, Wave 0D `P4-X10` R2): a stamp-valid
+/-- (`req~ssr-qos-arrival-pull~2`): a stamp-valid
 report, however far behind the monitor's linearization time, advances the gap serial exactly
 once and never moves the monitor clock backward. The next gap is always anchored at the report's
 own emission tick, so the last real emission stays the ordering key, and an already published
@@ -944,7 +944,7 @@ theorem recordDelayedReport_spec (t : Timing) (limit : Nat) (s : Monitor) (a : A
   simp only [recordDelayedReport, Nat.not_lt.mpr stamp, ite_false, checkGap]
   split <;> simp
 
-/-! ## `SPW-4-SAFETY`: universal laws for `Timing.detection` and `DeadlineClock.adopt` -/
+/-! ## Universal laws for `Timing.detection` and `DeadlineClock.adopt` -/
 
 /-- `Timing.detection` is absent exactly when no publication bound `J` is declared. -/
 theorem timing_detection_none (t : Timing) (h : t.publication = none) :
@@ -1036,7 +1036,7 @@ theorem deadlineClock_adopt_preserves_identity (c : DeadlineClock) (src t : Nat)
   unfold DeadlineClock.adopt
   split <;> simp [DeadlineClock.hold]
 
-/-! ## Wave 0D `P4-X10`: report/service race and reports after a published miss
+/-! ## Report/service race and reports after a published miss
 
 Two defects of the delayed-report path are closed without ever lowering a published count. A
 service pass that checks before recording an already emitted report charged a timely arrival
@@ -1098,7 +1098,7 @@ theorem missed_within_band (t : Timing) (gap : Nat) (within : gap ≤ t.bandEnd)
     missed t gap false = false := by
   simp [missed, Nat.not_lt.mpr within]
 
-/-- (`P4-X10`, never retract): a delayed report never lowers the count and always publishes the
+/-- (never retract): a delayed report never lowers the count and always publishes the
 count it leaves, so no published miss is taken back. -/
 theorem recordDelayedReport_never_lowers (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (stamp : a.actual ≤ a.recorded) (within : s.count.value ≤ limit) :
@@ -1108,7 +1108,7 @@ theorem recordDelayedReport_never_lowers (t : Timing) (limit : Nat) (s : Monitor
   exact ⟨checkGap_never_lowers t limit { s with now := max s.now a.recorded } s.serial
     a.recorded early within, trivial⟩
 
-/-- (`P4-X10`, never retract): whatever its stamps, a delayed report neither lowers the count
+/-- (never retract): whatever its stamps, a delayed report neither lowers the count
 nor takes it above the ceiling. -/
 theorem recordDelayedReport_bounds (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (within : s.count.value ≤ limit) :
@@ -1122,7 +1122,7 @@ theorem recordDelayedReport_bounds (t : Timing) (limit : Nat) (s : Monitor) (a :
       checkGap_within_limit t limit { s with now := max s.now a.recorded } s.serial
         a.recorded early within⟩
 
-/-- (`P4-X10`, never retract): a saturated count is left exactly as it is by a delayed report. -/
+/-- (never retract): a saturated count is left exactly as it is by a delayed report. -/
 theorem recordDelayedReport_saturated (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (sat : s.count.saturated = true) :
     (recordDelayedReport t limit s a early).count = s.count := by
@@ -1134,7 +1134,7 @@ theorem recordDelayedReport_saturated (t : Timing) (limit : Nat) (s : Monitor) (
     · exact bump_saturated_fixed _ _ sat
     · rfl
 
-/-- (`P4-X10` R2, anchor): a report recorded after a credited miss charges nothing further,
+/-- (anchor): a report recorded after a credited miss charges nothing further,
 keeps the published count, advances the serial once, anchors the next gap at its own emission
 tick and moves the credit to that gap exactly when the report is behind the monitor clock and
 the closed gap was not chargeable. -/
@@ -1146,7 +1146,7 @@ theorem recordDelayedReport_after_miss (t : Timing) (limit : Nat) (s : Monitor) 
       m.credited = (decide (a.recorded < s.now) && !missed t (a.recorded - s.origin) true) := by
   simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, charged, creditCarried]
 
-/-- (`P4-X10` R2): when the closed gap was itself chargeable, the published miss belongs to it
+/-- When the closed gap was itself chargeable, the published miss belongs to it
 and the next gap starts uncredited, to be charged at its own check. -/
 theorem recordDelayedReport_credit_attributed (t : Timing) (limit : Nat) (s : Monitor)
     (a : Arrival) (early : Bool) (stamp : a.actual ≤ a.recorded)
@@ -1154,7 +1154,7 @@ theorem recordDelayedReport_credit_attributed (t : Timing) (limit : Nat) (s : Mo
     (recordDelayedReport t limit s a early).credited = false := by
   simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, creditCarried, chargeable]
 
-/-- (`P4-X10` R2): a credited miss revealed by a report behind the monitor clock to lie after a
+/-- A credited miss revealed by a report behind the monitor clock to lie after a
 closed gap that was not chargeable stays credited to the next gap. -/
 theorem recordDelayedReport_credit_carried (t : Timing) (limit : Nat) (s : Monitor)
     (a : Arrival) (early : Bool) (stamp : a.actual ≤ a.recorded) (charged : s.credited = true)
@@ -1163,16 +1163,14 @@ theorem recordDelayedReport_credit_carried (t : Timing) (limit : Nat) (s : Monit
   simp [recordDelayedReport, Nat.not_lt.mpr stamp, checkGap, creditCarried, charged, behind,
     quiet]
 
-/-- (`P4-X10`): on a gap not yet credited, the report anchors the next gap at its own emission
-tick, exactly as before. -/
+/-- A validly stamped report anchors the next gap at its own emission tick,
+independently of whether the previous gap already received credit. -/
 theorem recordDelayedReport_open_gap (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
-    (early : Bool) (stamp : a.actual ≤ a.recorded) (open_ : s.credited = false) :
-    (recordDelayedReport t limit s a early).origin = a.recorded := by
-  have spec := recordDelayedReport_spec t limit s a early stamp
-  have _unused := open_
-  exact spec.2.1
+    (early : Bool) (stamp : a.actual ≤ a.recorded) :
+    (recordDelayedReport t limit s a early).origin = a.recorded :=
+  (recordDelayedReport_spec t limit s a early stamp).2.1
 
-/-- (`P4-X10`, the theorem requested by the Council): a report of a timely arrival, recorded
+/-- A report of a timely arrival, recorded
 within the binding's latency on a gap not yet credited, leaves the count unchanged whatever the
 monitor clock already reads. -/
 theorem delayed_report_no_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
@@ -1288,7 +1286,7 @@ theorem check_never_lowers (t : Timing) (limit : Nat) (s : Monitor) (stamp seria
   · exact Nat.le_refl _
   · exact checkGap_never_lowers t limit { s with now := stamp } serial stamp early within
 
-/-- (`P4-X10`, never retract): a draining service pass never lowers the count, whatever
+/-- (never retract): a draining service pass never lowers the count, whatever
 reports it records first. -/
 theorem serveDraining_never_lowers (t : Timing) (limit : Nat) (s : Monitor)
     (emitted : List Arrival) (p : Service) (within : s.count.value ≤ limit) :
@@ -1297,7 +1295,7 @@ theorem serveDraining_never_lowers (t : Timing) (limit : Nat) (s : Monitor)
   rw [serveDraining_eq, serve_count]
   exact Nat.le_trans drained.1 (check_never_lowers t limit _ p.check _ false drained.2)
 
-/-- (`P4-X10`, drained): a service pass that first records the already emitted report of a
+/-- (drained): a service pass that first records the already emitted report of a
 timely arrival charges nothing. The report closes its gap inside the band, and the check then
 measures only the short gap since that report. -/
 theorem drained_timely_no_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
@@ -1313,9 +1311,9 @@ theorem drained_timely_no_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a
   rw [closed.2.2]
   omega
 
-/-- (`P4-X10`, the race): the same pass without draining charges a miss for that timely arrival
+/-- The same pass without draining charges a miss for that timely arrival
 whenever the check falls past the band of the still open gap, and the later report cannot take
-the published miss back. This is the defect that `serveDraining` closes. -/
+the published miss back. `serveDraining` drains the arrivals before checking the gap. -/
 theorem undrained_service_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (stamp : Nat) (valid : a.actual ≤ a.recorded) (open_ : s.credited = false)
     (clock : s.now ≤ stamp) (past : s.origin + t.bandEnd < stamp) :
@@ -1334,7 +1332,7 @@ theorem undrained_service_false_miss (t : Timing) (limit : Nat) (s : Monitor) (a
   exact ⟨rfl, (recordDelayedReport_after_miss t limit
     { s with now := stamp, credited := true, count := s.count.bump limit } a false valid rfl).1⟩
 
-/-- (`P4-X10` R2, no double count): after a report recorded behind a credited miss, a check up
+/-- (no double count): after a report recorded behind a credited miss, a check up
 to one full band past the report's own emission tick charges nothing. The published count is
 never lowered. -/
 theorem late_report_no_double_count (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
@@ -1368,7 +1366,7 @@ theorem late_report_no_double_count (t : Timing) (limit : Nat) (s : Monitor) (a 
     rw [step]
     simp [monitorStep, count]
 
-/-- (`P4-X10` R2, service form): the same bound for a whole service pass. -/
+/-- (service form): the same bound for a whole service pass. -/
 theorem late_report_serve_no_double_count (t : Timing) (limit : Nat) (s : Monitor) (a : Arrival)
     (early : Bool) (p : Service) (valid : a.actual ≤ a.recorded) (charged : s.credited = true)
     (soon : p.check ≤ a.recorded + t.bandEnd) :
@@ -1376,7 +1374,7 @@ theorem late_report_serve_no_double_count (t : Timing) (limit : Nat) (s : Monito
   rw [serve_count]
   exact (late_report_no_double_count t limit s a early p.check valid charged soon).1
 
-/-- (`P4-X10` R2, single gap counted once, `req~ssr-qos-gap-counted-once~1`): when a report
+/-- (single gap counted once, `req~ssr-qos-gap-counted-once~1`): when a report
 behind the monitor reveals that a credited silence continued past a closed gap that was not
 chargeable, no later check of any serial, stamp or band flag charges that silence again, until
 an arrival closes it. -/
@@ -1397,7 +1395,7 @@ theorem late_report_carried_counted_once (t : Timing) (limit : Nat) (s : Monitor
     rw [checkGap_credited _ _ _ _ _ _ (by simpa using carried)]
     exact ⟨count, carried⟩
 
-/-- (`P4-X10` R2, back to back, `req~ssr-qos-detection-bound-stated~3`): when the closed gap was
+/-- (back to back, `req~ssr-qos-detection-bound-stated~3`): when the closed gap was
 chargeable, its published miss is not reused for the next gap. The first check of the next gap
 more than one band after the report's own emission tick charges that gap once more, so the next
 gap is detected on time from its true origin. -/
@@ -1421,7 +1419,7 @@ theorem late_report_back_to_back_charged (t : Timing) (limit : Nat) (s : Monitor
     omega
   simp [monitorStep, notBack, checkGap, open_, m, origin, miss, count]
 
-/-- (`P4-X10` R2, in-order accounting): a report emitted at `a.recorded` and recorded only after
+/-- (in-order accounting): a report emitted at `a.recorded` and recorded only after
 the check at `c` that credited the open gap leaves the same count, serial, origin, credit and
 clock after the next check at `c` as processing the report before that check, whenever the
 closed gap's charge does not depend on the band flag and the published miss is attributable
@@ -1464,7 +1462,7 @@ private def raceTiming : Timing :=
     resolution := 2, publication := some 9 }
 private def passAt (tick : Nat) : Service := ⟨tick, tick, tick, tick⟩
 
-/-- `P4-X10` witness A (`D = 1024`, `L = 24`, band end `1050`): the timely arrival
+/-- Witness A (`D = 1024`, `L = 24`, band end `1050`): the timely arrival
 `(actual = 1020, recorded = 1031)` is charged a miss when the service pass at `1051` runs before
 its report is recorded, and is charged nothing when the pass drains that report first. -/
 theorem p4x10_drained_timely_no_false_miss :
@@ -1478,7 +1476,7 @@ theorem p4x10_drained_timely_no_false_miss :
       (serveDraining raceTiming 9 (enterMonitor 0) [timely] (passAt 1051)).origin = 1031 :=
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-- `P4-X10` witness B (R2): the report `(10, 10)` recorded after the service pass at `2000` has
+/-- Witness B: the report `(10, 10)` recorded after the service pass at `2000` has
 charged the silent interval does not let the pass at `2001` charge it again. The count stays
 `1`, the published count is never lowered and the next gap is anchored at the report's own
 emission tick `10`. -/
@@ -1493,7 +1491,7 @@ theorem p4x10_late_report_no_double_count :
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide⟩
 
-/-- `P4-X10` witness C (R2): continued silence after a credited report is still detected once a
+/-- Witness C: continued silence after a credited report is still detected once a
 new gap opens. After the late report `(10, 10)` the single uninterrupted silence from `10` is
 charged once however long it lasts (the pass at `3051` reads `1`, as in-order processing of the
 same events does); a fresh arrival at `3100` closes it, and the next silence is charged at the
@@ -1511,7 +1509,7 @@ theorem p4x10_continued_silence_detected :
       (serve raceTiming 9 arrived (passAt 4151)).count.value = 2 :=
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-- `P4-X10` R2, Seat 1's two-report trace: after the service pass at `2000`, the reports
+/-- Two-report trace: after the service pass at `2000`, the reports
 `(10, 10)` and `(20, 20)` are both recorded at their own emission ticks, in order, the gap serial
 reaches `2`, the single published miss is carried to the open gap from `20` and continued
 silence charges it once. In-order processing of the same events also reads `1`. -/
@@ -1527,7 +1525,7 @@ theorem p4x10_two_reports_in_order :
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide⟩
 
-/-- `P4-X10` R2, back to back (Seat 1 row `1100`, Seat 4 scenarios B2 and B3, Seat 3's
+/-- Back-to-back misses (including the
 `serve 4000` case): a report of a closed gap that was itself a miss keeps the published miss for
 that gap, and the next gap is charged from its true origin. Report `1100` after `serve 2000`:
 the pass at `2150` reads `1` and the pass at `2151` reads `2`. Report `1500` after `serve 2000`:
@@ -1557,7 +1555,7 @@ theorem p4x10_back_to_back_counted :
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide⟩
 
-/-- (`P4-X10` R3, scope of `late_report_in_order`; Seat 2 `B1-C`, Seat 3 `N5`) The uncertain band
+/-- (scope of `late_report_in_order`) The uncertain band
 lies outside the in-order theorem, whose `sharp` premise fails there. A report emitted at `1049`
 (closed gap inside the band `(1048, 1050]`) and recorded behind a charging check at `2100` reads
 `2` after the same-tick recheck, while processing it before that check with the band flag false
@@ -1572,7 +1570,7 @@ theorem p4x10_in_band_outside_in_order :
     late.count.value = 2 ∧ inOrder.count.value = 1 :=
   ⟨by decide, by decide⟩
 
-/-- `P4-X10` R2, saturation and stale probes: with ceiling `1` the back-to-back gap leaves the
+/-- Saturation and stale probes: with ceiling `1` the back-to-back gap leaves the
 saturated count exactly where it saturated, and after a late report a check carrying the
 superseded serial `0` charges nothing however late it runs. -/
 theorem p4x10_saturation_and_stale_probe :

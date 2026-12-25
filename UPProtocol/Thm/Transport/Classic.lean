@@ -674,7 +674,7 @@ private theorem unregisteredStep_preserves_none {k : Registration} {s t : Servic
   | returned _ => exact h
   | receive p now =>
     unfold Classic.receive
-    cases s.config.pull <;> simpa [generation] using h
+    repeat' first | exact h | split
   | registerOther k' ne =>
     unfold Classic.register
     dsimp only
@@ -1983,10 +1983,11 @@ def fixtureParser : TextParser where
   int s := s.toInt?
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-02`: resolved authority checks; `H3-04`: draining unregistration -/
+/-! ## Resolved authority checks; draining unregistration -/
 
 /-- A barred new pattern is refused after validity, duplicate and capacity checks. -/
-theorem registerChecked_denied (s : Service) (k : Registration) (hp : s.config.push = true)
+theorem registerChecked_denied (s : Service) (k : Registration)
+    (free : retiring s k = false) (hp : s.config.push = true)
     (hv : k.pattern.valid = true) (hd : patternDenied s.config k.pattern = true)
     (hn : s.listeners.contains k = false)
     (hc : s.listeners.length < s.config.limit ∧
@@ -1996,26 +1997,26 @@ theorem registerChecked_denied (s : Service) (k : Registration) (hp : s.config.p
   have hc' : ¬(s.listeners.length ≥ s.config.limit ||
       (s.listeners.filter (·.pattern == k.pattern)).length ≥ s.config.perPattern) := by
     simp [Nat.not_le.mpr hc.1, Nat.not_le.mpr hc.2]
-  simp [registerChecked, register, hp, hv, hd, hn', hc']
+  simp [registerChecked, free, register, hp, hv, hd, hn', hc']
 
 /-- A wildcard source is barred when the configured denied list is nonempty and the
 new-registration capacity checks pass. -/
-theorem registerChecked_wildcard (s : Service) (k : Registration) (hp : s.config.push = true)
+theorem registerChecked_wildcard (s : Service) (k : Registration)
+    (free : retiring s k = false) (hp : s.config.push = true)
     (hv : k.pattern.valid = true) (hw : k.pattern.source.authority = "*")
     (hne : s.config.denied ≠ []) (hn : s.listeners.contains k = false)
     (hc : s.listeners.length < s.config.limit ∧
       (s.listeners.filter (·.pattern == k.pattern)).length < s.config.perPattern) :
     registerChecked s k = (.permissionDenied, s) := by
-  apply registerChecked_denied s k hp hv _ hn hc
+  apply registerChecked_denied s k free hp hv _ hn hc
   cases h : s.config.denied with
   | nil => exact absurd h hne
   | cons x xs => simp [patternDenied, authorityDenied, hw, h]
 
-/-- An unbarred pattern is registered exactly as by the held `register`. -/
+/-- A tuple outside retirement uses the compatibility registration order. -/
 theorem registerChecked_allowed (s : Service) (k : Registration)
-    (hd : patternDenied s.config k.pattern = false) : registerChecked s k = register s k := by
-  unfold registerChecked register
-  by_cases hp : s.config.push = true <;> by_cases hv : k.pattern.valid = true <;> simp [hp, hv, hd]
+    (free : retiring s k = false) : registerChecked s k = register s k := by
+  simp [registerChecked, free]
 
 /-- A committed invocation for a message from or to a denied authority never starts; it is
 discharged from the queue (`req~utransport-registerlistener-prevent-unauthorized-access~2`). -/
@@ -2055,9 +2056,17 @@ theorem arriveChecked_commits_shown (s : Service) (pdu : Option Message) (now : 
       obtain ⟨hshown, _⟩ := hmem
       simpa using hshown
 
-/-- The two registration entry points use one decision table. -/
+/-- All other decisions keep their priority, including repeat and capacity. -/
 theorem register_priority_agrees (s : Service) (k : Registration) :
-    registerChecked s k = register s k := rfl
+    registerChecked s k =
+      if retiring s k then (.failedPrecondition, s) else register s k := rfl
+
+theorem registration_fenced (s : Service) (k : Registration) (wait : retiring s k) :
+    registerChecked s k = (.failedPrecondition, s) := by simp [registerChecked, wait]
+
+theorem invalid_pull_inert (s : Service) (p : Pattern) (now : Nat)
+    (pull : s.config.pull) (bad : p.valid = false) :
+    receive s p now = (.error .invalidArgument, s) := by simp [receive, pull, bad]
 
 /-- The compatibility result keeps the generation and origin of each concurrent wait. -/
 theorem unregister_wait_retained (s t : Service) (k : Registration) (caller : Option Nat)
@@ -2094,8 +2103,7 @@ theorem receive_authorized (s : Service) (p : Pattern) (now : Nat) (m : Message)
   let clean := s.fifo.filter fun pdu => !pdu.any (messageDenied s.config)
   have hit : (scan p s.config.localName now clean).1 = some m := by
     unfold receive at ok
-    split at ok
-    · contradiction
+    repeat' first | contradiction | split at ok
     · change ((scan p s.config.localName now clean).1.elim
         (.error .notFound) Except.ok : Except UCode Message) = .ok m at ok
       cases h : (scan p s.config.localName now clean).1 <;> simp [h] at ok
@@ -2113,9 +2121,10 @@ theorem denied_arrival_inert (s : Service) (m : Message) (now : Nat)
 
 /-- Old denied entries are invisible and cannot hide the earliest allowed match. -/
 theorem denied_head_skipped (s : Service) (p : Pattern) (now : Nat) (m : Message)
-    (pull : s.config.pull) (denied : messageDenied s.config m) :
+    (pull : s.config.pull) (valid : p.valid) (allowed : patternDenied s.config p = false)
+    (supported : s.config.supportsPattern p) (denied : messageDenied s.config m) :
     receive { s with fifo := some m :: s.fifo } p now = receive s p now := by
-  simp [receive, pull, denied]
+  simp [receive, pull, valid, allowed, supported, denied]
 
 namespace HammerFixA1
 
@@ -2139,7 +2148,7 @@ private def seededWildcard : Service :=
                    nextGeneration := 1 }
 private def otherMsg : Message := { secretMsg with source := ⟨"ecuother", 1, 1, 1, 0x8000⟩ }
 
-/-- `H2-02` regression on the Hammer-2 fixture: the wildcard and empty-local registrations are
+/-- Regression on the fixture: the wildcard and empty-local registrations are
 refused like the direct one, capacity precedes denial, the gate resolves the empty local
 authority, and an existing wildcard listener (seeded directly, since `register` now refuses the
 wildcard) never starts the denied callback, while the same listener does start one for an
@@ -2158,7 +2167,7 @@ theorem h2_02_authority_regression :
     (dispatch (arrive seededWildcard (some otherMsg) 10) 10).1.isSome = true := by
   decide
 
-/-- (`BM-02`) A fresh registration (not already listed) whose resolved authority is denied is
+/-- A fresh registration (not already listed) whose resolved authority is denied is
 never newly listed by `register`. A repeat of an already listed registration is outside this
 statement: `register` checks repeats before denial and leaves an existing listing as it is. -/
 theorem register_denied_not_listed (s : Service) (k : Registration)
@@ -2170,12 +2179,20 @@ theorem register_denied_not_listed (s : Service) (k : Registration)
   repeat (first | exact notMem | split)
   all_goals simp_all
 
-/-- A barred arrival is inert and an already queued denied PDU is purged. -/
+/-- A barred arrival is inert. An unauthorized pull preserves the entire FIFO. -/
 theorem denied_fifo_regression :
     arriveChecked secretSvc (some secretMsg) 10 = secretSvc ∧
     arrive secretSvc (some emptyLocalMsg) 10 = secretSvc ∧
     receive { secretSvc with fifo := [some secretMsg] } directReg.pattern 10 =
-      (.error .notFound, secretSvc) := by exact ⟨rfl, rfl, rfl⟩
+      (.error .permissionDenied, { secretSvc with fifo := [some secretMsg] }) := by
+  exact ⟨rfl, rfl, rfl⟩
+
+#guard let busy := (dispatch queued 1000).2
+       let wait := unregister busy registration none
+       let drain := startUnregisterDraining busy registration none
+       (registerChecked wait.2 registration).1 == .failedPrecondition &&
+         (registerChecked drain.2 registration).1 == .failedPrecondition &&
+         (resumePending (returned wait.2 0) ⟨registration, 0, none⟩).1 == some .ok
 
 /-- An outside call can resume the saved generation after its callback returns. -/
 theorem unregister_resume_regression :
@@ -2192,7 +2209,7 @@ private def msg (n : Nat) : Message :=
     source := ⟨"device1", 0x3BA, 1, 3, 0x9876⟩, kind := .publish, priority := .cs1, ttl := some 50 }
 private def reg : Registration := ⟨⟨(msg 0).source, none⟩, 42⟩
 
-/-- `H3-04` Classic regression on the Hammer-3 fixture: after a draining start, the new arrival
+/-- Classic regression on the fixture: after a draining start, the new arrival
 commits nothing to the ending generation, no fresh callback starts, and once the in-flight
 callback returns the unregistration completes and clears its mark. -/
 theorem h3_04_classic_drain_regression :
@@ -2211,7 +2228,7 @@ theorem h3_04_classic_drain_regression :
      | _, _, _ => false) = true := by
   decide
 
-/-- `S1-1` overlap regression on the Hammer-3 fixture (Seat 1 trace). Outside callers A and B
+/-- Overlap regression on the fixture. Outside callers A and B
 both start draining generation 0 while callback 0 runs. After the return, A completes and the
 registration comes back as generation 1, whose callback 1 runs while outside caller Q drains it.
 B's stale generation-0 token then completes with `NotFound` and keeps Q's live mark
@@ -2335,7 +2352,7 @@ theorem drainingKey_filter_stale (s : Service) (x : Registration × Nat)
       simp [List.any_cons, hf, ih]
     · simp [List.any_cons, hy, ih]
 
-/-- `S1-1` (stale completion): a token for a generation that is no longer current completes with
+/-- (stale completion): a token for a generation that is no longer current completes with
 `NotFound` once unblocked and changes nothing but its own, already dead, draining mark. -/
 theorem resumeUnregisterDraining_stale_notFound (s : Service) (p : PendingUnregister)
     (hg : generation s p.key ≠ some p.generation) (hb : p.blocked s = false) :
@@ -2343,7 +2360,7 @@ theorem resumeUnregisterDraining_stale_notFound (s : Service) (p : PendingUnregi
       (.done .notFound, { s with draining := s.draining.filter (· != (p.key, p.generation)) }) :=
   resumeUnregisterDraining_done s p .notFound s (by simp [resumeUnregister_stale s p hg, hb])
 
-/-- `S1-1` (stale completion): whatever a stale token's resume returns, every registration keeps
+/-- (stale completion): whatever a stale token's resume returns, every registration keeps
 its draining status, so a replacement generation that is draining stays hidden. -/
 theorem resumeUnregisterDraining_stale_drainingKey (s : Service) (p : PendingUnregister)
     (hg : generation s p.key ≠ some p.generation) (k : Registration) :
@@ -2353,7 +2370,7 @@ theorem resumeUnregisterDraining_stale_drainingKey (s : Service) (p : PendingUnr
     exact drainingKey_filter_stale s (p.key, p.generation) hg k
   · rw [resumeUnregisterDraining_waiting s p p s (by simp [resumeUnregister_stale s p hg, hb])]
 
-/-- `S1-1` (stale completion): the live mark `(p.key, g')` of a replacement generation `g'`
+/-- (stale completion): the live mark `(p.key, g')` of a replacement generation `g'`
 survives a stale token's resume. -/
 theorem resumeUnregisterDraining_stale_keeps_replacement (s : Service) (p : PendingUnregister)
     (hg : generation s p.key ≠ some p.generation) (g' : Nat) (hne : g' ≠ p.generation)
@@ -2365,7 +2382,7 @@ theorem resumeUnregisterDraining_stale_keeps_replacement (s : Service) (p : Pend
   · rw [resumeUnregisterDraining_waiting s p p s (by simp [resumeUnregister_stale s p hg, hb])]
     exact hm
 
-/-- `S1-1` (stale completion): while registration `k`'s current generation drains, a stale
+/-- (stale completion): while registration `k`'s current generation drains, a stale
 token's resume leaves the queue as it was and the next checked arrival commits nothing to `k`. -/
 theorem resumeUnregisterDraining_stale_blocks_arrival (s : Service) (p : PendingUnregister)
     (hg : generation s p.key ≠ some p.generation) (k : Registration)
@@ -2425,7 +2442,7 @@ def remoteConfig : Classic.Config := { mapping := .mqttRemote, hostName := some 
 -- A smaller negotiated payload-only limit (`maxBytes`) stays in-domain and fails at step 4.
 #guard Classic.gate { remoteConfig with maxBytes := 0 }
   { tokenRequest "" with payload := some [1], encoding := some 0 } = some .negotiated
--- B12: Broker-negotiated MQTT 5 Maximum Packet Size (`maxPacketBytes`) applies to the complete
+-- Broker-negotiated MQTT 5 Maximum Packet Size (`maxPacketBytes`) applies to the complete
 -- QoS 0 packet `1 + varIntSize(RL) + RL` at step 4, independent of payload `maxBytes`, while
 -- fixed wire limits remain intrinsic at step 3 (`mqtt_5.adoc:795`).
 private def token20k : Message := tokenRequest ("".pushn 'x' 20000)
@@ -2659,7 +2676,7 @@ private def localSrcReq : Message :=
 #guard Classic.gate remoteConfig Classic.publication == some .domain
 #guard (Classic.mqtt "vehicle1" true localMethodReq).toOption.isNone
 
--- B01: Padded decimal Content Type, permission (7) and commstatus (8) accepted through unmqtt,
+-- Padded decimal Content Type, permission (7) and commstatus (8) accepted through unmqtt,
 -- while malformed text, overflow, presence mismatch and padded TTL (6) are rejected.
 private def unmqttWithCt (m : Message) (ct : Option String) (body : Bytes) : Option Message := do
   let p ← (Classic.mqtt "service" false m).toOption
@@ -2704,7 +2721,7 @@ private def permReq : Message := { tokenRequest "t" with permission := some 7 }
 #guard unmqttWithProp responseFixture "6" "0500" == none
 #guard Classic.restoreTtl ["07"] (some 1) == none
 
--- B13/B14 controls: invalid kind with valid priority, non-empty token three-way control, and
+-- Check invalid kind with valid priority, non-empty token three-way control, and
 -- emitted vs non-emitted `[v1.a+b]` under MQTT local and remote mappings.
 #guard UPProtocol.Basics.priorityInDomain 2 && decodeRawKindPriority? 5 2 == none
 #guard ((Classic.mqtt "local" false (tokenRequest "t")).toOption.bind
@@ -2720,7 +2737,7 @@ private def badAuthInvalid : Message :=
   Classic.gate { mapping := .mqttLocal, hostName := some "device1" } badAuthInvalid ==
     some .validation
 
--- B02 & B11 executable IPvFuture `[v1.a+b]` guards across Zenoh, iceoryx2, and MQTT 5 (both
+-- Check IPvFuture `[v1.a+b]` guards across Zenoh, iceoryx2, and MQTT 5 (both
 -- direct and substituted authorities, and Topic Filter rejection without broadening).
 private def ipvFutureLit : String := "[v1.a+b]"
 private def ipvFutureDirect : Message :=

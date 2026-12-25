@@ -701,7 +701,7 @@ theorem packed_present (bs : Bytes) (u : UUri) (h : uri? .packedAdapter bs = som
   simp [convert?, Option.bind_eq_some_iff] at mapped
   exact ⟨f, parsed, by grind⟩
 
-/-! ## Shared `UStatus` representability and checked writing (`CA-01:B08`) -/
+/-! ## Shared `UStatus` representability and checked writing -/
 
 /-- `statusRepresentable` holds iff any present message fits `< 2^31` UTF-8 bytes and every
 detail is a valid `Any` envelope of length `< 2^31`. -/
@@ -740,7 +740,7 @@ theorem statusRepresentable_detail_overflow (c : Int32) (m : Option String) (d :
   have := (hdet d hmem).2
   omega
 
-/-! ## Current-descriptor `UAttributes` and `UMessage` byte round-trips (`CA-01:B02`) -/
+/-! ## Current-descriptor `UAttributes` and `UMessage` byte round-trips -/
 
 private theorem uuid_length_le (id : UUID) : (uuid id).length ≤ 18 := by
   cases id with
@@ -1179,7 +1179,7 @@ theorem writeMessage_round_trip (m : WireMessage) (bs : Bytes)
     exact umessage_round_trip m hrep
   · cases h
 
--- Concrete B02 regressions: P25 byte round-trip, absent vs present-empty payload, explicit
+-- Check the P25 byte round-trip, absent vs present-empty payload, explicit
 -- optional defaults, negative/unknown signed open enums and nested fields.
 private def p25WireMsg : WireMessage :=
   { attributes := { kind := 1, encoding := some 0 }, payload := some [] }
@@ -1210,7 +1210,7 @@ private def fullWireMsg : WireMessage :=
 #guard (writeAttributes? fullWireMsg.attributes).bind (uattributes? .current) =
   some fullWireMsg.attributes
 
-/-! ## Universal enclosing width-rejection propagation (`CA-01:B03`) -/
+/-! ## Universal enclosing width-rejection propagation -/
 
 private theorem readVar_append (k : Nat) (a b : Bytes) (n : Nat) (r : Bytes)
     (h : readVar k a = some (n, r)) : readVar k (a ++ b) = some (n, r ++ b) := by
@@ -2203,7 +2203,7 @@ theorem umessage_fragments_reject_bad_attr_block (d : Descriptor) (preFrags sufF
   · exact hbadRb
   · exact hbad
 
--- Concrete B03 regression covering P49: sink major 256 overwritten by 1 in either order.
+-- Check the sink major with values 256 and 1 in either order.
 #guard umessage? .current
   (block 10 (block 34 [32, 128, 2]) ++ block 10 (block 34 [32, 1])) = none
 #guard umessage? .current
@@ -2215,7 +2215,7 @@ theorem umessage_fragments_reject_bad_attr_block (d : Descriptor) (preFrags sufF
     (umessage? .current good).isSome && (umessage? .current (bad ++ good)).isNone &&
       (umessage? .current (good ++ bad)).isNone
 
--- W4-01-PC-01 regressions: non-minimal enclosing keys ([138,0]=10, [154,0]=26, [162,0]=34) and
+-- Non-minimal enclosing keys ([138,0]=10, [154,0]=26, [162,0]=34) and
 -- lengths ([132,0]=4, [131,0]=3), extraTag12, extraSink, inner-only non-minimal endpoint frames,
 -- in-range controls, and later valid overwrites (both orders).
 private def extraTag12 : Bytes := [138, 0, 4, 96, 128, 128, 4, 138, 0, 2, 96, 1]
@@ -2275,7 +2275,7 @@ theorem innerNonMinSink_rejected_by_general : umessage? .current innerNonMinSink
     (by decide) (Or.inr rfl) rfl (by decide) (fun f => ⟨0, f, rfl⟩)
     (by decide) rfl rfl (by decide) (by decide)
 
-/-! ## Lossless wire-decoding to checked-submission boundary (`CA-01:B02`)
+/-! ## Lossless wire-decoding to checked-submission boundary
 
 Relocated from `UPProtocol.Thm.Basics.UAttributes` together with the bridges themselves
 (`req~uattributes-data-model-proto-read~2`, `req~uattributes-data-model-proto-write~2`,
@@ -2323,7 +2323,7 @@ private def samplePub (tr : Option String) : UMessage :=
       source := some ⟨"device1", 1, 1, 1, 0x8001⟩
       traceparent := tr } }
 
--- B02 end-to-end wire regressions: valid write->send, unknown kind refused at send, malformed
+-- Check sending after a valid write, unknown kind refused at send, malformed
 -- bytes stopping before send (`none`), and omitted/empty attributes failing validation at send.
 #guard (do
   let a ← (samplePub none).attributes
@@ -2348,7 +2348,7 @@ theorem statusCodec_encoding : statusCodec.encoding = 2 ∧ rpcCodec.encoding = 
 
 /-- A protobuf message with no fields is zero octets: the registered `encodeEmpty` is the
 rendering of the empty field list, and the fieldless example response is the present empty
-payload (`OPT1B-R2-1`). -/
+payload. -/
 theorem statusCodec_encodeEmpty :
     statusCodec.encodeEmpty = renderFields [] ∧ rpcCodec.encodeEmpty = [] ∧
     Basics.Rpc.Outcome.empty.bytes rpcCodec = some [] := ⟨rfl, rfl, rfl⟩
@@ -2380,7 +2380,7 @@ theorem malformed_detail_refused (m : UMessage) (log : History) (rev t b : Nat)
   rw [hall] at bad
   cases bad
 
-/-- `CA-01:B08` (`req~ustatus-data-model-proto-write~2`,
+/-- (`req~ustatus-data-model-proto-write~2`,
 `dsn~service-error-model-error-status-code~1`), protobuf instance of
 `UPProtocol.Basics.Rpc.produced_error_decodes_matching`: checked error responses carry a
 `UStatus` payload that decodes via `status?` to the exact emitted `UStatus` whose `code` equals the
@@ -2398,7 +2398,7 @@ theorem produced_error_decodes_matching (req out : UMessage) (q : UAttributes)
   UPProtocol.Basics.Rpc.produced_error_decodes_matching rpcCodec rpcCodec_lawful req out q msg ds
     log log' rev t b hq h
 
-/-- `CA-01:B08` (P40 witness refutation): `produce?` refuses any offline error message whose UTF-8
+/-- `produce?` refuses any offline error message whose UTF-8
 byte length is `2^31` or larger before emitting bytes. -/
 theorem produce_rejects_oversized_message (req : UMessage) (msg : String)
     (ds : List Bytes) (log : History) (rev t b : Nat) (h : 2^31 ≤ msg.toUTF8.size) :
@@ -2406,7 +2406,7 @@ theorem produce_rejects_oversized_message (req : UMessage) (msg : String)
   UPProtocol.Basics.Rpc.malformed_detail_refused rpcCodec req log rev t b (some msg) ds
     (statusRepresentable_message_overflow (ofUCode .unavailable) msg ds h)
 
-/-- `CA-01:B08`: `produce?` refuses any offline error carrying an `Any` detail of `2^31` or more
+/-- `produce?` refuses any offline error carrying an `Any` detail of `2^31` or more
 bytes before emitting bytes. -/
 theorem produce_rejects_oversized_detail (req : UMessage) (msg : Option String)
     (d : Bytes) (ds : List Bytes) (log : History) (rev t b : Nat)
@@ -2427,7 +2427,7 @@ theorem produce_message_length_boundary (okMsg badMsg : String)
   · exact statusRepresentable_message_overflow _ badMsg [] (by omega)
 
 /-- The aborted-status vector used by the codec-parametric execution diagnostics fixture
-(`UPProtocol.Thm.Execution.Rpc`, R3-PC-01). -/
+(`UPProtocol.Thm.Execution.Rpc`). -/
 theorem aborted_status_vector :
     writeStatus? ⟨ofUCode .aborted, none, []⟩ = some [8, 10] ∧
     status? [8, 10] = some ⟨ofUCode .aborted, none, []⟩ := by decide
@@ -2441,7 +2441,7 @@ theorem malformed_detail_vector :
 /-- Consumer-side detail interpretation under the Protobuf `UStatus` registration. -/
 private abbrev interpretProto := Basics.Rpc.interpret statusCodec
 
--- B05 (relocated from `UPProtocol.Thm.Basics.Rpc`): matched vs diagnostic-only UStatus
+-- Compare matched and diagnostic-only UStatus
 -- classification under the Protobuf registration, across matched, omitted-zero,
 -- mismatched canonical, unrecognized positive/negative and malformed controls.
 #guard interpretProto (some 14) (some 2) (some [8, 14]) true = .failed 14 (.matched { code := 14 })
@@ -2819,7 +2819,7 @@ theorem writeStatus?_eq_some_iff (s : UStatus) (b : Bytes) :
 theorem statusCodec_encodingId : statusCodec.encoding = encodingId ∧ encodingId = 2 :=
   ⟨rfl, rfl⟩
 
-/-! ### `anyEnvelope` fuel exhaustion (v0.9.0, HOLD-026) -/
+/-! ### `anyEnvelope` fuel exhaustion -/
 
 /-- Exhausted fuel refuses every nonempty buffer: only the empty envelope is accepted with
 no fuel left, so a truncated walk never admits unread bytes. (`anyValid` supplies one unit of

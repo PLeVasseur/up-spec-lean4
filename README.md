@@ -1,6 +1,7 @@
-# Eclipse uProtocol — Lean 4 formal specification and verification suite (`v0.11.0`)
+# Eclipse uProtocol — Lean 4 formal specification and verification suite
 
-This project models Eclipse uProtocol in Lean 4.36.0. The [root module](UPProtocol.lean)
+The [package manifest](lakefile.toml) identifies the model version. This project uses
+Lean 4.36.0. The [root module](UPProtocol.lean)
 imports the executable definitions, proofs, counterexamples and walkthroughs for the sealed
 Stage 5 `up-spec` snapshot (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 
@@ -28,6 +29,37 @@ The engineering guides connect the model to source clauses and explain the scope
    through replay checks, timing and cleanup.
 6. [Platform](docs/06-platform.md) maps installation checks to proofs and deployment evidence.
 
+## Shared semantics in v0.11.2
+
+For a focused import use `UPProtocol.Spec.Basics.Envelope` or
+`UPProtocol.Thm.Basics.Envelope`. The top-level `UPProtocol` module includes both.
+
+The [checked envelope](UPProtocol/Spec/Basics/Envelope.lean) takes an explicit capacity
+profile. Payload presence is independent of length. Envelope identity is independent of
+payload encoding. [Octet operations](UPProtocol/Spec/Basics/Octets.lean),
+[identity derivation](UPProtocol/Spec/Basics/Identity.lean) and
+[clock samples](UPProtocol/Spec/Profile/Execution/Clock.lean) have no concrete codec imports.
+The [Protobuf codec](UPProtocol/Spec/Wires/Protobuf.lean) remains an explicit wire choice.
+
+[Deadlines](UPProtocol/Spec/Safety/Deadlines.lean) anchor the remaining wall-time budget
+to a suspend-inclusive source. The existing profile's two-clock event projection remains
+available. Provider replies require a distinct identifier and an explicit canonical status.
+The reply construction theorem now takes freshness as a premise. The production path
+checks that premise against both the request and the issuer history.
+
+[Publication](UPProtocol/Spec/Safety/Publication.lean) reserves version zero for startup.
+[Custody](UPProtocol/Spec/Safety/Custody.lean) records lost deliveries separately from
+physical returns. The binding supplies durable storage, exclusive access, coherent reads
+and truthful completion evidence. These models make no hardware qualification claim.
+
+The [checked transport transitions](docs/02-transport.md) describe delivery, drain
+and the physical return barrier. Use the checked entries for new implementations.
+The historical compatibility predicates remain available for the existing held controls.
+[Native details](docs/03-wires.md) include recursive layout validation and error clearing.
+The [policy witness](UPProtocol/Spec/Safety/Startup.lean) checks a declared deployment
+profile. These executable models and their examples are specifications. They do not
+attest to a Rust binary, middleware installation or hardware configuration.
+
 ## Platform contract in v0.11.0
 
 The [platform modules](UPProtocol/Spec/Platform/) state what a binding must supply for
@@ -39,8 +71,9 @@ original checked installer and linked-image release gate. The
 across five target families. Hardware, timers, device completion and actual scheduling
 remain external obligations. See the [traceability matrix](docs/06-platform.md).
 
-The 5,565 existing source theorems keep their statements, proofs and locations.
-The new leaves add 143 theorems and 125 executable controls.
+Version 0.11.0 retained 5,565 source theorems and added 143 theorems and 125 controls.
+That version contained 5,708 source theorems and 4,780 executable guards,
+including 226 in the separate [CI library](UPProtocolCI.lean).
 
 ## Route diagnostics and scheduled returns in v0.10.0
 
@@ -65,7 +98,7 @@ the [historical holdout results](#holdout-results).
 
 ## Verification
 
-For the full check, point `UP_SPEC_TREE` at an unpacked copy of the sealed snapshot and run
+Use Python 3.11 or newer for the TOML configuration check. For the full check, point `UP_SPEC_TREE` at an unpacked copy of the sealed snapshot and run
 the [verifier](scripts/verify.sh) from the project root.
 
 ```bash
@@ -102,7 +135,28 @@ on `UPProtocol` and `UPProtocol.Proof.Platform.AeneasBridge`. The `Lean.collectA
 defined in the project modules. Its only permitted dependencies on axioms are `propext`,
 `Classical.choice` and `Quot.sound`.
 
-## Verified v0.11.0 counts
+Both libraries reject `#eval`, `#reduce` and module initializers, including initializer
+attributes. The sole exception is the final `#eval` dependency audit in
+[the Safety example](UPProtocol/Examples/Safety.lean). The source scan requires that file
+and checks the audit byte for byte through the end of the file. The companion gate checks
+both libraries before starting Lake. It validates the parsed package configuration,
+rejects a competing Lean configuration and strips Git repository overrides from child commands. The verifier supplies its own audits on standard input.
+
+For the companion library, run these checks in a clean checkout.
+
+```bash
+python3 -B scripts/ci_gate.py --baseline-ref HEAD --check-all
+python3 -B scripts/ci_gate.py --baseline-ref HEAD --proof-quality
+python3 -B scripts/ci_gate.py --baseline-ref HEAD --self-test
+```
+
+The [registry](scripts/ci_gate_data.json) identifies repair scopes and holds by subject.
+Use its `defect_repairs` and `scoped_repairs` keys with `--repair`. `--allow-ci-meta`
+selects CI maintenance only. The registry records the previous release's commit,
+data blob and digest so readers can reconstruct the original provenance. The historical
+proof-quality floor and the theorem and guard baselines remain separate.
+
+## Verified counts for v0.11.0
 
 | Pinned check | Result |
 | --- | --- |
@@ -116,13 +170,13 @@ defined in the project modules. Its only permitted dependencies on axioms are `p
 
 ## Holdout results
 
-| Evaluation | Overall | HIGH | HOLD-089 |
+| Evaluation | Overall | HIGH | Writer permission |
 | --- | --- | --- | --- |
 | v0.9.0 original blind holdout | 89/90 | 83/84 | Sole survivor |
 | v0.9.1 exposed regression replay | 90/90 | 84/84 | Killed |
 
 Both runs used the same 90 cases. There was no new draw. The original blind score stands.
-HOLD-089 replaced `&&` with `||` at `UPProtocol/Spec/Profile/Transport/Iceoryx2.lean:599`.
+The surviving case replaced `&&` with `||` at `UPProtocol/Spec/Profile/Transport/Iceoryx2.lean:599`.
 The new proofs and examples require both a granted phase and sender permission.
 The unwritten-writer guarantee covers successful profile grants followed by any number
 of successful cuts. It excludes raw pool edits and arbitrary record updates.

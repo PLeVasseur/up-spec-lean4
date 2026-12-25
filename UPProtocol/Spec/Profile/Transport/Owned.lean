@@ -303,4 +303,22 @@ def completeReturn (s : BudgetedArena) (id : Nat) : Except BudgetError BudgetedA
             observations := obs :: s.observations
             releases := s.releases.record obs }
 
+/-- Budgeted delivery under the checked capability table. -/
+def takeBudgeted (s : BudgetedArena) (i : Nat) (push : Bool) (ev := Signal.normal) :
+    Nat × Except BudgetError (Option Nat × BudgetedArena) :=
+  let code := receiveStatus s push
+  if code ≠ .ok then (0, .error (.transportError code))
+  else if chargedReceivers s ≥ s.budget.receiverLimit then (0, .error .receiverBudgetExhausted)
+  else (1, match Owned.receiveChecked s.handle.core s.arena i push ev with
+    | .error err => .error (.transportError err)
+    | .ok (id, a') =>
+      let next := { s with arena := a' }
+      if withinBudget next then .ok (id, next) else .error .receiverBudgetExhausted)
+
+/-- Teardown does not release a foreign charge. Binding survives route closure. -/
+def returnBound (s : BudgetedArena) (id : Nat) (complete : Bool) :
+    Except BudgetError BudgetedArena :=
+  if s.arena.bound ≠ some s.handle.core.route then .error (.transportError .notFound)
+  else if complete then completeReturn s id else releaseBudgeted s id
+
 end UPProtocol.Profile.Transport.Owned

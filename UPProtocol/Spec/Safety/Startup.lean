@@ -486,13 +486,13 @@ structure Setup where
   customEvidence : Option String := none
   /-- Deployment/fixture diagnosis for an unreadable wall-clock refusal: provider-selection setter
   or explicit non-setter diagnosis (`req~ssr-mode-entry-clock-unreadable-error~1`,
-  `req~ssr-mode-init-failure-names-setter~1`); defaults to `.nonSetter` for `R2-SAF-06` parity.
+  `req~ssr-mode-init-failure-names-setter~1`). The default is `.nonSetter`.
   -/
   clockReadDiagnosis : ClockDiagnosis := .nonSetter
   /-- Deployment/fixture diagnosis for a failed time-provider setup check: provider-selection
   setter or explicit non-setter diagnosis (`req~ssr-mode-entry-provider-failed-error~1`,
-  `req~ssr-mode-init-failure-names-setter~1`); defaults to `.providerSetter` for `R2-SAF-06`
-  parity. -/
+  `req~ssr-mode-init-failure-names-setter~1`). The default is `.providerSetter`.
+  -/
   providerCheckDiagnosis : ClockDiagnosis := .providerSetter
   /-- Cited requirement identifiers adopted by the integrator. -/
   adopted : List String := []
@@ -1792,8 +1792,8 @@ def sidRevision? (sid : String) : Option Nat :=
     if nonBlank kind && nonBlank name then (rev.toNat?).filter fun n => decide (0 < n) else none
   | _ => none
 
-/-- Report row wrapped around the governed `statusAt` (HOLD-POL-05, whose source stays
-byte-identical): the adoption word is never blank
+/-- Use `statusAt` for the report row and supply a nonblank adoption word
+when the lookup returns no word or a blank one
 (`req~ssr-strict-report-status-words-adoption~1`). Revision lookup and contradictory-record
 handling are those of `statusAt`. -/
 def statusAtReported (repository : String) (statuses : List ItemStatus) (sid : String) :
@@ -2437,5 +2437,63 @@ def frozen : Phase → Option (List Route)
 
 /-- Basics startup projection. Runtime entry seals the placement interface. -/
 def startupSealed (p : Phase) : Bool := (frozen p).isSome
+
+/-- Deployment facts checked before assuming the strict policy's helper domains. -/
+structure StrictWitness where
+  /-- One row per required route, with the actual contexts and component versions used. -/
+  coverage : List (Nat × List Nat × List Nat)
+  /-- Declared routes, independently supplied. -/
+  routes : List Nat
+  /-- Whole reset group at the supervision boundary. -/
+  reset : ResetDomain
+  /-- Status citations in the report. -/
+  citations : List String
+  /-- Finite wait capabilities and configured deadline. -/
+  waits : WaitSetup × Nat
+  /-- Isolation paths and number of required owner-return slots. -/
+  returns : Graph × Nat
+  /-- Actual timing and deployment budget, in ticks. -/
+  timing : Timing × Budget
+  /-- Required and observed indivisible header sizes. -/
+  header : Nat × Nat
+
+/-- Refuse incomplete evidence without invoking partial helpers on an empty domain. -/
+inductive PolicyIssue where
+  /-- Empty or incomplete route contexts and components. -/
+  | coverage
+  /-- Missing or live reset participants. -/
+  | participants
+  /-- Unresolvable status revision. -/
+  | citation
+  /-- Missing finite wait or setup capability. -/
+  | wait
+  /-- No physical return slot or missing release paths. -/
+  | slots
+  /-- Unsatisfied time constraints. -/
+  | budget
+  /-- Mismatched or unsupported framing. -/
+  | header
+  deriving DecidableEq
+
+/-- Check the independent inventories before readiness is consumed. -/
+def strictIssue (w : StrictWitness) : Option PolicyIssue :=
+  let d := w.reset
+  let (t,b) := w.timing
+  let ids := w.coverage.map Prod.fst
+  if w.routes.isEmpty || !decide w.routes.Nodup || !decide ids.Nodup ||
+      !w.routes.all ids.contains || !ids.all w.routes.contains ||
+      w.coverage.any (fun e => e.2.1.isEmpty || e.2.2.isEmpty) then some .coverage
+  else if d.members.isEmpty || d.participants.length < d.members.length ||
+      !decide (d.participants.map DomainParticipant.id).Nodup || !d.wholeDomainEnded then
+    some .participants
+  else if w.citations.isEmpty || w.citations.any (fun s => (sidRevision? s).isNone) then
+    some .citation
+  else if w.waits.2 = 0 ∨ t.clock.maxDuration < w.waits.2 ∨
+      admitWait w.waits.1 w.waits.2 = none then some .wait
+  else if w.returns.2 = 0 ∨ ¬coversSlots w.returns.1 w.returns.2 then some .slots
+  else if (deadlineError t).isSome || !reactionFits t b || b.ftti > t.clock.maxDuration then
+    some .budget
+  else if w.header.1 ≠ 72 ∨ w.header.2 ≠ w.header.1 then some .header
+  else none
 
 end UPProtocol.Safety

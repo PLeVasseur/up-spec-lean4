@@ -72,4 +72,13 @@ def installLevel (preinstalled : Bool) (level : Nat) (claims : List (Option Nat)
 def carried (secure : Scalar32) (request : UAttributes) : Bool :=
   decide (request.kind = .request ∧ request.permissionLevel = some secure)
 
+/-- CAP is ordered from most privileged (zero) to least privileged (ceiling).
+Only absence selects the ceiling. Invalid declarations confer no permission. -/
+def permits (ceiling caller : Nat) (threshold : Option Nat) : Bool :=
+  let bound := threshold.getD ceiling
+  decide (caller ≤ bound ∧ bound ≤ ceiling)
+
+/-- Local issuance selects from the fixed assignments. Raw forwarding is independent. -/
+def assignedEncoding (n : Id16) : Bool := decide (1 ≤ n.val ∧ n.val ≤ 7)
+
 end UPProtocol.Basics.Registry

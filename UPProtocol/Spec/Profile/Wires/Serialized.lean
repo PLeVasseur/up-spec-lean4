@@ -67,7 +67,7 @@ def receiveValueBounded {α : Type} (d : Composition α) (t : RustTable) (a : Ar
     { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
   receiveValue d t.table boundedArrival outer present available
 
-/-- Checked bounded serialized receive (S1-2): the format-flagged bounded arrival of
+/-- Checked bounded serialized receive: the format-flagged bounded arrival of
 `receiveValueBounded` received through the checked receive `receiveValueChecked`. A committed,
 refusal-free frame beyond the inner input bound (`d.branchMax d.inner.effectiveMaxInput`) is
 refused as `.invalidInput` and charged once to the element without entering the inner decoder,

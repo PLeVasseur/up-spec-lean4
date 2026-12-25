@@ -577,7 +577,7 @@ theorem bestForKey_wins (k : Uri) (es : List Entry) (hwf : WellFormedKey k es) (
   · exact Or.inl (hsameHelper (hbxProps.2.2.1.symm.trans hp) (hbxProps.2.2.2.symm.trans hwr))
 
 /-- Permutation invariance of `bestForKey` for any well-formed finite set of entries
-(`04:DISC-01`, `dsn~discovery-recursive-merge-precedence~3`). -/
+(`dsn~discovery-recursive-merge-precedence~3`). -/
 theorem bestForKey_perm (k : Uri) (es₁ es₂ : List Entry) (hperm : es₁.Perm es₂)
     (hwf : WellFormedKey k es₁) : bestForKey k es₁ = bestForKey k es₂ := by
   have hwf₂ : WellFormedKey k es₂ := by
@@ -665,7 +665,7 @@ theorem reexport_bound (now stop : Nat) (t u : Topic)
   split at sent <;> obtain ⟨h, rfl⟩ := sent <;> simp <;> omega
 
 /-- Debit of the declared maximum replication delay bound `dBound` before whole-second flooring
-guarantees positive wire TTL and `calcNow + dBound + u.ttl * 1000 ≤ stop` (`04:DISC-05`,
+guarantees positive wire TTL and `calcNow + dBound + u.ttl * 1000 ≤ stop` (
 `dsn~discovery-setservicetopic-update~4`,
 `dsn~discovery-setservicetopic-update-finite-entry-ttl~1`). -/
 theorem reexportWithDelay_bound (calcNow dBound stop : Nat) (r : Row) (u : Topic)
@@ -680,7 +680,7 @@ theorem reexportWithDelay_bound (calcNow dBound stop : Nat) (r : Row) (u : Topic
     · exact reexport_bound (calcNow + dBound) stop r.info u hres
 
 /-- Any finite row with less than `1 s` remaining after debiting `dBound` is suppressed (`none`),
-never sent as removal `ttl = 0` or unlimited validity (`04:DISC-05`,
+never sent as removal `ttl = 0` or unlimited validity (
 `dsn~discovery-setservicetopic-update-subsecond-not-sent~1`). -/
 theorem reexportWithDelay_subsecond_suppressed (calcNow dBound stop : Nat) (r : Row)
     (hfin : earlier r.expires (limit r.invoked (r.info.ttl.toNat * 1000)) = some stop)
@@ -694,7 +694,7 @@ theorem reexportWithDelay_subsecond_suppressed (calcNow dBound stop : Nat) (r : 
     · exact subsecond_withheld r.info (calcNow + dBound) stop hsub
 
 /-- Without a usable declared maximum replication delay bound (`delayBoundMs = none`), every
-finite row is suppressed (`04:DISC-05`,
+finite row is suppressed (
 `dsn~discovery-setservicetopic-update-subsecond-not-sent~1`). -/
 theorem reexportWithDelay_no_bound_suppressed (calcNow stop : Nat) (r : Row)
     (hfin : earlier r.expires (limit r.invoked (r.info.ttl.toNat * 1000)) = some stop) :
@@ -1663,7 +1663,7 @@ private def mixed (v : Visibility) (now : Nat := 1) : Option Result :=
   let query := { findQ with policy := fun u => if u == remote then v else .visible }
   finish (queryParent query [service remote] true) now
 
--- B01: one deployed service, two topics, a method and a duplicate instance.
+-- One deployed service, two topics, a method and a duplicate instance.
 #guard lookup svc inventoryA == some (.data [.service svc])
 #guard lookup wildcard inventoryA == some (.data [.service svc])
 #guard lookup method inventoryA == some (.error .notFound)
@@ -1674,7 +1674,7 @@ private def mixed (v : Visibility) (now : Nat := 1) : Option Result :=
 #guard lookup { svc with service := 0 } [service { svc with service := 0 }] ==
   some (.data [.service { svc with service := 0 }])
 
--- B02: two different levels and every policy disposition, including whole-call failure.
+-- Two different levels and every policy disposition, including whole-call failure.
 #guard mixed .visible == some (.data [.service svc, .service remote])
 #guard mixed .restricted == some (.data [.service svc])
 #guard mixed .unavailable == some (.error .unavailable)
@@ -1685,7 +1685,7 @@ private def mixed (v : Visibility) (now : Nat := 1) : Option Result :=
   if u == remote then .unavailable else .restricted } [service remote] true) 1 ==
     some (.error .unavailable)
 
--- B03: equality, first-late, lost reply, clock failure, and local checked validation.
+-- Equality, first-late, lost reply, clock failure, and local checked validation.
 private def wildcardType : Query :=
   { findQ with pattern := some { svc with service := 65535 }, recursive := false }
 private def blocked : Query := { findQ with permitted := false }
@@ -1728,7 +1728,7 @@ private def denialAt (t : Nat) (peer := true) : Rpc.Action :=
 #guard committed (observe (observe call 500 (denialAt 500)) 510 .clockFailed) ==
   some (Rpc.Delivery.ofUCode .permissionDenied)
 
--- B04–06: both reply constructors, explicit assurance, child identity and three-level merge.
+-- Both reply constructors, explicit assurance, child identity and three-level merge.
 #guard (queryParent findQ [] false).result == some (.error .unavailable)
 #guard (queryParent findQ [service remote] false).result == some (.error .unavailable)
 #guard (visit (start findQ 0 [hit]) 1
@@ -1764,7 +1764,7 @@ private def three (rows : List Entry) : Search :=
 #guard (visit (start topics 0 [own a]) 1 (.failure false)).result == some (.error .unavailable)
 #guard (visit (start topics 0 [own a]) 1 (.failure true)).result == some (.error .deadlineExceeded)
 
--- B07–09, B16–18: finite origin, independent residence, local vs upstream renewal and scope.
+-- Finite origin, independent residence, local vs upstream renewal and scope.
 private def short : Entry :=
   fromParent 0 0 0 (.topic { a with ttl := 1 }) .childReplicated 2 7 none 7
 private def renewed : Entry :=
@@ -1859,7 +1859,7 @@ private def patternAt (i : Nat) : Uri :=
 #guard !matchesItem { wideQ with pattern := some { wildcard with instanceId := 2 } } (.topic a)
 #guard !matchesItem { wideQ with pattern := some { wildcard with service := 2 } } (.topic a)
 
--- B09–12, B14: own-slice deletion, grant qualification, ordered replacement and root writes.
+-- Own-slice deletion, grant qualification, ordered replacement and root writes.
 private def emptyNode : Registry := { site := leaf }
 private def root : Registry := { site := parent }
 private def child : Writer := ⟨7, ["a", "b"], true, false⟩
@@ -1959,7 +1959,7 @@ private def updated := push firstSync child 5 denied
 #guard (reconcile retryToken 3 newer (.success retryToken [denied] true 2)).upward == newer.upward
 #guard deleted.upward.isEmpty && (deleted.advertised a.uri).isEmpty
 
--- B12–16: actual confirmed history, subsecond suppression, subsequent non-expiry loss and reset.
+-- Actual confirmed history, subsecond suppression, subsequent non-expiry loss and reset.
 private def link (s : Registry) : Link := ⟨s, root, child⟩
 private def first := push emptyNode child2 0 a
 private def sent := (link first).transmit 0 (some 0) 0 a.uri
@@ -2849,10 +2849,10 @@ theorem resolved_lifetime {t : Topic} (ok : resolveWith hook q now rows budget p
 
 end ReturnProofs
 
-/-! ## Independent audit regressions
+/-! ## Discovery timing and visibility
 
-The inputs and names follow the checked review witnesses. Defect witnesses now assert the
-corrected outcomes. Control facts retain their original directions. -/
+These examples check renewal, time reversal and visibility failures using a leaf
+and its parent. An earlier reply cannot renew a later request. -/
 
 namespace Audit
 
@@ -4418,7 +4418,7 @@ theorem expiry_without_successor (l : Link) (n recv : Nat) (b : Option Nat) (k :
   split <;> rfl
 
 -- ============================================================================
--- SPW-3: Universal branch, boundary, and error-pinning theorems
+-- Universal branch, boundary, and error-pinning theorems
 -- ============================================================================
 
 -- 1. Entry.outranks
@@ -5097,7 +5097,7 @@ theorem resync_runs_on_refetch (changed : Bool) (q : Sync) (now : Nat) (s : Regi
         { s with next := fun i => if i == q.child then now + s.frequency else s.next i } r := by
   simp [resync, href]
 
-/-! ## W0D BM-07: event order separated from the deadline clock -/
+/-! ## Event order separated from the deadline clock -/
 
 /-- A forward or equal reading is exactly `visit`. -/
 theorem visitClocked_forward (clock : SearchClock) (s : Search) (now : Nat) (e : Hop)
@@ -5124,7 +5124,7 @@ theorem visitClocked_monotonic_rollback (s : Search) (now : Nat) (e : Hop)
     (visitClocked .monotonic s (some now) e).result = some (.error .deadlineExceeded) := by
   simp [visitClocked, pending, back, Search.stop]
 
-/-- BM-07 regression: a current non-timeout parent failure arriving with a lawful backward wall
+/-- Regression: a current non-timeout parent failure arriving with a lawful backward wall
 step (a pending branch, live parent grant, deadline not passed) is dropped by `visitTimed`,
 which leaves the search unchanged, but finishes the search as `Unavailable` under
 `visitClocked .wall`. -/
@@ -5152,7 +5152,7 @@ theorem issueFine_whole_ms (q : Query) (site : Site) (now deadline unit : Nat) (
   have h2 : now * unit / unit = now := Nat.mul_div_cancel _ pos
   simp [issueFine, issue, h1, h2, pos, Nat.sub_pos_iff_lt]
 
-/-- BM-07 pre-floor regression (`D = 10.0 ms`, creation at `9.6 ms`): subtracting the floored
+/-- Pre-floor regression (`D = 10.0 ms`, creation at `9.6 ms`): subtracting the floored
 timestamps grants one whole millisecond, while the grant computed before flooring omits the
 dispatch. -/
 theorem issueFine_prefloor_regression (q : Query) (site : Site) (p : Host)

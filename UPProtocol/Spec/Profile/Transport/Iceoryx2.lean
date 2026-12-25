@@ -959,9 +959,9 @@ UTF-8 `"abc"` (`[0, 97, 98, 99]`), rejecting unprefixed `[97, 98, 99]`. -/
 def e03PrefixedDecoder : MetadataDecoder :=
   fun bs => if bs == [0, 0x61, 0x62, 0x63] then some e03Decoded else none
 
-/-- Qualification-record facts that an iceoryx2 profile claim is judged against. This is a
-local premise: BP1 `W1C-01` (`TargetLayout`) re-homes the target ABI width, after which
-`abiBits` is read from there. -/
+/-- Evidence for an iceoryx2 profile claim. The caller copies the target pointer width
+from the installation's `TargetLayout` into `abiBits`. Agreement with that layout is an
+external premise. `profileClaim` checks the supplied width and limits. -/
 structure ReleaseEvidence where
   /-- Pointer width in bits of the target ABI on which every iceoryx2 crate is built
   (`req~ssr-binding-iceoryx2-target-abi-recorded~1`). -/

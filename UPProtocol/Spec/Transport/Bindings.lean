@@ -309,7 +309,7 @@ corresponding sender rendering. Malformed text simply fails to parse and is refu
 structure TextParser where
   /-- Parse a rendered `UUri`. -/
   uri : String → Option Uri
-  /-- Parse a lower-case hyphenated UUID text. -/
+  /-- Parse a hyphenated UUID case-insensitively. Only emission requires lower case. -/
   id : String → Option Id
   /-- Parse 16 network-order Correlation Data bytes. -/
   idBytes : Bytes → Option Id

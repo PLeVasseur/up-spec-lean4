@@ -353,14 +353,17 @@ inductive Event where
   | returned
   deriving DecidableEq
 
-/-- Faults preserve the state except where the operation consumes a grant or exposes a sample. -/
-def step (h : Handle) (p : Pool) : Event → Pool
+/-- Resolve the full installed route and provider before dispatching any event.
+A foreign handle cannot change the port, cells or cumulative returns. -/
+def step (h : Handle) (p : Pool) (e : Event) : Pool :=
+  if p.bound ≠ (h.route, h.capability) then p
+  else match e with
   | .grant n m => ((grant h p n m).toOption.map Prod.snd).getD p
   | .edit k op => (edit h p k op).getD p
   | .send k route event => (submit h p k route event).2
   | .giveBack k => (giveBack h p k).getD p
   | .receive i push event =>
-    let result := takeNext h p.port i push event
+    let result := takeNextChecked h p.port i push event
     { p with port := (result.toOption.map Prod.snd).getD p.port }
   | .drop t => { p with port := (drop h p.port t).getD p.port }
   | .complete t => reconcile p ((cleanup p.port t).getD p.port)
@@ -388,7 +391,8 @@ inductive StepResult where
 /-- Result-bearing custody transition. Its second projection is deliberately the legacy pool
 transition, while the first projection exposes keys, tickets, refusal codes and waits. -/
 def stepChecked (h : Handle) (p : Pool) (e : Event) : StepResult × Pool :=
-  match e with
+  if p.bound ≠ (h.route, h.capability) then (.code .notFound, p)
+  else match e with
   | .grant n m =>
     match grant h p n m with
     | .ok (k,q) => (.granted k, q)
@@ -405,7 +409,7 @@ def stepChecked (h : Handle) (p : Pool) (e : Event) : StepResult × Pool :=
     | some q => (.applied, q)
     | none => (.noOp, p)
   | .receive i push event =>
-    match takeNext h p.port i push event with
+    match takeNextChecked h p.port i push event with
     | .error code => (.code code, p)
     | .ok (ticket,port) => (.received ticket, { p with port })
   | .drop t =>

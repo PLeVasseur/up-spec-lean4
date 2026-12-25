@@ -10,3 +10,17 @@ theorem rpc_rollback (m w : ClockSource) (held now : Nat) (r : ClockEvent)
   simp [rpcSample, Profile.Execution.Rpc.ClockSample.normalize, h, back]
 
 end UPProtocol.Platform
+
+namespace UPProtocol.Profile.Execution.Rpc
+
+/-- Normalization cannot hide a wall-clock failure or manufacture wall time. -/
+theorem normalized_wall (held : Nat) (s : ClockSample) :
+    (ClockSample.normalize held s).wall = s.wall := rfl
+
+/-- Replaying the same sample cannot turn a rejected reading into a valid reading. -/
+theorem normalized_twice (held : Nat) (s : ClockSample) :
+    ClockSample.normalize held (ClockSample.normalize held s) =
+      ClockSample.normalize held s := by
+  simp [ClockSample.normalize, Option.filter_filter]
+
+end UPProtocol.Profile.Execution.Rpc

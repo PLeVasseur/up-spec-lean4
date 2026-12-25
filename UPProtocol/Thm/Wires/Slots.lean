@@ -490,7 +490,7 @@ theorem distinguish_histories :
     have same := congrArg (fun x : Slot => x.figures.neverArrived) h
     exact absurd same (by decide)
 
--- ODD-C-09: the sealed worked sequence (seed `M - 2`, then `5`, unknown, `2`) under ceiling
+-- The sealed worked sequence (seed `M - 2`, then `5`, unknown, `2`) under ceiling
 -- `M = 2^32 - 1`, and an uncapped control with the same contributions.
 private def sealedSeq : List Count := [.exact 5, .unknown, .exact 2]
 private def seed : Cumulative := {value := 2^32 - 3}
@@ -567,7 +567,7 @@ theorem evidence_prefix_controls :
   let bHist := remember (remember aFull ⟨0, 2⟩) ⟨1, 2⟩
   absent none bHist ⟨2, 2⟩ == .exact 0 && bHist.uncertain.length == 2 && !bHist.overflow
 
-/-! ## Systemic property wave SPW-1: cumulative reading and named preflight refusals -/
+/-! ## Cumulative reading and named preflight refusals -/
 
 /-- An incomplete figure publishes `unknown`, even when it is also saturated. -/
 theorem reading_incomplete (x : Cumulative) (h : x.incomplete = true) :

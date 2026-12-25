@@ -1,5 +1,5 @@
 import UPProtocol.Spec.Platform.Clock
-import UPProtocol.Spec.Profile.Execution.Rpc
+import UPProtocol.Spec.Profile.Execution.Clock
 
 /-! # Project a single platform event into the existing RPC policy -/
 namespace UPProtocol.Platform

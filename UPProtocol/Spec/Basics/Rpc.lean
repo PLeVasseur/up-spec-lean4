@@ -89,8 +89,11 @@ def providerCopies (q r : UAttributes) : Bool :=
   q.kind == .request && r.kind == .response && q.id.isSome && r.id.isSome &&
   decide (r.requestId = q.id ∧ r.sink = q.source ∧ r.priority = q.priority ∧ r.ttl = q.ttl)
 
-/-- Provider policy uses exact endpoint equality, with no implicit authority normalization. -/
-def providerReply (q r : UAttributes) : Bool := providerCopies q r && decide (r.source = q.sink)
+/-- Providers issue a distinct ID and explicit canonical status, including zero for success.
+Peer omission remains a separate receive policy. -/
+def providerReply (q r : UAttributes) : Bool :=
+  providerCopies q r && decide (r.source = q.sink ∧ r.id ≠ q.id) &&
+    r.commstatus.any (fun n => decide (0 ≤ n ∧ n ≤ 16))
 
 /-- Client correlation key (`dsn~up-attributes-client-response-match~2`): response type, a present
 `requestId` equal to the sent request's `id`, and exactly reversed endpoints. The response's own
@@ -328,5 +331,18 @@ def advance (c : StatusCodec) (wall mono : Nat) (e : Event) (call : Call) : Call
 def waitResult {α : Type} (deadline now : Nat) (passed : α) (committed offered : Option α) :
     Option α :=
   committed.orElse fun _ => if isWithinDeadline now deadline then offered else some passed
+
+/-- Validate before routing. Relaxing the receive ID policy never permits a positive
+TTL on an unrecognized clock encoding. -/
+def preRoute (m : UMessage) (wall : Nat) (strict openRoute : Bool) : UCode :=
+  match m.attributes with
+  | none => .invalidArgument
+  | some a =>
+    if !(priorityInDomain a.priority && shape a && a.encoding.isSome == m.payload.isSome &&
+        a.traceparent.all (traceValueOptional nonEmptyExtensionPolicy)) ||
+        ((strict || a.ttl.val != 0) && !a.id.any UUID.isV7) then .invalidArgument
+    else if (deliver? m wall).isNone then .deadlineExceeded
+    else if !openRoute then .notFound
+    else .ok
 
 end UPProtocol.Basics.Rpc

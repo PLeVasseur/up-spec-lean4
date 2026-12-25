@@ -51,13 +51,14 @@ theorem reply_inputs (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok
 /-- Reply fields pass the selected contract for a checked serialized-Any input. Production checks
 ID freshness and detail envelopes separately. -/
 theorem reply_passes (q : UAttributes) (p : Bool) (kind : q.kind = .request) (ok : valid q p)
-    (c : Codec) (id : UUID) (v7 : id.isV7) (result : Outcome) (wf : result.wellFormed c) :
+    (c : Codec) (id : UUID) (v7 : id.isV7) (fresh : some id ≠ q.id)
+    (result : Outcome) (wf : result.wellFormed c) :
     conforms c q result (reply c q id result) := by
   obtain ⟨src, dst, req⟩ := reply_inputs q p kind ok
   have present : q.id.isSome := by cases h : q.id <;> simp_all
   simp [conforms, reply, canSend, valid, shape, providerCopies, providerReply, src, dst, req,
-    present, kind, v7, request_priority_domain q p ok, wf]
-  decide
+    present, kind, v7, request_priority_domain q p ok, wf, fresh]
+  cases result <;> simp only [Outcome.status] <;> decide
 
 /-- A returned production record extends the history with a previously absent response ID. -/
 theorem production_fresh (c : Codec) (m out : UMessage) (r : Outcome) (l l' : History)
@@ -76,7 +77,7 @@ theorem malformed_detail_refused (c : Codec) (m : UMessage) (log : History) (rev
     produce? c m (.offline (some (msg, ds))) log rev t b = none := by
   simp [produce?, Outcome.wellFormed, bad, guard, failure, Alternative.failure]
 
-/-- `CA-01:B08` (`req~ustatus-data-model-proto-write~2`,
+/-- (`req~ustatus-data-model-proto-write~2`,
 `dsn~service-error-model-error-status-code~1`):
 checked error responses with supplied status detail emitted by `produce?` under a lawful codec
 carry a `UStatus` payload that decodes via the codec's reader to the exact emitted `UStatus` whose
@@ -187,7 +188,15 @@ theorem wrong_method :
 
 /-- With exact provider context two different invoked endpoints cannot pass. -/
 theorem method_preserved (q r : UAttributes) (h : providerReply q r) : r.source = q.sink := by
+  simp only [providerReply, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2.1
+
+/-- Omitting success or recycling the request identifier is never a provider action. -/
+theorem provider_identity (q r : UAttributes) (h : providerReply q r) :
+    r.id ≠ q.id ∧ ∃ n, r.commstatus = some n ∧ 0 ≤ n ∧ n ≤ 16 := by
   simp [providerReply] at h
+  refine ⟨h.1.2.2, ?_⟩
+  cases e : r.commstatus <;> simp [e] at h ⊢
   exact h.2
 
 /-- The client key holds exactly for a response with a present matching `requestId` and
@@ -209,7 +218,7 @@ theorem clientKey_ignores_copies (q r : UAttributes) (id : Option UUID) (p : Int
 theorem providerReply_clientKey (q r : UAttributes) (h : providerReply q r) : clientKey q r := by
   simp only [providerReply, providerCopies, Bool.and_eq_true, decide_eq_true_eq] at h
   simp only [clientKey, decide_eq_true_eq]
-  obtain ⟨⟨⟨⟨⟨-, hk⟩, hq⟩, -⟩, hreq, hsink, -, -⟩, hsrc⟩ := h
+  obtain ⟨⟨⟨⟨⟨-, hk⟩, hq⟩, -⟩, hreq, hsink, -, -⟩, hsrc, -⟩ := h.1
   exact ⟨by revert hk; cases r.kind <;> decide, hreq ▸ hq, hreq, hsrc, hsink⟩
 
 /-- Exact characterization of `deliver?` (`dsn~up-attributes-ttl~2`,
@@ -372,7 +381,7 @@ theorem admitted_ok_payload_preserved (sc : StatusCodec) (policy : Admission) (q
   rw [admitted_response_commits sc policy q r p clk wall mono d within hd ha hk]
   simp [interpret, hok]
 
-/-- `CA-01:B04`: an admitted, correlated zero-TTL terminal response commits at or before the
+/-- An admitted, correlated zero-TTL terminal response commits at or before the
 deadline without requiring `r.id` (covering absent, v4 and v7 IDs alike). -/
 theorem admitted_zero_ttl_commits (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
     (p : Option Bytes) (clk : Clock) (wall mono d : Nat)
@@ -384,7 +393,7 @@ theorem admitted_zero_ttl_commits (sc : StatusCodec) (policy : Admission) (q r :
   admitted_response_commits sc policy q r p clk wall mono d within (deliver_zero_ttl r p wall h0)
     ha hk
 
-/-- `CA-01:B04`: an admitted, correlated positive-TTL terminal response with a present unexpired
+/-- An admitted, correlated positive-TTL terminal response with a present unexpired
 UUIDv7 ID commits at or before the deadline. -/
 theorem admitted_positive_v7_commits (sc : StatusCodec) (policy : Admission) (q r : UAttributes)
     (p : Option Bytes) (i : UUID) (clk : Clock) (wall mono d : Nat)
@@ -422,7 +431,7 @@ theorem uncorrelated_keeps_pending (sc : StatusCodec) (policy : Admission) (q r 
     subst hm
     cases clk <;> simp [advanceWith, hdel, hcons, isWithinDeadline, within]
 
-/-- `CA-01:B09` (`dsn~communication-layer-rpc-client-terminal-event~2`,
+/-- (`dsn~communication-layer-rpc-client-terminal-event~2`,
 `dsn~communication-layer-rpc-client-advisory-keeps-pending~1`): `classifyArrival` emits
 `.received m` if and only if `policy` admits `m`, `deliver?` succeeds at `wall`, and the explicit
 arrival evidence is caller-accepted terminal (`.terminal true`). -/
@@ -475,7 +484,7 @@ private abbrev adv := advance .unsupported
 /-- `advanceWith` under the absent registration `StatusCodec.unsupported`. -/
 private abbrev advW := advanceWith .unsupported
 
-/-- Regression proof for `01:L10` (`LRC-30`): an unexpired correlated zero-TTL response carrying a
+/-- An unexpired correlated zero-TTL response carrying a
 UUIDv4 own ID and raw status `-17` fails send-side `canSend`, yet passes `clientKey` and
 `deliver?`. Under neutral `advance` it commits `.failed (-17) .absent` at or before the deadline;
 under strict `canSend` receive admission it is classified as `.held _ .refused` and leaves the
@@ -506,7 +515,7 @@ theorem v4_zero_ttl_response_commits :
     advW canSend 1501 0 .observe (advW canSend 1100 0 (.received m) active) =
       .done .timeout := by decide +kernel
 
--- Concrete #guard verification for B04, B05, B08, B09, 01:L10,
+-- Check response matching and termination under
 -- `dsn~up-attributes-client-response-match~2`, and
 -- `dsn~communication-layer-rpc-client-terminal-event~2`.
 private def s5Req : UAttributes :=
@@ -541,7 +550,7 @@ private def s5UncorrResp : UMessage :=
   (adv 1500 0 (.received s5V4Resp) (.active s5Req .wall 1500)) = .done (.failed (-17) .absent)
 #guard adv 1501 0 (.stop .cancel) (.active s5Req .wall 1500) = .done .timeout
 
--- B04: cross zero and positive TTL with absent, v4 and v7 IDs at exact deadline (t = 105),
+-- Cross zero and positive TTL with absent, v4 and v7 IDs at exact deadline (t = 105),
 -- covering both raw error (-17) and omitted success status, plus strict admission refusal.
 private def b04Req : UAttributes :=
   { kind := .request, id := some (V7.mk 100 0 1).pack,
@@ -592,10 +601,10 @@ private def b04Msg (id : Option UUID) (ttl : Scalar32) (st : Option Int32) : UMe
 #guard advW canSend 105 0 (.received (b04Msg (some b04V4) 0 (some (-17)))) b04Active =
   b04Active
 
--- B05: matched vs diagnostic-only `UStatus` byte vectors depend on a concrete serialized format;
+-- Matched vs diagnostic-only `UStatus` byte vectors depend on a concrete serialized format;
 -- concrete-format vectors live with each wire format under `UPProtocol.Thm.Wires`.
 
--- B09: hold identical status-10 send-valid correlated fields fixed across provisional, advisory,
+-- Hold identical status-10 send-valid correlated fields fixed across provisional, advisory,
 -- refused, unaccepted terminal with intervening cancellation, and caller-accepted terminal.
 private def b09Status10 : UMessage := b04Msg (some b04V7) 5 (some 10)
 #guard canSend b09Status10 = true
@@ -618,7 +627,7 @@ private def b09Status10 : UMessage := b04Msg (some b04V7) 5 (some 10)
 #guard adv 103 0 (classifyArrival canSend (.terminal true) 103 b09Status10) b04Active =
   .done (.failed 10 .absent)
 
-/-! ## Systemic property wave SPW-1: handler outcome vocabulary and timer start -/
+/-! ## Handler outcome vocabulary and timer start -/
 
 /-- Success is reported for exactly the two response contracts. -/
 theorem outcome_status_ok_iff (o : Outcome) :
@@ -657,7 +666,7 @@ theorem outcome_bytes_reading (c : Codec) (n : Scalar32) :
     (Outcome.reading n).bytes c = some (c.reading n) := rfl
 
 /-- A fieldless response is present and is exactly the codec's serialization of an empty field
-list; no length is assumed (`OPT1B-R2-1`). -/
+list; no length is assumed. -/
 theorem outcome_bytes_empty (c : Codec) : Outcome.empty.bytes c = some c.encodeEmpty := rfl
 
 /-- A reply conforming to the fieldless contract carries exactly the codec's `encodeEmpty`, so a
@@ -826,5 +835,15 @@ theorem conforms_wellFormed (c : Codec) (q : UAttributes) (o : Outcome) (m : UMe
     (h : conforms c q o m = true) : o.wellFormed c = true := by
   simp only [conforms, Bool.and_eq_true] at h
   exact h.1.1.1
+
+theorem invalid_envelope_first (a : UAttributes) (body : Option Bytes) (t : Nat)
+    (strict route : Bool) (bad : shape a = false) :
+    preRoute ⟨some a, body⟩ t strict route = .invalidArgument := by simp [preRoute, bad]
+
+#guard let p : UAttributes :=
+         { kind := .publish, source := some ⟨"p",1,1,1,32768⟩, id := some ⟨0,0⟩ }
+       preRoute ⟨some p, none⟩ 10 false true == .ok &&
+         preRoute ⟨some p, none⟩ 10 true true == .invalidArgument &&
+         preRoute ⟨some { p with ttl := 1 }, none⟩ 10 false false == .invalidArgument
 
 end UPProtocol.Basics.Rpc

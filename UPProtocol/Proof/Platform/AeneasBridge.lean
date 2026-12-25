@@ -3,8 +3,8 @@ import UPProtocol.Spec.Platform.Arch
 /-!
 # Width-parametric extraction lemmas
 
-Under `OWNER-LIFT-STOP4-UP-SPEC-LEAN4-V0110-R4-20261223`, this bridge stays pure Lean 4
-with no external dependencies. Each consumer repository instantiates the arithmetic
+This bridge uses only Lean 4 and the platform arithmetic definitions. It has no
+external dependencies. Each consumer repository instantiates the arithmetic
 and list lemmas with `Aeneas.Std.UScalarTy.Usize.numBits` and `Aeneas.Std.Slice` in its
 `proofs/` workspace.
 
@@ -101,7 +101,8 @@ theorem be_pair (w : WordWidth) (hi lo : Fin 256) :
   have := usize_size_ge w
   exact Nat.mod_eq_of_lt (by omega)
 
-/-- Model extraction witness for the signed-object and address bounds. -/
+/-- Arithmetic proof template for the signed-object and address bounds. The
+identity representation does not establish the correspondence of any extracted program. -/
 theorem placement_realized (t : TargetParams) :
     TierB t t.width.bits t Eq
       (fun p : Nat × Nat => decide (0 < p.1 ∧ p.1 ≤ maximum t.width ∧

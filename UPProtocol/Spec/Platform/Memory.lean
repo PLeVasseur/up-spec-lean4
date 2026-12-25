@@ -92,9 +92,9 @@ def stableView (r : Region) (l : LeaseFacts) (slot n : Nat) : Bool :=
 def reclaimable (l : LeaseFacts) : Bool :=
   l.returned && decide (l.readers = 0 ∧ l.writers = 0 ∧ l.callbacks = 0 ∧ l.devices = 0)
 
-/-- Snapshot endpoints must refer to the same atomic read window across every region. -/
+/-- Zero denotes an unpublished image. Require one atomic read window across every region. -/
 def stableSnapshot (before after : Nat) (secondary : List (Nat × Nat)) : Bool :=
-  before == after && before % 2 == 0 && before < 2 ^ 32 - 2 &&
+  before != 0 && before == after && before % 2 == 0 && before < 2 ^ 32 - 2 &&
     secondary.all (fun p => p.1 == before && p.2 == after)
 
 /-- Canonical adapter to the existing native header. -/

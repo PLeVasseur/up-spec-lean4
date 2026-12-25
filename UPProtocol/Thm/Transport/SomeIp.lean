@@ -872,7 +872,7 @@ theorem sd_late_ack_unshared_target_emits_one_stop (k : SdKey) (p : SdSelector) 
     · simp [ht]
   simp [sdLateAckDecision, (sd_attribute_unique k p a).mpr unique, late, shared, guard]
 
-/-! ## Moved Correlation Stage 5 Theorems & Complete Default Status Table (T09 / T11) -/
+/-! ## Correlation and the complete default status table -/
 
 /-- Restart loses the open entries themselves
 (`dsn~up-transport-someip-restart-open-entries-lost~3`): this translator declares no retention
@@ -1083,7 +1083,7 @@ theorem commstatus_defaults (c : Contract) (none_ : c.outboundCodes = []) :
    commstatus_defaults_all c none_ .cancelled,
    commstatus_defaults_all c none_ .internal⟩
 
-/-! ## Track B v0.6.0 / Stage 5 Verification Theorems & Guards -/
+/-! ## Status encoding and transport checks -/
 
 /-- `dsn~up-transport-someip-commstatus-mapping~3`: `UCode.ok` always encodes to `0x00` (`E_OK`). -/
 theorem encodeCode_ok_always_zero (c : Contract) : encodeCode c .ok = 0 := rfl
@@ -1276,6 +1276,14 @@ private def udpStock : Wire :=
   { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
 private def udpActive : Cache :=
   activate (reserve method {} (runtime 1000) udpStock .accepted) 0
+#guard let c := { method with boundary := Boundary.bound 100 }
+       let opened := activate (reserve c {} (runtime 1000) udpStock .accepted) 0
+       let done := release opened 0 1001
+       let delayed := reserve method done (runtime 1101) udpStock .accepted
+       let later := reserve method delayed (runtime 1102) udpStock .accepted
+       delayed.pending.isEmpty && delayed.counts.head? == some .repeated &&
+         later.pending.length == 1
+
 private def udpReq : Message :=
   ((byTenure udpActive 0).map (·.draft.request)).getD request
 private def udpResp : Message :=
@@ -1586,9 +1594,9 @@ theorem scheduled_times_mem (sched : OfferSchedule) (firstAt deadline t : Nat)
     · omega
   · exact Or.inl last
 
-/-- R2-TRN-03 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`): every timestamp at which
-`driveForwardAnswer` offers a claimed answer is the claim time, a whole number of the service's
-own documented intervals (`s.offerSchedule`) later and still within the original deadline, or the
+/-- Under `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`,
+`driveForwardAnswer` offers a claimed answer at the claim time, after a whole number of
+service intervals (`s.offerSchedule`) within the original deadline, or at the
 FW10 stop at `deadline + 1`. No caller-supplied schedule can move a replay off that grid. -/
 theorem drive_forward_answer_times_scheduled (c : Contract) (s : Service) (r : Runtime)
     (w : Wire) (env : Nat → Service → Service) (e : Entry)
@@ -1691,7 +1699,7 @@ private def drvIndet := driveForwardAnswer method
 #guard drvIndet.2 == [1050]
 #guard byTenure drvIndet.1.cache 0 == none
 #guard drvIndet.1.cache.counts == [.uncertain]
--- R2-TRN-03 (Q113): a replay follows the service's own documented schedule. The answer is
+-- A replay follows the service's own documented schedule. The answer is
 -- refused at 1470 (deadline 1500). `freeAt` frees pull capacity for one attempt only and
 -- `freeFrom` keeps it free from a given time on.
 private def svcEvery (ms : Nat) : Service :=
@@ -1730,7 +1738,7 @@ private def drvFive := driveForwardAnswer method (svcEvery 5) (runtime 1470) ans
   [1497, 1498, 1499, 1500, 1501]
 #guard driveForwardAnswer method (svcEvery 10) (runtime 1470) ansWire == drvExpire
 
-/-- R2-TRN-03 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`,
+/-- (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`,
 `dsn~up-transport-someip-fw8-answer-retained~1`): `driveForwardAnswer` replays a retained answer on
 the service's own documented schedule, in step with the due time that `tick` stores. The answer
 is refused at 1470 with deadline 1500 and pull capacity is free for the 1475 attempt only. The
@@ -2592,7 +2600,7 @@ end EventTraces
   times == [1500] && out.classic.fifo.length == 1 && out.cache.counts.isEmpty
 
 
-/-! ## W0C-HAMMERFIX-A1 `H3-04` (translator) and `H3-06` -/
+/-! ## Translator delivery, restart and offer expiry -/
 
 /-- A push delivery of a message from or to a denied authority is refused with no state change. -/
 theorem deliverChecked_denied_push (s : Service) (m : Message) (now : Nat)
@@ -2685,7 +2693,7 @@ theorem checked_ingress_regression :
        (offerTimeout { x with cache.due := [(0, msg 0)] } 0 1000)].map (·.classic.fifo.length)
     sizes s = [1,1,1,1] ∧ sizes barred = [0,0,0,0] := by decide +kernel
 
-/-- `H3-04` translator regression on the Hammer-3 fixture: the post-start delivery is refused, no
+/-- Translator regression on the fixture: the post-start delivery is refused, no
 fresh callback starts, and the push unregistration completes after the in-flight return. -/
 theorem h3_04_translator_drain_regression :
     (let base : Service :=
@@ -2704,7 +2712,7 @@ theorem h3_04_translator_drain_regression :
      | _, _, _ => false) = true := by
   decide
 
-/-- `S1-1` translator overlap regression on the Hammer-3 fixture (Seat 1 trace). Outside callers
+/-- Translator overlap regression on the fixture. Outside callers
 A and B both start draining generation 0 while callback 0 runs. After the return, A completes
 and the registration comes back as generation 1, whose callback 1 runs while outside caller Q
 drains it. B's stale generation-0 token then completes with `NotFound` and keeps Q's live mark
@@ -2759,7 +2767,7 @@ private def req0 : Message :=
     priority := .cs4, ttl := some 500, id := ⟨0x3E87000, 0x8000000000000011⟩ }
 private def req1 : Message := { req0 with id := ⟨req0.id.high + 1, req0.id.low⟩ }
 
-/-- `H3-06` prong A regression on the Hammer-3 fixture: settling the pre-restart private draft
+/-- Settling the pre-restart private draft
 inside the quarantine reports `Unavailable`, creates no entry, and the wire answer finds nothing
 to claim. -/
 theorem h3_06a_quarantine_regression :
@@ -2780,7 +2788,7 @@ theorem h3_06a_quarantine_regression :
          cAfter.counts == [.unmatched]) = true := by
   decide
 
-/-- `H3-06` prong B regression on the Hammer-3 fixture: the forward offer ending at `1501`, past
+/-- The forward offer ending at `1501`, past
 its deadline `1500`, reports `DeadlineExceeded` while FW10 counts the undelivered answer; at the
 deadline itself the code is the accepted outcome's `Ok`. -/
 theorem h3_06b_late_offer_regression :
@@ -2906,7 +2914,7 @@ private theorem classic_arriveChecked_commits_shown (a : Classic.Service) (m : M
     simp only [List.mem_filter, Bool.not_eq_true'] at hmem
     exact hmem.1
 
-/-- `S1-1` (stale completion): an unblocked stale push token completes with `NotFound` and
+/-- (stale completion): an unblocked stale push token completes with `NotFound` and
 changes nothing but its own, already dead, draining mark. -/
 theorem resumeUnregisterPushDraining_stale_notFound (s : Service) (p : Classic.PendingUnregister)
     (hg : Classic.generation s.classic p.key ≠ some p.generation)
@@ -2918,7 +2926,7 @@ theorem resumeUnregisterPushDraining_stale_notFound (s : Service) (p : Classic.P
   resumeUnregisterPushDraining_done s p .notFound s
     (by rw [resumeUnregisterPush_stale s p hg, hw]; rfl)
 
-/-- `S1-1` (stale completion): whatever a stale push token's resume returns, the service other
+/-- (stale completion): whatever a stale push token's resume returns, the service other
 than its draining marks is unchanged and every registration keeps its draining status, so a
 replacement generation that is draining stays hidden from `deliverChecked`. -/
 theorem resumeUnregisterPushDraining_stale_drainingKey (s : Service)
@@ -2936,7 +2944,7 @@ theorem resumeUnregisterPushDraining_stale_drainingKey (s : Service)
       (by rw [resumeUnregisterPush_stale s p hg, hw]; rfl)]
     exact ⟨rfl, rfl⟩
 
-/-- `S1-1` (stale completion): the live mark `(p.key, g')` of a replacement generation `g'`
+/-- (stale completion): the live mark `(p.key, g')` of a replacement generation `g'`
 survives a stale push token's resume. -/
 theorem resumeUnregisterPushDraining_stale_keeps_replacement (s : Service)
     (p : Classic.PendingUnregister)
@@ -2962,7 +2970,7 @@ theorem deliverChecked_commits_shown (s : Service) (m : Message) (now : Nat) :
   repeat' (split at hi)
   all_goals first | exact Or.inl hi | exact harr hi
 
-/-- `S1-1` (stale completion): while registration `k`'s current generation drains, a stale push
+/-- (stale completion): while registration `k`'s current generation drains, a stale push
 token's resume leaves the queue as it was and the next checked delivery owes nothing to `k`. -/
 theorem resumeUnregisterPushDraining_stale_blocks_delivery (s : Service)
     (p : Classic.PendingUnregister)
@@ -2985,7 +2993,7 @@ theorem resumeUnregisterPushDraining_stale_blocks_delivery (s : Service)
     exact Bool.noConfusion hfree
 
 -- ============================================================================
--- SPW-3: Universal branch, boundary, and error-pinning theorems
+-- Universal branch, boundary, and error-pinning theorems
 -- ============================================================================
 
 -- 1. sourceDomain
@@ -3626,7 +3634,7 @@ theorem cookie_false_of_nonempty_body (ctx : Context) (w : Wire) (b : UInt8) (bs
 /-- A client-to-server magic cookie is exactly one frame: association present, service
 `0xFFFF`, resource `0`, length 8, client `0xDEAD`, session `0xBEEF`, protocol and interface 1,
 message type `REQUEST_NO_RETURN` (1), code 0 and no body. Every field is required
-(v0.9.0, HOLD-045). -/
+for the equivalence. -/
 theorem cookie_client_iff (ctx : Context) (w : Wire) (hdir : ctx.fromServer = false) :
     cookie ctx w = true ↔ ctx.association.isSome = true ∧
       w = ⟨65535, 0, 8, 0xDEAD, 0xBEEF, 1, 1, 1, 0, []⟩ := by
@@ -3746,7 +3754,7 @@ theorem sdLateAckDecision_one_stop_when_unshared (key : SdKey) (policy : SdSelec
     exact hno u hu
   simp [sdLateAckDecision, ha, hexp, hsh, guard]
 
-/-! ### Translator admission guards (v0.8.0, HOLD-036 and HOLD-037) -/
+/-! ### Translator admission guards -/
 
 /-- A denied message is refused before any leg, leaving the service unchanged. -/
 theorem deliverChecked_denied (s : Service) (m : Message) (now : Nat)
@@ -3810,5 +3818,12 @@ theorem judge_resource_mismatch (c : Contract) (s : Cache) (ctx : Context) (w : 
     (hm : ids.major = w.major) (hr : ids.resource ≠ w.resource) :
     judge c s ctx w = .reply 3 := by
   simp [judge, hk, hc, hs, hd, hi, hsrv, hsvc, hm, hr]
+
+theorem release_delay (c : Contract) (s : Cache) (k : Key) (start delay now : Nat)
+    (saved : (k, start, Boundary.bound delay) ∈ s.releases) (early : now ≤ start + delay) :
+    blocked c s k now = true := by
+  have hit : s.releases.any (fun (key,t,b) => key == k && excluded b now t) = true :=
+    List.any_eq_true.mpr ⟨_, saved, by simp [excluded, early]⟩
+  simp [blocked, row6Blocked, hit]
 
 end UPProtocol.Transport.SomeIp

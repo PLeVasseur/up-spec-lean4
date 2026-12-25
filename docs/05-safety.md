@@ -444,7 +444,7 @@ atomic publication and physical completion need independent evidence.
 
 ## Verification boundary
 
-This v0.7.0 model targets the sealed Stage 5 up-spec tree
+This model targets the sealed Stage 5 up-spec tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. The Safety examples check proof dependencies
 by defining module, including private and generated declarations. The
 [project verifier](../scripts/verify.sh) separately checks source policy, import coverage,
@@ -456,3 +456,29 @@ or certification credit.
 [replay]: ../UPProtocol/Thm/Safety/Replay.lean
 [timing]: ../UPProtocol/Thm/Safety/Timing.lean
 [ffi]: ../UPProtocol/Thm/Safety/EndToEndFFI.lean
+
+
+## Coverage of the sealed specification
+
+Counting the requirement and design references in the Lean sources and documentation
+gives 677 distinct identifiers among 4,102 declarations in 111 documents in the basics
+and three protocol layers, excluding the XCDRv2 family. Of those, 611 occur in the
+specification modules themselves. Twenty-four documents have no such reference.
+Including definitions and assumptions of use brings these figures to 710 overall,
+641 in the specification modules and 23 documents without a reference.
+
+These counts measure citations. The companion controls check particular historical
+behaviors and mutations. A control without a direct reference needs its individual
+declaration, witness and refinement chain to justify any claim of coverage.
+
+## Shared deployment checks in v0.11.2
+
+[StrictWitness](../UPProtocol/Spec/Safety/Startup.lean) supplies route coverage, reset
+participants, status identifiers, bounded wait facilities, release slots and timing.
+`strictIssue` checks these inputs before the strict helpers are used. Its 72-byte
+header requirement describes this deployment profile. Use `limits` and `limitsNative` for complete
+envelope admission. The `Under` helpers assume that the native representation
+identifier already fits. Budget comparison requires a positive clock period.
+A slot inventory must have at least one slot. The positive and negative
+[fixtures](../UPProtocol/Thm/Safety/Startup.lean) exercise this predicate independently
+of the deployment's responsibility to establish the full isolation graph.

@@ -271,7 +271,7 @@ private def framed : Rpc.Codec :=
     reading := fun _ => [] }
 private def framedAnswer := reply framed request responseId .empty
 
-/-- `OPT1B-R2-1`. The selected codec governs the fieldless response. The framed registration's
+/-- The selected codec governs the fieldless response. The framed registration's
 reply carries its eight-octet `encodeEmpty` under its own encoding and conforms, production
 emits the same bytes, and the zero-length body or an absent body fails that contract. The
 absent registration still yields the present empty payload. -/
@@ -1051,7 +1051,7 @@ private def forged : Ticket := { grant with scope := { scope with route := 10 } 
 
 end Accounting
 
-/-! ### W0C-HAMMERFIX-A1 `H2-08`: a bare trailing `-` after later-version flags
+/-! ### A bare trailing `-` after later-version flags
 
 The default reading keeps the pinned W3C rule (flags end the value or are followed by `-`); the
 opt-in `nonEmptyExtensionPolicy` refuses the empty extension. Version `00` refuses it either way. -/
@@ -1094,6 +1094,11 @@ def callTrace (a : UAttributes) (e : UMessage → Rpc.Event := Rpc.Event.receive
   match advance .unsupported 1501 0 .observe (advance .unsupported 1100 0 (e (msg a)) c) with
   | .done x => some x
   | _ => none
+
+#guard !providerReply q r
+#guard providerReply q { r with commstatus := some 0 }
+#guard !providerReply q { r with commstatus := some 0, id := q.id }
+#guard !providerReply q { r with commstatus := some 17 }
 
 /-- Receiver defaulting preserves the absence of a payload. -/
 theorem clientKey_control : canSend (msg r) ∧ callTrace r = some (.success none) := by
@@ -1495,14 +1500,14 @@ def sharedRoute (sh : Shared) : Route :=
 #guard issues (sharedRoute { shared with members := [sc, { scEnc with dependencies := [44] }] })
   .eachPart = [⟨1, some (.encode 2), .permit⟩, ⟨1, none, .sharedRecord "S"⟩]
 
--- Tier-1B regression (L01): differing shared permit records under one name produce a route-level
+-- Different shared permit records under one name produce a route-level
 -- `.sharedRecord` fault even if each participant's own record lists that participant.
 #guard (issues { sharedRoute shared with
     wires := [⟨2, mwShared { shared with live := .derived 4096 }, plain, true, true⟩] }
   .eachPart).contains ⟨1, none, .sharedRecord "S"⟩
 
--- Tier-1B regression (L04 / `def~sdk-guarantee-scope-status~3` /
--- `req~sdk-heap-startup-report-guarantee-status~3`): a route with an established required scope
+-- Under `def~sdk-guarantee-scope-status~3` and
+-- `req~sdk-heap-startup-report-guarantee-status~3`, a route with an established required scope
 -- and an unestablished required scope is refused at setup with no startup report and marks neither
 -- scope admitted.
 private def partialFailRoute : Route :=
@@ -1576,7 +1581,7 @@ end UPProtocol.Basics.Examples.Checks.Lease
 #guard UPProtocol.Basics.UUID.expired ⟨0, 0⟩ (some 5) 0
 #guard !UPProtocol.Basics.UUID.expired ⟨0, 0⟩ (some 0) 0
 
--- Tier-1B regression (LB-X1): unified W3C traceparent validation rejects all-zero trace/parent
+-- Unified W3C traceparent validation rejects all-zero trace/parent
 -- IDs and uppercase hex, accepts valid version 00, and routes version > 00 extensions through
 -- `TraceExtensionPolicy`.
 #guard UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
@@ -1590,9 +1595,9 @@ end UPProtocol.Basics.Examples.Checks.Lease
   UPProtocol.Basics.traceValueWithPolicy UPProtocol.Basics.knownPrefixPolicy
     "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext"
 
-/-! ## Traceparent regressions relocated from `Spec/Basics/UAttributes.lean` (B20)
+/-! ## Traceparent validation
 
-Concrete regression guards for `01:L12` / `LB-X1` (`dsn~up-attributes-traceparent~3`), moved
+Concrete regression guards for `dsn~up-attributes-traceparent~3`, moved
 verbatim out of the Spec module so `Spec/` carries no executable tests. They exercise the
 policy-parameterized validator `traceValueWithPolicy` (absent suffix `none` versus empty suffix
 `some ""`), the known-prefix default `traceValueKnownPrefix`, and the optional-field wrapper. -/
@@ -1617,7 +1622,7 @@ namespace UPProtocol.Basics
 #guard traceValueOptional knownPrefixPolicy "" = true
 #guard traceValueKnownPrefix "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = true
 
-/-! ## Shared cross-layer authority and IPv4-tail regressions (`M1` / `S4-1`, `S4-2`) -/
+/-! ## Shared cross-layer authority and IPv4-tail regressions -/
 
 #guard !UUri.ipv4Tail "1_2.0.0.1"
 #guard !UUri.ipv4Tail "01.0.0.1"

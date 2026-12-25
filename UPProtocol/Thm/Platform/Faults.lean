@@ -31,7 +31,7 @@ theorem sweep_after (k : Attempt) (r n : Nat) :
     ownerRun (.pending k r n) [.decide .decodeRejected, .sweep] =
       .settled ⟨k, .decodeRejected, .committed, [], false, r + 1, k.ordinal + 1, 1, n⟩ := rfl
 
-/-- XS-4 at a suspension, tracking the receipt even after individual returns. -/
+/-- Cancellation at a suspension, tracking the receipt even after individual returns. -/
 def suspensionSafe : Owner → Prop
   | .idle _ => True
   | .pending k r n => ownerStep (.pending k r n) .sweep = .settled (judge k r n .handoffFailed)

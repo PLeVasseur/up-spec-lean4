@@ -95,7 +95,7 @@ refusals, timeout naming and deliveries are unchanged. -/
 theorem queued_diagnostic_protobuf :
     UPProtocol.Execution.Rpc.queuedDiagnosticHolds statusCodec = true := by decide +kernel
 
-/-! ## Fieldless responses follow the selected codec (`OPT1B-R2-1`) -/
+/-! ## Fieldless responses follow the selected codec -/
 
 /-- Under Protobuf a fieldless response is zero octets end to end: the provider queues `[]`, the
 caller receives a present empty OK payload, and a framed body is refused as a substitution. -/
@@ -122,7 +122,7 @@ theorem xcdr2_fieldless_frame :
     UPProtocol.Wires.XCDR2.decode ⟨[], [], 8⟩ [0, 9, 0, 0, 0, 0, 0, 0] = some [] ∧
     UPProtocol.Wires.XCDR2.decode ⟨[], [], 8⟩ [] = none := by decide +kernel
 
-/-- `OPT1B-R2-1`. A format whose fieldless message is nonempty is respected on both neutral
+/-- A format whose fieldless message is nonempty is respected on both neutral
 paths: `UPProtocol.Basics.Rpc.Outcome.bytes` and the Execution provider emit the XCDR2 frame, the
 caller receives it, and the Protobuf zero-length body is refused. Protobuf itself still yields
 `[]` (`fieldless_protobuf_empty`, `UPProtocol.Wires.Protobuf.statusCodec_encodeEmpty`). -/

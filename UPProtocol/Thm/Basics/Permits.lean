@@ -113,7 +113,7 @@ theorem peer_bounds :
     peers.reconnects = some 2 := by decide
 
 -- ============================================================================
--- SPW-3: Universal case partition for Wait.dependency
+-- Universal case partition for Wait.dependency
 -- ============================================================================
 
 /-- An established non-waiting operation has `.notApplicable` dependency evidence. -/

@@ -719,7 +719,7 @@ def step (p : Package) (s : Receiver p) (e : Input) : Step p :=
 def run (p : Package) (s : Receiver p) (xs : List Input) : Receiver p :=
   xs.foldl (fun state e => (step p state e).next) s
 
-/-! ### Timely pull-report wrappers around the governed report path (OQ-84)
+/-! ### Timely pull-report wrappers around the governed report path
 
 `reportOK`, `freshCredit`, `planStep`, `track` and `updateReports` stay byte-identical. The
 governed `reportOK` orders a pull report against the monitor's latest linearization time and the

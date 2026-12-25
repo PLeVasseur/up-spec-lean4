@@ -119,7 +119,7 @@ theorem adapter_route_mismatch_refused (h : Handle) (a : Adapter.Ledger) (id : N
   have hNe : (some r0 != some h.route) = true := by simpa using ne
   simp [Adapter.cross, owner, hNe]
 
-/-- Regression (`CA-03:B08`): crossing from Classic to Owned route 23 binds route 23 to live
+/-- Regression: crossing from Classic to Owned route 23 binds route 23 to live
 frame id 1; supplying a handle for route 24 (even when route 24 is offered) refuses by name
 with `.routeMismatch (some 23) 24` and leaves the ledger unchanged, while a valid route 23
 return crossing succeeds. -/
@@ -153,7 +153,7 @@ theorem adapter_route_relabel_regression :
     r23Valid.2.live.lookup 2 = some ⟨.toFrame, none, m⟩ := by
   decide +kernel
 
-/-- Regression (`CA-03:B09`, `def~sdk-owned-frame-adapter-refusal-reason-rule~1`): under
+/-- Regression (`def~sdk-owned-frame-adapter-refusal-reason-rule~1`): under
 simultaneous copy=0 and allocation=0 budget failures, `Adapter.reasons` names `.undeclaredCopy`
 (at least one actual trigger without imposing exhaustive enumeration); when a copy-capable offer
 still has zero allocations it names `.undeclaredAllocation`. -/
@@ -375,7 +375,7 @@ theorem typed_send_success_consumes (h : Handle) (a b : Arena) (attrs : Message)
   have hDead := success_erases h b id ev hOk
   simp [typedSend, known, Nat.not_lt.mpr small, hEnc, hLen, hAlloc, guard, hOk, hDead]
 
-/-- Regression (`CA-04-B03`): on `.linkDown` and `.ackLost`, `typedSend` retains sender id 0
+/-- Regression: on `.linkDown` and `.ackLost`, `typedSend` retains sender id 0
 with unchanged attributes and payload `[77]` for retry or `releaseSender`, while `.normal`
 consumes id 0 and a pre-send codec failure allocates nothing. -/
 theorem typed_send_error_retention_regression :
@@ -529,7 +529,7 @@ theorem foreign_route_manage (h : Handle) (a : Arena) (r : Route) (cmd : Control
     simp [routeMatches, hBound, beq_eq_false_iff_ne.mpr hNe]
   simp [manage, hm, unknown]
 
-/-- Regression (`CA-04-B05`): a foreign Zero-Copy handle fails `receive` and push sink controls
+/-- Regression: a foreign Zero-Copy handle fails `receive` and push sink controls
 with `NotFound`, its `close` is a no-op leaving the empty arena open for a valid Owned
 allocation, while the real Owned push route keeps its repeat-close callback barrier. -/
 theorem foreign_handle_isolation_regression :
@@ -560,7 +560,7 @@ theorem foreign_handle_isolation_regression :
   decide +kernel
 
 /-- When no callback is running, `Owned.returned` is completely inert and preserves pending
-returns verbatim (`CA-04-B06`). -/
+returns verbatim. -/
 theorem returned_idle_inert (h : Handle) (a : Arena) (hIdle : a.port.running = none) :
     returned h a = a := by
   unfold returned
@@ -584,7 +584,7 @@ theorem returned_preserves_pending (h : Handle) (a : Arena) :
       | borrowed =>
         simp [finishCall, hr, hd, cleanup]
 
-/-- Regression (`CA-04-B06`): a revoked retained frame's pending ticket survives an unrelated
+/-- Regression: a revoked retained frame's pending ticket survives an unrelated
 second retained callback return and remains completable exactly once; idle `returned` leaves
 pending untouched; and a borrowed callback cleans up only its own ticket. -/
 theorem returned_preserves_deferred_regression :
@@ -629,6 +629,20 @@ theorem returned_preserves_deferred_regression :
     bAfter.port.pending = [tOther] ∧
     bAfter.port.running = none := by
   decide +kernel
+
+
+theorem receive_foreign (h : Handle) (a : Arena) (i : Nat) (push : Bool) (ev : Signal)
+    (foreign : a.bound ≠ some h.route) : receiveChecked h a i push ev = .error .notFound := by
+  simp [receiveChecked, foreign]
+  rfl
+
+theorem receive_missing (h : Handle) (a : Arena) (i : Nat) (push : Bool) (ev : Signal)
+    (t : Ticket) (p : Port) (bound : a.bound = some h.route) (own : routeMatches h a)
+    (hit : takeNextChecked h a.port i push ev = .ok (some t,p))
+    (lost : a.live.lookup t.key.index = none) :
+    receiveChecked h a i push ev = .error .dataLoss := by
+  simp [receiveChecked, own, bound, hit, lost, Bind.bind, Except.bind]
+  rfl
 
 end Owned
 /-- A path whose Library subset names an index beyond the route's actual
@@ -901,7 +915,7 @@ theorem owned_allocate_send_ready (h : Handle) (m : Message)
     · simp [Owned.allocate, guard, hOwn, hAcc, hw, Sample.write, Sample.fill, hFillAll, s]
     · simp [consume, hSendReady]
 
-/-- Regression (`CA-04-B07`): an Owned serialized route (`maxBytes = 4`) refuses a fixed send
+/-- Regression: an Owned serialized route (`maxBytes = 4`) refuses a fixed send
 requirement on Library index 3 at `prepare`/`setup`, while admitting sample-relative `none`
 where absent, empty, short (`[11]`), and full (`[1,2,3,4]`) samples all allocate and send
 with `.ok`; a Zero-Copy 4-byte route admits fixed index 3 (`producibleExtent = 4`) and refuses
@@ -960,7 +974,7 @@ theorem native_alignment_must_match_type (r : Route) (c : Capability) (id size a
     simp [hPrep, hW', hRel', hHeapNe, hNat, hNe]
   exact ⟨hS, refused_setup r c _ hS⟩
 
-/-- Regression (`CA-04-B08`, `req~wire-native-alignment-declared~1`): for native layout 3
+/-- Regression (`req~wire-native-alignment-declared~1`): for native layout 3
 (size 4, type alignment 4) on over-aligned 8-byte backing, declaring alignment 4 passes setup,
 while falsely declaring alignment 8 is refused with `.layout 3`. -/
 theorem native_alignment_regression :
@@ -1059,7 +1073,7 @@ theorem pullScan_early_stop_preserves_releases (h : Handle) (a a1 a2 a3 : Owned.
     Owned.pullScan h a2 i accepts .normal 1 = (.ok (some id2), a3) := by
   simp [Owned.pullScan, hRecv1, hRead1, hRej1, hRel1, hRecv2, hRead2, hAcc2]
 
-/-- Regression (`CA-04-B04`): queueing `[11]` then `[12]` and running `pullScan` with fuel 1
+/-- Regression: queueing `[11]` then `[12]` and running `pullScan` with fuel 1
 accepting only `[12]` releases `[11]` and returns `(.error .resourceExhausted, aAfter)` with
 the first ticket completely gone; the second scan from `aAfter` starts at `[12]` and delivers
 it; a binding fault after a rejection also returns the post-release arena. -/
@@ -1301,13 +1315,13 @@ theorem zerocopy_reconcile_self (h : Handle) (p : ZeroCopy.Pool)
 /-- Shared repeat-close barrier across reachable Owned and Zero-Copy entry points
 (`req~utransport-owned-teardown-repeat-noop~2`,
 `req~utransport-zerocopy-teardown-repeat-noop~3`): given separate properly bound Owned and
-Zero-Copy handles on already closed states with running callbacks and a consistent Zero-Copy
-pool, an outside repeat close waits (`none`) and changes nothing in either model. -/
+Zero-Copy handles with running callbacks and a consistent Zero-Copy
+pool, an outside close (including a repeat) waits (`none`) and changes nothing in either model. -/
 theorem entry_points_share_barrier (hOwn hZc : Handle) (a : Owned.Arena) (p : ZeroCopy.Pool)
     (cOwn cZc : Callback) (ownStorage : hOwn.route.storage = .owned)
-    (boundA : a.bound = some hOwn.route) (_closedA : a.port.closed = true)
+    (boundA : a.bound = some hOwn.route)
     (runA : a.port.running = some cOwn) (consP : ZeroCopy.consistent hZc p = true)
-    (_closedP : p.port.closed = true) (runP : p.port.running = some cZc) :
+    (runP : p.port.running = some cZc) :
     Owned.manage hOwn a .close none = (none, a) ∧
       ZeroCopy.step hZc p (.control .close none) = p ∧
       ZeroCopy.close p none = none := by
@@ -1320,7 +1334,7 @@ theorem entry_points_share_barrier (hOwn hZc : Handle) (a : Owned.Arena) (p : Ze
   · simp [ZeroCopy.step, hP, zerocopy_reconcile_self hZc p consP]
   · simp [ZeroCopy.close, runP]
 
-/-- Reachable witness (`CA-04-B14`): constructs both an Owned closed-with-running-callback
+/-- Reachable witness: constructs both an Owned closed-with-running-callback
 arena and a consistent Zero-Copy closed-with-running-callback pool via real transitions and
 verifies actual no-change on outside repeat close in both entry points. -/
 theorem entry_points_share_barrier_reachable_witness :
@@ -1356,7 +1370,7 @@ theorem entry_points_share_barrier_reachable_witness :
     ZeroCopy.close pClosed none = none := by
   decide +kernel
 
-/-- Setup does not imply realizability (eval-02 T19, C03/C04): a route whose source is a concrete
+/-- Setup does not imply realizability: a route whose source is a concrete
 method address (resource 1) with no sink accepts no valid message at all, since no message type's
 shape admits that source/sink pair. No setup refusal is mandated for such a route. -/
 theorem method_source_sinkless_unrealizable (r : Route) (m : Message)
@@ -1382,7 +1396,7 @@ private def topicRoute : Route :=
 
 /-- Realizable class witness: a topic route with no sink accepts a valid Publish, allocates a
 sender block, and completes a successful `Owned.send` transition with one 3-byte copy event
-and one queued ticket (eval-02 T19, `CA-04-B15`). -/
+and one queued ticket. -/
 theorem topic_route_realizable :
     let h : Handle := ⟨topicRoute, { storage := .owned }, by decide⟩
     let m : Message :=
@@ -1396,7 +1410,7 @@ theorem topic_route_realizable :
         b.copies == [⟨0, 1, 3⟩] && b.port.queued.length == 1) = true := by
   decide +kernel
 
-/-- Incoming handoff (`CA-05-B05`): an inadmissible fanout/overflow combination (when earlier
+/-- Incoming handoff: an inadmissible fanout/overflow combination (when earlier
 setting checks pass) is refused in preparation with `InvalidArgument` naming `.overflow`, and
 never yields an admitted handle. -/
 theorem overflow_inadmissible_refused (r : Route) (c : Capability)
@@ -1422,7 +1436,7 @@ theorem overflow_inadmissible_refused (r : Route) (c : Capability)
   have hP := unsupported_first r c .overflow hU
   exact ⟨hP, refused_setup r c ⟨r.number, .invalidArgument, .overflow⟩ (by simp [setup, hP])⟩
 
-/-- Incoming handoff (`CA-05-B05`): on an open `.atomic` route, whenever any receiver's queue
+/-- Incoming handoff: on an open `.atomic` route, whenever any receiver's queue
 is full (`≥ r.depth`), `plan` returns `[]` and `publish` refuses with `.resourceExhausted`
 without evicting any queued ticket. -/
 theorem publish_atomic_full_refuses (r : Route) (s : Port) (k : Key) (i : Nat)
@@ -1444,7 +1458,7 @@ theorem publish_atomic_full_refuses (r : Route) (s : Port) (k : Key) (i : Nat)
     | cons _ _ => rfl
   exact ⟨hPlan, by simp [publish, hPlan, hOpen, hRoute, hNonEmpty]⟩
 
-/-- Incoming handoff (`CA-05-B05`): on an open single-receiver `.evict` route whose queue is
+/-- Incoming handoff: on an open single-receiver `.evict` route whose queue is
 full with oldest entry `oldest`, `publish` commits `[i]` with `.ok`, `droppedOnEnqueue` names
 `oldest`, and `enqueue` evicts `oldest` while appending `⟨k, i⟩`. -/
 theorem publish_evict_full_evicts_oldest (r : Route) (s : Port) (k : Key) (i : Nat)
@@ -1463,7 +1477,7 @@ theorem publish_evict_full_evicts_oldest (r : Route) (s : Port) (k : Key) (i : N
     simp [enqueue]
   exact ⟨hDrop, hPub, hIn⟩
 
-/-- Regression (`CA-05-B05`): filling a depth-1 queue shows `.evict` evicts the oldest ticket
+/-- Regression: filling a depth-1 queue shows `.evict` evicts the oldest ticket
 and delivers the new one, `.atomic` refuses with `.resourceExhausted` keeping the original
 ticket untouched, and multi-receiver `.atomic`/`.wait` without `atomicFanout` fails setup with
 `.overflow`. -/
@@ -1495,7 +1509,7 @@ theorem overflow_fanout_enqueue_regression :
   decide +kernel
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-01`: exact delivery-mode support; `H2-06d`: capability alignment -/
+/-! ## Exact delivery-mode support; capability alignment -/
 
 /-- Where the binding implements the requested mode, the checked take is the held `takeNext`. -/
 theorem takeNextChecked_supported (h : Handle) (s : Port) (i : Nat) (push : Bool) (ev : Signal)
@@ -1572,7 +1586,7 @@ theorem admitted_supports_route (h : Handle) :
       · rename_i hd
         simpa using hd
 
-/-- `H2-06d` (no defect): admission requires the route alignment to divide the capability
+/-- Admission requires the route alignment to divide the capability
 alignment, so every address aligned for the capability is aligned for the route, whether or not
 the capability alignment is a power of two. -/
 theorem unsupported_none_alignment_divides (r : Route) (c : Capability)
@@ -1596,7 +1610,7 @@ private def pullRoute : Route :=
     paths := [{ path := .send, complement := [] }] }
 private def pullHandle : Handle := ⟨pullRoute, pullOnlyCap, by decide⟩
 
-/-- `H2-01a` regression on the Hammer-2 fixture: a push take on the pull-only binding answers
+/-- Regression on the fixture: a push take on the pull-only binding answers
 `Unimplemented` open or closed, the pull take is unchanged, and a pull route's detach keeps
 `FailedPrecondition`. -/
 theorem h2_01_checked_take_regression :

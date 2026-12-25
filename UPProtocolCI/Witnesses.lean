@@ -9,41 +9,28 @@ import UPProtocol.Thm.Wires.Rpc
 /-!
 # UPProtocolCI.Witnesses
 
-Wave 0A baseline clean-control witnesses (Blueprint v2 section 2.1 witness protocol).
-
-For each of the 10 Wave 0B repairs the Council #3 R2 rollup allows to execute (5 approved 4/4 and
-5 approved 3/4 with errata), this file asserts control guards: behaviours that the repair's fix
-specification says it must keep. They hold at 7dc6a17 and must hold after the repair. The
-rollup excludes R2-WIR-08, R2-EXE-05, R2-EXE-08 and R2-PRO-03; Fable also excludes R2-PRO-05.
-None of those five gets a control here. Defect guards (`defect == true` at baseline) live in
-`UPProtocolCI.BaselineDefects`, where each repair flips or retires exactly its own section; the
-controls here must never change in a repair commit (`scripts/ci_gate.py --check-diff`). A repair
-that changes a signature may rewrite a control only through a C-6 entry recorded in the gate data.
-Most controls are baseline suite guards copied verbatim with their namespace, `open` context and
-private fixtures. The exceptions are hand-written: the R2-TRN-03 control is written against
-`scheduledTimes`, because the repair drops a parameter of `driveForwardAnswer`, so a direct
-baseline call to it cannot compile on both sides. The Wave 0A v2 controls C07 to C10 for R2-PRO-13
-and R2-PRO-14 replace v1 controls that never reached `PlainWire` or
-`expireIndexOnClockFailure`; they were checked live against the Batch 0E repaired Spec.
+The controls below cover the ten repairs with corresponding defect sections.
+Each guard also held at `7dc6a17`. The five excluded changes have no controls.
+Only a recorded witness rewrite can change a control during a repair.
+The schedule control uses `scheduledTimes` across both signatures of
+`driveForwardAnswer`. The profile controls exercise `PlainWire` and
+`expireIndexOnClockFailure` directly.
 -/
 
-/-! #### C01 control for R2-EXE-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Execution.lean:358` (verbatim). -/
+/-! #### Subscription expiry -/
 namespace UPProtocol.Execution.Examples.Directory.CIWitnessC01
 open Subscription
 #guard (run {} [.leave 9]).log = [.ok]
 end UPProtocol.Execution.Examples.Directory.CIWitnessC01
 
-/-! #### C02 control for R2-EXE-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Execution.lean:365` (verbatim). -/
+/-! #### Subscription expiry -/
 namespace UPProtocol.Execution.Examples.Directory.CIWitnessC02
 open Subscription
 private def newLease : Options := { expiry := some 1000, period := some 50 }
 #guard sends (run {} [.join 1 newLease, .tick 1001]) = [(.start, 0), (.stop, 1)]
 end UPProtocol.Execution.Examples.Directory.CIWitnessC02
 
-/-! #### C03 control for R2-WIR-07: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Profile.lean:653` (verbatim). -/
+/-! #### Single charge -/
 namespace UPProtocol.Profile.Examples.CIWitnessC03
 open UPProtocol.Transport
 open UPProtocol.Profile.Transport.Metadata
@@ -70,8 +57,7 @@ private def ch1 := UPProtocol.Wires.Rpc.postOnce ch0 77 rpcPlan
 #guard ch1.chargedFrames == [77]
 end UPProtocol.Profile.Examples.CIWitnessC03
 
-/-! #### C04 control for R2-WIR-07: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Profile.lean:654` (verbatim). -/
+/-! #### Single charge -/
 namespace UPProtocol.Profile.Examples.CIWitnessC04
 open UPProtocol.Transport
 open UPProtocol.Profile.Transport.Metadata
@@ -100,8 +86,7 @@ private def ch2 := UPProtocol.Wires.Rpc.postOnce ch1 77 rpcPlan
 #guard ch2.chargedFrames == [77]
 end UPProtocol.Profile.Examples.CIWitnessC04
 
-/-! #### C05 control for R2-WIR-07: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Profile.lean:655` (verbatim). -/
+/-! #### Single charge -/
 namespace UPProtocol.Profile.Examples.CIWitnessC05
 open UPProtocol.Transport
 open UPProtocol.Profile.Transport.Metadata
@@ -128,8 +113,7 @@ private def ch1 := UPProtocol.Wires.Rpc.postOnce ch0 77 rpcPlan
 #guard ch1.ledger rpcPlan rpcKey (.element .ttl) == 1
 end UPProtocol.Profile.Examples.CIWitnessC05
 
-/-! #### C06 control for R2-WIR-07: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Profile.lean:656` (verbatim). -/
+/-! #### Single charge -/
 namespace UPProtocol.Profile.Examples.CIWitnessC06
 open UPProtocol.Transport
 open UPProtocol.Profile.Transport.Metadata
@@ -158,12 +142,7 @@ private def ch2 := UPProtocol.Wires.Rpc.postOnce ch1 77 rpcPlan
 #guard ch2.ledger rpcPlan rpcKey (.element .ttl) == 1
 end UPProtocol.Profile.Examples.CIWitnessC06
 
-/-! #### C07 control for R2-PRO-13: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. A plain route selecting the top identifier `65535` constructs `PlainWire.serialized` and
-delivers a matching payload through the plain decoder. Fixtures copied from
-`UPProtocol/Thm/Profile/Execution/Rpc.lean:2332-2386` (Wave 0A v2, hand-written; replaces the v1
-dead-arm control `C07`, which never built a `PlainWire`). Checked live against the Batch 0E repaired
-Spec. -/
+/-! #### Encoding width -/
 namespace UPProtocol.Profile.Execution.Rpc.CIWitnessC07
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
@@ -226,12 +205,7 @@ private def sendTo (m : ProfileSystem) (e : ArrivalEvidence) (w : Nat := 102) : 
     { pPlain with outer := some (.serialized 65535 [1] true) }) == pDelivOk
 end UPProtocol.Profile.Execution.Rpc.CIWitnessC07
 
-/-! #### C08 control for R2-PRO-13: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. A plain route selecting `PlainWire.serialized 7` refuses a payload tagged `8` as one
-encoding mismatch and does not complete the call. Fixtures copied from
-`UPProtocol/Thm/Profile/Execution/Rpc.lean:2332-2386` (Wave 0A v2, hand-written; replaces the v1
-dead-arm control `C08`, which never built a `PlainWire`). Checked live against the Batch 0E repaired
-Spec. -/
+/-! #### Encoding width -/
 namespace UPProtocol.Profile.Execution.Rpc.CIWitnessC08
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
@@ -296,13 +270,7 @@ private def mismatched : ProfileSystem :=
   mismatched.ingress.encoding == 1 && mismatched.ingress.totalClientRefusals == 1
 end UPProtocol.Profile.Execution.Rpc.CIWitnessC08
 
-/-! #### C09 control for R2-PRO-14: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. A failed wall read on a pending protected call reaches `expireIndexOnClockFailure` through
-`closeAllDue`: the call expires, one deadline-clock failure is counted under its method (requested
-and resolved method agree), with no frame refusal. Fixtures copied from
-`UPProtocol/Thm/Profile/Execution/Rpc.lean:2332-2386` (Wave 0A v2, hand-written; replaces the v1
-dead-arm control `C09`, a duplicate of held pin P015 whose `ClockSample.both` never reached
-`expireIndexOnClockFailure`). Checked live against the Batch 0E repaired Spec. -/
+/-! #### Expiry index -/
 namespace UPProtocol.Profile.Execution.Rpc.CIWitnessC09
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
@@ -366,12 +334,7 @@ private def failedRead : ProfileSystem := stepProfile (pBase pProtInv) (.wallFai
   failedRead.ingress.totalClientRefusals == 0
 end UPProtocol.Profile.Execution.Rpc.CIWitnessC09
 
-/-! #### C10 control for R2-PRO-14: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. A second failed wall read on the now terminal plain call changes nothing:
-`expireIndexOnClockFailure` counts the expiry once. Fixtures copied from
-`UPProtocol/Thm/Profile/Execution/Rpc.lean:2332-2386` (Wave 0A v2, hand-written; replaces the v1
-dead-arm control `C10`, a duplicate of held pin P016 whose `ClockSample.both` never reached
-`expireIndexOnClockFailure`). Checked live against the Batch 0E repaired Spec. -/
+/-! #### Expiry index -/
 namespace UPProtocol.Profile.Execution.Rpc.CIWitnessC10
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
@@ -436,8 +399,7 @@ private def again : ProfileSystem :=
   faultObservation again pMeth .deadlineClockFailure == 1
 end UPProtocol.Profile.Execution.Rpc.CIWitnessC10
 
-/-! #### C11 control for R2-WIR-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Profile.lean:1445` (verbatim). -/
+/-! #### Claim expiry -/
 namespace UPProtocol.Profile.Examples.WireChecks.CIWitnessC11
 open UPProtocol.Transport
 open UPProtocol.Profile.Transport.Metadata
@@ -471,8 +433,7 @@ private def client : UPProtocol.Wires.Rpc.Client :=
 #guard (UPProtocol.Wires.Rpc.expire client 100).timeout.isNone
 end UPProtocol.Profile.Examples.WireChecks.CIWitnessC11
 
-/-! #### C12 control for R2-WIR-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Profile.lean:1446` (verbatim). -/
+/-! #### Claim expiry -/
 namespace UPProtocol.Profile.Examples.WireChecks.CIWitnessC12
 open UPProtocol.Transport
 open UPProtocol.Profile.Transport.Metadata
@@ -506,32 +467,28 @@ private def client : UPProtocol.Wires.Rpc.Client :=
 #guard (UPProtocol.Wires.Rpc.expire client 101).timeout == some .deadline
 end UPProtocol.Profile.Examples.WireChecks.CIWitnessC12
 
-/-! #### C13 control for R2-WIR-01: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Wires.lean:1355` (verbatim). -/
+/-! #### Shutdown wait -/
 namespace UPProtocol.Wires.Examples.CIWitnessC13
 open E2E
 open Native
 #guard advance .idle .wake == .pending
 end UPProtocol.Wires.Examples.CIWitnessC13
 
-/-! #### C14 control for R2-WIR-01: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Wires.lean:1358` (verbatim). -/
+/-! #### Shutdown wait -/
 namespace UPProtocol.Wires.Examples.CIWitnessC14
 open E2E
 open Native
 #guard advance (.bounded ⟨10,some 11⟩ none) .cancel == .expired
 end UPProtocol.Wires.Examples.CIWitnessC14
 
-/-! #### C15 control for R2-WIR-01: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Wires.lean:1360` (verbatim). -/
+/-! #### Shutdown wait -/
 namespace UPProtocol.Wires.Examples.CIWitnessC15
 open E2E
 open Native
 #guard advance (.bounded ⟨10,some 10⟩ none) .cancel == .cancelled
 end UPProtocol.Wires.Examples.CIWitnessC15
 
-/-! #### C16 control for R2-WIR-01: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Wires.lean:2003` (verbatim). -/
+/-! #### Shutdown wait -/
 namespace UPProtocol.Wires.Examples.CIWitnessC16
 open E2E
 open Native
@@ -539,8 +496,7 @@ open UPProtocol.Wires.Native
 #guard advance (.bounded ⟨10, some 7⟩ none) .sendFailure == .failed
 end UPProtocol.Wires.Examples.CIWitnessC16
 
-/-! #### C17 control for R2-WIR-01: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Examples/Wires.lean:2006` (verbatim). -/
+/-! #### Shutdown wait -/
 namespace UPProtocol.Wires.Examples.CIWitnessC17
 open E2E
 open Native
@@ -548,20 +504,16 @@ open UPProtocol.Wires.Native
 #guard advance (.bounded ⟨10, some 7⟩ none) .peerLoss == .reportedLoss
 end UPProtocol.Wires.Examples.CIWitnessC17
 
-/-! #### C18 control for R2-TRN-03: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Wave 0A hand-written control on `UPProtocol/Spec/Transport/Translator.lean` (merge-
-safe with the R2-TRN-03 signature change; replaces the Thm/Transport/SomeIp.lean
-drvImmediate guards). -/
+/-! #### Service schedule -/
 namespace UPProtocol.Transport.SomeIp.CIWitnessC18
--- R2-TRN-03 keeps the documented re-offer schedule: whole intervals after the first offer while
+-- The control keeps the documented re-offer schedule: whole intervals after the first offer while
 -- t <= deadline, then the FW10 stop at deadline + 1; a zero interval still advances by 1 ms.
 #guard scheduledTimes { interval := 10 } 1470 1500 == [1480, 1490, 1500, 1501] &&
   scheduledTimes { interval := 0 } 1497 1500 == [1498, 1499, 1500, 1501] &&
   scheduledTimes { interval := 5 } 1500 1500 == [1501]
 end UPProtocol.Transport.SomeIp.CIWitnessC18
 
-/-! #### C19 control for R2-PRO-12: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Profile/Execution/Rpc.lean:2388` (verbatim). -/
+/-! #### Response identity -/
 namespace UPProtocol.Profile.Execution.Rpc.CIWitnessC19
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
@@ -609,8 +561,7 @@ private def sendTo (m : ProfileSystem) (e : ArrivalEvidence) (w : Nat := 102) : 
 #guard pOutcome (sendTo (pBase pProtInv) pOk) == pDelivOk
 end UPProtocol.Profile.Execution.Rpc.CIWitnessC19
 
-/-! #### C20 control for R2-SAF-03, R2-SAF-06: a behaviour the repair must keep, true at 7dc6a17 and
-after the repair. Source `UPProtocol/Thm/Safety/Startup.lean:1976` (verbatim). -/
+/-! #### Claim diagnostics, setup diagnostics -/
 namespace UPProtocol.Safety.Regression.CIWitnessC20
 private def timing : Timing :=
   { clock := ⟨1, 65535⟩, binding := .pull true, deadline := 1024, latency := 24,
@@ -647,8 +598,7 @@ private def enters (s : Setup) : Bool := (prepare s).errors.isEmpty
 #guard enters setup
 end UPProtocol.Safety.Regression.CIWitnessC20
 
-/-! #### C21 control for R2-SAF-06: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Safety/Startup.lean:1977` (verbatim). -/
+/-! #### Setup diagnostics -/
 namespace UPProtocol.Safety.Regression.CIWitnessC21
 private def timing : Timing :=
   { clock := ⟨1, 65535⟩, binding := .pull true, deadline := 1024, latency := 24,
@@ -686,8 +636,7 @@ private def enters (s : Setup) : Bool := (prepare s).errors.isEmpty
 #guard modes.all fun m => enters { setup with mode := m }
 end UPProtocol.Safety.Regression.CIWitnessC21
 
-/-! #### C22 control for R2-SAF-03: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Safety/Startup.lean:2441` (verbatim). -/
+/-! #### Claim diagnostics -/
 namespace UPProtocol.Safety.Regression.CIWitnessC22
 private def timing : Timing :=
   { clock := ⟨1, 65535⟩, binding := .pull true, deadline := 1024, latency := 24,
@@ -730,8 +679,7 @@ private def declared (key : Nat) (d : SharedDecl) : Route :=
   out.errors == [(.transport, .clocks 4 .nonSetter)] && out.stored == some (reportFor s)
 end UPProtocol.Safety.Regression.CIWitnessC22
 
-/-! #### C23 control for R2-WIR-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Wires/Rpc.lean:639` (verbatim). -/
+/-! #### Claim expiry -/
 namespace UPProtocol.Wires.Rpc.CIWitnessC23
 open E2E
 open Replay
@@ -742,8 +690,7 @@ private def sampleClient : Client :=
 #guard (step (α := Unit) sampleClient (some 20) .timer).call.openCall == true
 end UPProtocol.Wires.Rpc.CIWitnessC23
 
-/-! #### C24 control for R2-WIR-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Wires/Rpc.lean:642` (verbatim). -/
+/-! #### Claim expiry -/
 namespace UPProtocol.Wires.Rpc.CIWitnessC24
 open E2E
 open Replay
@@ -754,8 +701,7 @@ private def sampleClient : Client :=
 #guard (step (α := Unit) sampleClient (some 21) .timer).timeout == some .deadline
 end UPProtocol.Wires.Rpc.CIWitnessC24
 
-/-! #### C25 control for R2-WIR-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Wires/Rpc.lean:644` (verbatim). -/
+/-! #### Claim expiry -/
 namespace UPProtocol.Wires.Rpc.CIWitnessC25
 open E2E
 open Replay
@@ -766,8 +712,7 @@ private def sampleClient : Client :=
 #guard (step (α := Unit) sampleClient none .timer).timeout == some .deadline
 end UPProtocol.Wires.Rpc.CIWitnessC25
 
-/-! #### C26 control for R2-WIR-02: a behaviour the repair must keep, true at 7dc6a17 and after the
-repair. Source `UPProtocol/Thm/Wires/Rpc.lean:648` (verbatim). -/
+/-! #### Claim expiry -/
 namespace UPProtocol.Wires.Rpc.CIWitnessC26
 open E2E
 open Replay

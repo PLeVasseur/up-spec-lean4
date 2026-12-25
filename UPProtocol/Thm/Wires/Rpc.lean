@@ -10,7 +10,7 @@ single-use frame accounting.
 
 ## Main theorems
 `final_excludes_delivery` and `advisory_precedes` separate server and client decisions.
-RTFIX-A `RT-09`: a refusal keeps a call pending only at a timely readable instant
+a refusal keeps a call pending only at a timely readable instant
 (`frame_only_pending`); a late or unreadable reading records the refusal and expires the call
 (`late_frame_refusal_expires`, `unreadable_frame_refusal_expires`, `untimely_refusal_closes`,
 `frame_refusal_deadline_boundary`).
@@ -462,7 +462,7 @@ theorem post_once_idempotent (h : ChargeHistory) (frameId : Nat) (p : Plan) (d :
   · simp [postOnce, hMem]
   · cases ok : d.unitEligible <;> simp [postOnce, hMem, matchKey, ok]
 
-/-- (R2-WIR-07 / RT5-09): a charge that is not a single-frame debit (a cause not charged to the
+/-- A charge that is not a single-frame debit (a cause not charged to the
 frame, a bin other than `counterFor` of its cause, or a count other than `1`) is refused before
 the frame is recorded and leaves the history unchanged. -/
 theorem postOnce_rejects_ineligible (h : ChargeHistory) (frameId : Nat) (p : Plan) (d : Charge)
@@ -537,7 +537,7 @@ theorem frame_only_pending {α : Type} (c : Client) (now : Option Nat) (token : 
       u.call.last = some why := by
   cases why <;> simp_all [step, refuse, claimed, Failure.endsCall]
 
-/-- RTFIX-A `RT-09`: a frame-only refusal delivered with a reading strictly after `D` is
+/-- A frame-only refusal delivered with a reading strictly after `D` is
 recorded and expires the call at that instant; the refusal cannot keep it open. -/
 theorem late_frame_refusal_expires {α : Type} (c : Client) (t : Nat) (token : Claim c)
     (why : Failure) (keeps : why.endsCall = false) (late : c.deadline < t) :
@@ -547,7 +547,7 @@ theorem late_frame_refusal_expires {α : Type} (c : Client) (t : Nat) (token : C
   have nl : ¬ t ≤ c.deadline := Nat.not_le.mpr late
   cases why <;> simp [Failure.endsCall] at keeps <;> simp [step, refuse, claimed, nl]
 
-/-- RTFIX-A `RT-09`: a frame-only refusal delivered with a failed wall read (`now = none`) is
+/-- A frame-only refusal delivered with a failed wall read (`now = none`) is
 recorded and expires the call; it is never a pending frame refusal. -/
 theorem unreadable_frame_refusal_expires {α : Type} (c : Client) (token : Claim c)
     (why : Failure) (keeps : why.endsCall = false) :
@@ -556,14 +556,14 @@ theorem unreadable_frame_refusal_expires {α : Type} (c : Client) (token : Claim
       u.timeout = some (timeoutName (refuse token why)) := by
   cases why <;> simp [Failure.endsCall] at keeps <;> simp [step, refuse, claimed]
 
-/-- RTFIX-A `RT-09`: every refusal of a tied arrival, whatever its cause, leaves the call
+/-- Every refusal of a tied arrival, whatever its cause, leaves the call
 closed whenever the instant's reading is late or unreadable. -/
 theorem untimely_refusal_closes {α : Type} (c : Client) (now : Option Nat) (token : Claim c)
     (why : Failure) (untimely : now.any (fun t => t ≤ c.deadline) = false) :
     (step (α := α) c now (.arrival token (.error why))).call.openCall = false := by
   cases why <;> simp_all [step, refuse, claimed]
 
-/-- RTFIX-A `RT-09` boundary pair: at `t = D` the frame-only refusal keeps the call pending
+/-- Boundary pair: at `t = D` the frame-only refusal keeps the call pending
 with the refusal recorded; at `t = D + 1` the same refusal expires it. -/
 theorem frame_refusal_deadline_boundary {α : Type} (c : Client) (token : Claim c)
     (why : Failure) (keeps : why.endsCall = false) :
@@ -605,7 +605,7 @@ theorem timer_at_deadline_pending (c : Client) :
 
 /-- The first idle decision strictly after `D` ends a pending call. -/
 theorem timer_after_deadline_ends (c : Client) (t : Nat) (late : c.deadline < t)
-    (live : c.openCall = true) (_free : c.claimed = false) :
+    (live : c.openCall = true) :
     (step (α := Unit) c (some t) .timer).call.openCall = false := by
   simp [step, live, late]
 
@@ -639,10 +639,9 @@ theorem unrecognized_status_refused (call : Call) (bs : Bytes)
   have differ : (field bs 30 2 : Int) ≠ call.commstatus := by omega
   simp [checkEcho, id, inc, ctr, differ]
 
-/-- A failed wall-clock read (`now = none`) on a pending unclaimed call expires it
+/-- A failed wall-clock read (`now = none`) on a pending call expires it
 (`req~wire-native-deadline-acceptance-events~4`, `req~wire-native-clock-failure-fail-closed~1`). -/
-theorem timer_clock_failure_expires (c : Client) (live : c.openCall = true)
-    (_free : c.claimed = false) :
+theorem timer_clock_failure_expires (c : Client) (live : c.openCall = true) :
     let u := step (α := Unit) c none .timer
     u.call.openCall = false ∧ u.timeout = some (timeoutName c) := by
   simp [step, live, timeoutName]
@@ -654,8 +653,8 @@ theorem closed_committed_immutable (c : Client) (now : Option Nat) (closed : c.o
     step (α := Unit) c now .timer = {call := c} := by
   simp [step, closed]
 
-/-- (`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`, R2-WIR-02 / Q066,
-RT5-23): a provisional arrival claim never delays expiry. Caller-signalled expiry strictly after
+/-- (`dsn~communication-layer-rpc-client-timeout-deadline-exceeded~2`):
+A provisional arrival claim never delays expiry. Caller-signalled expiry strictly after
 `D` revokes the claim and closes the call once, naming the same timeout as an unclaimed call. -/
 theorem expire_revokes_provisional_claim (c : Client) (t : Nat) (late : c.deadline < t)
     (live : c.openCall = true) :
@@ -726,7 +725,7 @@ theorem deployment_private_version_unique (d : Deployment) (ok : d.valid = true)
   have := h' same.symm
   exact ⟨this.1.symm, this.2.symm⟩
 
--- CA-09:B12 / P38: inner and detail identifiers must be originatable private-use values.
+-- Inner and detail identifiers must be originatable private-use values.
 -- Contract-defined `0`, registry `0x1234`, reserved `0xE001` and `0xFFFF`, and `65536` are refused.
 #guard idClass 0 == .contract && idClass 0x1234 == .registry && idClass 0xe001 == .reserved &&
   idClass 0xffff == .reserved && idClass 0xf001 == .privateUse && idClass 65536 == .outOfRange
@@ -736,7 +735,7 @@ theorem deployment_private_version_unique (d : Deployment) (ok : d.valid = true)
   !(Deployment.valid ⟨none, [(0xf006, ⟨0xf001, 3, 2, none, some ⟨i, 2, 1⟩⟩)]⟩)
 #guard Deployment.valid ⟨none, [(0xf006, ⟨0xf001, 3, 2, some ⟨0xf002, 2, 1⟩, none⟩)]⟩
 
--- ODD-B-B10 / P12: native `0xF0E2` reused as the XCDR2 inner identifier under outer `0xF006`
+-- Native `0xF0E2` reused as the XCDR2 inner identifier under outer `0xF006`
 -- fails the shared registry check; a consistent unrelated registry passes it.
 private def p12Registry : Deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf0e2, 3, 2, none, none⟩)]⟩
 private def unrelatedRegistry : Deployment := ⟨some 0xf0e2, [(0xf006, ⟨0xf001, 3, 2, none, none⟩)]⟩
@@ -771,7 +770,7 @@ private def sampleClient : Client :=
 #guard (step (α := Unit) {sampleClient with openCall := false} (some 25) .timer).timeout == none
 #guard (step (α := Unit) {sampleClient with openCall := false} none .timer).timeout == none
 
--- R2-WIR-02 (Q066, RT5-23): a provisional claim never delays expiry. At `D = 20` the claimed
+-- A provisional claim never delays expiry. At `D = 20` the claimed
 -- call stays pending; at `21` or on a failed read it closes once, revoking the claim and
 -- keeping the advisory name; a repeat after closure reports nothing.
 private def claimedClient : Client := {sampleClient with claimed := true, advisory := some 4}
@@ -784,7 +783,7 @@ private def claimedClient : Client := {sampleClient with claimed := true, adviso
 #guard (expire (expire claimedClient 21).call 22).timeout == none
 #guard (step (α := Unit) (expire claimedClient 21).call none .timer).timeout == none
 
--- RTFIX-A RT-09: the tied token of the pending sample call, refused for encoding with a late
+-- The tied token of the pending sample call, refused for encoding with a late
 -- reading (`21`) or a failed read, now closes the call with the refusal recorded, so a later
 -- rolled-back reading of `20` can no longer correlate the tenure. At exactly `20` the same
 -- refusal keeps the call pending.
@@ -798,7 +797,7 @@ private def claimedClient : Client := {sampleClient with claimed := true, adviso
     edge.call.openCall && edge.timeout == none && edge.call.last == some .encoding &&
     (correlate late.call late.call.tenure).isNone && (correlate blind.call blind.call.tenure).isNone
 
--- R2-WIR-07 (RT5-09): `postOnce` posts only a single-frame debit (eligible cause, `counterFor`
+-- `postOnce` posts only a single-frame debit (eligible cause, `counterFor`
 -- bin, count 1). Rejection changes nothing and leaves the frame unrecorded, so a corrected
 -- charge for the same frame then posts exactly once.
 private def wh0 : ChargeHistory := {}
@@ -817,7 +816,7 @@ private def clockCharge : Charge := ⟨sampleRpcKey, .clockFailure, .element .cl
 #guard (postOnce (postOnce wh0 9 sampleRpcPlan (debit sampleRpcKey .ttl)) 9 sampleRpcPlan
   (debit sampleRpcKey .ttl)).ledger sampleRpcPlan sampleRpcKey (.element .ttl) == 1
 
-/-! ## Finality controls (`req~wire-e2e-refusal-without-proof-advisory~1`, CA-09:B01 / P07) -/
+/-! ## Finality controls (`req~wire-e2e-refusal-without-proof-advisory~1`) -/
 
 private def b01Policy : Policy := ⟨.request, false, false, ⟨2, by decide, by decide⟩⟩
 private def b01Stamp : Stamp := ⟨1, 1⟩
@@ -835,7 +834,7 @@ private def alwaysFinal : FinalityRule := fun _ _ _ _ => true
 #guard (toReply 1 2 b01Stamp (answer alwaysFinal b01Policy b01Slot b01Stamp .duplicate)).map
   Reply.result == some 3
 
-/-! ## Exact cause versus shared counter (`req~wire-e2e-refusal-named~1`, CA-09:B15 / P48) -/
+/-! ## Exact cause versus shared counter (`req~wire-e2e-refusal-named~1`) -/
 
 #guard (debit sampleRpcKey (.wire .corrupt)).cause != (debit sampleRpcKey .wrongCall).cause
 #guard post (post (fun _ _ => 0) (debit sampleRpcKey (.wire .corrupt))) (debit sampleRpcKey
@@ -843,26 +842,26 @@ private def alwaysFinal : FinalityRule := fun _ _ _ _ => true
 #guard post (post (fun _ _ => 0) (debit sampleRpcKey (.wire .corrupt))) (debit sampleRpcKey
   .wrongCall) sampleRpcKey .membership == 0
 
-/-! ## Response key locality (CA-09:B13): equal method, different locality, separate totals -/
+/-! ## Response key locality: equal method, different locality, separate totals -/
 
 private def otherLocalityKey : RouteKey := ⟨.response, 1, none, .named "zone.example"⟩
 #guard sampleRpcKey != otherLocalityKey
 #guard post (fun _ _ => 0) (debit sampleRpcKey .membership) otherLocalityKey .membership == 0
 
-/-! ## Explicit age evidence (CA-07:B14 prerequisite) -/
+/-! ## Explicit age evidence -/
 
 -- Wall 99 with `D = 100`: removing the creation time or the matched TTL removes the evidence.
 #guard Clocks.ageDecided ⟨some 99, some 90, some 20, true⟩
 #guard !Clocks.ageDecided ⟨some 99, none, some 20, true⟩
 #guard !Clocks.ageDecided ⟨some 99, some 90, none, true⟩
 #guard Clocks.ageDecided ⟨some 99, none, some 0, true⟩
--- A positive matched TTL without a creation time fails closed (`H2-04a`).
+-- A positive matched TTL without a creation time fails closed.
 #guard timeVerdict 100 ⟨some 99, none, some 20, true⟩ == .responseAged
 #guard timeVerdict 100 ⟨some 99, none, some 0, true⟩ == .onTime
 #guard timeVerdict 100 ⟨some 101, some 90, some 20, true⟩ == .callExpired
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-04a`: a positive TTL without a creation time fails closed -/
+/-! ## A positive TTL without a creation time fails closed -/
 
 /-- Within the call deadline, a positive matched TTL whose creation time is missing is refused as
 `.responseAged`, never admitted as `.onTime` (`dsn~up-attributes-ttl-timeout~3`). -/
@@ -886,14 +885,14 @@ theorem timeVerdict_onTime_has_creation (d : Nat) (k : Clocks) (ttl : Nat)
       · simp [hd, ht, hc, hp] at h
       · simp [hd] at h
 
-/-- `H2-04a` regression: the Hammer-2 clocks (`ttl = 100`, no creation time) are refused, while an
+/-- Regression: the sample clocks (`ttl = 100`, no creation time) are refused, while an
 explicit zero TTL still needs no creation time. -/
 theorem h2_04a_missing_created_regression :
     timeVerdict 1000 { wall := some 500, created := none, ttl := some 100 } = .responseAged ∧
     timeVerdict 1000 { wall := some 500, created := none, ttl := some 0 } = .onTime := by
   decide
 
-/-! ## W0D P4-X1: the atomic arrival claim is threaded through the reply pipelines -/
+/-! ## The atomic arrival claim is threaded through the reply pipelines -/
 
 /-- The claimed state publishes the reservation and keeps every other call field. -/
 theorem claimed_publishes {c : Client} (token : Claim c) :

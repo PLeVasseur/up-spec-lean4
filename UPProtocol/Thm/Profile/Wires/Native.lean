@@ -421,7 +421,7 @@ theorem precheck_value_writer (ctx : ProfileContext) (m : ProfileMode) (a : Agre
   repeat' split at ok
   all_goals (cases ok; try simp_all)
 
-/-- PRECHECK B07: a definite Value with refused writer identity is refused by the
+/-- A definite Value with refused writer identity is refused by the
 pre-acquisition admission itself, with one writer comparison and no check-1 or copy probes. -/
 theorem precheck_value_writer_refused (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (hSetup : setupNativeProfile ctx a (header m.core) = none)
@@ -651,7 +651,7 @@ theorem failed_tie_not_acquired (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc
     · rw [hd] at due; cases due
     · simp [transition, hd, bad]
 
-/-- `receiveCopy_trace_exact` (PRECHECK B07, ODD-B-B14): on the public transition, a frame
+/-- `receiveCopy_trace_exact`: on the public transition, a frame
 refused by the pre-acquisition admission (including a definite Value whose writer identity is
 missing or wrong) makes no copy pass, holds no image and yields no view, and `receiveCopy`
 reports exactly the one transition's report. -/
@@ -692,7 +692,7 @@ theorem precheck_payload_contained (ctx : ProfileContext) (m : ProfileMode) (a :
   unfold legalAccessOK at h
   split at h <;> simp at h
   · exact h.2.1
-  · exact h.1.1.1.1
+  · exact h.1.1.1.1.1
 
 /-- Any observed copy pass fits its binding extent, including a nonzero payload offset. -/
 theorem copy_interval_bound (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
@@ -752,7 +752,7 @@ theorem uncontained_no_exposure (store : LeaseStore) (ctx : ProfileContext) (m :
 
 /-! ## Probes of one copy-route admission -/
 
-/-- `admit_copy_probes` (ODD-B-B14): an admitted copy-route frame makes exactly one shared-source
+/-- `admit_copy_probes`: an admitted copy-route frame makes exactly one shared-source
 pass, one extent comparison, one identifier comparison when the route is unprotected (none on a
 protected route, which carries the protection gate's verdict), one check-1 evaluation, and logs
 the pass as header staging on an equal-extent response or as one Value payload copy on a
@@ -804,7 +804,7 @@ theorem admit_header_no_writer_probe (ctx : ProfileContext) (m : ProfileMode) (a
       · split <;> simp [hj]
       · simp [hj]
 
-/-- `admit_tie_identity_refused` (cross-lane W01/W02 tie case): on a copy route an equal-extent
+/-- On a copy route an equal-extent
 (`E = H`) response whose private header selects the Value branch and whose writer evidence is
 missing is refused under `.writer` with one check-4 writer comparison and one charge; the single
 pass was private header staging and no Value payload was copied. -/
@@ -1416,11 +1416,11 @@ theorem copy_exclusion_independent (ctx : ProfileContext) (a : Agreement) (f : F
     (d n : Nat) (res safe : Bool) (path : a.path = .copy d n res safe) :
     legalAccessOK ctx a {f with exclusive := false} =
       legalAccessOK ctx a {f with exclusive := true} := by
-  simp [legalAccessOK, payloadContained, path]
+  simp [legalAccessOK, payloadContained, backingFree, path]
 
 /-- The successful receive itself witnesses the current lease and the image up to padding:
 the stored bytes agree with the acquired image on the exact wire header and on every readable
-field span (`sameReadable`, P4-X7), never compared on padding bytes. -/
+field span (`sameReadable`), never compared on padding bytes. -/
 theorem receive_copy_installed (store : LeaseStore) (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation) (v : ImageView ctx m a)
@@ -1521,10 +1521,10 @@ private def demoCtx (r : Nat) (w : Option Nat) (s : Nat) (known : Bool := true) 
     ports := ⟨r, w, s, some .oneWay, false⟩, addressLimit := 2^64,
     serviceLevelKnown := known, peerWriter := some ⟨demoIdent, 1, none⟩ }
 
--- W04/P02: reader B, writer B, QM service on one-way ports: effective writer QM, refused.
+-- With reader B, writer B and a QM service on one-way ports, the effective QM writer fails.
 #guard setupNativeProfile (demoCtx 2 (some 2) 0) (demoAgr (.direct ⟨some 2, 2, false, 0⟩)) 0 ==
   some ⟨"demo", "Demo", .insufficientDirectWriter 2 0⟩
--- E05-03/B5: reader B, writer B, service A: refused.
+-- Reader B, writer B, service A: refused.
 #guard setupNativeProfile (demoCtx 2 (some 2) 1) (demoAgr (.direct ⟨some 2, 2, false, 1⟩)) 0 ==
   some ⟨"demo", "Demo", .insufficientDirectWriter 2 1⟩
 -- An unknown port writer is not masked by a trust record that states a known level.
@@ -1548,7 +1548,7 @@ private def demoCtx (r : Nat) (w : Option Nat) (s : Nat) (known : Bool := true) 
 #guard setupNativeProfile (demoCtx 2 (some 3) 3) (demoAgr (.direct ⟨some 2, 2, false, 2⟩)) 0 ==
   some ⟨"demo", "Demo", .trustInconsistent⟩
 
--- PRECHECK B07 / ODD-B-B14: one checked copy-route transition on an unprotected route with
+-- One checked copy-route transition on an unprotected route with
 -- definite 8-byte Values at destination 1024.
 private def copyDemo : Agreement := demoAgr (.copy 1024 64 true true)
 private def demoFrame (w : Option Writer) : Frame :=
@@ -1675,6 +1675,18 @@ private def direct : Path := .direct ⟨some 1,1,false,1⟩
 private def agreed (align : Nat) (path : Path) : Agreement :=
   let i := emptyId align
   {demoAgr path with expected := i, built := i, release := some ⟨i,0xf0e2,[],"e2e-native-v1"⟩}
+/-- Empty payload copies still require a private destination outside the record allocation. -/
+private def emptyCopy (addr cap : Nat) : Bool :=
+  let ctx := contextAt 1
+  let a := agreed 1 (.copy addr cap true true)
+  let make := fun src : MetadataSource => Frame.mk
+    ⟨[],⟨"pub",1,1,1,0x8001⟩,none,0xf0e2,true⟩ 64 0 ctx.peerWriter 1 0 false src
+  (acquireShared 16 ⟨0,4⟩ ⟨4,12⟩ true true (fun src => ⟨make src,rfl⟩)).any fun f =>
+    (transition ctx .plain a f none (fun _ => true)).report.outcome.isOk
+
+#guard !emptyCopy 48 0 && !emptyCopy 48 1 && !emptyCopy 49 0 &&
+       !emptyCopy 64 0 && emptyCopy 96 0
+
 private def replyFrame (align base : Nat) (control := false) : Frame :=
   let a := agreed align direct
   let id := (deriveID call.plan.key (svc 1)).getD 0
@@ -1742,7 +1754,7 @@ private def actualCharge : Option ProfileCharge :=
   !h.charged c.frame && d.count origin c.route .nativeShape == 1 &&
     d.count other c.route .nativeShape == 0 && d.posted.length == 1
 
-/-! ## W0D CP10: peer ABI judged before the copy, carried into judgement -/
+/-! ## Peer ABI judged before the copy, carried into judgement -/
 
 /-- Without a carried peer comparison `judgeChecked` is `judge`; with one it is `judge` whenever
 the carried comparison passed, so the comparison runs once. -/
@@ -1769,7 +1781,7 @@ theorem admitCopyChecked_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreem
   simp only [admitCopyChecked, admitCopy,
     judgeChecked_eq_judge ctx m a x control image dest writer carried peerCarried peerOK]
 
-/-- CP10 fix: a definite Value whose independent peer fingerprint is missing or mismatched is
+/-- A definite Value whose independent peer fingerprint is missing or mismatched is
 refused on acquired metadata with zero copy passes, no private image, no payload copy and one
 peer comparison. The zero-pass claim needs the definite-Value premise `precheck … = .ok .value`:
 an equal-extent response (`.tie`) is compared with its peer only after its private header
@@ -1783,7 +1795,7 @@ theorem admitFrameChecked_peer_zero_copy (ctx : ProfileContext) (m : ProfileMode
       t.report.probes.payloadCopies = 0 ∧ t.report.probes.peerComparisons = 1 := by
   simp [admitFrameChecked, value, peer, peerRefusal, profileReject]
 
-/-- The defect the checked chain closes: on a copy route the held `admitFrame` copies a
+/-- On a copy route, `admitFrame` copies a
 definite Value before `judge` refuses its missing or mismatched peer fingerprint. -/
 theorem admitFrame_peer_copies_first (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (copy : CopyObservation) {d cap : Nat} {res st : Bool}
@@ -1791,7 +1803,7 @@ theorem admitFrame_peer_copies_first (ctx : ProfileContext) (m : ProfileMode) (a
     (admitFrame ctx m a f copy).trace = [f.packet.bytes.length] := by
   simp [admitFrame, value, path]
 
-/-- P4-X6 pre-copy refusal: a copy-route frame whose setup-fixed destination overlaps a live copy
+/-- Pre-copy refusal: a copy-route frame whose setup-fixed destination overlaps a live copy
 lease is refused before the copy, with zero copy passes and no private image. -/
 theorem admitFrameChecked_destination_held (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (copy : CopyObservation) (live : DestinationLedger)
@@ -1832,7 +1844,7 @@ theorem admitFrameChecked_eq_admitFrame (ctx : ProfileContext) (m : ProfileMode)
       simp only [hf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
         admitCopyChecked_eq ctx m a x _ _ _ _ _ _ _ _ pc]
 
-/-! ## W0D P4-X1: the claim-threaded checked transition -/
+/-! ## The claim-threaded checked transition -/
 
 /-- The due-first commit of the held claim is the profile arbitration of the free state. -/
 theorem arbitrateStep_eq_commitHeldDueFirst {α : Type} (c : UPProtocol.Wires.Rpc.Client)
@@ -1864,7 +1876,7 @@ theorem transitionChecked_eq_transition (ctx : ProfileContext) (m : ProfileMode)
         simp only [arbitrateStep_eq_commitHeldDueFirst]
         rfl
 
-/-- CP10 regression on the checked-in counterexample: with a valid frame writer and only the
+/-- Regression on the checked-in counterexample: with a valid frame writer and only the
 peer ABI changed, the held transition copies 8 bytes before refusing, while the checked
 transition refuses with zero copy passes, no payload copy and the same agreement counter. -/
 theorem cp10_peer_mismatch_zero_copy_regression :
@@ -1898,7 +1910,7 @@ theorem transitionChecked_due (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.C
     t.report.outcome = .error .tie ∧ t.report.tieDebit = some .late ∧ t.trace = [] := by
   simp [transitionChecked, due]
 
-/-! ## W0D P4-X6: no two live copy leases alias one destination -/
+/-! ## No two live copy leases alias one destination -/
 
 /-- Exclusive custody: every live copy lease in the store has its destination recorded in the
 ledger, and the recorded live destinations are pairwise disjoint. -/
@@ -2013,7 +2025,7 @@ private theorem pairwise_mem_ne {β : Type} {R : β → β → Prop} :
       · exact .inr (hp.1 x hx')
       · exact pairwise_mem_ne hp.2 hx' hy' hne
 
-/-- P4-X6: along every legal custody history no two live copy leases at distinct keys
+/-- Along every legal custody history no two live copy leases at distinct keys
 (distinct source keys, or consecutive generations on one copy route) alias one writable
 destination. -/
 theorem custody_no_live_alias {h : ProfileCustodyHistory} (reach : CustodyReachable {} h)
@@ -2039,7 +2051,7 @@ theorem copy_route_second_install_refused (h : ProfileCustodyHistory) {l₁ l₂
     admitsDestination (addLive h.leases h.liveDest l₁) l₂ = false :=
   same_copy_route_second_refused p₁ p₂ pos vacant lv
 
-/-! ## W0D R2 `B2`: checked end-to-end acquisition, view and custody
+/-! ## Checked end-to-end acquisition, view and custody
 
 The checked transition is wired into acquisition, view and custody: `acquireCopyChecked` and
 `receiveCopyChecked` run `transitionChecked` against the live destination ledger of the custody
@@ -2220,7 +2232,7 @@ theorem receiveCopyChecked_destination_held (hist : ProfileCustodyHistory) (l : 
 /-- (`B2`, peer ABI) A definite Value (`precheck … = .ok .value`) with a missing or mismatched peer
 ABI is refused before the copy: no copy pass, no installation and no view, in every mode. An
 equal-extent response is outside this premise: on a copy route that reaches selection it costs one
-header pass before the peer refusal (`W0D-R4-2`), while a direct route or an earlier ledger
+header pass before the peer refusal, while a direct route or an earlier ledger
 refusal stages no header. -/
 theorem receiveCopyChecked_peer_refused (hist : ProfileCustodyHistory) (l : Lease)
     (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat)
@@ -2244,7 +2256,7 @@ theorem installAcquired_refused (hist : ProfileCustodyHistory) {ctx : ProfileCon
   · rename_i ok
     rcases bad with b | b
     · exact absurd ok.1 b
-    · rw [ok.2] at b
+    · rw [ok.2.1] at b
       cases b
   · rfl
 
@@ -2272,7 +2284,7 @@ theorem receiveCopyChecked_view (hist : ProfileCustodyHistory) (l : Lease) (ctx 
     cases hn
     obtain ⟨_, hv, hchk, _⟩ := validate_image_checked _ ctx m a x x.writer w hw
     have acq := acquireCopyChecked_some hist.liveDest ctx m a f now op created ttl copy x hx
-    refine ⟨.install hist l ok.2, ?_, ?_, ?_, ?_⟩
+    refine ⟨.install hist l ok.2.1, ?_, ?_, ?_, ?_⟩
     · rw [hv]; exact ok.1
     · rw [hv]
       unfold validateImage at hw
@@ -2336,16 +2348,16 @@ theorem checked_receive_regression :
       refused.2.1 == [] && refused.2.2.isNone) = true := by
   decide +kernel
 
-/-! ### Lease issuance from the checked acquisition (`W0D-R3-3`, Seat 1 `R2-B2-1`)
+/-! ### Lease issuance from the checked acquisition
 
 `receiveCopyChecked` takes an already produced lease. Producing it with the Wires-level `borrow`
 models a second, separate copy pass outside the checked trace. `receiveCopyIssued` issues the
 held lease from the checked acquisition's own private image (`acquiredLease`) only after the
 ledger and peer checks and only on that acquisition's accepted Value verdict, through the neutral
 Value judgement `issueJudged`, so the checked transition's trace is the trace of the whole receive,
-lease issuance included, and no refused acquisition holds a lease (`W0D-R4-1`). -/
+lease issuance included, and no refused acquisition holds a lease. -/
 
-/-- (`W0D-R3-3`, `W0D-R4-1`) The lease of a checked acquisition is the held copy lease of exactly
+/-- The lease of a checked acquisition is the held copy lease of exactly
 that acquisition's storage identity, path and private image, issued with no copy pass, and only
 when the acquisition's own verdict accepted a Value shape. -/
 theorem acquiredLease_spec {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
@@ -2364,7 +2376,7 @@ theorem acquiredLease_spec {ctx : ProfileContext} {m : ProfileMode} {a : Agreeme
     next => cases h
   next => cases h
 
-/-- (`W0D-R4-1`, refusal verdict) An acquisition whose own verdict is a refusal issues no lease,
+/-- (refusal verdict) An acquisition whose own verdict is a refusal issues no lease,
 although it holds the private image of its copy pass (for example after a post-copy check-1
 refusal or a judgement refusal of the private image). -/
 theorem acquiredLease_none_of_error {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
@@ -2372,14 +2384,14 @@ theorem acquiredLease_none_of_error {ctx : ProfileContext} {m : ProfileMode} {a 
     acquiredLease x = none := by
   simp [acquiredLease, h]
 
-/-- (`W0D-R4-1`, non-Value verdict) An acquisition accepted with a shape that carries no Value
+/-- (non-Value verdict) An acquisition accepted with a shape that carries no Value
 (a failed or control response) issues no lease. -/
 theorem acquiredLease_none_of_not_value {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
     (x : Acquired ctx m a) {shape : Shape} (h : x.verdict = .ok shape)
     (nv : shape.value = false) : acquiredLease x = none := by
   simp [acquiredLease, h, nv]
 
-/-- (`W0D-R4-1`) Every issued lease of an acquisition is the neutral judged issuance of that
+/-- Every issued lease of an acquisition is the neutral judged issuance of that
 acquisition's own identity, control data, writer evidence and private image. -/
 theorem acquiredLease_judged {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
     (x : Acquired ctx m a) (l : Lease) (h : acquiredLease x = some l) :
@@ -2485,7 +2497,7 @@ theorem precheck_plain_metadata (ctx : ProfileContext) (m : ProfileMode) (a : Ag
     exact encodingExit_matched a f.packet hx
   · exact .inl h0
 
-/-- (`W0D-R5-2`) Whenever admission holds a private image and accepts a Value shape, the neutral
+/-- Whenever admission holds a private image and accepts a Value shape, the neutral
 Value judgement accepts that image under the image's own storage identity, control data and
 writer evidence: neutral setup and plain metadata from the pre-acquisition pass, the destination
 capacity from legal access, the admitted extent, and the Value branch, writer, inner alignment and
@@ -2528,7 +2540,7 @@ theorem admitFrame_value_judged (ctx : ProfileContext) (m : ProfileMode) (a : Ag
         · rename_i cond
           exact absurd ⟨by simp [su], md, trivial, fit, by simp [ext, br], wm, al⟩ cond
 
-/-- (`W0D-R5-2`, Seat 3 `N2`, Seat 4 `S4-R4-NB2`) Completeness of judged issuance: every
+/-- Completeness of judged issuance: every
 acquisition whose own transition accepted a Value shape issues its held lease. With
 `acquiredLease_spec`, the strengthened neutral judgement refuses nothing that the acquiring
 transition accepted, on every mode (plain, protected ingress and protected reply). -/
@@ -2544,7 +2556,7 @@ theorem acquiredLease_isSome_of_value {ctx : ProfileContext} {m : ProfileMode} {
   simp only [acquiredLease, hv, val, ↓reduceIte, issueJudged, Option.isSome_map]
   exact pv
 
-/-- (`W0D-R5-2`) An acquisition issues a lease exactly when its own verdict accepted a Value
+/-- An acquisition issues a lease exactly when its own verdict accepted a Value
 shape. -/
 theorem acquiredLease_isSome_iff {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
     (x : Acquired ctx m a) :
@@ -2556,7 +2568,7 @@ theorem acquiredLease_isSome_iff {ctx : ProfileContext} {m : ProfileMode} {a : A
   · rintro ⟨shape, hv, val⟩
     exact acquiredLease_isSome_of_value x hv val
 
-/-- (`W0D-R5-1`, `S2-R4-1`) Every lease of an acquisition fits the destination interval it records
+/-- Every lease of an acquisition fits the destination interval it records
 for custody: its held image is no longer than the destination capacity, and it lies on an
 agreement that passed neutral setup. -/
 theorem acquiredLease_fits {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
@@ -2567,7 +2579,7 @@ theorem acquiredLease_fits {ctx : ProfileContext} {m : ProfileMode} {a : Agreeme
   have hj := acquiredLease_judged x l h
   exact ⟨(issueJudged_destination _ _ _ _ _ _ l hj).1, issueJudged_fits _ _ _ _ _ _ l hj⟩
 
-/-- (`W0D-R3-3`, single trace) The report and the copy trace of the lease-issuing receive are
+/-- (single trace) The report and the copy trace of the lease-issuing receive are
 those of the one checked transition: lease issuance adds no copy pass. -/
 theorem receiveCopyIssued_trace (hist : ProfileCustodyHistory) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
@@ -2593,7 +2605,7 @@ theorem receiveCopyIssued_eq_checked (hist : ProfileCustodyHistory) (ctx : Profi
     | none => simp [receiveCopyIssued, h, hl]
     | some l => simp [receiveCopyIssued, receiveCopyChecked, h, hl]
 
-/-- (`W0D-R3-3`, ledger overlap) With no pre-borrowed lease, a copy-route frame whose destination
+/-- (ledger overlap) With no pre-borrowed lease, a copy-route frame whose destination
 overlaps a held or deferred copy lease makes zero copy passes end to end: no pass, no lease, no
 installation and no view, in every mode. -/
 theorem receiveCopyIssued_destination_held (hist : ProfileCustodyHistory) (ctx : ProfileContext)
@@ -2608,7 +2620,7 @@ theorem receiveCopyIssued_destination_held (hist : ProfileCustodyHistory) (ctx :
   refine ⟨z.2, ?_⟩
   simp [receiveCopyIssued, acquireCopyChecked_none _ _ _ _ _ _ _ _ _ _ z.1]
 
-/-- (`W0D-R3-3`, `W0D-R4-2`, peer ABI) With no pre-borrowed lease, a definite Value
+/-- (peer ABI) With no pre-borrowed lease, a definite Value
 (`precheck … = .ok .value`) with a missing or mismatched peer ABI makes zero copy passes end to
 end: no pass, no lease, no installation and no view, in every mode. The zero-pass claim is scoped
 to that definite-Value premise. An equal-extent response (`P = E = H = 48`, classified `.tie`)
@@ -2627,7 +2639,7 @@ theorem receiveCopyIssued_peer_refused (hist : ProfileCustodyHistory) (ctx : Pro
   refine ⟨z.2, ?_⟩
   simp [receiveCopyIssued, acquireCopyChecked_none _ _ _ _ _ _ _ _ _ _ z.1]
 
-/-- (`W0D-R4-1`, refusal verdict) When the checked transition's own verdict is a refusal, the
+/-- (refusal verdict) When the checked transition's own verdict is a refusal, the
 lease-issuing receive issues, installs and exposes nothing, even after a copy pass: the
 acquisition holds the image but `acquiredLease` refuses it, so no custody history is returned. -/
 theorem receiveCopyIssued_refused_verdict (hist : ProfileCustodyHistory) (ctx : ProfileContext)
@@ -2649,7 +2661,7 @@ theorem receiveCopyIssued_refused_verdict (hist : ProfileCustodyHistory) (ctx : 
   | none => simp [receiveCopyIssued, h]
   | some x => simp [receiveCopyIssued, h, none_of x h]
 
-/-- (`W0D-R3-3`, custody) Every view of the lease-issuing receive rests on the checked
+/-- (custody) Every view of the lease-issuing receive rests on the checked
 transition's own copy pass and verdict, on the held lease issued from that acquisition's own image
 and storage identity, and on a legal exclusive custody step that installed exactly that lease. -/
 theorem receiveCopyIssued_view (hist : ProfileCustodyHistory) (ctx : ProfileContext)
@@ -2679,7 +2691,7 @@ theorem receiveCopyIssued_view (hist : ProfileCustodyHistory) (ctx : ProfileCont
   exact ⟨l, hl, (acquiredLease_spec x l hl).2.2.1, view.1, view.2.1, view.2.2.1, view.2.2.2.1,
     view.2.2.2.2⟩
 
-/-- (`W0D-R3-3`) Lease-issuing receives extend every legal custody history. -/
+/-- Lease-issuing receives extend every legal custody history. -/
 theorem receiveCopyIssued_reachable {hist : ProfileCustodyHistory}
     (reach : CustodyReachable {} hist) (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
@@ -2694,7 +2706,7 @@ private def issuedReceive (hist : ProfileCustodyHistory) (f : Frame)
     (ctx : ProfileContext := demoCtx 2 (some 2) 2) :=
   receiveCopyIssued hist ctx .plain copyDemo f none (fun _ => true)
 
-/-- (`W0D-R3-3`) End-to-end lease-issuing copy-route regression, with no pre-borrowed lease and
+/-- End-to-end lease-issuing copy-route regression, with no pre-borrowed lease and
 no `borrow`. From the empty custody history the first frame is copied once (trace `[8]`), and that
 single pass is the whole receive: its held lease is issued from the checked image and installed
 exclusively, and its view reads. A next-generation frame on the same copy route makes zero passes
@@ -2725,7 +2737,7 @@ theorem issued_receive_regression :
      refused.2.1 == [] && refused.2.2.isNone) = true := by
   decide +kernel
 
-/-- (`W0D-R4-1`) Lease-issuance refusal regression, with no `borrow`. A post-copy check-1 refusal
+/-- Lease-issuance refusal regression, with no `borrow`. A post-copy check-1 refusal
 (`.unstable` copy) makes its single pass (`[8]`) and its checked acquisition holds the image, but
 the acquisition's verdict is a refusal, so `acquiredLease` issues nothing and the receive returns
 no view or custody history. From the accepted acquisition of the valid frame the lease is issued,
@@ -2750,7 +2762,7 @@ theorem issued_refusal_regression :
        (issueJudged .plain copyDemo x.key x.control none x.image).isNone) = true := by
   decide +kernel
 
-/-- (`W0D-R4-2`) Equal-extent peer refusal on the checked lease-issuing receive. A response with
+/-- Equal-extent peer refusal on the checked lease-issuing receive. A response with
 `P = E = H = 48` on a copy route (`tiePath`) is classified `.tie`, not a definite Value, so the
 pre-copy peer comparison does not apply. With an empty custody history and a missing peer
 fingerprint, the checked transition stages the 48-byte private header in its single pass
@@ -2765,11 +2777,11 @@ theorem issued_tie_peer_header_pass :
        r.1.charge.map (·.counter) == some .nativeAgreement && r.1.completion.isNone) = true := by
   decide +kernel
 
-/-- (`W0D-R5-1`, Seat 2 `S2-R4-1`) Destination refusal regression of the judged issuer, with no
-`borrow`. Seat 2's exact case, the plain demo agreement at destination 1024 with capacity 0 and an
+/-- Destination refusal regression of the judged issuer, with no
+`borrow`. The plain demo agreement at destination 1024 with capacity 0 and an
 8-byte zero image under the demo identity, control data and matching writer, issues nothing, and
 neither does an undersized capacity of 4 bytes, an unreserved and unstable destination, a
-destination at address 0, or Seat 4's unset-up `.copy 0 0 false false` route with an empty image.
+destination at address 0, or an unconfigured `.copy 0 0 false false` route with an empty image.
 On the unprotected route an absent payload and a foreign identifier also
 issue nothing. The checked receive on the zero-capacity agreement is refused before the copy
 (trace `[]`, no view). The valid demo agreement still issues the held lease, which records the
@@ -2798,7 +2810,7 @@ private def emptyFrame : Frame :=
   ⟨⟨[], ⟨"pub", 1, 1, 1, 1⟩, none, 0xf0e2, true⟩, 64, 8, some ⟨emptyId 16, 1, none⟩, 1, 8, true,
     .owned⟩
 
-/-- (`W0D-R5-2`, Seat 3 `N2`) Completeness witnesses on two further routes, with no `borrow`.
+/-- Completeness witnesses on two further routes, with no `borrow`.
 On the protected reply copy route `.copy 192 48` an accepted equal-extent response makes its one
 48-byte pass, completes the call, issues its held lease from the checked image and installs one
 live destination; its view is returned. A valid empty Value of a zero-size type on a plain copy
@@ -2817,7 +2829,7 @@ theorem issued_completeness_regression :
        (h.leases v.acquired.key).any (fun l => l.owner == .held && l.bytes == []))) = true := by
   decide +kernel
 
-/-! ### `recordChecks`: remaining branches (v0.8.0, HOLD-076) -/
+/-! ### `recordChecks`: remaining branches -/
 
 /-- A union outside the Rust-only native domain is refused. -/
 theorem union_outside_domain (ctx : ProfileContext) (a : Agreement) (h : Nat)
@@ -2865,5 +2877,59 @@ theorem zero_copy_not_crossing_one_way (ctx : ProfileContext) (a : Agreement)
     (oneWay : twoWay ctx a = false) : recordChecks ctx a 0 = none := by
   have : ¬ w < ctx.ports.readerLevel := Nat.not_lt.mpr ge
   simp [recordChecks, dom, levels, eff, this, oneWay]
+
+theorem debit_exact (x : Arrival) (d : CheckedCharge x) :
+    (transitionChecked x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
+      x.created x.ttl x.copy x.before.liveDest).report.charge = some d.detail :=
+  d.issued
+
+theorem debit_once (xs : DebitHistory) (x : Arrival) (d : CheckedCharge x) :
+    postChecked (postChecked xs x d) x d = postChecked xs x d := by
+  unfold postChecked
+  split <;> simp_all
+
+/-- Another route cannot absorb this debit, even for an identical address and tenure. -/
+theorem debit_other_route (x y : Arrival) (dx : CheckedCharge x) (dy : CheckedCharge y)
+    (other : y.agreement.route ≠ x.agreement.route) :
+    postChecked [⟨y, dy⟩] x dx = [⟨x, dx⟩, ⟨y, dy⟩] := by
+  simp [postChecked, other]
+
+/-- Independent null-base refusals with distinct ordinals each contribute one debit. -/
+theorem debit_distinct_null (x y : Arrival) (dx : CheckedCharge x) (dy : CheckedCharge y)
+    (null : x.frame.base = 0) (fresh : y.arrivalId ≠ x.arrivalId) :
+    postChecked [⟨y, dy⟩] x dx = [⟨x, dx⟩, ⟨y, dy⟩] := by
+  simp [postChecked, null, fresh]
+
+#guard (sharedAt 128 true).any fun f =>
+  let ctx := demoCtx 2 (some 2) 2
+  !backingFree ctx f 48 8 && !backingFree ctx f 128 8 && backingFree ctx f 176 8
+
+#guard let x : Arrival := ⟨{}, demoCtx 2 (some 2) 2, .plain, copyDemo, demoFrame none,
+         none, true, none, none, .stable, 1⟩
+       (chargeChecked x).any fun d =>
+         d.detail.counter == .nativeAgreement && (postChecked (postChecked [] x d) x d).length == 1
+
+#guard let x : Arrival := ⟨{}, demoCtx 2 (some 2) 2, .plain, copyDemo, demoFrame none,
+         none, true, none, none, .stable, 1⟩
+       let y := { x with agreement.route := "other" }
+       let z := { x with frame.base := 0, frame.generation := 0 }
+       let w := { z with arrivalId := 2 }
+       (chargeChecked x).any fun dx => (chargeChecked y).any fun dy =>
+         (chargeChecked z).any fun dz => (chargeChecked w).any fun dw =>
+           let xs := postChecked (postChecked [] x dx) y dy
+           let zs := postChecked (postChecked xs z dz) w dw
+           xs.length == 2 && zs.length == 4 && (postChecked zs z dz).length == 4
+
+theorem no_spurious_charge (x : Arrival) (no : x.run.report.charge = none) :
+    chargeChecked x = none := by
+  unfold chargeChecked
+  split
+  · rfl
+  · grind
+
+theorem history_conservation (xs : DebitHistory) (x : Arrival) (d : CheckedCharge x) :
+    xs.length ≤ (postChecked xs x d).length ∧ (postChecked xs x d).length ≤ xs.length + 1 := by
+  unfold postChecked
+  split <;> simp
 
 end UPProtocol.Profile.Wires.Native

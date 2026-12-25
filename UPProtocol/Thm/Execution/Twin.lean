@@ -316,4 +316,16 @@ theorem publicationFields_tags (p : Publication) :
     (publicationFields p).map Basics.Field.tag = 1 :: p.data.toList.map (fun _ => 2) := by
   simp [publicationFields, Basics.Field.tag, Function.comp_def]
 
+theorem stale_never_replaces (ms : List Uri) (c : Cache) (p old : Publication)
+    (mode : Storage) (now : Nat) (found : c p.topic = some old)
+    (newer : old.id.created > p.id.created) : ingestChecked ms c p mode now = c := by
+  simp [ingestChecked, found, newer]
+
+#guard let p := event 12
+       let c := receive empty p
+       let test := fun q => ingestChecked [p.topic] c q .failed 20 p.topic == some p
+       test (event 11) && test { event 14 with ttl := 1 } &&
+         test { event 15 with id := ⟨0,0⟩ } &&
+         ingestChecked [p.topic] c { event 19 with ttl := 1 } .failed 20 p.topic == none
+
 end UPProtocol.Execution.Twin

@@ -1828,7 +1828,7 @@ private def asClientB (bs : Bytes) :=
   some (.wire .undeclaredID)
 #guard asClientB (arrival 4 []).payload == some (.wire .identityMismatch)
 
-/-- Re-register a composition's own `P_max` in its deployment policy (ODD-B-B11 fixture helper). -/
+/-- Re-register a composition's own `P_max` in its deployment policy. -/
 private def ceil {α : Type} (d : Composition α) (n : Nat) : Composition α :=
   let ceilings := d.policy.ceilings.map fun p => if p.1 = d.outer then (p.1, n) else p
   {d with maxExtent := n, policy := {d.policy with ceilings}}
@@ -2034,8 +2034,8 @@ open UPProtocol.Wires.Native
 #guard advance (.bounded ⟨10, some 10⟩ none) .wake == .pending
 #guard advance (.bounded ⟨10, some 11⟩ none) .wake == .expired
 
--- Tier-1B regression (`req~wire-native-deadline-acceptance-events~4` &
--- `req~wire-e2e-native-profile-v1~2`): nested wait expiry maps to enclosing `.failed`, an already
+-- Under `req~wire-native-deadline-acceptance-events~4` and
+-- `req~wire-e2e-native-profile-v1~2`, nested wait expiry maps to enclosing `.failed`, an already
 -- committed enclosing outcome is immutable, and over-aligned zero-size (`N=0, A=64, H=48`)
 -- separates Response Value (`E=64`) from header-only Control (`H=48`). The branch check reuses
 -- the valid in-scope agreement and the WV12 (64-byte Value) and WV14 (48-byte Control) packets,
@@ -2063,7 +2063,7 @@ private def t1bBranch (status : Nat) (bs : Bytes) : Option Shape :=
         ((writeOnce (.granted .owned (extent a 48)) a 48 bs).bind transmit) == some (.sent 1)
 #guard (writeOnce (.granted .owned 48) t1bZeroAgr 48 wv14).isNone
 
--- Tier-1B regression (W05), re-based on PRECHECK B08 / ODD-B-B08: the copy acquisition makes its
+-- The copy acquisition makes its
 -- single private image from the admitted source, and a later mutation of the shared source
 -- changes nothing read through the retained lease; no caller can substitute bytes.
 private def t1bLay : Layout := .field "v" 0 2 2 (.scalar .u16 1 2)
@@ -2102,7 +2102,7 @@ private def t1bCopyShort : Frame :=
 #guard (borrow .plain t1bCopyAgr t1bCopyShort .idle).loan.isNone &&
   (borrow .plain t1bCopyAgr t1bCopyShort .idle).copies.isEmpty
 
--- Tier-1B regression (W08): serialized reply checks membership before evaluating the time
+-- A serialized reply checks membership before evaluating the time
 -- verdict; an undeclared sender stops at `[.membership]` even when the wall clock read fails.
 private def t1bRespKey : RouteKey := ⟨.response, 257, none, .named "srv.example"⟩
 private def t1bPlan : Plan :=

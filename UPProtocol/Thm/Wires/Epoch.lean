@@ -396,7 +396,7 @@ theorem strict_no_candidate (p : Policy) (r : Reference) (i : Nat) (pol : eligib
   · omega
 
 -- ============================================================================
--- SPW-3: Universal branch and boundary theorems for wireTrace
+-- Universal branch and boundary theorems for wireTrace
 -- ============================================================================
 
 /-- An ineligible policy always causes `wireTrace` to return `none`. -/

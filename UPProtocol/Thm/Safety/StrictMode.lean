@@ -45,7 +45,7 @@ import UPProtocol.Spec.Safety.StrictMode
 
 namespace UPProtocol.Safety
 
-/-! ## Non-blank provenance and evidence names (`W0C2-SAF-01` hardening, `CL-4B`, `RT-13`) -/
+/-! ## Non-blank provenance and evidence names -/
 
 /-- The empty string names nothing. -/
 @[simp] theorem nonBlank_empty : nonBlank "" = false := rfl
@@ -423,12 +423,18 @@ theorem budget_dispatch (m : Mode) (peers : List Route) (f : Finding)
         refine ⟨rfl, id, rfl, ?_⟩
         cases m <;> simp [dispatch]
 
-/-- Equality with the budget passes and a deadline-less endpoint never fails. -/
+/-- A zero period cannot make a finite deadline appear to fit. -/
+theorem zero_period_refused (limit : Nat) (r : Route) (t : Timing)
+    (deadline : r.requested.timing = some t) (bad : t.clock.nsPerTick = 0) :
+    failsBudget limit r = true := by simp [failsBudget, deadline, bad]
+
+/-- Equality with a valid time base passes. A deadline-less endpoint never fails. -/
 theorem budget_equality_passes (limit : Nat) (r : Route) (t : Timing)
-    (deadline : r.requested.timing = some t) (fits : t.detection = some limit) :
+    (deadline : r.requested.timing = some t) (fits : t.detection = some limit)
+    (valid : t.clock.nsPerTick ≠ 0) :
     failsBudget (limit * t.clock.nsPerTick) r = false ∧
       failsBudget (limit * t.clock.nsPerTick) { r with requested.timing := none } = false := by
-  simp [failsBudget, deadline, fits]
+  simp [failsBudget, deadline, fits, valid]
 
 /-- Every reached record enters the report, even if a separate mandatory check failed. -/
 theorem reached_reported (m : Mode) (r : Route) (e : Evidence) (i : Issue)
@@ -1324,10 +1330,10 @@ theorem blank_extension_refused (m : Mode) (r : Route) (e : Evidence) (id rev : 
     exact List.mem_append_left _ (List.mem_append_right _ inner)
   exact strict_refuses m r e _ fm (by simp [Trigger.place, t]) strict
 
-/-- Admission in Enforce/Locked entails full compatibility and runnable-context coverage for a
+/-- Admission in any mode entails full compatibility and runnable-context coverage for a
 cited package of an assured route (`req~ssr-package-compatibility-contexts~1`). -/
 theorem admitted_context_coverage (m : Mode) (r : Route) (e : Evidence)
-    (_strict : m = .enforce ∨ m = .locked) (claimed : r.assurance.isSome)
+    (claimed : r.assurance.isSome)
     (ok : (buildRoute m r e).error = none) :
     ∃ id rev row c,
       Source.package id rev ∈ r.sources ∧
@@ -1379,8 +1385,8 @@ theorem omitted_matches_default (d : SharedDefaults) (q : QoS) :
     SharedDecl.resolve d {} q =
       SharedDecl.resolve d ⟨some d.reliable, some d.dropOldest, some d.history⟩ q := rfl
 
-/-! ## Named `QoS` capability mismatches across all seven `QoS` fields (`W0C2-SAF-02`,
-`Opus F-01`, `Opus F-03`) -/
+/-! ## Named `QoS` capability mismatches
+across all seven `QoS` fields -/
 
 /-- `qosMismatches` is empty if and only if every one of the seven `QoS` fields agrees
 (`req~ssr-mode-entry-refusal-names-setting~1`). -/
@@ -1430,7 +1436,7 @@ theorem qos_mismatch_injective_and_distinct_from_capability (s₁ s₂ : QoSSett
   · intro h; cases h; exact hNe rfl
   · intro h; cases h
 
-/-! ## `SPW-4-SAFETY`: universal laws for `selectMode`, `Ack.revisions`, `Ack.singleRevision`,
+/-! ## Universal laws for `selectMode`, `Ack.revisions`, `Ack.singleRevision`,
 `Route.claimConfigurations`, `conflicts`, `UseSite.wrongBinding`, `earlyClock`,
 and `ClaimSupport.missing` -/
 
@@ -1761,7 +1767,7 @@ theorem claimSupport_missing_none_timing (r : Route) (c : ClaimSupport) (e : Evi
     ClaimSupport.missing r .timing c e others = none := by
   simp [ClaimSupport.missing, hp, hr, hf, hrec, hsrc, hcfg, hcfgMem, hcert, Field.toOption]
 
-/-! ### `Finding.requirements`: every rule branch (v0.8.0, HOLD-018) -/
+/-! ### `Finding.requirements`: every rule branch -/
 
 /-- A refused neither-ASIL finding carries the refusal classification and both naming rules. -/
 theorem requirements_neither_refused (f : Finding)

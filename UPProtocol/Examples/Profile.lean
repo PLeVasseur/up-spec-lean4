@@ -1624,7 +1624,7 @@ private def aged : UPProtocol.Wires.Rpc.Clocks := ⟨some 90, some 1, some 80, t
   v.update.call.openCall && v.update.call.advisory.isNone &&
     v.update.call.last == some .responseAge
 
--- H3-03 regression. A frame from an undeclared empty-authority sender that arrives strictly
+-- A frame from an undeclared empty-authority sender that arrives strictly
 -- after D, or with a failed wall read, never reaches membership. The due call expires first
 -- under the refusal it already had, the frame is the one execution debit `late`, and no frame
 -- debit is posted. At exactly D the same frame is still the membership refusal.
@@ -1657,7 +1657,7 @@ private def strayNative (wall : Option Nat) :=
     r.client.any fun u => u.call.openCall && u.call.last == some .membership &&
       u.timeout.isNone
 
--- Tier-1B regression (W04/E05-03). Effective writer integrity is the minimum across the
+-- Effective writer integrity is the minimum across the
 -- service's level and every capable writer, and becomes unknown if any writer is unknown.
 #guard effectiveWriter { c3 with
     ports := { c3.ports with serviceLevel := 3, writerLevel := some 2 },
@@ -1666,7 +1666,7 @@ private def strayNative (wall : Option Nat) :=
     ports := { c3.ports with serviceLevel := 3, writerLevel := some 2 },
     otherWriters := [none] } == none
 
--- Tier-1B regression (W14). `deployment.native` is the sole native agreement.
+-- Only `deployment.native` establishes a native agreement.
 -- Built-in `0xF0E2` is never exempt when unagreed, and conflicting record agreements fail setup.
 #guard (setupNativeProfile { c3 with record := ⟨profileName, 0xf0e2, none⟩ }
     (ag direct) 48).map (·.cause) == some (.identifierUnagreed 0xf0e2)
@@ -1675,8 +1675,8 @@ end WireChecks
 
 /-! ## 6. Callback teardown and bounded route pulls -/
 
-section Tier1BTransportRegressions
--- Tier-1B regression (T01). Teardown checks the outside callback barrier before the closed-route
+section CallbackTeardownAndPulls
+-- Teardown checks the outside callback barrier before the closed-route
 -- no-op. An outside repeat close on an already-closed route still waits while a callback runs,
 -- whereas a self-close completes immediately without waiting for itself.
 private def t1bCb : Callback := ⟨1, ⟨⟨0, 0, 0⟩, 1⟩⟩
@@ -1685,7 +1685,7 @@ private def t1bClosedRunning : Port := { closed := true, running := some t1bCb }
   (control h t1bClosedRunning .library .close none).1 == none &&
   (control h t1bClosedRunning .library .close (some t1bCb)).1 == some .ok
 
--- Tier-1B regression (T11). `pullCall` keeps a refused head's charge while advancing to deliver
+-- `pullCall` keeps a refused head's charge while advancing to deliver
 -- the next admitted sample, and distinguishes genuine `H` exhaustion from `.empty`/`.workLimit`.
 private def t1bPullRoute : Route :=
   { number := 7, source := srcUri, storage := .zeroCopy,
@@ -1809,11 +1809,11 @@ private def pullAcross (retire : Bool) : Bool :=
       (last.bank.endpoints[0]?.map Endpoint.incoming) == some [(1, some 7)]
   | _, _, _ => false
 
-end Tier1BTransportRegressions
+end CallbackTeardownAndPulls
 
-section Wave0CProfileRegressions
+section LifetimeAndCapacityChecks
 
-/-! ## Wave 0C profile regressions -/
+/-! ## Profile regressions -/
 
 -- A callable with no documented no-use point is never freeable, even after the receiver has
 -- drained its queue and completed every return. A documented point frees it once passed.
@@ -1835,7 +1835,7 @@ section Wave0CProfileRegressions
 -- The E03 pairing check also passes at a 32-bit address ceiling rebuilt with
 -- `withAddressMax`, but that pass is arithmetic only. A 32-bit target or a bare release label
 -- never carries the profile claim. A 32-bit width set by structure update keeps the 64-bit
--- object ceiling, is incoherent and is refused with `.width` (RTFIX-A `RT-07`).
+-- object ceiling, is incoherent and is refused with `.width`.
 private def recordedBuild (bits : Nat) : ReleaseEvidence :=
   { abiBits := bits, label := "0.9.3", lockfile := some "Cargo.lock", patchOrder := some [] }
 
@@ -1904,13 +1904,13 @@ private def e03FullGrant (closed : Bool) (size : Nat) : Option UCode := do
         | none => false
       | (none, _) => false
 
-end Wave0CProfileRegressions
+end LifetimeAndCapacityChecks
 
-section RtfixARegressions
+section ReceiveOnlyArena
 
-/-! ## Wave 0C red-team hardening A regressions -/
+/-! ## Profile boundary cases -/
 
-/-- Owned pull route of the receive-only `CL-2B` scenario. -/
+/-- Owned pull route of the receive-only scenario. -/
 private def rtOwnedRoute : Route :=
   { number := 21, source := ⟨"ecu1", 0x100, 1, 1, 0x8001⟩, storage := .owned,
     delivery := .pull, wire := .serialized, encoding := 1, maxBytes := 32, alignment := 8,
@@ -1939,7 +1939,7 @@ private def rtQueued (bound : Option Route) : Option BudgetedArena :=
           bound, next := 1, live := [(0, .middleware rtOwnedMsg)],
           port := { queued := [⟨⟨rtOwnedRoute.number, 0, 1⟩, 0⟩] } } }
 
--- `CL-2B`: setup binds even a receive-only arena, so the charged frame is readable,
+-- Setup binds even a receive-only arena, so the charged frame is readable,
 -- releasable and forgettable, and its return restores the credit for the next receive.
 #guard (rtQueued none).any fun s => (rtQueued (some s.handle.core.route)).any fun b =>
   (admitProfileRoute .receive rtOwnedRoute rtOwnedCap).any fun h =>
@@ -1956,18 +1956,18 @@ private def rtQueued (bound : Option Route) : Option BudgetedArena :=
           (completeReturn b2 id).toOption.any fun b3 => chargedReceivers b3 == 0)
     | (none, _) => false
 
--- `CL-2B` flipped: a supplied arena left unbound is `NOT_FOUND` before any credit is taken,
+-- A supplied arena left unbound is `NOT_FOUND` before any credit is taken,
 -- so no charge can be trapped unreadable and unreleasable.
 #guard (rtQueued none).any fun s =>
   chargedReceivers s == 0 && match receiveBudgeted s 0 false with
     | .error (.transportError .notFound) => true
     | _ => false
 
-end RtfixARegressions
+end ReceiveOnlyArena
 
-section RtfixACL3ARegressions
+section ProtectedResponsePrecedence
 
-/-! ## Wave 0C red-team hardening A: `CL-3A` protected response precedence -/
+/-! ## Protected response precedence -/
 
 open UPProtocol.Execution
 open UPProtocol.Execution.Rpc
@@ -2050,6 +2050,7 @@ private theorem rt3SetupOk : Native.setup rt3Agr 48 = none := by
     UPProtocol.Wires.Rpc.Deployment.valid, UPProtocol.Wires.Rpc.privateGrammarsConsistent,
     UPProtocol.Wires.Rpc.deploymentGrammars, Native.width, Native.ordered, Native.positions,
     Native.readable, guard, Option.bind, List.range']
+  rfl
 
 /-- Protected native configuration on the same plan. -/
 private def rt3Nat : Protection :=
@@ -2085,8 +2086,8 @@ private def rt3NatReply (id : Nat) : UPProtocol.Wires.Bytes :=
 #guard E2E.bindSource rt3Plan (rawFields rt3Inst0) == .invalidMetadata
 #guard (rt3SerReply 0xDEADBEEF).length == 49 && 0xDEADBEEF ∉ rt3IDs.declared
 
--- `CL-3A` flipped (`req~wire-e2e-corrupt-first~1`): a corrupt frame is corrupt and an
--- oversized frame is `.encoding` whatever sender it names. Serialized and native agree.
+-- Under `req~wire-e2e-corrupt-first~1`, both formats report corruption before sender
+-- checks. A serialized frame over the size limit fails earlier with `.encoding`.
 #guard [rt3Bad, rt3Inst0, rt3Method].all fun src =>
   rt3Code (verifyResponse rt3Ser (rt3Ev src) (.serialized 0xf001 [0, 1, 2, 3] true)) ==
       some .wireCorrupt &&
@@ -2102,8 +2103,8 @@ private def rt3NatReply (id : Nat) : UPProtocol.Wires.Bytes :=
 #guard rt3Code (verifyResponse rt3Ser (rt3Ev rt3Bad)
     (.serialized 0xf001 (List.replicate 81 0) true)) == some .encoding
 
--- `CL-3A` flipped (`req~wire-e2e-undeclared-before-mismatch~1`): an intact frame from an
--- unbindable sender naming an undeclared Data-ID is undeclared on both wires.
+-- Under `req~wire-e2e-undeclared-before-mismatch~1`, both formats reject an intact frame
+-- with an undeclared Data-ID as `.undeclaredId` even when the sender cannot be bound.
 #guard [rt3Bad, rt3Inst0].all fun src =>
   rt3Code (verifyResponse rt3Ser (rt3Ev src)
       (.serialized 0xf001 (rt3SerReply 0xDEADBEEF) true)) == some .undeclaredId &&
@@ -2123,11 +2124,11 @@ private def rt3NatReply (id : Nat) : UPProtocol.Wires.Bytes :=
 #guard rt3Code (verifyResponse rt3Ser (rt3Ev rt3Method)
     (.serialized 0xf001 (rt3SerReply 0xDEADBEEF) true)) == some .undeclaredId
 
-end RtfixACL3ARegressions
+end ProtectedResponsePrecedence
 
-section RtfixACL2CRegressions
+section ClosedPoolWipe
 
-/-! ## Wave 0C red-team hardening A: `CL-2C` wipe before a closed-pool slot return -/
+/-! ## Wipe before a closed-pool slot return -/
 
 /-- Fresh E03 pool for the checked channel. -/
 private def rt2cPool : MappedPool :=
@@ -2143,9 +2144,9 @@ private def rt2cWritten (close : Bool) :
         { st1 with pool := MappedPool.step e03SendHandle.core st1.pool (.control .close none) }
       else st1
 
--- `CL-2C` flipped (`req~ssr-binding-iceoryx2-frame-wipe~1`): after a local close nothing links
--- and the publish is a `frameInvalid` preflight. Nothing is submitted, the token stays under
--- write authority, and the only exit wipes the whole region to zero before the slot returns.
+-- Under `req~ssr-binding-iceoryx2-frame-wipe~1`, a local close makes publication fail
+-- with `.frameInvalid` before submission. The writer retains control of the token until
+-- returning the unsent slot, which wipes the entire region before releasing it.
 #guard (rt2cWritten true).any fun st =>
   st.pool.toPool.port.closed && st.region.take 4 == [0, 0x61, 0x62, 0x63] &&
     (match e03CheckedChannel.publishTransmit st with
@@ -2164,11 +2165,11 @@ private def rt2cWritten (close : Bool) :
   | .ok out => out.code == .ok && out.frame.region.take 4 == [0, 0x61, 0x62, 0x63]
   | .error _ => false
 
-end RtfixACL2CRegressions
+end ClosedPoolWipe
 
-section RtfixACL2ARegressions
+section EvidenceAndRepresentationBounds
 
-/-! ## Wave 0C red-team hardening A: `CL-1A` / `CL-2A` / `RT-07` / `RT-08` -/
+/-! ## Evidence and representation bounds -/
 
 /-- 8-bit variable-size E03 route (`maxBytes = 144`) and its capability. -/
 private def rt2aRoute8 : Route := { e03Route with maxBytes := 144, fixed := false, slots := 1 }
@@ -2182,7 +2183,7 @@ private def rt2aHandle8 : Option ProfileHandle :=
 private def rt2aBase64 : UPProtocol.Transport.Iceoryx2.Limits :=
   { order := .littleEndian, alignment := 8, metadata := 16, payload := 144 }
 
--- `CL-2A` flipped: struct-updated 32-bit and 8-bit widths are incoherent and refused at the
+-- Struct-updated 32-bit and 8-bit widths are incoherent and refused at the
 -- pairing check, so `BoundChannel.bind` refuses them; the rebuilt widths are coherent.
 #guard !({ e03Limits with addressMax := 2^32 - 1 } :
   UPProtocol.Transport.Iceoryx2.Limits).coherent
@@ -2202,7 +2203,7 @@ private def rt2aBase64 : UPProtocol.Transport.Iceoryx2.Limits :=
     -- The rebuilt 8-bit envelope cannot hold the 167-byte region under the signed cap.
     checkLimitsForHandle (rt2aBase64.withAddressMax 255) h.core == some .width
 
--- `CL-2A` / `RT-08` flipped: incoherent or unsigned 64-bit limits and blank evidence never
+-- Incoherent or unsigned 64-bit limits and blank evidence never
 -- claim; the recorded unpatched build and a named patch order still do.
 #guard !profileClaim (recordedBuild 64) { e03Limits with objectMax := 2^64 - 1 }
   e03SendHandle.core
@@ -2218,6 +2219,11 @@ private def rt2aBase64 : UPProtocol.Transport.Iceoryx2.Limits :=
   e03SendHandle.core
 #guard profileClaim (recordedBuild 64) e03Limits e03SendHandle.core
 
-end RtfixACL2ARegressions
+end EvidenceAndRepresentationBounds
+
+open UPProtocol.Profile.Wires.Native in
+/-- A checked refusal on an empty route ledger installs exactly one attributable debit. -/
+theorem first_debit (x : UPProtocol.Profile.Wires.Native.Arrival) (d : CheckedCharge x) :
+    postChecked ([] : DebitHistory) x d = [⟨x,d⟩] := rfl
 
 end UPProtocol.Profile.Examples

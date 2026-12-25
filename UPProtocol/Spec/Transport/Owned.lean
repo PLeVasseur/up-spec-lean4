@@ -288,4 +288,17 @@ def readHeld (h : Handle) (a : Arena) (id : Nat) (typed : Bool) (decode : Decode
     | some m => readFrame h m typed decode
     | none => ⟨.failedPrecondition,0,none⟩
 
+/-- Checked entry point for a bound Owned arena. Select exactly once before allocating
+the private copy. Unknown and foreign routes cannot consume queue entries. -/
+def receiveChecked (h : Handle) (a : Arena) (i : Nat) (push : Bool) (event := Signal.normal) :
+    Except UCode (Option Nat × Arena) := do
+  if !routeMatches h a || a.bound != some h.route then throw .notFound
+  let (t,p) ← takeNextChecked h a.port i push event
+  let some ticket := t | return (none,a)
+  let src := ticket.key.index
+  let some (.middleware m) := a.live.lookup src | throw .dataLoss
+  if src ≥ a.next || ticket.key.route != h.route.number || !h.route.accepts m then
+    throw .dataLoss
+  return (some a.next, collect (copyTo { a with port := p } src m (.receiver m ticket)))
+
 end UPProtocol.Transport.Owned

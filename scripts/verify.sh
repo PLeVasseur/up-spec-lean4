@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PYTHONDONTWRITEBYTECODE=1
 export PATH="$HOME/.elan/bin:$PATH"
-export TMPDIR="${TMPDIR:-/var/tmp}"
+# A private directory protects both receipts. Reject a relative or untrusted parent.
+tmp_parent="${TMPDIR:-/var/tmp}"
+python3 -B - "$tmp_parent" <<'PY0'
+import os
+import stat
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_absolute() or not p.is_dir():
+    raise SystemExit("Invalid verification temporary directory")
+for component in (p.resolve(), *p.resolve().parents):
+    s = component.stat()
+    if s.st_uid not in (0, os.geteuid()) or (s.st_mode & 0o022 and not s.st_mode & stat.S_ISVTX):
+        raise SystemExit("Untrusted verification temporary directory")
+PY0
+TMPDIR="$(mktemp -d -- "$tmp_parent/up-spec-verify.XXXXXXXX")"
+export TMPDIR
+trap 'rm -rf -- "$TMPDIR"' EXIT
 
 checker=(python3 -B scripts/check_layering.py)
 pin=()
@@ -10,7 +28,7 @@ if [[ -n "${UP_SPEC_TREE:-}" ]]; then
   pin=(--spec-tree "$UP_SPEC_TREE")
 fi
 
-echo "[1/6] Checking line width (<= 100 cols), Spec computability, and forbidden constructs..."
+echo "[1/6] Checking line width (<= 100 cols), Spec computability, forbidden constructs and the pinned Safety audit..."
 "${checker[@]}" --source-scan
 
 echo "[2/6] Checking the L1 import DAG, Spec evidence, source roles, pins and citations..."
@@ -22,7 +40,8 @@ fi
 echo "[3/6] Running lake build (zero errors, zero warnings required)..."
 BUILD_LOG="$(mktemp "${TMPDIR}/up-spec-lean4-build.XXXXXX.log")"
 ELAB_EDGES="$(mktemp "${TMPDIR}/up-spec-lean4-elab-edges.XXXXXX.tsv")"
-trap 'rm -f "$BUILD_LOG" "$ELAB_EDGES"' EXIT
+export ELAB_EDGES
+
 
 # Keep the exit status (pipefail) and reject diagnostics even on a successful invocation.
 run_clean() {
@@ -46,8 +65,13 @@ echo "[5/6] Kernel-level Lean.collectAxioms audit and elaborated import-graph pa
 # the Lean kernel's elaborated direct UPProtocol.* import edges match check_layering.py exactly.
 EXPECTED_MODULES="$(python3 -B - <<'PY2'
 import glob
+import sys
+sys.path.insert(0, "scripts")
+import check_layering as check
 mods = sorted({"UPProtocol"} | {p[:-5].replace("/", ".")
               for p in glob.glob("UPProtocol/**/*.lean", recursive=True)})
+if any(not check.MOD_NAME_RE.fullmatch(m) for m in mods):
+    raise SystemExit("Invalid Lean module name")
 print(", ".join("`" + m for m in mods))
 PY2
 )"
@@ -428,7 +452,8 @@ ${SPEC_SITES}
             elabLines := elabLines.push s!"{m}\t{imp.module}"
             if Name.getRoot imp.module == \`UPProtocol then
               elabProject := elabProject + 1
-  IO.FS.writeFile "${ELAB_EDGES}" (String.intercalate "\n" elabLines.toList ++ "\n")
+  let some edges ← IO.getEnv "ELAB_EDGES" | throwError "Missing edge output path"
+  IO.FS.writeFile edges (String.intercalate "\n" elabLines.toList ++ "\n")
   IO.println s!"ELAB_IMPORT_EDGES={elabProject} ELAB_DIRECT_IMPORTS_ALL={elabLines.size}"
   let mut counts : Std.HashMap String Nat := {}
   let mut total := 0

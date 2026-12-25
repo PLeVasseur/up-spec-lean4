@@ -178,7 +178,7 @@ def servicesReady (g : Graph) : Bool :=
 
 /-- Reserve independent dispatch roots for every charge, even under one owner class. -/
 def coversSlots (g : Graph) (slots : Nat) : Bool :=
-  (List.range slots).all fun i =>
+  slots != 0 && (List.range slots).all fun i =>
     [Owner.element, Owner.binding].all fun o =>
       g.paths.any fun p => decide (p.operation = .release o ∧ p.index = i)
 

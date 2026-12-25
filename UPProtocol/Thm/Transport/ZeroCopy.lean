@@ -39,55 +39,110 @@ namespace UPProtocol.Transport.ZeroCopy
 /-- The checked observer never changes the legacy state transition. -/
 theorem stepChecked_state (h : Handle) (p : Pool) (e : Event) :
     (stepChecked h p e).2 = step h p e := by
+  by_cases bound : p.bound = (h.route, h.capability)
+  case neg => simp [stepChecked, step, bound]
+  simp only [stepChecked, step, ite_eq_right (not_not_intro bound)]
   cases e with
   | grant n m =>
-    cases hg : grant h p n m <;> simp [stepChecked, step, hg, Except.toOption, Option.getD]
+    cases hg : grant h p n m <;> simp [hg, Except.toOption, Option.getD]
   | edit k op =>
-    cases he : edit h p k op <;> simp [stepChecked, step, he]
+    cases he : edit h p k op <;> simp [he]
   | send k route event =>
-    simp [stepChecked, step]
+    rfl
   | giveBack k =>
-    cases hb : giveBack h p k <;> simp [stepChecked, step, hb]
+    cases hb : giveBack h p k <;> simp [hb]
   | receive i push event =>
-    cases hr : takeNext h p.port i push event <;>
-      simp [stepChecked, step, hr, Except.toOption, Option.getD]
+    cases hr : takeNextChecked h p.port i push event <;>
+      simp [hr, Except.toOption, Option.getD]
   | drop t =>
-    cases hd : drop h p.port t <;> simp [stepChecked, step, hd]
+    cases hd : drop h p.port t <;> simp [hd]
   | complete t =>
-    cases hc : cleanup p.port t <;> simp [stepChecked, step, hc]
+    cases hc : cleanup p.port t <;> simp [hc]
   | control cmd caller =>
     cases hc : control h p.port .library cmd caller with
     | mk code port =>
-      cases code <;> simp [stepChecked, step, hc]
+      cases code <;> simp [hc]
   | returned =>
     rfl
+
+/-- The refusal precedes every port transition, including cleanup and callback return. -/
+theorem step_mismatch (h : Handle) (p : Pool) (e : Event)
+    (bad : p.bound ≠ (h.route, h.capability)) :
+    stepChecked h p e = (.code .notFound, p) ∧ step h p e = p := by
+  simp [stepChecked, step, bad]
+
+/-- No ticket can be emitted or dequeued through an unrelated route or capability. -/
+theorem receive_mismatch (h : Handle) (p : Pool) (i : Nat) (push : Bool) (ev : Signal)
+    (bad : p.bound ≠ (h.route, h.capability)) :
+    stepChecked h p (.receive i push ev) = (.code .notFound, p) ∧
+      step h p (.receive i push ev) = p :=
+  step_mismatch h p _ bad
+
+/-- An unrelated close cannot initiate a sweep or charge a physical return. -/
+theorem close_mismatch (h : Handle) (p : Pool) (caller : Option Callback)
+    (bad : p.bound ≠ (h.route, h.capability)) :
+    stepChecked h p (.control .close caller) = (.code .notFound, p) ∧
+      step h p (.control .close caller) = p ∧
+      (stepChecked h p (.control .close caller)).2.returns = p.returns := by
+  obtain ⟨checked, raw⟩ := step_mismatch h p (.control .close caller) bad
+  exact ⟨checked, raw, by rw [checked]⟩
+
+#guard let r : Route := { number := 91, source := ⟨"",1,1,1,32769⟩, storage := .zeroCopy,
+                           delivery := .borrowed, slots := 1 }
+       let c : Capability := { storage := .zeroCopy }
+       let m : Message := { id := ⟨0,0⟩, kind := .publish, source := r.source }
+       let t : Ticket := ⟨⟨91,0,1⟩,0⟩
+       let p : Pool := { bound := (r,c), cells := [⟨1,.shared m⟩],
+                         port := { queued := [t], active := true, sink := some 5 } }
+       (admitRoute r c).any fun owner =>
+         (admitRoute { r with number := 92, delivery := .pull } c).any fun other =>
+           let take := Event.receive 0 false .normal
+           let stop := Event.control .close none
+           consistent owner p && stepChecked other p take == (.code .notFound,p) &&
+             step other p take == p && stepChecked other p stop == (.code .notFound,p) &&
+             step other p stop == p && (stepChecked owner p stop).2.returns == 1 &&
+             (step owner p (.receive 0 true .normal)).port.running == some ⟨5,t⟩
 
 /-- Even a send which consumes a grant on error exposes its exact status and successor. -/
 theorem stepChecked_send (h : Handle) (p : Pool) (k : Key) (r : Nat) (ev : Signal) :
     stepChecked h p (.send k r ev) =
-      (.code (submit h p k r ev).1, (submit h p k r ev).2) := rfl
+      (.code (submit h p k r ev).1, (submit h p k r ev).2) := by
+  by_cases bound : p.bound = (h.route, h.capability)
+  · simp [stepChecked, bound]
+  · cases closed : p.port.closed <;>
+      simp [stepChecked, bound, submit, closed, giveBack, lookup, guard, Alternative.failure]
 
 /-- A successful receive returns the precise ticket selected by the port. -/
 theorem stepChecked_receive (h : Handle) (p : Pool) (i : Nat) (push : Bool) (ev : Signal)
-    (t : Option Ticket) (q : Port) (ok : takeNext h p.port i push ev = .ok (t, q)) :
+    (bound : p.bound = (h.route, h.capability))
+    (t : Option Ticket) (q : Port) (ok : takeNextChecked h p.port i push ev = .ok (t, q)) :
     stepChecked h p (.receive i push ev) = (.received t, { p with port := q }) := by
-  simp [stepChecked, ok]
+  simp [stepChecked, bound, ok]
 
 /-- Grant failure retains the original pool and reports the cause. -/
 theorem stepChecked_grant_refused (h : Handle) (p : Pool) (n : Nat) (m : Message) (c : UCode)
     (bad : grant h p n m = .error c) : stepChecked h p (.grant n m) = (.code c, p) := by
-  simp [stepChecked, bad]
+  by_cases bound : p.bound = (h.route, h.capability)
+  · simp [stepChecked, bound, bad]
+  · have refused : grant h p n m = .error .notFound := by simp [grant, bound]; rfl
+    rw [refused] at bad
+    simp [stepChecked, bound, Except.error.inj bad]
 
 /-- An outstanding barrier returns its operation and caller, even on an unchanged port. -/
 theorem stepChecked_wait (h : Handle) (p : Pool) (cmd : Control) (caller : Option Callback)
+    (bound : p.bound = (h.route, h.capability))
     (q : Port) (wait : control h p.port .library cmd caller = (none, q)) :
     stepChecked h p (.control cmd caller) = (.waiting cmd caller, reconcile p q) := by
-  simp [stepChecked, wait]
+  simp [stepChecked, bound, wait]
 
 /-- The grant observation and its pool refer to the very same allocation. -/
 theorem stepChecked_grant (h : Handle) (p q : Pool) (n : Nat) (m : Message) (k : Key)
     (ok : grant h p n m = .ok (k, q)) : stepChecked h p (.grant n m) = (.granted k, q) := by
-  simp [stepChecked, ok]
+  by_cases bound : p.bound = (h.route, h.capability)
+  · simp [stepChecked, bound, ok]
+  · have refused : grant h p n m = .error .notFound := by simp [grant, bound]; rfl
+    rw [refused] at ok
+    contradiction
 
 /-- Distinct slots cannot alias when their rounded stride is positive. -/
 theorem regions_separate (r : Route) (i j : Nat) (lt : i < j) (pos : 0 < r.stride) :
@@ -230,6 +285,11 @@ theorem initial_consistent (h : Handle) (p : Pool) (ok : initial h = some p) :
   subst c
   simp
 
+private theorem consistent_bound (h : Handle) (p : Pool) (ok : consistent h p) :
+    p.bound = (h.route, h.capability) := by
+  simp only [consistent, Bool.and_eq_true, beq_iff_eq] at ok
+  exact ok.1.1.1.1.1.1
+
 /-- A raw borrowed return transfers its unique ticket to pending, preserving all charges. -/
 theorem raw_callback_return (h : Handle) (p : Pool) (c : Callback)
     (borrowed : h.route.delivery = .borrowed) (running : p.port.running = some c)
@@ -240,7 +300,8 @@ theorem raw_callback_return (h : Handle) (p : Pool) (c : Callback)
   have held : p.port.held = [c.ticket] := by
     simp [consistent, callbacks, borrowed, running] at ok
     exact ok.1.1.1.1.2
-  simp only [step,finishCall,running,borrowed,beq_self_eq_true,ite_true]
+  simp only [step, ite_eq_right (not_not_intro (consistent_bound h p ok)), finishCall,
+    running, borrowed, beq_self_eq_true, ite_true]
   simp [consistent,callbacks,Port.tickets,Port.queue,lookup,borrowed,running,held] at ok ⊢
   exact ok
 
@@ -262,8 +323,7 @@ theorem callback_progress (h : Handle) (p : Pool) (c : Callback)
       (advance h p .returned).port.pending = c.ticket :: p.port.pending := by
   obtain ⟨moved,idle,_,pass⟩ := raw_callback_return h p c borrowed running ok
   have ev : evolves p (step h p .returned) := by
-    refine unchanged_evolves p (step h p .returned) rfl ?_
-    simp [step,finishCall,running,borrowed]
+    apply unchanged_evolves <;> simp [step, consistent_bound h p ok, finishCall, running, borrowed]
   have changed : step h p .returned ≠ p := by
     intro eq
     rw [eq,running] at idle
@@ -296,32 +356,40 @@ theorem drain_head (h : Handle) (s : Port) (t : Ticket) (ts : List Ticket)
 
 /-- Pending tickets need only cleanup steps, one per ticket, even across different slots. -/
 theorem pending_drain (h : Handle) (ts : List Ticket) (p : Pool)
-    (pending : p.port.pending = ts) :
+    (bound : p.bound = (h.route, h.capability)) (pending : p.port.pending = ts) :
     ((ts.map Event.complete).foldl (step h) p).port = { p.port with pending := [] } := by
   induction ts generalizing p with
   | nil => change p.port = { p.port with pending := [] }; rw [← pending]
   | cons t ts ih =>
     simp only [List.map_cons, List.foldl_cons]
-    rw [ih _ (by simp [step, cleanup, pending, reconcile])]
-    simp [step, cleanup, pending, reconcile]
+    rw [ih _ (by simp [step, bound, reconcile])
+      (by simp [step, bound, cleanup, pending, reconcile])]
+    simp [step, bound, cleanup, pending, reconcile]
 
 /-- Under cooperative release, each held head can actually be dropped and serviced. -/
 theorem held_drain (h : Handle) (ts : List Ticket) (p : Pool)
+    (bound : p.bound = (h.route, h.capability))
     (idle : p.port.running = none) (held : p.port.held = ts) :
     ((ts.flatMap (fun t => [Event.drop t,.complete t])).foldl (step h) p).port =
-      { p.port with held := [] } := by
+      { p.port with held := [] } ∧
+    ((ts.flatMap (fun t => [Event.drop t,.complete t])).foldl (step h) p).bound = p.bound := by
   induction ts generalizing p with
-  | nil => change p.port = { p.port with held := [] }; rw [← held]
+  | nil =>
+    refine ⟨?_, rfl⟩
+    change p.port = { p.port with held := [] }
+    rw [← held]
   | cons t ts ih =>
     simp only [List.flatMap_cons, List.cons_append, List.nil_append, List.foldl_cons]
     let q := step h (step h p (.drop t)) (.complete t)
     have port : q.port = { p.port with held := ts } := by
-      simp [q, step, drop, cleanup, held, idle, reconcile]
-    exact (ih q (by simp [port,idle]) (by simp [port])).trans (by simp [port])
+      simp [q, step, bound, drop, cleanup, held, idle, reconcile]
+    have own : q.bound = (h.route, h.capability) := by simp [q, step, bound, reconcile]
+    obtain ⟨drained, kept⟩ := ih q own (by simp [port,idle]) (by simp [port])
+    exact ⟨drained.trans (by simp [port]), kept.trans (own.trans bound.symm)⟩
 
 /-- Existential ticket cleanup bound with an empty queue and quiescent callbacks. -/
 theorem cooperative_schedule (h : Handle) (p : Pool) (idle : p.port.running = none)
-    (swept : p.port.queued = []) :
+    (swept : p.port.queued = []) (bound : p.bound = (h.route, h.capability)) :
     ∃ es : List Event, es.length ≤ 2 * p.port.tickets.length ∧
       (es.foldl (step h) p).port.tickets = [] := by
   refine ⟨drain p, ?_, ?_⟩
@@ -330,8 +398,8 @@ theorem cooperative_schedule (h : Handle) (p : Pool) (idle : p.port.running = no
     omega
   · unfold drain
     rw [List.foldl_append]
-    have first := held_drain h _ p idle rfl
-    rw [pending_drain h _ _ (by rw [first])]
+    obtain ⟨first, kept⟩ := held_drain h _ p bound idle rfl
+    rw [pending_drain h _ _ (kept.trans bound) (by rw [first])]
     simp [first, Port.tickets, swept]
 
 /-- A fresh grant is recoverable without another allocation or any publication. -/
@@ -434,7 +502,10 @@ private theorem submit_callbacks (h : Handle) (p : Pool) (k : Key) (r : Nat) (e 
 
 private theorem receive_callbacks (h : Handle) (s : Port) (i : Nat) (push : Bool) (ev : Signal)
     (ok : callbacks h.route s) :
-    callbacks h.route ((takeNext h s i push ev).toOption.map Prod.snd |>.getD s) := by
+    callbacks h.route ((takeNextChecked h s i push ev).toOption.map Prod.snd |>.getD s) := by
+  unfold takeNextChecked
+  split
+  case isFalse => repeat' first | exact ok | split
   cases mode : h.route.delivery <;> cases push <;>
     simp [takeNext,mode,callbacks] at ok ⊢
   all_goals
@@ -445,28 +516,31 @@ private theorem receive_callbacks (h : Handle) (s : Port) (i : Nat) (push : Bool
 /-- The raw event function preserves the callback pin without consulting the ledger checker. -/
 theorem raw_pins (h : Handle) (p : Pool) (e : Event) (ok : callbacks h.route p.port) :
     callbacks h.route (step h p e).port := by
+  by_cases bound : p.bound = (h.route, h.capability)
+  case neg => simpa only [(step_mismatch h p e bound).2] using ok
+  simp only [step, bound, ne_eq, not_true_eq_false, ite_false]
   cases e with
   | returned =>
     cases mode : h.route.delivery <;> cases active : p.port.running <;>
-      simp_all [callbacks,step,finishCall]
+      simp_all [callbacks,finishCall]
   | control cmd caller =>
-    simp only [step,reconcile,control]
+    simp only [reconcile,control]
     repeat' first | exact ok | split
   | complete t =>
-    simp only [step,reconcile,cleanup]
+    simp only [reconcile,cleanup]
     split <;> exact ok
   | drop t =>
     cases mode : h.route.delivery <;> cases active : p.port.running <;>
-      simp_all [callbacks,step,drop]
+      simp_all [callbacks,drop]
     all_goals split <;> simp_all <;> grind
   | receive i push ev => exact receive_callbacks _ _ _ _ _ ok
-  | giveBack k => simpa only [step,back_port] using ok
-  | send k r ev => simpa only [step,submit_callbacks] using ok
+  | giveBack k => simpa only [back_port] using ok
+  | send k r ev => simpa only [submit_callbacks] using ok
   | grant n m =>
-    simp only [step,grant,Bind.bind,Except.bind]
+    simp only [grant,Bind.bind,Except.bind]
     repeat' first | exact ok | split
   | edit k op =>
-    simp only [step,edit,Bind.bind,Option.bind,guard]
+    simp only [edit,Bind.bind,Option.bind,guard]
     repeat' first | exact ok | split
 
 /-- Raw histories cannot manufacture an unpinned borrowed invocation. -/
@@ -639,7 +713,7 @@ private theorem replace_private (ok : StepLedger h p) (atC : p.cells[i]? = some 
 
 private theorem raw_grant (ok : StepLedger h p) (n : Nat) (m : Message) :
     RawStep h p (step h p (.grant n m)) := by
-  simp only [step,grant,Bind.bind,Except.bind]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), grant,Bind.bind,Except.bind]
   split
   · exact same ok
   split
@@ -851,7 +925,7 @@ private theorem enqueue_raw (ok : StepLedger h p) (key : Key) (w : Slot) (m : Me
 
 private theorem raw_send (ok : StepLedger h p) (key : Key) (r : Nat) (sig : Signal) :
     RawStep h p (step h p (.send key r sig)) := by
-  simp only [step,submit]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), submit]
   split
   · exact raw_give ok _
   split
@@ -888,7 +962,7 @@ private theorem move_one (xs ys : List Ticket) (t : Ticket) (mem : t ∈ xs) :
 
 private theorem raw_receive (ok : StepLedger h p) (j : Nat) (push : Bool) (sig : Signal) :
     RawStep h p (step h p (.receive j push sig)) := by
-  simp only [step,takeNext]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), takeNextChecked,takeNext]
   repeat' first | exact same ok | split
   all_goals
     rename_i t hd _
@@ -900,7 +974,7 @@ private theorem raw_receive (ok : StepLedger h p) (j : Nat) (push : Bool) (sig :
 
 private theorem raw_drop (ok : StepLedger h p) (t : Ticket) :
     RawStep h p (step h p (.drop t)) := by
-  simp only [step,drop]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), drop]
   split
   · exact same ok
   · rename_i allowed
@@ -911,7 +985,7 @@ private theorem raw_drop (ok : StepLedger h p) (t : Ticket) :
 
 private theorem raw_returned (ok : StepLedger h p) (cb : callbacks h.route p.port) :
     RawStep h p (step h p .returned) := by
-  simp only [step,finishCall]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), finishCall]
   split
   · exact same ok
   · rename_i c run
@@ -925,14 +999,14 @@ private theorem raw_returned (ok : StepLedger h p) (cb : callbacks h.route p.por
 
 private theorem raw_complete (ok : StepLedger h p) (t : Ticket) :
     RawStep h p (step h p (.complete t)) := by
-  simp only [step,cleanup]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), cleanup]
   split
   · exact prune ok _ (by exact id) (List.Sublist.refl _) (List.erase_sublist.append_left _)
   · exact prune ok _ (by exact id) (List.Sublist.refl _) (List.Sublist.refl _)
 
 private theorem raw_control (ok : StepLedger h p) (cmd : Control) (caller : Option Callback) :
     RawStep h p (step h p (.control cmd caller)) := by
-  simp only [step,UPProtocol.Transport.control]
+  simp only [step, ite_eq_right (not_not_intro ok.bound), UPProtocol.Transport.control]
   repeat' first
     | exact prune ok _ (by exact id) (List.Sublist.refl _) (List.Sublist.refl _)
     | exact prune ok _ (fun _ => rfl) (List.nil_sublist _)
@@ -949,7 +1023,8 @@ private theorem step_raw (h : Handle) (p : Pool) (e : Event) (pre : consistent h
   | grant n m => exact raw_grant u n m
   | edit key op => exact raw_edit u key op
   | send key r sig => exact raw_send u key r sig
-  | giveBack key => exact raw_give u key
+  | giveBack key =>
+    simpa only [step, ite_eq_right (not_not_intro u.bound)] using raw_give u key
   | receive j push sig => exact raw_receive u j push sig
   | drop t => exact raw_drop u t
   | complete t => exact raw_complete u t
@@ -1221,7 +1296,7 @@ theorem native_written_monotone_history (h : Handle) (p : Pool) (es : List Event
   simp [cellEvolves, hDone] at hRel
   exact hRel
 
-/-- Regression (`CA-04-B09`, `req~wire-native-in-place~1`): on a fixed 4-byte native Zero-Copy
+/-- Regression (`req~wire-native-in-place~1`): on a fixed 4-byte native Zero-Copy
 grant (layout 3, alignment 4), `advance` commits the first `.write [1,2,3,4]`, refuses a second
 `.write [5,6,7,8]` in the same tenure as `.unchanged`, still permits tail/complement/length
 updates, and publishes `[1,2,3,4]`; a fresh grant in generation 2 accepts `[5,6,7,8]`; and a

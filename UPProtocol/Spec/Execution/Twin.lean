@@ -212,4 +212,12 @@ def payload (rs : List Response) : List Basics.Field :=
     .message f.tag ([.message 1 f.key.fields, .message 2 f.status.fields] ++
       f.value.toList.map (fun p => .message 3 (publicationFields p)))
 
+/-- At checked ingress, an invalid, expired or older event cannot replace or
+invalidate the current entry. Equal creation times preserve arrival order. -/
+def ingestChecked (managed : List Uri) (c : Cache) (p : Publication) (storage : Storage)
+    (now : Nat) : Cache :=
+  if !p.valid || (p.ttl != 0 && decide (p.id.created + p.ttl.toNat < now)) ||
+      (c p.topic).any (fun old => old.id.created > p.id.created) then c
+  else ingest managed c p storage
+
 end UPProtocol.Execution.Twin

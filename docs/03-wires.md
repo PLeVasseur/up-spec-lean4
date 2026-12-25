@@ -1,6 +1,6 @@
 # 03 · From a physical frame to a delivered value
 
-This chapter of the v0.7.0 model targets the sealed Stage 5 `up-spec` tree
+This chapter of the model targets the sealed Stage 5 `up-spec` tree
 `44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`.
 The [model](../UPProtocol/Spec/Wires.lean), [proofs](../UPProtocol/Thm/Wires.lean) and
 [scenarios](../UPProtocol/Examples/Wires.lean) target Lean 4.36.0.
@@ -112,13 +112,25 @@ history. See `safety/requirements/up-rust/up-l1/wires/e2e/server-refusal-answers
 
 ## Storage, protection and decoding
 
+In v0.11.2, `Identity.structured` walks the nested layout. Each field fits and aligns
+within its parent. Ordered sibling ranges cannot overlap. Union alternatives must
+agree on their footprint. `emitNative` clears padding and clears the entire image on
+refusal. The platform descriptor accepts negotiated contract zero or private native
+encoding. Registry assignment 2 cannot select a native layout.
+[Copy isolation](../UPProtocol/Spec/Profile/Wires/Native.lean) checks the enclosing
+backing and payload allocation. `chargeChecked` binds the debit to one complete
+arrival. `postChecked` scopes a frame's base and generation to its route. For a null
+base, the receiver must also supply a fresh route-local `arrivalId` for each arrival
+and reuse that ordinal for repeated reports of the same refusal.
+
+
 Use a common `Rpc.Deployment` with one entry per distinct serialized composition and the actual
 native assignment. Duplicate IDs disable the registry. F0E2 is illustrative fixture data.
 The normative native profile is `e2e-native-v1`. The
 [native proofs](../UPProtocol/Thm/Wires/Native.lean) relate released, ordered CRC spans to the
 readable fields of a supplied layout. Setup is generic over a
-[`NativeProfile`](../UPProtocol/Spec/Wires/Native.lean#L240), a name and a protected-extent cap.
-[`setupFor`](../UPProtocol/Spec/Wires/Native.lean#L286) refuses a protected extent above the
+[`NativeProfile`](../UPProtocol/Spec/Wires/Native.lean#L279), a name and a protected-extent cap.
+[`setupFor`](../UPProtocol/Spec/Wires/Native.lean#L325) refuses a protected extent above the
 profile's ceiling: its cap clamped to `wireU32Max = 2^32 - 1`, the largest 32-bit `Length`.
 The release must name the selected profile. `setup` is `setupFor NativeProfile.v1`
 ([`setupFor_v1_eq_setup`](../UPProtocol/Thm/Wires/Native.lean#L56)), so the 8192-byte cap of
@@ -127,7 +139,7 @@ The release must name the selected profile. `setup` is `setupFor NativeProfile.v
 protected extent by both the cap and `wireU32Max` for any caller profile, and
 [`setupFor_clamps_above_u32_max`](../UPProtocol/Thm/Wires/Native.lean#L79) shows that a larger cap
 behaves exactly as `wireU32Max`. In
-[`setupFor_custom_profile_witness`](../UPProtocol/Thm/Wires/Native.lean#L285) a 64 KiB profile accepts
+[`setupFor_custom_profile_witness`](../UPProtocol/Thm/Wires/Native.lean#L287) a 64 KiB profile accepts
 `E = 65536`, which `v1` refuses, and a `2^40` profile still refuses `E = 2^32`. The route-level
 [`checkedProtectedExtentFor`](../UPProtocol/Spec/Profile/Transport/Routes.lean#L371) has the same
 ceiling. A profile other than `v1` needs its own normative wire and residual-error record.
@@ -300,7 +312,7 @@ attribute fragment that fails for every accumulator, following framed attribute 
 [`umessage_fragment_width_rejected`](../UPProtocol/Thm/Wires/Protobuf.lean#L638) and
 [`m11_mergeBoundary_bytes`](../UPProtocol/Examples/Wires.lean#L2326) are finite controls. The latter
 shows failure of the enclosing byte read. Its neutral counterpart
-[`m11_mergeBoundary`](../UPProtocol/Examples/Basics.lean#L1206) shows raw submission rejection.
+[`m11_mergeBoundary`](../UPProtocol/Examples/Basics.lean#L1211) shows raw submission rejection.
 
 > - `basics/uattributes.adoc`
 >   - L81 · `req~uattributes-data-model-proto-read-width~2`

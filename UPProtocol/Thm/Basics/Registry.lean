@@ -78,7 +78,7 @@ theorem resolved_levels (level : Nat) (claims : List (Option Nat)) :
   grind
 
 -- ============================================================================
--- SPW-3: Universal branch and boundary theorems for nameValid and encodingClass
+-- Universal branch and boundary theorems for nameValid and encodingClass
 -- ============================================================================
 
 /-- Any name without a valid category structure fails `nameValid` for every issuer. -/

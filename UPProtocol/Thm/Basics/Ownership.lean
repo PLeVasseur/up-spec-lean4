@@ -237,7 +237,7 @@ theorem evict_complete_unblocks (k : Key) (s : Slot) (a : Nat)
     (run k s [.evict, .complete tok, .grant a]).isSome := by
   simp [run, List.foldlM_cons, apply?, reusable, evictionToken, idle, hq, hl, hp]
 
-/-- CA-02-B11 regression: after send failure with one queued frame and no lease, asynchronous
+/-- After send failure with one queued frame and no lease, asynchronous
 `.evict` transfers the queued hold to a unique pending return without any fictitious delivery,
 rejects early `.grant`, and enables `.grant` once `.complete` finishes; synchronous `.discard`
 still enables `.grant` immediately. -/
@@ -256,7 +256,7 @@ theorem evict_after_failure_regression :
     (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
 
 -- ============================================================================
--- SPW-3: Universal branch and boundary theorems for decoded? and step
+-- Universal branch and boundary theorems for decoded? and step
 -- ============================================================================
 
 /-- Any caller other than the token's authenticated receiver sees `none` from `decoded?`. -/

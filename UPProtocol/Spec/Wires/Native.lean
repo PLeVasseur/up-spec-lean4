@@ -119,6 +119,29 @@ def flatten (p : List String) (base room : Nat) : Layout → Option (List Leaf)
     guard (readable fs = readable gs)
     return fs
 
+/-- Half-open occupied storage, including inner padding. Pair order is declaration
+order. An aggregate cannot borrow its sibling's padding. -/
+def footprint (room align : Nat) : Layout → Option (Nat × Nat)
+  | .empty => if room = 0 then some (0, 0) else none
+  | .scalar k n bytes => do
+    guard (0 < n ∧ bytes = room ∧ width k * n = bytes ∧ width k ≤ align)
+    return (0, room)
+  | .field name off n a child => do
+    guard (!name.isEmpty && 0 < a && (a &&& (a - 1)) == 0)
+    guard (a ≤ align ∧ off % a = 0 ∧ 0 < n ∧ n % a = 0 ∧ off + n ≤ room)
+    guard (footprint n a child).isSome
+    return (off, off + n)
+  | .pair l r => do
+    let x ← footprint room align l
+    let y ← footprint room align r
+    guard (x.2 ≤ y.1)
+    return (x.1, y.2)
+  | .union l r => do
+    let x ← footprint room align l
+    let y ← footprint room align r
+    guard (x = y)
+    return x
+
 /-- The identity compares the original recursive declaration, including alternative layouts. -/
 structure Identity where
   /-- Agreed type name. -/
@@ -134,6 +157,22 @@ structure Identity where
   /-- Scalar byte order. -/
   littleEndian : Bool
   deriving DecidableEq, Repr
+
+/-- Check placement independently of the declared meaningful-byte coverage. -/
+def Identity.structured (i : Identity) : Bool :=
+  0 < i.alignment && (i.alignment &&& (i.alignment - 1)) == 0 &&
+    i.size % i.alignment == 0 && (footprint i.size i.alignment i.layout).isSome
+
+/-- Emit a complete private image. Failure and all padding clear the destination. -/
+def emitNative (i : Identity) (source : Option Bytes) : Bytes :=
+  let clear := List.replicate i.size 0
+  if !i.structured then clear
+  else match flatten [] 0 i.size i.layout, source with
+    | some fs, some xs =>
+      if xs.length ≠ i.size then clear
+      else (List.range i.size).map fun k =>
+        if (readable fs).contains k then xs[k]?.getD 0 else 0
+    | _, _ => clear
 
 /-- Released profile evidence is bound to one layout, ABI and composition identifier. -/
 structure Release where
@@ -292,6 +331,7 @@ def setupFor (p : NativeProfile) (a : Agreement) (h : Nat) : Option SetupIssue :
     bad .identifier
   else if h ≠ 0 ∧ extent a h > p.ceiling then bad .extent
   else if !eligiblePath a h then bad .path
+  else if !a.expected.structured then bad .layout
   else match flatten [] 0 a.expected.size a.expected.layout with
     | none => bad .layout
     | some fs =>

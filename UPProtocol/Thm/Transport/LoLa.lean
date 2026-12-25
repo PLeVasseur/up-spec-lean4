@@ -256,7 +256,7 @@ theorem encode_zero_metadata_rejected_when_required (cfg : Setup) (a : Acquisiti
     simp [fitsChecked, fits, req, hMeta]
   simp [hBadChecked, guard]
 
-/-- Regression for `CA-04-B02` (`def~up-transport-lola-receive-envelope~1`,
+/-- Regression (`def~up-transport-lola-receive-envelope~1`,
 `dsn~up-transport-lola-envelope-layout~1`): verifies `supported`, `fits`, `acquire`, and
 `checkEnvelope` agree under both `metadataRequired = false` and `metadataRequired = true`,
 while keeping nonempty source hints mandatory in both branches. -/
@@ -435,7 +435,7 @@ theorem edit_native_written_monotone {cfg : Setup} (a a' : Acquisition cfg) (op 
         simp only [hc, Bind.bind, Option.bind, pure, Option.some.injEq] at hs
         cases hs; exact hSet
 
-/-- Incoming handoff `CA-04-B09` preservation: on a native route, a successful `LoLa.edit`
+/-- Incoming handoff preservation: on a native route, a successful `LoLa.edit`
 `.write` marks `slot.nativeWritten = true` and rejects any immediate second `.write`. -/
 theorem edit_native_write_once {cfg : Setup} (a a1 : Acquisition cfg) (bs1 bs2 : Bytes)
     (hNative : cfg.handle.route.wire ≠ .serialized)
@@ -472,7 +472,7 @@ theorem edit_native_write_once {cfg : Setup} (a a1 : Acquisition cfg) (bs1 bs2 :
       ↓reduceIte, Bind.bind, Option.bind, option_pure_eq_some, option_failure_eq_none]
   · simp only [hLen, guard, ↓reduceIte, Bind.bind, Option.bind, option_failure_eq_none]
 
-/-- Incoming handoff `CA-04-B09` over multi-step edit histories: after one native `.write`
+/-- Incoming handoff over multi-step edit histories: after one native `.write`
 succeeds on a LoLa acquisition, no sequence of intervening `LoLa.edit` operations can permit
 a second `.write` on the same acquisition. -/
 theorem edit_list_native_write_once {cfg : Setup} (ops : List ZeroCopy.Edit)
@@ -508,7 +508,7 @@ theorem edit_list_native_write_once {cfg : Setup} (ops : List ZeroCopy.Edit)
   · simp only [hLen, guard, ↓reduceIte, Bind.bind, Option.bind, option_failure_eq_none]
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-06b/c`: checked LoLa geometry and concrete source hints -/
+/-! ## Checked LoLa geometry and concrete source hints -/
 
 /-- The checked fit refuses the null mapping base. -/
 theorem fitsChecked_null_base (h : Fields) (r : Limits) (size : Nat) :
@@ -565,7 +565,7 @@ private def align1 : Limits := { metadata := 64, payload := 64, alignment := 1 }
 private def fields : Fields :=
   { metadata := 1, payload := 1, offset := 30, sourceHint := 5, sinkHint := 0 }
 
-/-- `H2-06b` regression on the Hammer-2 fixture: the checked fit refuses the null base and the
+/-- Regression on the fixture: the checked fit refuses the null base and the
 alignment `3`, and admits the mapping whose last byte is the top address. -/
 theorem h2_06b_checked_fit_regression :
     fitsChecked fields nonPow2 0 31 = false ∧ fitsChecked fields nonPow2 64 31 = false ∧

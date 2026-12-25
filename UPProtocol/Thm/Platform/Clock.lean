@@ -108,7 +108,7 @@ theorem drift_after_open (s : Safety.WaitSetup) (c : ClockSource) (d : ClockDoma
 theorem rollback_held (w : AdmittedWait) (current : ClockSource) (r : Reading)
     (held n : Nat) (ready : Bool)
     (clock : w.loop.clock = ⟨w.admitted.source, .monotonic, some held⟩)
-    (h : sample? .monoMs current r = some n) (back : n < held) :
+    (h : sample? w.domain current r = some n) (back : n < held) :
     (recheck w current r ready).2 = .clockFail ∧
     (recheck w current r ready).1.loop.clock = w.loop.clock := by
   simp [recheck, clock, h, Safety.DeadlineClock.rollback, back, Safety.stepWait,
@@ -119,5 +119,18 @@ theorem service_held (s : ServiceClock) (c : ClockSource) (r : Reading) (n : Nat
     (h : sample? .unixMs c r = some n) :
     serviceTime s c r = (⟨max s.now n, s.failures⟩, some (max s.now n)) := by
   simp [serviceTime, h]
+
+theorem wait_domain (s : Safety.WaitSetup) (c : ClockSource) (d : ClockDomain)
+    (n k : Nat) (w : AdmittedWait) (h : openWait s c d n k = some w) :
+    w.domain = d := by
+  unfold openWait at h
+  split at h
+  · simp [Safety.admitWait] at h
+    rw [← h.2]
+  · contradiction
+
+theorem reject_wait_substitution (w : AdmittedWait) (c : ClockSource) (r : Reading)
+    (ready : Bool) (diff : r.domain ≠ w.domain) : (recheck w c r ready).2 = .clockFail := by
+  simp [recheck, sample?, diff]
 
 end UPProtocol.Platform

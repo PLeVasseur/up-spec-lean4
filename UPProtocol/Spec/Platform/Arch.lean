@@ -74,7 +74,8 @@ def roundUp? (t : TargetParams) (n alignment grant : Nat) : Option Nat :=
     if result ≤ t.addressMax then some result else none
   else none
 
-/-- Native layout identity includes the revision and the complete ordered field layout. -/
+/-- Platform identity includes the revision and strictly ordered offsets. Recursive
+field widths and alignments are checked separately by the native layout model. -/
 structure NativeAbiDescriptor where
   /-- Registry identifier. -/
   tag : Nat
@@ -103,7 +104,8 @@ def nativeAbi (t : TargetParams) (registry : List NativeAbiDescriptor)
     (a : NativeAbiDescriptor) : Bool :=
   decide (a.width = t.width ∧ a.endian = t.endian ∧
     registry.filter (fun b => b.tag == a.tag) = [a] ∧ 0 < a.tag ∧ 0 < a.revision ∧
-    0 < a.encoding ∧ a.encoding < 65536 ∧ 0 < a.layoutId ∧ 0 < a.abi ∧ 0 < a.extent ∧
+    (a.encoding = 0 ∨ 0xf000 ≤ a.encoding ∧ a.encoding ≤ 0xfffe) ∧
+    a.offsets ≠ [] ∧ a.offsets.Pairwise (· < ·) ∧ 0 < a.layoutId ∧ 0 < a.abi ∧ 0 < a.extent ∧
     a.extent ≤ t.layout.objectMax ∧ a.alignment ≤ min t.routeAlignMax t.alignmentMax) &&
     isPow2 a.alignment && a.extent % a.alignment == 0 && a.offsets.all (· < a.extent)
 

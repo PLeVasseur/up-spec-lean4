@@ -1170,7 +1170,7 @@ private def gMove : Attempt := ⟨1, 9, 0, gEv, .resize 64 true⟩
 private def gRel9 : Attempt := ⟨2, 9, 0, gEv, .release⟩
 private def gRel10 : Attempt := ⟨2, 10, 0, gEv, .release⟩
 
--- LRC-20 (`01:L02`): hold owner is bound at grant time; a second holder cannot obtain
+-- Hold owner is bound at grant time; a second holder cannot obtain
 -- or release the granted ticket immediately after grant.
 #guard (run? gScope gPermit [.reserve gReq none]).any fun b =>
   match b.held.head? with
@@ -1181,7 +1181,7 @@ private def gRel10 : Attempt := ⟨2, 10, 0, gEv, .release⟩
       (operateIn b forged10 gRel10 none).2.2 == some .invalidTicket &&
       !(operateIn b forged10 gRel10 none).1.held.isEmpty
 
--- LRC-21 (`01:L03`): unsupported acquisition is rejected by `callable`/`step`, and
+-- Unsupported acquisition is rejected by `callable`/`step`, and
 -- unsupported release is rejected by `mayCall`/`operate`/`operateIn`/`step`.
 #guard !callable gNoAcqReq
 #guard (run? gScope gPermit []).any fun b =>
@@ -1199,7 +1199,7 @@ private def gRel10 : Attempt := ⟨2, 10, 0, gEv, .release⟩
         (step b (.release t)).2 == .refused .precheck &&
         (step b (.defer t)).2 == .refused .precheck
 
--- LRC-22 (`01:L14`): raw `step (.release t)` after a moving resize marks the stored
+-- Raw `step (.release t)` after a moving resize marks the stored
 -- `record?` hold as released so `record?` agrees with `held`.
 #guard (run? gScope gPermit [.reserve gReq none]).any fun b =>
   match b.held.head? with
@@ -1214,7 +1214,7 @@ private def gRel10 : Attempt := ⟨2, 10, 0, gEv, .release⟩
         b₂.held.isEmpty && (b₂.hold? 9 t).isNone &&
         b₂.record? t == some { h₁ with released := true }
 
--- CA-02-B12: size-zero resize succeeds when supported by the provider contract (retaining the
+-- Size-zero resize succeeds when supported by the provider contract (retaining the
 -- continuing hold and owed final disposition), declines cleanly on provider refusal, and is
 -- refused locally when the contract does not support size zero.
 private def gZeroUnsupported : Attempt := ⟨1, 9, 0, gEv, .resize 0 true⟩
@@ -1242,7 +1242,7 @@ private def gExhausted : RefusalCode := ⟨.resourceExhausted, by decide⟩
         hDecl.size == 1 && hDecl.contents == [42] && !bDecl.held.isEmpty &&
         fDeclFin.isNone && hDeclFin.released && bDeclFin.held.isEmpty
 
--- CA-02-B13: a 1-byte grant grown to 64 bytes tracks all 64 current bytes (retained prefix plus
+-- A 1-byte grant grown to 64 bytes tracks all 64 current bytes (retained prefix plus
 -- initialized extension) separately from `ticket.request.bytes`, and a later refused 96-byte
 -- resize preserves every current byte unchanged.
 private def gGrow64 : Attempt := ⟨1, 9, 0, gEv, .resize 64 true (fun _ => 7)⟩
@@ -1289,7 +1289,7 @@ private def mixedResize (moves : Bool) : Bool :=
 
 end DefectGuards
 
-/-! ## Systemic property wave SPW-1: exact local refusal causes in check order -/
+/-! ## Exact local refusal causes in check order -/
 
 /-- A request for an object already held is refused as `duplicate` before any other check. -/
 theorem check_duplicate (b : Book s p) (r : Request) (h : duplicate b r = true) :

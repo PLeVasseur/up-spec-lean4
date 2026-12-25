@@ -479,7 +479,7 @@ theorem conservation (r : Route) (xs : List Input) : Conserved r (run r xs) := b
 
 /-- Every reachable forwarded entry satisfies `faithfulUnder r.semantics r` for the same route,
 preserving egress metadata meaning and protection context and suppressing any protection claim
-when a covered input changed (`E04` / `B10` / `ODD-B-B02`). -/
+when a covered input changed. -/
 theorem reachable_forwarded_faithfulUnder (r : Route) (xs : List Input) (j : Nat)
     (x : Transfer) (fwd : (run r xs).journal j = some (.forwarded x)) :
     faithfulUnder r.semantics r x.frame x = true ∧

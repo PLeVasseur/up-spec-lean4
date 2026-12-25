@@ -337,7 +337,7 @@ private def maxReply : Reply :=
 #guard sendErrOf (checkResponseFields 2 10 0) == some (.fieldOutOfRange .refusalKind)
 #guard sendErrOf (checkResponseFields 3 10 8) == some (.fieldOutOfRange .refusalKind)
 
-/-! ## Systemic property wave SPW-1: CRC bit step, sender construction and finish refusals -/
+/-! ## CRC bit step, sender construction and finish refusals -/
 
 /-- With a clear low bit the step is a plain right shift: no feedback is mixed in. -/
 theorem bitStep_even (r : BitVec 64) (h : r.getLsbD 0 = false) : bitStep r = r >>> 1 := by

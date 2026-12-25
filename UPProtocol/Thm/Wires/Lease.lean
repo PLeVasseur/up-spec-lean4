@@ -88,7 +88,7 @@ theorem still_pending_at_deadline (a b : Nat) :
     advance (.bounded ⟨a,some a⟩ (some ⟨b,some b⟩)) .wake = .pending := by
   simp [advance, Wait.live, timely, isWithinDeadline]
 
-/-- (`req~wire-native-deadline-acceptance-events~4`, R2-WIR-01 / Q064): a shutdown notice is a
+/-- (`req~wire-native-deadline-acceptance-events~4`): a shutdown notice is a
 notification, not a terminating event, so a timely bounded wait stays pending. -/
 theorem advance_shutdown_keeps_pending (op : Bound .monotonic) (ttl : Option (Bound .wall))
     (live : (Wait.bounded op ttl).live = true) :
@@ -399,7 +399,7 @@ theorem copy_trace_none (r : Report) :
   unfold copyTrace
   split <;> simp_all
 
-/-- `no_copy_on_precheck_failure` (PRECHECK B07/B08, ODD-B-B08): when the neutral pre-copy
+/-- `no_copy_on_precheck_failure`: when the neutral pre-copy
 admission refuses the arrival (bad generation-bound storage, short or over-long extent, missing
 or wrong writer of a definite Value, misaligned judged storage), no private image is made, no
 header is staged, no payload is copied and no view is issued. -/
@@ -421,7 +421,7 @@ theorem no_copy_on_precheck_failure (m : Mode) (a : Agreement) (f : Frame) (w : 
       contradiction
     · rfl
 
-/-- `direct_read_from_arrival` (PRECHECK B08): on a direct route a lease holds exactly the
+/-- On a direct route a lease holds exactly the
 arrival's bytes under the arrival's storage key, with no image, staging or copy, so every
 field read through it comes from the arrival frame (`req~wire-native-receive-view~1`). -/
 theorem direct_read_from_arrival (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
@@ -441,7 +441,7 @@ theorem direct_read_from_arrival (m : Mode) (a : Agreement) (f : Frame) (w : Wai
       · contradiction
     · contradiction
 
-/-- `copy_origin_bound` (PRECHECK B07/B08, ODD-B-B08): a copy-route image exists only after the
+/-- `copy_origin_bound`: a copy-route image exists only after the
 pre-copy admission passed on the original storage; it is exactly the source's admitted extent,
 bounded by the reserved capacity; it is the single private pass (header staging on an
 equal-extent response, otherwise one payload copy); and any lease reads only that image. -/
@@ -559,7 +559,7 @@ theorem late_no_view (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Fram
   have h := late_no_result_with_age c t a f n (fun _ => eventOK (.reply c t) w) created ttl late
   simpa [assessWithAge, observed] using h
 
-/-- (`LRC-58` / `03:W10`): when a correlated native reply from a declared member is observed
+/-- When a correlated native reply from a declared member is observed
 within the call deadline (`n ≤ c.deadline`) but is older than its matched positive TTL
 (`t0 + d < n`), `borrow` issues no loan, reports `.error .responseAge`, and keeps the call
 pending with its claim released. -/
@@ -597,7 +597,7 @@ theorem aged_reply_no_view_call_pending (c : Rpc.Client) (t : Rpc.Tenure) (a : A
   · rw [borrow_report, hRep]
     simp [Rpc.refuse, Rpc.claimed, token.pending]
 
-/-- (`LRC-58` / `03:W10`): an aged reply never produces a readable loan, whether or not
+/-- An aged reply never produces a readable loan, whether or not
 correlation or membership succeeded. -/
 theorem aged_reply_no_view (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
     (f : Frame) (w : Wait) (n t0 d : Nat)
@@ -728,7 +728,7 @@ theorem write_complete (tx out : Tx) (a : Agreement) (h : Nat) (bs : Bytes)
   obtain ⟨path, part, _, hs, _, hp, hl, le, _, ho⟩ := (write_once_eq_some tx out a h bs).mp ok
   exact ⟨path, part, ho, hs, hp, hl, le⟩
 
-/-- ODD-B-B09: the raw write path enforces forwarding eligibility, including the agreed
+/-- The raw write path enforces forwarding eligibility, including the agreed
 `A`-alignment of a protected forwarding landing address. -/
 theorem write_forwarding_refused (a : Agreement) (h : Nat) (path : Transport) (n : Nat)
     (bs : Bytes) (bad : forwardingOK a h path = false) :
@@ -740,20 +740,20 @@ theorem write_forwarding_refused (a : Agreement) (h : Nat) (path : Transport) (n
     cases ht
     simp_all
 
-/-- (`LRC-61` / `03:W13`): an agreement that fails `setup` can never initialize a grant. -/
+/-- An agreement that fails `setup` can never initialize a grant. -/
 theorem rejected_setup_no_write (tx : Tx) (a : Agreement) (h : Nat) (bs : Bytes)
     (issue : SetupIssue) (hBad : setup a h = some issue) :
     writeOnce tx a h bs = none := by
   cases tx <;> simp [writeOnce, hBad, guard, failure]
 
-/-- (`LRC-61` / `03:W13`): an agreement that fails `setup` is rejected by `prepareRoute`. -/
+/-- An agreement that fails `setup` is rejected by `prepareRoute`. -/
 theorem rejected_setup_no_prepare (a : Agreement) (h : Nat) (transport : Transport)
     (issue : SetupIssue) (hBad : setup a h = some issue) :
     prepareRoute a h transport = .error issue := by
   unfold prepareRoute
   split <;> simp_all
 
-/-- (`LRC-61` / `03:W13`): no `PreparedRoute` can exist for an agreement that fails `setup`. -/
+/-- No `PreparedRoute` can exist for an agreement that fails `setup`. -/
 theorem rejected_setup_no_prepared_route (a : Agreement) (h : Nat) (issue : SetupIssue)
     (hBad : setup a h = some issue) :
     ¬ ∃ pr : PreparedRoute, pr.agreement = a ∧ pr.headerLen = h := by
@@ -810,7 +810,7 @@ private theorem subslice_eq_of_slice_eq {α : Type} {xs ys : List α} {p s k n :
   rw [List.drop_take, List.drop_drop, List.take_take, Nat.min_eq_left (by omega)] at h1
   exact h1
 
-/-- (`LRC-60` / `03:W12`): `readField` is observationally invariant under padding-only
+/-- `readField` is observationally invariant under padding-only
 differences (`req~wire-native-padding-meaningless~1`,
 `req~wire-native-padding-view-independent~1`,
 `req~wire-native-padding-comparison-independent~1`,
@@ -854,7 +854,7 @@ theorem read_field_padding_invariant {f₁ f₂ : Frame}
         · simp [hIn, failure]
   · simp [hLive, guard, failure]
 
-/-- (`LRC-60` / `03:W12`): `readInStore` is observationally invariant under padding-only
+/-- `readInStore` is observationally invariant under padding-only
 differences across well-formed `(View, LeaseStore)` pairs. -/
 theorem read_in_store_padding_invariant {f₁ f₂ : Frame}
     (store₁ store₂ : LeaseStore) (v₁ : View m a f₁) (v₂ : View m a f₂) (k : Key)
@@ -950,7 +950,7 @@ theorem sent_after_initialized (tx : Tx) (k : Nat) (st : TxStep tx (.sent k)) :
   | cancel ok =>
     cases tx <;> simp [abandon] at ok
 
-/-- (`LRC-61` / `03:W13`): every `PreparedTxReachable` state is also `TxReachable`. -/
+/-- Every `PreparedTxReachable` state is also `TxReachable`. -/
 theorem prepared_tx_reachable_implies_tx_reachable (pr : PreparedRoute) (tx : Tx)
     (hr : PreparedTxReachable pr tx) : TxReachable tx := by
   induction hr with
@@ -962,7 +962,7 @@ theorem prepared_tx_reachable_implies_tx_reachable (pr : PreparedRoute) (tx : Tx
     | send ok => exact .step ih (.send ok)
     | cancel ok => exact .step ih (.cancel ok)
 
-/-- (`LRC-61` / `03:W13`): in any prepared-route transmit history, `.granted` carries the
+/-- In any prepared-route transmit history, `.granted` carries the
 route's fixed transport and `extent pr.agreement pr.headerLen`. -/
 theorem prepared_reachable_granted_fixed (pr : PreparedRoute) (p : Transport) (n : Nat)
     (hr : PreparedTxReachable pr (.granted p n)) :
@@ -1013,7 +1013,7 @@ theorem prepared_reachable_initialized_provenance (pr : PreparedRoute) (p : Tran
     | cancel ok =>
       cases ‹Tx› <;> simp [abandon] at ok
 
-/-- (`LRC-61` / `03:W13`): every sent state in a prepared-route transmit history consumes at
+/-- Every sent state in a prepared-route transmit history consumes at
 most one copy from a setup-validated route and a producer-witnessed payload of exact extent. -/
 theorem prepared_reachable_sent_from_producer (pr : PreparedRoute) (k : Nat)
     (hr : PreparedTxReachable pr (.sent k)) :
@@ -1212,7 +1212,7 @@ theorem unsupported_no_write (a : Agreement) (h : Nat) (p : Transport) (tx : Tx)
   have no := setup_header_refused a h bad
   exact ⟨no, rejected_setup_no_prepare _ _ _ _ no, rejected_setup_no_write _ _ _ _ _ no⟩
 
-/-- `reachable_forwarding_aligned` (ODD-B-B09,
+/-- `reachable_forwarding_aligned` (
 `req~wire-native-carrier-crossing-alignment-preserved~1`):
 every send of a prepared protected forwarding route consumes at most one copy and lands at a
 non-null address aligned to both the transport alignment and the agreed native alignment `A`. -/
@@ -1274,12 +1274,12 @@ theorem revoked_unreadable (store : LeaseStore) (v : View m a f) (k : Key)
   all_goals simp [readField, h, guard]
 
 /-! ## Executable verification checks (`req~wire-native-deadline-acceptance-events~4`,
-`LRC-58`, `LRC-60`, `LRC-61`) -/
+age, padding and route preparation) -/
 
 -- Stage 5 `req~wire-native-deadline-acceptance-events~4`: distinct nested waits vs enclosing op.
 private def liveEnclosing : Wait := .bounded ⟨50, some 10⟩ (some ⟨200, some 100⟩)
 private def expiredEnclosing : Wait := .bounded ⟨50, some 60⟩ (some ⟨200, some 100⟩)
--- R2-WIR-01 (Q064): a timely shutdown notice leaves a bounded wait pending (equality
+-- A timely shutdown notice leaves a bounded wait pending (equality
 -- included); cancel, terminal failure, peer loss and expiry still end it; idle observes it.
 #guard advance liveEnclosing .shutdown == .pending
 #guard advance (.bounded ⟨10, some 10⟩ none) .shutdown == .pending
@@ -1298,7 +1298,7 @@ private def expiredEnclosing : Wait := .bounded ⟨50, some 60⟩ (some ⟨200, 
 #guard settleNested .cancelled liveEnclosing .success == .cancelled
 #guard settleNested .expired liveEnclosing .expired == .expired
 
--- `LRC-60` / `03:W12`: padding-only differences never cause `readField` to fail.
+-- Padding-only differences never cause `readField` to fail.
 private def padLayout : Layout := .field "val" 0 2 2 (.scalar .u16 1 2)
 private def padIdent : Identity := ⟨"PadU16", 4, 2, padLayout, "le64", true⟩
 private def padAgr : Agreement :=
@@ -1316,7 +1316,7 @@ private def padLoanB := (borrow .plain padAgr (padFrame 0xAA 0x55) .idle).loan
 #guard (padLoanB.bind fun (vB, _) => padLoanA.bind fun (_, lA) =>
   readField vB lA ["val"] 0) == some ⟨.u16, 11⟩
 
--- `LRC-58` / `03:W10`: `borrow` threads response age (`created=10, ttl=9` at `wall=20, D=20`).
+-- `borrow` threads response age (`created=10, ttl=9` at `wall=20, D=20`).
 private def ageKey : RouteKey := ⟨.response, 1, none, .explicitNone⟩
 private def ageSrc : RawSource := ⟨"srv.example", 1, 1, 1, 1⟩
 private def agePlan : Plan := ⟨ageKey, [⟨"srv", ageSrc, ageKey, .unconfigured⟩], .unconfigured⟩
@@ -1333,7 +1333,7 @@ private def agedAcq :=
 #guard agedAcq.report.client.map (·.call.openCall) == some true
 #guard agedAcq.report.client.bind Rpc.Update.timeout == none
 
--- `LRC-61` / `03:W13`: a mismatched built layout fails both `prepareRoute` and `writeOnce`.
+-- A mismatched built layout fails both `prepareRoute` and `writeOnce`.
 private def badBuiltIdent : Identity := {padIdent with size := 8}
 private def badSetupAgr : Agreement := {padAgr with built := badBuiltIdent}
 #guard (prepareRoute badSetupAgr 0 .zeroCopy).toOption.isNone
@@ -1341,7 +1341,7 @@ private def badSetupAgr : Agreement := {padAgr with built := badBuiltIdent}
 #guard (prepareRoute padAgr 0 .zeroCopy).toOption.isSome
 #guard (writeOnce (.granted .zeroCopy 4) padAgr 0 [11, 0, 0, 0]).bind transmit == some (.sent 0)
 
--- PRECHECK B07/B08, ODD-B-B08: the arrival is judged before any copy; a copy-route image is
+-- The arrival is judged before any copy; a copy-route image is
 -- made only after the pre-copy admission and is never replaced by caller bytes.
 private def u16Ident : Identity := ⟨"U16", 2, 2, .field "val" 0 2 2 (.scalar .u16 1 2), "le", true⟩
 private def u16Agr (p : Path) : Agreement :=
@@ -1377,7 +1377,7 @@ private def copyAcq := borrow .plain copyA (u16Frame [7, 0]) .idle
   | _ => false
 #guard (borrow .plain copyA (u16Frame [7, 0] 7 none) .idle).copies == []
 
--- ODD-B-B09: a protected `A = 2` route refuses forwarding address 1 even under transport
+-- A protected `A = 2` route refuses forwarding address 1 even under transport
 -- alignment 1, accepts aligned address 2, and keeps the transport-specific failures.
 private def protU16 : Agreement :=
   { directA with release := some ⟨u16Ident, 0xf0e2, [⟨0, 2⟩], "e2e-native-v1"⟩ }
@@ -1517,7 +1517,7 @@ private def badIdentifier (a : Agreement) (f : Frame) : Bool :=
     acq.loan.isNone)
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-06a`: forwarding never lands at the null address -/
+/-! ## Forwarding never lands at the null address -/
 
 /-- The null address `0` is never an eligible forwarding landing address, whatever the route. -/
 theorem forwarding_null_refused (a : Agreement) (h align : Nat) (rf : Bool) :
@@ -1537,7 +1537,7 @@ theorem forwarding_plain_scope (a : Agreement) (addr align : Nat) (rf : Bool) :
       (rf && decide (addr > 0 ∧ align > 0 ∧ addr % align = 0)) := by
   simp [forwardingOK]
 
-/-! ## W0D P4-X7: padding-independent, header-exact readable comparison -/
+/-! ## Padding-independent, header-exact readable comparison -/
 
 /-- `sameReadable` is exactly: equal wire header bytes, a flattenable layout and agreement on
 every readable field span (`SameFields`, which includes equal length). -/
@@ -1602,7 +1602,7 @@ theorem padding_only_regression :
 
 end W0DPadding
 
-/-! ## W0D P4-X6: exclusive custody of writable copy destinations -/
+/-! ## Exclusive custody of writable copy destinations -/
 
 /-- Interval overlap is symmetric. -/
 theorem rangesOverlap_comm (x y : Nat × Nat) : rangesOverlap x y = rangesOverlap y x := by
@@ -1651,7 +1651,7 @@ theorem destinationFree_empty (r : Nat × Nat) : destinationFree ([] : Destinati
 theorem dropLive_immediate (live : DestinationLedger) (k : Key) :
     dropLive live k true = live.filter (fun e => e.1 != k) := rfl
 
-/-- (`W0D-R4-1`, judged issuance) A lease issued outside `borrow` is issued only after the neutral
+/-- (judged issuance) A lease issued outside `borrow` is issued only after the neutral
 Value judgement of its image: on a copy route whose destination backs the identity, from an
 admitted extent selecting the Value branch on that image, under matching writer evidence and an
 `A`-aligned inner offset, with the neutral wire stage accepting the packet as a Value shape. The
@@ -1687,7 +1687,7 @@ theorem issueJudged_spec (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Pac
       next => cases hs
     next => cases hs
 
-/-- (`W0D-R5-1`, `S2-R4-1`) A judged lease rests on a fully set-up copy route whose destination
+/-- A judged lease rests on a fully set-up copy route whose destination
 holds its image. The neutral setup of the agreement passed (`setup a (header m) = none`), so the
 destination is reserved, race-free, non-null and `A`-aligned for a nonzero `A` and its capacity
 holds the full extent `E`. On the unprotected route the control data carried a present payload
@@ -1716,7 +1716,7 @@ theorem issueJudged_destination (m : Mode) (a : Agreement) (k : Key) (control : 
         g.2.2.1, d0, (setup_boundaries a _ su).2.1, da, ext, g.2.2.2.1⟩
     next => cases hs
 
-/-- (`W0D-R5-1`, `S2-R4-1`) A judged lease never holds more bytes than the capacity of the
+/-- A judged lease never holds more bytes than the capacity of the
 destination interval it records for custody, so a zero-capacity or undersized destination never
 holds a nonempty image. -/
 theorem issueJudged_fits (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
@@ -1730,7 +1730,7 @@ theorem issueJudged_fits (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Pac
   have pos : l.bytes.length ≠ 0 := fun z => ne (List.eq_nil_of_length_eq_zero z)
   omega
 
-/-- (`W0D-R5-1`, failed setup) An agreement that fails neutral setup issues no lease. -/
+/-- (failed setup) An agreement that fails neutral setup issues no lease. -/
 theorem issueJudged_setup_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
     (writer : Option Writer) (image : Bytes) {issue : SetupIssue}
     (bad : setup a (header m) = some issue) :
@@ -1742,7 +1742,7 @@ theorem issueJudged_setup_refused (m : Mode) (a : Agreement) (k : Key) (control 
     rw [bad] at su
     cases su
 
-/-- (`W0D-R5-1`, `S2-R4-1`, undersized destination) An image longer than the capacity of the
+/-- (undersized destination) An image longer than the capacity of the
 route's destination issues no lease, so neither a zero-capacity destination nor one smaller than
 the image receives a held lease of it. -/
 theorem issueJudged_capacity_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
@@ -1760,7 +1760,7 @@ theorem issueJudged_capacity_refused (m : Mode) (a : Agreement) (k : Key) (contr
     rw [hb] at fit
     omega
 
-/-- (`W0D-R5-1`, plain metadata) On the unprotected route, control data with an absent payload
+/-- (plain metadata) On the unprotected route, control data with an absent payload
 or a foreign identifier issues no lease. -/
 theorem issueJudged_plain_metadata_refused (m : Mode) (a : Agreement) (k : Key)
     (control : Rpc.Packet) (writer : Option Writer) (image : Bytes) (plain : header m = 0)
@@ -1782,7 +1782,7 @@ theorem issueJudged_direct (m : Mode) (a : Agreement) (k : Key) (control : Rpc.P
     issueJudged m a k control writer image = none := by
   simp [issueJudged, privateValue, hp]
 
-/-- (`W0D-R4-1`, invalid extent) An image whose length is not an admitted extent of the route
+/-- (invalid extent) An image whose length is not an admitted extent of the route
 issues no lease, whatever identity, control data and writer evidence accompany it. -/
 theorem issueJudged_extent_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
     (writer : Option Writer) (image : Bytes) (bad : admittedExtent m a image.length = none) :
@@ -1794,7 +1794,7 @@ theorem issueJudged_extent_refused (m : Mode) (a : Agreement) (k : Key) (control
     rw [bad] at ext
     cases ext
 
-/-- (`W0D-R4-1`, foreign destination) An identity not backed by the route's setup-fixed private
+/-- (foreign destination) An identity not backed by the route's setup-fixed private
 destination issues no lease. -/
 theorem issueJudged_backing_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
     (writer : Option Writer) (image : Bytes) {dest cap : Nat} {res st : Bool}
@@ -1808,7 +1808,7 @@ theorem issueJudged_backing_refused (m : Mode) (a : Agreement) (k : Key) (contro
     cases hp'
     exact absurd hb bad
 
-/-- (`W0D-R4-1`, refused writer) Writer evidence that does not match the agreement issues no
+/-- (refused writer) Writer evidence that does not match the agreement issues no
 lease. -/
 theorem issueJudged_writer_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
     (writer : Option Writer) (image : Bytes) (bad : writer.any (matchesWriter a) = false) :
@@ -1820,7 +1820,7 @@ theorem issueJudged_writer_refused (m : Mode) (a : Agreement) (k : Key) (control
     rw [bad] at hw
     cases hw
 
-/-- (`W0D-R4-1`, wire refusal) An image whose packet the neutral wire stage refuses issues no
+/-- (wire refusal) An image whose packet the neutral wire stage refuses issues no
 lease. -/
 theorem issueJudged_wire_refused (m : Mode) (a : Agreement) (k : Key) (control : Rpc.Packet)
     (writer : Option Writer) (image : Bytes) {why : Refusal}
@@ -1833,5 +1833,9 @@ theorem issueJudged_wire_refused (m : Mode) (a : Agreement) (k : Key) (control :
       issueJudged_spec m a k control writer image l h
     rw [bad] at hw
     cases hw
+
+theorem tombstone_excluded (store : LeaseStore) (live : DestinationLedger) (l old : Lease)
+    (occupied : store l.identity = some old) : installExclusive store live l = none := by
+  simp [installExclusive, occupied]
 
 end UPProtocol.Wires.Native

@@ -385,7 +385,7 @@ theorem rust_ceiling_kept (x : Slot) (s : Stamp) (j : Result)
     (h : x.figures.ceiling = rustCeiling) : (account x s j).figures.ceiling = rustCeiling := by
   rw [account_ceiling, h]
 
-/-- ODD-C-09: a profile slot's cumulative never-arrived figure keeps its floor within
+/-- A profile slot's cumulative never-arrived figure keeps its floor within
 `2^32 - 1`, never lowers it and never clears its saturation or incompleteness indication, across
 any sequence of run-adoption contributions. -/
 theorem rust_cumulative_monotone (x : Cumulative) (ks : List Count)
@@ -395,7 +395,7 @@ theorem rust_cumulative_monotone (x : Cumulative) (ks : List Count)
       (x.saturated = true → y.saturated = true) ∧ (x.incomplete = true → y.incomplete = true) :=
   cumulative_fold_monotone rustCeiling x ks w
 
-/-! ## Executable verification checks (`LRC-57` / `03:W09` and `req~ssr-wait-returns~5`) -/
+/-! ## Executable verification checks (`req~ssr-wait-returns~5`) -/
 
 private def sampleLim : Limit := ⟨2, by decide, by decide⟩
 
@@ -525,7 +525,7 @@ theorem profile_time_aged_iff (deadline : Nat) (k : Clocks) :
   unfold profileTime
   cases timeVerdict deadline k <;> cases k.ageDecided <;> simp <;> split <;> simp_all
 
-/-- H2-04b regression. A missed operation bound with no matched TTL, with a zero TTL, or with a
+/-- A missed operation bound with no matched TTL, with a zero TTL, or with a
 positive TTL and a creation instant is named `operationExpired`. A positive TTL without a
 creation instant is `responseAged` with or without the operation fault, and call expiry and a
 failed clock still come first. -/

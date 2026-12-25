@@ -1798,7 +1798,7 @@ private def deepSetup (env : SetupEnvelope) : Option ProfileDiagnosis :=
 private def deepAdmitted (env : SetupEnvelope) : Bool :=
   (admitIntegratedSetup [deepSubscriber] deepCap {} env extOK).isOk
 
-/-- H1-03 regression on a live receive route of depth 4. An all-zero envelope, a row without an
+/-- A live receive route of depth 4. An all-zero envelope, a row without an
 active publisher slot, a queue below the depth, and a slotted row with no manager bound are
 each refused under their own name. The boundary cases pass: `Q` equal to the depth, and an
 admitted composition bound `M = 1`. The manager bound and the queue depth are checked
@@ -2542,7 +2542,7 @@ private def descriptorExit (n layoutId : Nat) (formatId : Nat := 0) :
     wire := some r.wire, format := formatId, layout := some layoutId }
   (metadataVisits r d n, transferExit m ev (some d) n nativeHandle)
 
-/-- R3-B14 on protected Zero-Copy response 42. A bad layout fails at step four.
+/-- Protected Zero-Copy response 42. A bad layout fails at step four.
 An intermediate length reaches the native shape gate. Neither reruns a comparison.
 Correct extent reaches agreement and a wrong format skips all three descriptors. -/
 theorem single_pass_transfer_regression :
@@ -2713,7 +2713,11 @@ theorem consumed_ticket (h : Handle) (p q : Pool) (t : Ticket)
         · rename_i missing
           simpa [reconcile] using missing
         · contradiction
-      · simp only [step, cleanup]
+      · have bound : p.bound = (h.route, h.capability) := by
+          apply Classical.byContradiction
+          intro bad
+          simp [lookup, guard, bad, Alternative.failure] at hm
+        simp only [step, ite_eq_right (not_not_intro bound), cleanup]
         rw [pending]
         rfl
     · contradiction
@@ -2889,8 +2893,8 @@ private theorem control_origin (h : Handle) (s : Port) (cmd : Control)
 
 private theorem receive_origin (h : Handle) (s : Port) (i : Nat) (push : Bool)
     (sig : Signal) (t : Ticket) (gone : t ∉ s.tickets) :
-    t ∉ ((takeNext h s i push sig).toOption.map Prod.snd |>.getD s).tickets := by
-  simp only [takeNext]
+    t ∉ ((takeNextChecked h s i push sig).toOption.map Prod.snd |>.getD s).tickets := by
+  simp only [takeNextChecked, takeNext]
   repeat' first | exact gone | split
   all_goals
     rename_i u eq _
@@ -2902,29 +2906,32 @@ private theorem receive_origin (h : Handle) (s : Port) (i : Nat) (push : Bool)
 private theorem step_origin (h : Handle) (p : Pool) (e : Event) (t : Ticket)
     (cb : callbacks h.route p.port = true) (gone : t ∉ p.port.tickets)
     (old : retired p t.key) : t ∉ (step h p e).port.tickets := by
+  by_cases bound : p.bound = (h.route, h.capability)
+  case neg => simpa only [(step_mismatch h p e bound).2] using gone
+  simp only [step, ite_eq_right (not_not_intro bound)]
   cases e with
   | grant n m =>
-    simp only [step, grant, Bind.bind, Except.bind, pure, Except.pure]
+    simp only [grant, Bind.bind, Except.bind, pure, Except.pure]
     repeat' first | exact gone | split
   | edit k op =>
-    simp only [step, edit, Bind.bind, Option.bind, pure, guard]
+    simp only [edit, Bind.bind, Option.bind, pure, guard]
     repeat' first | exact gone | split
   | send k r sig => exact submit_origin h p k r sig t gone old
-  | giveBack k => simpa only [step, back_preserves] using gone
+  | giveBack k => simpa only [back_preserves] using gone
   | receive i push sig => exact receive_origin h p.port i push sig t gone
   | control cmd caller => exact control_origin h p.port cmd caller t gone
   | returned =>
     cases hd : h.route.delivery <;> cases hr : p.port.running <;>
-      simp [callbacks, step, finishCall, hd, hr, Port.tickets] at cb gone ⊢ <;>
+      simp [callbacks, finishCall, hd, hr, Port.tickets] at cb gone ⊢ <;>
       grind [List.mem_of_mem_erase]
   | drop u =>
-    simp only [step, UPProtocol.Transport.drop]
+    simp only [UPProtocol.Transport.drop]
     split; · exact gone
     rename_i accepted
     simp [Port.tickets] at accepted gone ⊢
     grind [List.mem_of_mem_erase]
   | complete u =>
-    simp only [step, cleanup, reconcile]
+    simp only [cleanup, reconcile]
     split
     · simp [Port.tickets] at gone ⊢
       grind [List.mem_of_mem_erase]
@@ -2958,8 +2965,13 @@ private theorem spent_reconcile (h : Handle) (p : Pool) (t u : Ticket)
     (len : p.cells.length ≤ h.route.slots) (cb : callbacks h.route p.port = true)
     (gone : t ∉ (step h p (.complete u)).port.tickets) (prior : retired p t.key) :
     spent h t (step h p (.complete u)) := by
-  exact ⟨by simpa [step, reconcile] using len, raw_pins h p _ cb, gone,
-    retired_reconcile p _ _ prior⟩
+  refine ⟨?_, raw_pins h p _ cb, gone, ?_⟩
+  · unfold step
+    split <;> simpa [reconcile] using len
+  · unfold step
+    split
+    · exact prior
+    · exact retired_reconcile p _ _ prior
 
 private theorem spent_step (h : Handle) (tp : TrackedPool) (t : Ticket) (e : Event)
     (old : spent h t tp.pool) : spent h t (stepTracked h tp e).pool := by
@@ -3057,7 +3069,7 @@ private def cycles (count : Nat) : Option TrackedPool :=
     p.completions.all fun e =>
       e.observations.element == e.ticket && e.observations.binding == some e.ticket
 
-/-! ### `routeMatchesRole`: every role branch (v0.8.0, HOLD-079) -/
+/-! ### `routeMatchesRole`: every role branch -/
 
 /-- A topic sink must select a whole authority: any other sink fails the topic role. -/
 theorem topic_sink_not_authority_only (r : Route) (u : Uri) (hs : r.sink = some u)
@@ -3098,7 +3110,7 @@ theorem rpcResponse_rejects_topic_source (r : Route) (h : 32767 < r.source.resou
   have : ¬ r.source.resource ≤ 32767 := by omega
   simp [routeMatchesRole, this]
 
-/-! ### Directional minimum checks, characterized (v0.9.0, HOLD-086, HOLD-089) -/
+/-! ### Directional minimum checks, characterized -/
 
 /-- An `if` returning `some` in its true branch is `none` exactly when the condition fails and
 the alternative is `none`. -/

@@ -61,8 +61,8 @@ theorem Uri.valid_iff_parts (u : Uri) :
     u.valid = true ↔ validHost u.host = true ∧ u.instanceId ≠ 0 := by
   simp [Uri.valid, bne_iff_ne]
 
-/-- Boundary regressions (`E11` / `B20`): wildcard `"*"`, and zero `instanceId` rejection
-(128/129-character length and bracketed IPv6 host boundaries checked by `#guard` below). -/
+/-- The wildcard host `"*"` is valid outside topic URIs. A zero `instanceId` fails validation.
+The guards below check the 128-character host limit and bracketed IPv6 addresses. -/
 theorem uri_boundary_cases :
     Uri.valid ⟨"*", 7, 1, 1, 32768⟩ = true ∧
     Uri.topic ⟨"*", 7, 1, 1, 32768⟩ = false ∧
@@ -526,7 +526,7 @@ theorem route_permission_denied_and_internal_fallback :
 
 /-! ## Traceparent, metadata and unreserved RPC generation -/
 
-/-- (`dsn~up-attributes-traceparent~3`, `LB-X1`):
+/-- (`dsn~up-attributes-traceparent~3`):
 Streamer traceparent validation agrees identically with
 `UPProtocol.Basics.traceValue` for every string, preserving the allowed empty string. -/
 theorem traceValid_iff_basics (s : String) :
@@ -643,7 +643,7 @@ theorem metadata_c3_regression :
     faithfulUnder sem rt goodConv (transfer rt goodConv) = true ∧
     (transfer rt goodConv).claimed = false := by decide
 
-/-- Full forwarding-path regression (`E04` / `B10` / `ODD-B-B02`):
+/-- Full forwarding-path regression:
 1. `badC3` (claimed `[1]` converted to undecodable `[]`) yields one `.metadata` refusal, zero
    invocations, zero physical sends, and no forwarded entry across `receive`/`start`/`finish`.
 2. Valid conversion (`goodConv`) and changed-input conversion even with `changed := false`
@@ -1148,7 +1148,7 @@ theorem capacity_code (reason : UCode) :
   limits rt msg == none && (transfer rt msg).converted && (transfer rt msg).metadata == [1]
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-09`, `H3-07` -/
+/-! ## Native frame capacity and refusal order -/
 
 /-- A reserved native frame that needs more envelope fields than the egress offers is refused as
 `.envelope` (`req~up-streamer-frame-checked-envelope~1`). -/
@@ -1216,7 +1216,7 @@ theorem activateChecked_single_reserver (routes : List Route) (st : Streamer)
     exact filter_source_le_one routes f.source nd
   · cases act
 
-/-- `H3-07` prong A (no defect): with no retained room the post-failure decision never retains,
+/-- With no retained room the post-failure decision never retains,
 whatever the overflow policy. The sealed text ends retry when the retained budget is full and
 counts it as a send failure answered `ResourceExhausted`; the overflow policy applies only to a
 frame that finds no egress capacity at admission (`req~up-streamer-overflow-policy~1`). -/
@@ -1243,7 +1243,7 @@ private def serFrame : Frame :=
 private def natFrame : Frame :=
   { id := ident, kind := .publish, source := src, payload := .native 7 4 4 0x1000 }
 
-/-- `H2-09` and `H3-07` prong B regression on the Hammer-2 fixture: the native frame needs as many
+/-- The native frame needs as many
 envelope fields as the serialized one and is refused the same way, and duplicate source
 reservations are refused at checked activation. -/
 theorem h2_09_envelope_and_activation_regression :
@@ -1256,7 +1256,7 @@ theorem h2_09_envelope_and_activation_regression :
 
 end HammerFixA1
 
-/-! ## W0D PP3-Carrier: separated ingress and egress storage, full native identity -/
+/-! ## Separated ingress and egress storage, full native identity -/
 
 /-- (`B3`) The forwarding admission refuses a native frame on a route with a byte-only leg on
 either side: a byte-only binding is not native storage evidence. -/
@@ -1323,16 +1323,15 @@ theorem checkNative_binding_independent (r : Route) (bi be : Binding)
     simp [Route.legs, hx, hy, hu, hv]
   cases p <;> simp [checkNative, checkPayload, same]
 
-/-- The legacy slot to slot fixture is preserved: with the frame's declared, aligned identity on
-both legs, native admission agrees with `checkPayload` on a slot to slot route. -/
+/-- With the same declared, aligned identity on both legs, native admission
+agrees with `checkPayload` for every route, including the legacy slot-to-slot fixture. -/
 theorem checkNative_slot_regression (r : Route) (declared : List NativeIdentity)
     (id : NativeIdentity) (n size initialized storage : Nat)
-    (ing : r.ingress = .slot) (egr : r.egress = .slot) (name : id.name = n)
+    (name : id.name = n)
     (mem : declared.contains id = true) (aligned : 0 < id.alignment) :
     checkNative r declared id id (.native n size initialized storage) =
       checkPayload r (.native n size initialized storage) := by
   have mem' : id ∈ declared := by simpa using mem
-  have _slotToSlot : r.legs.isSome = true := by simp [Route.legs, ing, egr, Binding.storage]
   cases h : checkPayload r (.native n size initialized storage) <;>
     simp [checkNative, h, name, mem', aligned]
 
@@ -1432,7 +1431,7 @@ theorem limitsNative_byte_only_refused (r : Route) (declared : List NativeIdenti
   have wideFalse : ¬ headerWidth f > r.envelopeSlots := Nat.not_lt.mpr narrow
   simp [limitsNative, limitsNativeUnder, reserved, wideFalse, fits, metaOK, native, refused]
 
-/-- (`B3`, Seat 2 `B3-C`) The checked `limitsNative` keeps the native-width `.envelope` refusal of
+/-- The checked `limitsNative` keeps the native-width `.envelope` refusal of
 `limits`: a reserved frame whose header is wider than the route's envelope is refused as
 `.envelope` before any storage or identity check, whatever the legs and identities. -/
 theorem limitsNative_wide_envelope (r : Route) (declared : List NativeIdentity)
@@ -1557,7 +1556,7 @@ theorem owned_native_forwarding_path :
 
 end W0DCarrier
 
-/-! ## W0D PP3-Streamer: wildcard-source refusal -/
+/-! ## Wildcard-source refusal -/
 
 /-- Checked activation refuses any route whose source is not concrete (a wildcard source). -/
 theorem activateChecked_wildcard (routes : List Route) (r : Route) (mem : r ∈ routes)
@@ -1577,7 +1576,7 @@ theorem activateChecked_concrete (routes : List Route) (st : Streamer)
   | true => rfl
   | false => rw [activateChecked_wildcard routes r mem h] at ok; cases ok
 
-/-! ## W0D PP3-Streamer: Publish-only grouped `1 → K` fan-out -/
+/-! ## Publish-only grouped `1 → K` fan-out -/
 
 /-- A grouped activation reserves every source once, with concrete sources only, and activates
 its single routes through `activateChecked`. -/
@@ -1608,7 +1607,7 @@ theorem ingestGrouped_non_publish (gs : Grouped) (f : Frame) (cap : Nat → Capa
   simp only [ingestGrouped, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hk]
   exact ⟨trivial, trivial, trivial⟩
 
-/-! ### Child-local events never take (`W0D-R3-1`) -/
+/-! ### Child-local events never take -/
 
 private theorem settle_keeps_next (s : State) (i : Nat) (x : Final) :
     (settle s i x).next = s.next := by
@@ -1665,7 +1664,7 @@ private theorem returned_keeps_next (r : Route) (s : State) (i : Nat) (t : Ticke
     | failure => exact onFailure_keeps_next ..
     | ackLost => exact onFailure_keeps_next ..
 
-/-- (`W0D-R3-1`) A non-ingress route event (gate, start, return, drain, release or reverse
+/-- A non-ingress route event (gate, start, return, drain, release or reverse
 completion) never takes: the admission ordinal is unchanged. -/
 theorem step_next_of_not_ingress (r : Route) (s : State) (w : Option Nat) (v : Reverse)
     (e : Event) (h : e.ingress = false) : (step r s w v e).next = s.next := by
@@ -1724,7 +1723,7 @@ theorem receiveFrame_next_le (r : Route) (s : State) (x : Ingress) (cap : Capaci
           · exact Nat.le_of_eq (park_keeps_next ..)
           · exact Nat.le_refl _
 
-/-! ### Evidence-checked release and reconciliation (`W0D-R3-1`, `W0D-R3-2`) -/
+/-! ### Evidence-checked release and reconciliation -/
 
 /-- Every child take listed by a live reservation. -/
 def Grouped.listed (gs : Grouped) : List (Nat × Nat) := gs.reservations.flatMap Reservation.pending
@@ -1764,7 +1763,7 @@ theorem release_keeps (gs : Grouped) (sel : Nat → Nat × Nat → Bool) (r : Re
   | nil => rw [h] at hf; cases hf
   | cons _ _ => rfl
 
-/-- (`W0D-R3-1`, evidence-checked release) Whatever its selection, a release never removes an open
+/-- (evidence-checked release) Whatever its selection, a release never removes an open
 take: a take without terminal evidence in its child's own journal keeps its reservation under the
 same group ordinal. -/
 theorem release_never_releases_open (gs : Grouped) (sel : Nat → Nat × Nat → Bool)
@@ -1889,7 +1888,7 @@ theorem ingestGrouped_publish (gs : Grouped) (f : Frame) (cap : Nat → Capacity
   have h2 : (f.kind != .publish) = false := by rw [kind]; decide
   simp only [ingestGrouped, h1, h2, Bool.false_eq_true, ↓reduceIte]
 
-/-- Child independence (R2): each child applies its own route transition to the grouped Publish
+/-- Child independence: each child applies its own route transition to the grouped Publish
 frame under its own capacity observation `cap child.id` (sampled before its take), its own gate
 and its own counters. -/
 theorem ingestGrouped_children (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
@@ -1901,7 +1900,7 @@ theorem ingestGrouped_children (gs : Grouped) (f : Frame) (cap : Nat → Capacit
   rw [ingestGrouped_publish gs f cap wall who rev src kind]
   rfl
 
-/-- (`B4`, `W0D-R3-2`) Keyed by group ordinal: every take listed by the reservation under the
+/-- Keyed by group ordinal: every take listed by the reservation under the
 fresh ordinal `gs.next` of an ingress is a real open take of that child: the child advanced its own
 ordinal past the recorded child-local ordinal and holds no terminal journal entry for it. Earlier
 reservations keep their own, smaller ordinals. -/
@@ -1945,7 +1944,7 @@ theorem tookOpen_iff (before after : State) :
       after.next = before.next + 1 ∧ after.journal before.next = none := by
   simp [tookOpen]
 
-/-! ### Reachable fan-out coherence (`W0D-R3-1`, `W0D-R3-2`) -/
+/-! ### Reachable fan-out coherence -/
 
 /-- Fan-out reservation coherence: child identities are unique; every live reservation is
 nonempty and older than the next group ordinal; every listed take is an open take of its child;
@@ -2023,7 +2022,7 @@ theorem activateGrouped_coherent {singles : List Route} {groups : List FanoutGro
       cases lt
   · cases ok
 
-/-- (`W0D-R3-1`, `W0D-R3-2`) Every release, whatever its selection, preserves coherence. -/
+/-- Every release, whatever its selection, preserves coherence. -/
 theorem release_coherent {gs : Grouped} (h : gs.Coherent) (sel : Nat → Nat × Nat → Bool) :
     (gs.release sel).Coherent where
   ids := h.ids
@@ -2071,7 +2070,7 @@ private theorem advance_coherent {gs : Grouped} (h : gs.Coherent) (F : Route × 
       release_count moved _ _ (childClosed_eq_false ids hy hj)]
     exact h.openListed x hx o lt hj0
 
-/-- (`W0D-R3-1`) Every child event preserves coherence. A rejected ingress changes nothing; any
+/-- Every child event preserves coherence. A rejected ingress changes nothing; any
 other event keeps each child's admission ordinal and journal, and the group reconciles. -/
 theorem childStep_coherent {gs : Grouped} (h : gs.Coherent) (c : Nat) (a : Input) :
     (childStep gs c a).Coherent := by
@@ -2099,7 +2098,7 @@ theorem childStep_coherent {gs : Grouped} (h : gs.Coherent) (c : Nat) (a : Input
       · exact (step_invariant x.1 x.2 a.wall a.reverse a.event).stable o v e
       · exact e
 
-/-- (`W0D-R3-1`, `W0D-R3-2`) Every grouped ingress preserves coherence: old takes that became
+/-- Every grouped ingress preserves coherence: old takes that became
 terminal during the ingress (an oldest-ticket eviction) are released at once, the surviving
 takes keep their reservations and ordinals, and every new open take is listed exactly once, under
 the fresh ordinal. -/
@@ -2258,7 +2257,7 @@ inductive GroupedReachable : Grouped → Prop where
   | release {g : Grouped} (sel : Nat → Nat × Nat → Bool) :
       GroupedReachable g → GroupedReachable (g.release sel)
 
-/-- (`W0D-R3-1`, `W0D-R3-2`) Every group reachable through the public fan-out API is coherent. -/
+/-- Every group reachable through the public fan-out API is coherent. -/
 theorem reachable_coherent {g : Grouped} (h : GroupedReachable g) : g.Coherent := by
   induction h with
   | activate ok mem => exact activateGrouped_coherent ok _ mem
@@ -2276,7 +2275,7 @@ theorem GroupedReachable.reconcile {g : Grouped} (h : GroupedReachable g) :
     GroupedReachable g.reconcile :=
   .release _ h
 
-/-- (`W0D-R3-1`) Every open child take reachable through the public fan-out API belongs to
+/-- Every open child take reachable through the public fan-out API belongs to
 exactly one live group reservation: no child take exists outside a reservation, and none is
 reserved twice. -/
 theorem reachable_open_take_one_reservation {g : Grouped} (h : GroupedReachable g)
@@ -2285,7 +2284,7 @@ theorem reachable_open_take_one_reservation {g : Grouped} (h : GroupedReachable 
     (g.reservations.filter fun r => decide ((x.1.id, o) ∈ r.pending)).length = 1 :=
   (reachable_coherent h).exactly_one hx lt op
 
-/-- (`W0D-R3-2`) No group reachable through the public fan-out API reserves a terminal child
+/-- No group reachable through the public fan-out API reserves a terminal child
 take: every listed take is a real open take of its child, with no terminal journal evidence. -/
 theorem reachable_no_terminal_reserved {g : Grouped} (h : GroupedReachable g) (r : Reservation)
     (mem : r ∈ g.reservations) (p : Nat × Nat) (hp : p ∈ r.pending) :
@@ -2294,7 +2293,7 @@ theorem reachable_no_terminal_reserved {g : Grouped} (h : GroupedReachable g) (r
   have inL : p ∈ g.listed := List.mem_flatMap.mpr ⟨r, mem, hp⟩
   ⟨(reachable_coherent h).unreleased p inL, (reachable_coherent h).listedOpen p inL⟩
 
-/-- (`W0D-R3-2`, reconciliation at ingress, keyed by group ordinal) After a grouped ingress from a
+/-- (reconciliation at ingress, keyed by group ordinal) After a grouped ingress from a
 coherent group no reservation lists a take with terminal evidence in its child's post-ingress
 journal: a take terminated during the ingress (an oldest-ticket eviction) is released by the
 ingress itself, and a reservation whose last take terminated is gone. -/
@@ -2305,7 +2304,7 @@ theorem ingestGrouped_reconciled {gs : Grouped} (h : gs.Coherent) (f : Frame)
     childClosed (ingestGrouped gs f cap wall who rev) p.1 p.2 = false :=
   (ingestGrouped_coherent h f cap wall who rev).unreleased p (List.mem_flatMap.mpr ⟨r, mem, hp⟩)
 
-/-- (`W0D-R4-2`, Seat 3 `L1`, no early release under ingress) For every grouped ingress, from any
+/-- (no early release under ingress) For every grouped ingress, from any
 group: every take listed by a live reservation whose child journal, after the ingress, still holds
 no terminal entry keeps a reservation under exactly the same group ordinal. -/
 theorem ingestGrouped_never_releases_open (gs : Grouped) (f : Frame) (cap : Nat → Capacity)
@@ -2335,7 +2334,7 @@ theorem ingestGrouped_never_releases_open (gs : Grouped) (f : Frame) (cap : Nat 
     simp only [ingestGrouped, h1, ↓reduceIte]
     exact ⟨r, mem, rfl, hp⟩
 
-/-- (`W0D-R4-2`, Seat 3 `L1`, survivor ordinals) For every grouped ingress, from any group, every
+/-- (survivor ordinals) For every grouped ingress, from any group, every
 reservation after the ingress either survives from before it, under exactly the same group
 ordinal and listing only takes that reservation already listed, or carries the group ordinal
 `gs.next` of the fresh reservation. No ingress renumbers a surviving reservation. This statement
@@ -2375,19 +2374,19 @@ theorem childTerminal_never_releases_open (gs : Grouped) (o c : Nat) (r : Reserv
     ∃ r' ∈ (childTerminal gs o c).reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending :=
   release_never_releases_open gs _ r mem p hp open_
 
-/-- (`W0D-R3-1`) A child ingress event is rejected: it changes neither the group nor any child
+/-- A child ingress event is rejected: it changes neither the group nor any child
 state, so no child take can exist outside a group reservation. -/
 theorem childStep_ingress_rejected (gs : Grouped) (c : Nat) (a : Input)
     (h : a.event.ingress = true) : childStep gs c a = gs := by
   simp [childStep, h]
 
-/-- (`W0D-R3-1`) In particular a raw `.receiveFrame` addressed to one child is inert. -/
+/-- In particular a raw `.receiveFrame` addressed to one child is inert. -/
 theorem childStep_receiveFrame (gs : Grouped) (c : Nat) (x : Ingress) (k : Capacity)
     (o : CounterOwner) (w : Option Nat) (v : Reverse) :
     childStep gs c { event := .receiveFrame x k o, wall := w, reverse := v } = gs :=
   childStep_ingress_rejected gs c _ rfl
 
-/-- (`W0D-R3-1`) Child events never take: every child keeps its route and its admission
+/-- Child events never take: every child keeps its route and its admission
 ordinal. -/
 theorem childStep_next (gs : Grouped) (c : Nat) (a : Input) :
     (childStep gs c a).states.map (fun x => (x.1.id, x.2.next)) =
@@ -2546,7 +2545,7 @@ theorem fanout_terminal_evidence_regression :
 
 private def rawTake : Input := { event := .receiveFrame (.message pubFrame) .available .worker }
 
-/-- (`W0D-R3-1`) Direct child ingress regression from the checked activation of `group`. A raw
+/-- Direct child ingress regression from the checked activation of `group`. A raw
 `.receiveFrame` addressed to child 1 would, as a route event, take the frame at ordinal `0`; as a
 child event of the group it is rejected: no child takes, the group ordinal and reservations stay
 empty, and the same frame still enters through `ingestGrouped` as one reservation of both open
@@ -2575,7 +2574,7 @@ private def evictedFull (s : State) (i : Nat) : Bool :=
     | .discarded l => l.cause == .full
     | .forwarded _ => false
 
-/-- (`W0D-R3-2`) Eviction reconciliation regression from checked activations. Single victim: child
+/-- Eviction reconciliation regression from checked activations. Single victim: child
 1 (capacity `2`, one retention slot, oldest overflow) parks ordinal `0`; a second Publish evicts it
 (`discarded`, cause `full`) and parks ordinal `1`, and the ingress itself releases reservation `0`
 whose last take became terminal, leaving only reservation `1`. Mixed children: the same eviction
@@ -2601,7 +2600,7 @@ theorem eviction_reconciled_regression :
 
 end W0DFanout
 
-/-! ## W0D BM-13: completed-pass supervision with incarnation -/
+/-! ## Completed-pass supervision with incarnation -/
 
 /-- A watchdog access or timer tick carries no pass evidence and never renews the monitor. -/
 theorem passMonitor_access_no_renew (p : PassMonitor) (i : Nat) :
@@ -2678,7 +2677,7 @@ theorem passMonitor_regression :
   decide
 
 
-/-! ### `authorityOnly`: every conjunct (v0.9.0, HOLD-055) -/
+/-! ### `authorityOnly`: every conjunct -/
 
 /-- A Publish sink authority filter requires every conjunct: a valid, non-empty, non-wildcard
 host and the wildcard service, instance, major and resource. -/

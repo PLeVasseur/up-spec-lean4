@@ -61,7 +61,8 @@ def carriedId (n : Nat) : Option Basics.Id16 :=
 def originatable (f : Formats) : Bool :=
   f.agreed && decide (0xf000 ≤ f.outer.val ∧ f.outer.val ≤ 0xfffe ∧
     0xf000 ≤ f.inner.val ∧ f.inner.val ≤ 0xfffe ∧
-    f.outer ≠ f.inner ∧ f.outer ≠ f.native ∧ f.outer ∉ f.others)
+    0xf000 ≤ f.native.val ∧ f.native.val ≤ 0xfffe ∧
+    (f.outer :: f.inner :: f.native :: f.others).Nodup)
 
 /-- Single publisher. The optional Publish routing sink never enters this identity. -/
 structure Channel where

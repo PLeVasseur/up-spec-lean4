@@ -6,7 +6,7 @@ import UPProtocol.Spec.Execution.Subscription
 ## Main theorems
 `run_executes` checks the retry rule for supplied events. It does not schedule timers,
 queues or retries. Conditional progress under an explicit schedule is proved in Service.
-The concrete traces below check selected boundary cases. RTFIX-A `CL-3B`: the v4 expiry stop
+The concrete traces below check selected boundary cases. The v4 expiry stop
 waits for the last tracked client of either kind (`expiryStopDue_iff`,
 `advance_survivor_no_stop`, `advance_last_expiry_stop`, `alive_boundary`,
 `mixed_peer_expiry_last_releases`, `cl3b_mixed_expiry_regression`).
@@ -661,13 +661,13 @@ theorem identity_is_source (u : Uri) (k : Kind) (o : Options) (x y : Relay)
   obtain ⟨hy, _, by', _⟩ := relay_exact _ _ _ _ _ _ _ _ _ second
   simp [hx, hy, distinct, bx, by']
 
-/-- The retained older episode is inert on ordered peers and in v3. Covers the whole
+/-- A superseded start is inert on ordered peers and in v3. Covers the whole
 state, including retry eligibility, and does not require membership in live calls. -/
 theorem stale_episode (p : Policy) (s : State) (id : Nat) (c : Call) (r : Reply)
     (inactive : s.calls.find? (·.id == id) = none)
     (noStop : s.stopRecords.find? (·.id == id) = none)
     (found : s.supersededStarts.find? (·.id == id) = some c)
-    (_old : c.episode ≠ s.episode) (ord : p.orderedPeer = true ∨ p.version = .v3) :
+    (ord : p.orderedPeer = true ∨ p.version = .v3) :
     reply p s id r = s := by
   rcases ord with h | h <;> simp [reply, inactive, noStop, found, handleSupersededStart, h]
 
@@ -982,9 +982,9 @@ theorem shared_instance_cross_transport_sampling :
     p.remote = false ∧ p.remoteForwarding ⟨"b", 1, 1, 1, 0⟩ = true ∧
     s.next = 0 ∧ s.log.count (.sampled 1) = 1 := by decide
 
-/-! ## Stage 5 Alignment & Defect Closure Theorems -/
+/-! ## Remote replies, retries and subscription state -/
 
-/-- LRC-17 / `04:SUB-07` (`req~usubscription-v3-subscribe-remote-response~2`,
+/-- (`req~usubscription-v3-subscribe-remote-response~2`,
 `req~usubscription-v3-subscribe-remote-topic-mismatch-ignored~2`,
 `req~usubscription-v3-malformed-remote-reply-no-retry-change~1`):
 1. Matching-topic `SUBSCRIBED` confirms; matching-topic present empty `status: {}` (`none`)
@@ -1021,7 +1021,7 @@ theorem v3_remote_response_and_malformed_retry_preserved :
 #guard sends (run v3 [.join 1 {}, .reply 0 (.success (some (tag .v3 .active)) none),
   .tick 300001, .timer 0, .queue 0, .retry 0]) = [(.start, 0), (.start, 1)]
 
-/-- LRC-69 / `04:SUB-01` (`req~usubscription-v3-pending-cancel-stop-required-with-survivor~1`):
+/-- (`req~usubscription-v3-pending-cancel-stop-required-with-survivor~1`):
 When a pending v3 holder cancels while another pending holder survives silently, the resulting
 remote `Unsubscribe` retries on every unanswered timeout until positively confirmed, superseded
 by a newer command, or cleared by `Reset()`, while an answered failure neither confirms nor
@@ -1047,7 +1047,7 @@ theorem v3_pending_cancel_stop_retries_with_survivor :
 #guard sends (run v3 [.join 1 {}, .join 2 {}, .leave 1,
   .tick 300001, .timer 1, .queue 1, .retry 1]) = [(.start, 0), (.stop, 1), (.stop, 2)]
 
-/-- LRC-70 / `04:SUB-02` (`req~usubscription-v3-subscribe-remote-no-duplicate~1`,
+/-- (`req~usubscription-v3-subscribe-remote-no-duplicate~1`,
 `dsn~usubscription-v3-state-machine-remote-subscribe-reused~2`,
 `req~usubscription-v3-remote-coverage-extend~2`):
 1. After a finite v3 holder expires under a confirmed indefinite peer grant (`holders = []`), a
@@ -1073,7 +1073,7 @@ theorem v3_confirmed_grant_reused_after_empty_holders :
 #guard sends (run v3 [.join 1 { expiry := some 5 }, .peer 0, .reply 0 (Reply.ok v3 .active),
   .tick 6, .join 2 {}]) = [(.start, 0)]
 
-/-- LRC-71 / `04:SUB-03` (`req~usubscription-v4-remote-stale-start-repair~3`,
+/-- (`req~usubscription-v4-remote-stale-start-repair~3`,
 `req~usubscription-v4-remote-stale-weaker-start-repair~2`,
 `req~usubscription-v4-remote-stale-nonqualifying-no-repair-send~2`):
 1. `answeredSuperseded` gates duplicate Repair 3 weaker-start sends ONLY and NEVER suppresses
@@ -1132,7 +1132,7 @@ theorem v4_unordered_withdrawal_not_suppressed_by_answered_superseded :
   .reply 0 (Reply.ok { orderedPeer := false } .active)]) =
   [(.start, 0), (.stop, 1), (.stop, 2), (.stop, 3)]
 
-/-- LRC-72 / `04:SUB-04` / `eval-04:SPEC-03`
+/-- Subscription repair
 (`def~usubscription-v4-remote-reply-correlation-retention~2`,
 `req~usubscription-v4-remote-correlation-record-retained~1`,
 `req~usubscription-v4-remote-unattributable-reply-ignored~1`,
@@ -1205,7 +1205,7 @@ theorem v4_stop_logical_identity_and_retention_bound :
   [.join 1 {}, .leave 1, .tick 300001, .timer 1, .queue 1, .retry 1,
    .tick 360001, .reply 1 .confirmed]).debt = true
 
-/-- LRC-73 / `04:SUB-05` (`req~usubscription-v4-remote-last-expiry-release~1`):
+/-- (`req~usubscription-v4-remote-last-expiry-release~1`):
 When a confirmed upstream grant survives a failed or malformed replacement `Subscribe`, expiring
 the last holder still issues ONE remote `Unsubscribe` that clears peer interest, whereas an
 explicit refusal (`UNSUBSCRIBED`) sends no stop. -/
@@ -1234,7 +1234,7 @@ theorem v4_failed_replacement_releases_residual_peer_grant :
   .reply 0 (Reply.ok dflt .active), .join 1 { expiry := some 10, period := some 10 },
   .reply 1 .failure, .tick 11]) = [(.start, 0), (.start, 1), (.stop, 2)]
 
-/-- LRC-74 / `04:SUB-06` (`req~usubscription-v3-fetch-subscribers~2`,
+/-- (`req~usubscription-v3-fetch-subscribers~2`,
 `dsn~usubscription-v3-fetch-subscriptions-unset-request~1`,
 `dsn~usubscription-v3-fetch-subscriptions-invalid-subscriber-wildcard~1`,
 `req~usubscription-v4-subscriber-filter-normalization~1`,
@@ -1299,9 +1299,9 @@ theorem subscriber_uri_queries_and_v3_fetch_subscribers :
   .query (.v4 { subscriberUri := some ⟨"", 80, 1, 2, 0⟩ })]).log.getLast? =
   some (.fetched [⟨dflt.topic, ⟨1, ⟨"a", 80, 1, 2, 0⟩, {}⟩, .pending⟩])
 
-/-! ## Wave TB-3 Regressions (`E05`, `E06`) -/
+/-! ## Subscription regressions -/
 
-/-- Canonical v4 caller mutation key (`E05` / `B11` / `ODD-B-B05`,
+/-- Canonical v4 caller mutation key (
 `def~usubscription-v4-caller-identity~2`, `req~usubscription-v4-caller-identity-source~2`,
 `req~usubscription-v4-subscribe~3`, `req~usubscription-v4-unsubscribe~3`):
 1. Alias renewal in BOTH spelling orders (`/80/1/2/0` as 1 ↔ `//a/80/1/2/0` as 2) produces ONE
@@ -1358,8 +1358,8 @@ theorem v4_canonical_caller_key_regression :
     qShort.log.getLast? = some (.fetched [⟨dflt.topic, ⟨1, canonUri, paced⟩, .active⟩]) ∧
     qOther.log.getLast? = some (.fetched [⟨dflt.topic, ⟨2, otherUri, {}⟩, .pending⟩]) := by decide
 
-/-- Pending peer interest and established grant reuse across replacement (`E06` / `ODD-B-B03` /
-`ODD-B-B04`, `req~usubscription-v4-remote-last-expiry-release~1`,
+/-- Pending peer interest and established grant reuse across replacement (
+`req~usubscription-v4-remote-last-expiry-release~1`,
 `req~usubscription-v4-subscribe-remote~3`,
 `req~usubscription-v4-subscribe-remote-no-duplicate-send~2`):
 1. Pending first reply (`SUBSCRIBE_PENDING`) + failed replacement + final expiry sends ONE stop 2;
@@ -1977,7 +1977,7 @@ theorem direct_survivor_blocks_stop :
   sends (run bounded4 [.joinUri 7 publisherKey {}, .join 1 faster, .leave 1]) == [(.start, 0)]
 
 /-- Only the last tracked client's expiry releases remote demand: a peer client's expiry while
-a direct client is still tracked sends nothing (RTFIX-A `CL-3B`,
+a direct client is still tracked sends nothing (
 `req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). Once both have expired the one
 stop is owed, local renewal cannot supersede it or trigger a stale stop repair, and local expiry
 alone cannot release remote demand. -/
@@ -1997,7 +1997,7 @@ theorem mixed_peer_expiry :
     d.next = 1 ∧ d.read 1 = .pending ∧ d.read 7 = .off ∧
     e.next = 2 ∧ e.read 7 = .active ∧ e.read 1 = .pending := by decide
 
-/-- RTFIX-A `CL-3B`: whichever kind of client expires last releases the residual peer
+/-- Whichever kind of client expires last releases the residual peer
 interest exactly once, and never while another client survives
 (`req~usubscription-v4-remote-last-expiry-release~1`). The direct client outliving the peer
 client sends the stop at its own expiry, so the upstream lease is not orphaned. -/
@@ -2011,7 +2011,7 @@ theorem mixed_peer_expiry_last_releases :
 
 #guard (run dflt [.joinUri 7 publisherKey {}, .leave 7]).next == 0
 
-/-! ### RTFIX-A `CL-3B`: the v4 expiry stop waits for the last tracked client -/
+/-! ### The v4 expiry stop waits for the last tracked client -/
 
 /-- Exact v4 expiry-stop decision: v4, remote, some tracked client, no tracked client of
 either kind surviving `now`, some residual lease alive, and no required stop outstanding
@@ -2050,7 +2050,7 @@ theorem alive_boundary (t : Nat) :
     alive t { expiry := some t } = true ∧ alive (t + 1) { expiry := some t } = false := by
   simp [alive]
 
-/-- Remote v4 topic on `"b"` seen from host `"a"` (red-team `CL-3B` policy). -/
+/-- Remote v4 topic on `"b"` seen from host `"a"`. -/
 private def rtMixed : Policy :=
   { version := .v4, host := "a", topic := ⟨"b", 1, 1, 1, 32768⟩,
     sameNetwork := true, sameImplementation := true }
@@ -2064,7 +2064,7 @@ private def rtMixedState : State :=
     established := some {}
     remoteStatus := .active }
 
-/-- RTFIX-A `CL-3B` flipped on the red-team state: the peer client's expiry at 11 leaves the
+/-- Regression: the peer client's expiry at 11 leaves the
 direct client tracked and sends no stop; the direct client's expiry at 101 sends exactly one. -/
 theorem cl3b_mixed_expiry_regression :
     let s1 := advance rtMixed rtMixedState 11
@@ -2075,7 +2075,7 @@ theorem cl3b_mixed_expiry_regression :
     s2.holders = [] ∧ (s2.calls.filter (fun c => c.kind == .stop)).length = 1 := by
   decide
 
-/-! ### `supersede` (v0.9.0, HOLD-058) -/
+/-! ### `supersede` -/
 
 /-- Only a live stop is superseded, and only its phase changes. -/
 theorem supersede_live_stop (c : Call) (hk : c.kind = .stop) (hp : c.phase = .live) :

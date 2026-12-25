@@ -401,8 +401,8 @@ theorem runtime_ambiguous_exposure (m : UMessage) (hvalid : canSend m = true)
   · simp [executeSend, executeSendWith, hcan]; decide
   · simp [executeSend, executeSendWith, hcan]; decide
 
--- Concrete #guard checks for T07 (single canonical traceparent parser) and B06 (reachable
--- valid-input lost-ack vs pre-handover failure traces). The B02 byte write/read -> checked
+-- Check the canonical traceparent parser and distinguish lost acknowledgements from
+-- pre-handover failures on valid input. The byte round-trip and checked
 -- submission vectors live with each serialized wire format under `UPProtocol.Thm.Wires`.
 private def samplePub (tr : Option String) : UMessage :=
   { attributes := some {
@@ -454,7 +454,7 @@ private def lostAckTrace : SendTrace :=
   none true none).code = .invalidArgument
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-08`: later-version empty extension is a policy decision
+/-! ## Later-version empty extension is a policy decision
 
 The pinned W3C text (§3.2, commit `acab820…`) requires the later-version flags to end the value or
 be followed by `-`, and leaves every later field unparsed, so a bare trailing `-` is not refused by

@@ -1493,8 +1493,8 @@ theorem guarantee_status_perm (s : Setup) (ds : List GuaranteeDecl) (hp : s.guar
   · unfold establishedFor; rw [hd]; rfl
   · unfold gapFor; rw [hr, hd]; rfl
 
-/-! ## Stage 5 one-way entry and external-supervisor restart premise (`req~ssr-mode-one-way~2`,
-`W0C-SAF-05`, `DMC2-A04`, `DEEP-32:F-L-01`) -/
+/-! ## Stage 5 one-way entry and external-supervisor restart premise
+(`req~ssr-mode-one-way~2`) -/
 
 /-- No element action sequence takes a transport from runtime mode or supervisor safe-stop back
 to initialization mode, and no external-supervisor `SupervisorDomainEnd` restart premise exists
@@ -1527,8 +1527,8 @@ theorem no_way_back (rs : List Route) (xs : List Action) :
 
 /-! ## Regression controls
 
-The eval-05 audit counterexamples (E05-01, E05-02, E05-10, E05-12, E05-16) restated as checks
-that now hold the other way, with positive controls, and one concrete check per Stage 5 item. -/
+These regression cases include positive controls
+and one concrete check per Stage 5 item. -/
 
 /-- A declared owned receiver always names its independently checked path in a stored report. -/
 theorem receiver_path_stored (s : Setup) (r : Route) (a : Access) (rep : Report)
@@ -2161,8 +2161,8 @@ theorem group_obligation (g : GroupCall) (r : GroupReport)
   cases stored
   exact ⟨rfl, rfl, rfl⟩
 
-/-! ## Dual-claim refusal completeness (`R2-SAF-03`, `Q191`) and enriched `advance` diagnostics
-(`R2-SAF-06`, `Cov-4:A05`, `Cov-4:A06`) -/
+/-! ## Dual-claim refusal completeness and enriched `advance` diagnostics
+for route and provider failures -/
 
 /-- Any requested recovery claim on a route is always named in `buildErrors`, `setupErrors` and
 the complete report's refusal list, even if another ordinary error occurred first, whenever route
@@ -2310,7 +2310,7 @@ theorem advance_shortage_vs_placement_distinct (n : Nat) (sShort sPlace : Setup)
   intro hEq
   cases hEq
 
-/-! ## Strict-build lock enforcement across entry points (`W0C-SAF-02`, `DMC2-A07`) -/
+/-! ## Strict-build lock enforcement across entry points -/
 
 /-- Unlocked builds never trigger a strict-build lock conflict, keeping unlocked setup and group
 behavior invariant (`req~ssr-strict-lock-deployment-data-refused~1`). -/
@@ -2460,8 +2460,8 @@ theorem strict_lock_group_all_locked_no_running (g : GroupCall)
     simp only [runMembers, ite_true, List.all_cons, hHeadFail, Bool.and_false, Bool.false_and]
     split <;> rfl
 
-/-! ## Refusal-path one-disposition-per-owned-resource duty (`W0C-SAF-04`, `DMC2-A03`), hardened
-against duplicate identities and unlawful retention (`CL-4C`, `RT-04`, `RT-05`) -/
+/-! ## Refusal-path one-disposition-per-owned-resource duty, hardened
+against duplicate identities and unlawful retention -/
 
 /-- Every kept statement comes from the input and carries an identity not yet seen. -/
 theorem firstById_sub (seen : List Nat) :
@@ -2811,8 +2811,8 @@ theorem retry_after_refusal_clean (n : Nat) (s fresh : Setup) (err : Subject × 
   have hRetry := retry_from_scratch n s fresh err rest fail
   exact ⟨⟨advErr, hAdv, hClean⟩, hRetry.1, hRetry.2⟩
 
-/-! ## External-supervisor reset-domain restart premise (`W0C-SAF-05`, `DMC2-A04`,
-`DEEP-32:F-L-01`) -/
+/-! ## External-supervisor reset-domain
+restart premise -/
 
 /-- One element-level step on a group preserves the frozen settings of every runtime or
 safe-stop member (`req~ssr-mode-one-way~2`). -/
@@ -2882,7 +2882,7 @@ theorem restart_requires_whole_domain_end (group : List Phase) (ended : Supervis
 /-- An unterminated participant in the reset domain makes `SupervisorDomainEnd` uninhabited,
 so no whole-domain restart premise can be formed while any core, peer, transport, or DMA
 participant has not terminated (`req~ssr-mode-ends-with-process~1`,
-`aou~seooc-whole-domain-restart~1`, `DEEP-32:F-L-01`). -/
+`aou~seooc-whole-domain-restart~1`). -/
 theorem restart_blocked_by_unterminated (group : List Phase) (d : ResetDomain)
     (pt : DomainParticipant) (mem : pt ∈ d.participants) (live : pt.terminated = false) :
     ¬ ∃ e : SupervisorDomainEnd group, e.domain = d := by
@@ -2900,8 +2900,8 @@ theorem restart_blocked_by_partial_domain (group : List Phase) (d : ResetDomain)
   exact partialDom (hDom ▸ e.coversWholeDomain)
 
 /-- Repeated participant identities make `SupervisorDomainEnd` uninhabited, so a duplicated
-participant can never stand in for an omitted one (`aou~seooc-whole-domain-restart~1`,
-`CL-4D`, `RT-11`). -/
+participant can never stand in for an omitted one (`aou~seooc-whole-domain-restart~1`).
+-/
 theorem restart_blocked_by_duplicate_participants (group : List Phase) (d : ResetDomain)
     (dup : ¬ (d.participants.map DomainParticipant.id).Nodup) :
     ¬ ∃ e : SupervisorDomainEnd group, e.domain = d := by
@@ -2910,7 +2910,7 @@ theorem restart_blocked_by_duplicate_participants (group : List Phase) (d : Rese
 
 /-- The supervisor's token history is never empty for a non-empty domain, so the fresh token
 strictly exceeds at least one recorded handle and is never vacuously `0`, even when every member is
-running or stopped (`req~ssr-mode-fresh-no-reuse-runtime-value~1`, `CL-4D`, `RT-11`). -/
+running or stopped (`req~ssr-mode-fresh-no-reuse-runtime-value~1`). -/
 theorem restart_token_nonvacuous (group : List Phase) (ended : SupervisorDomainEnd group)
     (nonempty : group ≠ []) : ∃ n ∈ ended.domain.tokenHistory, n < ended.freshToken ∧
       0 < ended.freshToken := by
@@ -2928,7 +2928,7 @@ theorem restart_token_nonvacuous (group : List Phase) (ended : SupervisorDomainE
 /-- After a supervised restart, every successor phase refuses any saved `.enter` whose handle the
 ended instance issued (active or historical) as consumed, preserving its fresh phase, so no prior
 action replays into the successor instance (`req~ssr-mode-fresh-no-reuse-runtime-value~1`,
-`req~ssr-mode-restart~1`, `CL-4D`, `RT-11`). -/
+`req~ssr-mode-restart~1`). -/
 theorem restart_refuses_prior_tokens (group : List Phase) (ended : SupervisorDomainEnd group)
     (t : Nat) (prior : t ∈ ended.domain.tokenHistory) (s : Setup) :
     ∀ p ∈ restartGroup group ended,
@@ -2938,7 +2938,7 @@ theorem restart_refuses_prior_tokens (group : List Phase) (ended : SupervisorDom
   have ne : t ≠ ended.freshToken := Nat.ne_of_lt (ended.tokenFresh t prior)
   simp [advance, ne]
 
-/-- Concrete `RT-11` replay witness from the red-team report, now refused: a running/stopped pair
+/-- Rejected restart: a running/stopped pair
 with duplicated participant `1` admits no supervisor premise, and with distinct participants and a
 recorded history the restarted phases refuse the saved `.enter 0`. -/
 private def rt11Ended : List Phase := [.running [], .safeStop []]
@@ -2965,11 +2965,11 @@ theorem rt11_replay_blocked :
   ⟨restart_blocked_by_duplicate_participants _ _ (by decide), rfl,
     fun p hp s => restart_refuses_prior_tokens _ rt11Witness 0 (by decide) s p hp⟩
 
-/-! ## Custom-platform contract-test evidence check (`W0C2-SAF-01`, `EC6`) -/
+/-! ## Custom-platform contract-test evidence check -/
 
 /-- Non-custom setups (`customPlatform = false`) produce zero custom-platform findings and retain
 bit-identical `plannedKeys`, `transitionFindings`, `findingBound`, and `requiredCapacity`
-independently of `customEvidence`, preserving `HOLD-RT2-Q262` (`enterGroup`) thresholds
+independently of `customEvidence`, preserving `enterGroup` thresholds
 (`req~ssr-strict-rule-custom-platform~1`). -/
 theorem custom_platform_non_custom_invariant (s : Setup) (h : s.customPlatform = false)
     (ev : Option String) :
@@ -3072,7 +3072,7 @@ theorem custom_platform_named_evidence_clears_finding (s : Setup) (ev : String)
 
 /-- Exact characterization: a custom-platform finding is emitted exactly in active modes on a
 custom platform whose evidence is absent, empty or whitespace-only
-(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`, `CL-4B`, `RT-13`). -/
+(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`). -/
 theorem custom_platform_findings_iff (s : Setup) :
     customPlatformFindings s =
       if s.mode != .off && s.customPlatform && !s.customEvidence.any nonBlank then
@@ -3080,8 +3080,8 @@ theorem custom_platform_findings_iff (s : Setup) :
 
 /-- Every whitespace-only evidence name, of any length (spaces, tabs, line breaks, ...), leaves
 an active custom platform with the forbidden custom-platform finding, exactly as absent or empty
-evidence does (`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`,
-`CL-4B`, `RT-13`). -/
+evidence does (`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`).
+-/
 theorem custom_platform_whitespace_evidence_flagged (s : Setup) (ev : String)
     (ws : ∀ c ∈ ev.toList, c.isWhitespace = true) (active : s.mode ≠ .off) :
     customPlatformFindings { s with customPlatform := true, customEvidence := some ev } =
@@ -3090,7 +3090,7 @@ theorem custom_platform_whitespace_evidence_flagged (s : Setup) (ev : String)
   simp [customPlatformFindings, blank, active]
 
 /-- Whitespace-only evidence refuses setup in `Enforce` and `Locked` exactly like missing evidence
-(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`, `CL-4B`, `RT-13`).
+(`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`).
 -/
 theorem custom_platform_whitespace_evidence_refused (s : Setup) (ev : String)
     (ws : ∀ c ∈ ev.toList, c.isWhitespace = true)
@@ -3100,7 +3100,7 @@ theorem custom_platform_whitespace_evidence_refused (s : Setup) (ev : String)
     { s with customPlatform := true, customEvidence := some ev }
     hMode rfl (by simp [whitespace_not_nonBlank ev ws])).2.2
 
-/-! ## Clock-unreadability and provider-check identity & diagnosis (`W0C2-SAF-03`, `D22-04`) -/
+/-! ## Clock-unreadability and provider-check identity & diagnosis -/
 
 /-- When the wall clock cannot be read (`utcNs = none`), `coreErrors` and `setupErrors` carry
 `s.provider` and `s.clockReadDiagnosis` inside `Cause.clocks`
@@ -3188,7 +3188,7 @@ theorem clock_diagnosis_alternatives_distinct (p : Nat) :
     initDiagnosis .transport (.providerFailed p .nonSetter) = .nonSetter .providerUnavailable := by
   refine ⟨(by intro h; cases h), rfl, rfl, rfl, rfl⟩
 
-/-! ## Named `QoS` capability mismatch propagation (`W0C2-SAF-02`, `Opus F-01`, `Opus F-03`) -/
+/-! ## Named `QoS` capability mismatch propagation -/
 
 /-- A `Cause.qosMismatch` refusal through `advance` preserves the route identifier, the exact
 differing `QoSSetting` list, the typed `.qosSettings` setter diagnosis, and completed
@@ -3203,7 +3203,7 @@ theorem advance_qos_mismatch_named (n id : Nat) (s : Setup) (settings : List QoS
         .setter (.qosSettings settings), (prepare s).dispositions⟩) := by
   simp [advance, advanceError, initDiagnosis, fail]
 
-/-! ## Strict-lock report, image-lock and group seams (`W0C-SAF-02` hardening, `CL-4A`, `RT-12`) -/
+/-! ## Strict-lock report, image-lock and group seams -/
 
 /-- A status lookup always reports the item it was asked about. -/
 theorem statusAt_sid (repository : String) (statuses : List ItemStatus) (sid : String) :
@@ -3228,7 +3228,7 @@ theorem statusAtReported_sid (repository : String) (statuses : List ItemStatus) 
 SID, every recorded check is failed (none claims a pass for a check that never ran), no route
 build executes in the report or in `prepare`, and the refusal is named
 (`req~ssr-strict-lock-deployment-data-refused~1`, `req~ssr-strict-report-ran-check-findings~1`,
-`req~ssr-strict-report-skipped-checks~1`, `CL-4A`). -/
+`req~ssr-strict-report-skipped-checks~1`). -/
 theorem strict_lock_report_blocked (s : Setup) (conflict : strictLockConflict s = true) :
     strictLockFinding ∈ (reportFor s).findings ∧
     "req~ssr-strict-lock-deployment-data-refused~1" ∈ (reportFor s).items.map ItemStatus.sid ∧
@@ -3267,14 +3267,14 @@ theorem strict_lock_report_blocked (s : Setup) (conflict : strictLockConflict s 
       · rfl
       · exact hBuilds
 
-/-- The setup helper never weakens an existing strict-build lock (`req~ssr-strict-lock~1`,
-`RT-12`). -/
+/-- The setup helper never weakens an existing strict-build lock (`req~ssr-strict-lock~1`).
+-/
 theorem withSelection_locked {locked : Bool} (s : Setup) (sel : Selection locked) :
     (s.withSelection sel).locked = (s.locked || locked) := rfl
 
 /-- Re-selecting `Off`, `Report` or `Enforce` on an already locked setup keeps the lock and is
 refused by the strict-build lock in every entry point: `prepare` refuses, and `advance` never
-enters (`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`, `RT-12`). -/
+enters (`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`). -/
 theorem withSelection_downgrade_refused (s : Setup) (locked : s.locked = true)
     (sel : Selection false) (n : Nat) :
     (s.withSelection sel).locked = true ∧ strictLockConflict (s.withSelection sel) = true ∧
@@ -3294,19 +3294,19 @@ theorem selection_no_conflict {b : Bool} (s : Setup) (sel : Selection b) :
   cases sel <;> simp [strictLockConflict, Selection.mode, selectMode]
 
 /-- A setup bound to an image carries exactly that image's immutable lock and a state available in
-it, so it never has a strict-lock conflict (`req~ssr-strict-lock~1`, `RT-12`). -/
+it, so it never has a strict-lock conflict (`req~ssr-strict-lock~1`). -/
 theorem forImage_bound (s : Setup) (i : Image) (sel : Selection i.locked) :
     (s.forImage i sel).locked = i.locked ∧ strictLockConflict (s.forImage i sel) = false :=
   ⟨rfl, selection_no_conflict s sel⟩
 
-/-- Mixed-lock groups are refused before any member is attempted (`CL-4A`). -/
+/-- Mixed-lock groups are refused before any member is attempted. -/
 theorem enterGroupLocked_mixed_refused (g : GroupCall) (mixed : g.lockUniform = false) :
     enterGroupLocked g = ⟨[], false, some .capability, none⟩ := by
   simp [enterGroupLocked, mixed]
 
 /-- Uniform groups with any member's strict-lock conflict are refused before any member is
-attempted, naming the strict-lock finding (`req~ssr-strict-lock-deployment-data-refused~1`,
-`CL-4A`). -/
+attempted, naming the strict-lock finding (`req~ssr-strict-lock-deployment-data-refused~1`).
+-/
 theorem enterGroupLocked_conflict_refused (g : GroupCall) (uniform : g.lockUniform = true)
     (conflict : g.lockConflict = true) :
     enterGroupLocked g = ⟨[], false, some (.policy strictLockFinding), none⟩ := by
@@ -3318,7 +3318,7 @@ theorem enterGroupLocked_eq (g : GroupCall) (uniform : g.lockUniform = true)
   simp [enterGroupLocked, uniform, free]
 
 /-- No member of a lock-mixed or lock-conflicting group reaches `.running` or `.safeStop`: the
-wrapper returns no outcome at all (`CL-4A`). -/
+wrapper returns no outcome at all. -/
 theorem enterGroupLocked_no_partial_running (g : GroupCall)
     (issue : g.lockUniform = false ∨ g.lockConflict = true) :
     (enterGroupLocked g).outcomes = [] := by
@@ -3329,7 +3329,7 @@ theorem enterGroupLocked_no_partial_running (g : GroupCall)
     · simp [enterGroupLocked_conflict_refused g hu h]
 
 /-- The four preflight causes of the wrapped group entry are pairwise distinct: no preflight tag
-is discarded or conflated (`CL-4A`, `CL-4C`). -/
+is discarded or conflated. -/
 theorem group_preflight_causes_distinct :
     [Cause.storage, Cause.duplicateKey, Cause.capability,
       Cause.policy strictLockFinding].Nodup := by
@@ -3346,7 +3346,7 @@ theorem memberDispositions_stale (m : GroupMember) (stale : m.token ≠ m.next) 
   simp [memberDispositions, stale]
 
 /-- A refused fresh member carries every lawful owned disposition of its setup, exactly as its
-individual `prepare` executed them (`req~ssr-init-one-disposition~2`, `CL-4C`). -/
+individual `prepare` executed them (`req~ssr-init-one-disposition~2`). -/
 theorem memberDispositions_refused (m : GroupMember) (fresh : m.token = m.next)
     (refused : (attemptMember m).errors ≠ []) :
     memberDispositions m = disposeOwned m.setup.ownedResources ∧
@@ -3375,7 +3375,7 @@ theorem memberDispositions_at_most_once (m : GroupMember) (id : Nat) :
   · exact prepare_dispositions_at_most_once _ id
 
 /-- Every ledger entry belongs to an attempted outcome of a listed member and carries exactly that
-member's dispositions (`req~ssr-init-one-disposition~2`, `CL-4C`). -/
+member's dispositions (`req~ssr-init-one-disposition~2`). -/
 theorem groupDispositions_sound (g : GroupCall) (r : GroupResult)
     (e : Nat × List DispositionRecord) (he : e ∈ groupDispositions g r) :
     ∃ o ∈ r.outcomes, o.attempted = true ∧ o.id = e.1 ∧
@@ -3390,7 +3390,7 @@ theorem groupDispositions_sound (g : GroupCall) (r : GroupResult)
     exact ⟨o, ho, att, rfl, m, hmem, hid, rfl⟩
   · contradiction
 
-/-! ## Disposition and refusal tag pinning (`CL-4C`, zero tag discard) -/
+/-! ## Disposition and refusal tag pinning (zero tag discard) -/
 
 /-- Every stated disposition constructor survives the refusal path verbatim for a lawful owned
 singleton: `returned`, `destroyed` and startup-storage `retained` are each executed as stated,
@@ -3411,7 +3411,7 @@ theorem dispose_owned_unlawful_tag_blocked (id : Nat) :
     SetupResource.lawfulDisposition, unaccountedOwned, dispositionCount]
 
 /-- Strict-lock and custom-platform refusals keep their exact finding tags, distinct from each
-other and from the capacity refusal (`CL-4A`, `CL-4B`). -/
+other and from the capacity refusal. -/
 theorem lock_custom_tags_distinct :
     [Cause.policy strictLockFinding, Cause.policy customPlatformFinding, Cause.storage].Nodup := by
   decide
@@ -3472,7 +3472,7 @@ private def enters (s : Setup) : Bool := (prepare s).errors.isEmpty
 #guard enters setup
 #guard modes.all fun m => enters { setup with mode := m }
 
-/-! ### E05-01: acknowledgements need one resolved target and its current revision -/
+/-! ### Acknowledgements need one resolved target and its current revision -/
 
 /-- An active deviation on part 8 revision 3. -/
 private def deviation : Issue :=
@@ -3515,7 +3515,7 @@ private def missingId : Ack := { ack with suppliedIds := some [] }
 -- Coverage does not depend on acknowledgement order.
 #guard enters (acked [missingId, ack]) && enters (acked [ack, missingId])
 
-/-! ### E05-02: a required guarantee must be uniquely, completely and actually established -/
+/-! ### A required guarantee must be uniquely, completely and actually established -/
 
 /-- A complete route-scoped declaration bound to installed, releaser-bound revisions. -/
 private def release : GuaranteeDecl :=
@@ -3580,7 +3580,7 @@ private def triple (s : Setup) : Bool × Bool × Bool :=
 #guard triple setup = (false, false, false)
 #guard triple (guarded [{ release with state := .unknown }]) = (true, false, false)
 
-/-! ### E05-10: detector routes need a deadline on every receive endpoint, in every mode -/
+/-! ### Detector routes need a deadline on every receive endpoint, in every mode -/
 
 /-- A detector endpoint without timing. -/
 private def detector (key : Nat) (evt : Bool) : Route :=
@@ -3603,7 +3603,7 @@ private def detector (key : Nat) (evt : Bool) : Route :=
   evidence).filterMap (fun f => if f.rule = "req~ssr-qos-neither-asil-reported~2"
     then some f.keys else none) = [[19]]
 
-/-! ### E05-12: the report obligation pins every field -/
+/-! ### The report obligation pins every field -/
 
 example : ¬ ReportObligation setup { reportFor setup with provider := setup.provider + 1 } :=
   fun h => by
@@ -3622,7 +3622,7 @@ example : ¬ ReportObligation setup { reportFor setup with duplicateIssues := tr
     have := congrArg Report.duplicateIssues (report_obligation_unique _ _ h)
     revert this; decide
 
-/-! ### E05-16: validated releaser and revision-bound compatibility witness -/
+/-! ### Validated releaser and revision-bound compatibility witness -/
 
 /-- Setup with the given package rows and compatibility records. -/
 private def packaged (rows : List PackageRow) (cs : List CompatRecord) : Setup :=
@@ -3712,7 +3712,7 @@ private def twoHelpers : Evidence :=
 #guard ((transition .locked { evidence with graph := none }).map Finding.rule).contains
   "req~ssr-strict-declared-graph-finding-missing-decl~1"
 
-/-! ### Wave TB-3 regressions: S01, S02, S03, S04, S05, S06 -/
+/-! ### Startup regressions -/
 
 -- S01: orphan requirements, falsely evidenced orphan helper, declaration-only requirement,
 -- duplicate helper yielding 4 rows, named refusal and capacity C-1 vs C.
@@ -4189,10 +4189,10 @@ private def scalePeer : Route :=
 #guard (buildRoute .locked neitherEndpoint evidence []).error.isSome
 #guard (buildRoute .locked (slow 19) evidence []).error.isSome
 
-/-! ### `R2-SAF-03` (`Q191`) and `R2-SAF-06` (`Cov-4:A05`, `Cov-4:A06`) regressions -/
+/-! ### Claim and setter diagnostics -/
 
 /-- Route 12 requesting both an unestablished recovery claim and an unestablished throughput
-claim (`Q191`). -/
+claim. -/
 private def dualClaimRoute : Route :=
   { route with recovery := some 10, throughput := some 4 }
 
@@ -4206,10 +4206,10 @@ private def throughputOnlyRoute : Route := { route with throughput := some 4 }
 private def depthAndDualRoute : Route :=
   { dualClaimRoute with requested.depth := 0, offered.depth := 0 }
 
-/-- Report-mode setup with both unestablished claims on route 12 (`Q191`). -/
+/-- Report-mode setup with both unestablished claims on route 12. -/
 private def dualClaimSetup : Setup := { setup with mode := .report, routes := [dualClaimRoute] }
 
--- R2-SAF-03: both claims named, first cause preserved for control flow, fits requiredCapacity.
+-- Both claims named, first cause preserved for control flow, fits requiredCapacity.
 #guard (buildRoute .report dualClaimRoute evidence).error = some (.recovery 10)
 #guard buildErrors dualClaimSetup = [(.route 12, .recovery 10), (.route 12, .throughput 4)]
 #guard modes.all fun m =>
@@ -4240,7 +4240,7 @@ private def dualClaimSetup : Setup := { setup with mode := .report, routes := [d
   buildErrors s == [(.route 12, .depth), (.route 12, .recovery 10), (.route 12, .throughput 4)] &&
     rows (reportFor s) ≤ requiredCapacity s
 
--- R2-SAF-06 (Cov-4:A05): route 12 zero depth preserves route + setter; provider check failure
+-- Route 12 zero depth preserves route + setter; provider check failure
 -- preserves distinct provider IDs + setter; unreadable clock preserves provider + non-setter.
 /-- Route 12 with zero depth. -/
 private def zeroDepthRoute : Route := { route with requested.depth := 0, offered.depth := 0 }
@@ -4258,7 +4258,7 @@ private def zeroDepthRoute : Route := { route with requested.depth := 0, offered
 #guard advance (.init 0) (.enter 0 { setup with utcNs := none }) =
   (.init 1, some ⟨.transport, .clocks 4 .nonSetter, some 4, .nonSetter .clockUnreadable, []⟩)
 
--- R2-SAF-06 (Cov-4:A06): C-1 report shortage vs post-preflight placement failure vs Off bypass.
+-- C-1 report shortage vs post-preflight placement failure vs Off bypass.
 #guard
   let unplaced := { setup with placed := false }
   let c := requiredCapacity unplaced
@@ -4274,9 +4274,9 @@ private def zeroDepthRoute : Route := { route with requested.depth := 0, offered
     (prepare { unplaced with capacity := c }).stored.isSome &&
     (prepare { unplaced with mode := .off, capacity := 0 }).report.isNone
 
-/-- Concrete witness theorem: `Q191` dual-claim refusal names both claims while keeping recovery
-as the primary control cause, and `Cov-4:A05`/`A06` diagnostics distinguish route 12 depth,
-provider identity, report-capacity shortage, and physical placement failure. -/
+/-- Refusing both claims names both failures and keeps recovery as the primary cause.
+The diagnostics distinguish route 12 depth, provider identity, insufficient report capacity
+and physical placement failure. -/
 theorem saf03_and_saf06_witnesses :
     let unplaced := { setup with placed := false }
     let c := requiredCapacity unplaced
@@ -4292,7 +4292,7 @@ theorem saf03_and_saf06_witnesses :
     (advance (.init 0) (.enter 0 { unplaced with capacity := c })).2 := by
   decide +kernel
 
-/-! ### `W0C-SAF-02`, `W0C-SAF-04`, and `W0C-SAF-05` regressions -/
+/-! ### Strict lock, cleanup and restart -/
 
 /-- Resources with all three sealed dispositions plus one non-owned/transferred resource. -/
 private def w0cResources : List SetupResource :=
@@ -4301,7 +4301,7 @@ private def w0cResources : List SetupResource :=
     ⟨23, .retained, true, true⟩,
     ⟨24, .destroyed, false, false⟩ ]
 
-/-- Ended group phase snapshot for `W0C-SAF-05` external-supervisor restart witness. -/
+/-- Ended group phase snapshot for external-supervisor restart witness. -/
 private def w0cEndedGroup : List Phase := [.running [route], .safeStop [route]]
 
 /-- External-supervisor whole-domain termination witness for `w0cEndedGroup`. -/
@@ -4318,9 +4318,9 @@ private def w0cEndedWitness : SupervisorDomainEnd w0cEndedGroup :=
     freshToken := 7,
     tokenFresh := by intro n hn; simp at hn; omega }
 
-/-- Concrete witness theorem: `W0C-SAF-02` strict-build lock refuses `Off`/`Report`/`Enforce`
-across `prepare`/`advance`/`enterGroup` while admitting `Locked`; `W0C-SAF-04` completes every
-pre-established disposition for owned resources with zero unaccounted resources; `W0C-SAF-05`
+/-- Concrete witness theorem: strict-build lock refuses `Off`/`Report`/`Enforce`
+across `prepare`/`advance`/`enterGroup` while admitting `Locked`; completes every
+pre-established disposition for owned resources with zero unaccounted resources;
 restarts a whole terminated domain with fresh incarnation/tokens while an unterminated
 participant yields `wholeDomainEnded = false`. -/
 theorem w0c_safety_witnesses :
@@ -4350,7 +4350,7 @@ theorem w0c_safety_witnesses :
     restartGroup w0cEndedGroup w0cEndedWitness = [.init 7, .init 7] := by
   decide +kernel
 
-/-! ### `W0C2-SAF-01` (`EC6`) custom-platform contract-test evidence regressions -/
+/-! ### Custom-platform contract-test evidence regressions -/
 
 /-- Custom-platform setup naming no contract-test evidence. -/
 private def customUnnamed (m : Mode) : Setup :=
@@ -4390,7 +4390,7 @@ private def customNamed (m : Mode) : Setup :=
     (reportFor sOk).duties.contains "req~ssr-strict-report-duties-custom-platform~1" &&
     (reportFor sOk).duties.contains
       "req~ssr-strict-report-duties-custom-platform-contract-test~1"
--- Non-custom setup invariance (`F-02`): `findingBound` and `requiredCapacity` unchanged.
+-- Non-custom setup invariance: `findingBound` and `requiredCapacity` unchanged.
 #guard modes.all fun m =>
   let s := { setup with mode := m, customPlatform := false }
   findingBound s == findingBound { s with customEvidence := some "ignored" } &&
@@ -4401,7 +4401,7 @@ private def customNamed (m : Mode) : Setup :=
 #guard setupErrors { setup with customPlatform := true } ≠
   setupErrors { setup with customPlatform := false }
 
-/-- Concrete witness theorem (`W0C2-SAF-01` / `EC6`): `Off` exempts, `Report` records without
+/-- Concrete witness theorem: `Off` exempts, `Report` records without
 refusing, `Enforce` and `Locked` refuse missing/blank evidence and admit named evidence, and
 non-custom `findingBound`/`requiredCapacity` stay invariant. -/
 theorem w0c2_saf01_witnesses :
@@ -4418,7 +4418,7 @@ theorem w0c2_saf01_witnesses :
     requiredCapacity setup = requiredCapacity { setup with customEvidence := some "ignored" } := by
   decide +kernel
 
-/-! ### `W0C2-SAF-03` (`D22-04`) clock-provider identity and diagnosis regressions -/
+/-! ### Clock-provider identity and diagnosis regressions -/
 
 /-- Unreadable wall-clock setup for provider `p` with matching provider check. -/
 private def unreadableProvider (m : Mode) (p : Nat)
@@ -4475,7 +4475,7 @@ private def failedProvider (m : Mode) (p : Nat)
         .nonSetter .providerUnavailable, []⟩) &&
     coreErrors sNon != coreErrors sSet && coreErrors fSet != coreErrors fNon
 
-/-- Concrete witness theorem (`W0C2-SAF-03` / `D22-04`): providers 4 and 5 produce distinct
+/-- Concrete witness theorem: providers 4 and 5 produce distinct
 `coreErrors` and `advance` errors across modes, unreadability stays distinct from provider-check
 failure, and both setter and non-setter diagnosis alternatives are faithfully preserved. -/
 theorem w0c2_saf03_witnesses :
@@ -4490,7 +4490,7 @@ theorem w0c2_saf03_witnesses :
         .setter .clockProvider, []⟩) := by
   decide +kernel
 
-/-! ### `W0C2-SAF-02` (`D22-03` / `Opus F-01` + `F-03`) seven-field `QoS` mismatch regressions -/
+/-! ### Seven-field `QoS` mismatch regressions -/
 
 /-- Route 12 differing from offered capability only on `QoS.depth`. -/
 private def mismatchDepth : Route :=
@@ -4518,7 +4518,7 @@ private def mismatchEventOnly : Route :=
                finite := none, detector := false }
 
 -- Seven distinct-cause guards (one per `QoS` field) across `ordinary`, `buildRoute`, `prepare`,
--- `enterGroup`, and `advance` in all four modes (`F-01` + `F-03`, reverses
+-- `enterGroup`, and `advance` in all four modes (reverses
 -- `Deep22.settingCollision`).
 #guard modes.all fun m =>
   let s := { setup with mode := m, routes := [mismatchDepth] }
@@ -4586,7 +4586,7 @@ private def mismatchEventOnly : Route :=
     ordinary { route with requested := { qos with depth := 2, priority := .cs5 } } evidence ==
       some (.qosMismatch [.depth, .priority])
 
-/-- Concrete witness theorem (`W0C2-SAF-02` redesigned per Opus `F-01` + `F-03`): all seven `QoS`
+/-- Concrete witness theorem: all seven `QoS`
 fields produce distinct named `Cause.qosMismatch` refusals through `ordinary`, `buildRoute`,
 `prepare`, and `advance`, while `enterGroup`'s mixed-mode branch keeps nullary `.capability`. -/
 theorem w0c2_saf02_witnesses :
@@ -4608,17 +4608,17 @@ theorem w0c2_saf02_witnesses :
   decide +kernel
 
 
-/-! ### `RTFIX-B` red-team regressions: every ungoverned Campaign 4 exploit is now blocked
-(`CL-4A`, `CL-4B`, `CL-4C`, `CL-4D`, `RT-04`, `RT-05`, `RT-11`, `RT-12`, `RT-13`) -/
+/-! ### Regression cases for the strict lock, evidence names,
+resource accounting and restart -/
 
-/-- `CL-4A` fixture: a strict-build image whose deployment data selects `Enforce`. -/
+/-- A strict-build image whose deployment data selects `Enforce`. -/
 private def rtLockEnf : Setup := { setup with locked := true, mode := .enforce }
 
 /-- Refused fixture (failed provider check) carrying owned resources. -/
 private def rtRefused (rs : List SetupResource) : Setup :=
   { setup with check := { setup.check with passed := false }, ownedResources := rs }
 
-/-- `CL-4A` part 1 flipped: the strict-lock finding and SID are in the report, no check passes and
+/-- The strict-lock finding and SID are in the report, no check passes and
 no build runs, in `prepare` and in the report. -/
 theorem rtfix_cl4a_report_blocked :
     let r := reportFor rtLockEnf
@@ -4630,7 +4630,7 @@ theorem rtfix_cl4a_report_blocked :
     a.errors.head? = some (.setup, .policy strictLockFinding) := by
   decide +kernel
 
-/-- `CL-4A` part 2 flipped: a mixed-lock `Enforce` group and a uniformly locked `Enforce` group
+/-- A mixed-lock `Enforce` group and a uniformly locked `Enforce` group
 are both refused before any member runs. -/
 theorem rtfix_cl4a_group_blocked :
     let m1 : GroupMember := ⟨1, 1, 1, { setup with locked := false, mode := .enforce }⟩
@@ -4644,7 +4644,7 @@ theorem rtfix_cl4a_group_blocked :
     enterGroupLocked allLocked = ⟨[], false, some (.policy strictLockFinding), none⟩ := by
   decide +kernel
 
-/-- `RT-12` flipped: re-selecting `Off` on a locked setup keeps the lock and refuses entry; the
+/-- Re-selecting `Off` on a locked setup keeps the lock and refuses entry; the
 image-bound constructor admits only the image's own state. -/
 theorem rtfix_rt12_withSelection_blocked :
     let a := setup.withSelection .locked
@@ -4655,7 +4655,7 @@ theorem rtfix_rt12_withSelection_blocked :
     (prepare a).errors = [] := by
   decide +kernel
 
-/-- `CL-4B`/`RT-13` flipped: whitespace-only evidence keeps the custom-platform finding and
+/-- Whitespace-only evidence keeps the custom-platform finding and
 refuses `Enforce` and `Locked`; `Report` records it without refusing; a real name clears it. -/
 theorem rtfix_cl4b_whitespace_blocked :
     let ws := fun (m : Mode) (ev : String) =>
@@ -4670,7 +4670,7 @@ theorem rtfix_cl4b_whitespace_blocked :
     customPlatformFindings (ws .off "   ") = [] := by
   decide +kernel
 
-/-- `CL-4B` flipped for acknowledgements and authorities: whitespace provenance never completes
+/-- Acknowledgements and authorities: whitespace provenance never completes
 an acknowledgement or names a releaser. -/
 theorem rtfix_cl4b_ack_authority_blocked :
     let dev : Issue := ⟨.part 8 3, 42, 2, some 5, false, [1]⟩
@@ -4682,7 +4682,7 @@ theorem rtfix_cl4b_ack_authority_blocked :
     PackageRow.classify ⟨7, 2, some (.extension " \t"), [], [], [], []⟩ = .unauthorized := by
   decide +kernel
 
-/-- `RT-04` flipped: a duplicated owned identity is destroyed once and fully accounted. -/
+/-- A duplicated owned identity is destroyed once and fully accounted. -/
 theorem rtfix_rt04_double_destroy_blocked :
     let r : SetupResource := ⟨7, .destroyed, true, false⟩
     let s := rtRefused [r, r]
@@ -4703,7 +4703,7 @@ theorem rtfix_rt04_conflicting_duplicate_visible :
     inventoryValid s.ownedResources = false := by
   decide +kernel
 
-/-- `RT-05` flipped: unlawful non-startup retention is never executed and is reported, while
+/-- Unlawful non-startup retention is never executed and is reported, while
 lawful startup-storage retention still executes. -/
 theorem rtfix_rt05_unlawful_retention_blocked :
     let bad : SetupResource := ⟨8, .retained, true, false⟩
@@ -4715,7 +4715,7 @@ theorem rtfix_rt05_unlawful_retention_blocked :
     unaccountedOwned [bad, ok] (prepare (rtRefused [bad, ok])).dispositions = [bad] := by
   decide +kernel
 
-/-- `CL-4C` part 3 flipped: the group ledger carries the refused member's dispositions that the
+/-- The group ledger carries the refused member's dispositions that the
 governed `GroupOutcome` cannot hold, and a preflight refusal attempts nobody. -/
 theorem rtfix_cl4c_group_ledger :
     let res : SetupResource := ⟨9, .destroyed, true, false⟩
@@ -5502,7 +5502,7 @@ theorem missing_citation : citationLedger = true := by decide +kernel
     failed t (k,unofferedRule) && rep.unrun.contains (k,compatRule) &&
     rep.checks.contains ⟨(routeTarget,unofferedRule),.passed,[]⟩
 
-/-! ## B13. Declaration prerequisites and active package reach -/
+/-! ## Declaration prerequisites and active package reach -/
 
 private def lacking := {site with declaredRole := none, runtime := true}
 private def declaration := "req~ssr-strict-rule-adapter-declaration~1"
@@ -5635,7 +5635,7 @@ private def shared (m : Mode) (u : UseSite) (rid : Nat := 31) : Setup :=
 
 private def orders (s : Setup) : List Setup := [s, {s with routes := s.routes.reverse}]
 
-/-- R5-01. Either endpoint order requires the peer's declaration. The missing comparison
+/-- Either endpoint order requires the peer's declaration. The missing comparison
 is scheduled and skipped, and only Report admits the claim. -/
 theorem shared_declaration : (active.all fun m =>
     (orders (shared m lacking)).all fun s =>
@@ -5704,7 +5704,7 @@ private def recordCheck (timed : Bool) : Bool :=
             p.refusals.contains (.route 31,.policy f) == (m != .report) &&
             (if fault then p.failures == [(i,[31])] else p.deviations == [(i,false,[31])])
 
-/-- R5-02. A certified record on 50@4 is an independent dependency of configuration 52@7
+/-- A certified record on 50@4 is an independent dependency of configuration 52@7
 for both response time and ASIL-B. Losing the citation still gives the ordinary stale error. -/
 theorem distinct_supplier : recordCheck true = true ∧ recordCheck false = true := by
   constructor <;> decide +kernel
@@ -5742,7 +5742,7 @@ private def omissions (u : UseSite) : Bool :=
         let missing := s.guarantees.filter fun d => d.scope != sc || d.guarantee != g
         namedGap {s with guarantees := missing} g .omitted
 
-/-- R5-03. For either endpoint order both entry paths name helper 41, each omitted guarantee
+/-- For either endpoint order both entry paths name helper 41, each omitted guarantee
 and its cause in every mode, even with a QM transport and only one requesting endpoint. -/
 theorem shared_omissions :
     omissions {site with runtime := true} = true ∧
@@ -5784,7 +5784,7 @@ private def useGap (u : UseSite) (atSetup : Bool) : Bool :=
         (helperSelections s).contains (some 31,component) == u.selected &&
         runs s == (m == .report) && groupRun s == (m == .report)
 
-/-- R6-01. The direct use fails independently of the clean inventory comparison.
+/-- The direct use fails independently of the clean inventory comparison.
 Scheduling without authorization cannot create a helper selection. -/
 theorem peer_use_failures :
     useGap observed false ∧ useGap observed true ∧
@@ -5821,7 +5821,7 @@ private def processFault (unwinding : Bool) : Bool :=
         processUnassessed s == (m != .report) &&
         (reportFor s).unrun.contains (.setup,membershipRule) == !unwinding
 
-/-- R6-02. A process certificate activates both checks before the decision. Locked
+/-- A process certificate activates both checks before the decision. Locked
 also records its independent graph rule. A route alone cannot activate unwinding. -/
 theorem process_faults : processFault true ∧ processFault false ∧
     (active.all fun m =>
@@ -5852,7 +5852,7 @@ private def peerWork (m : Mode) (timed : Bool) (contexts : List Nat) : Setup :=
     routes := s.routes ++ [p]
     evidence.compatRecords := s.evidence.compatRecords.map fun c => {c with contexts := [7,8]}}
 
-/-- R6-03. Two disjoint certificates cannot be combined. An empty peer context
+/-- Two disjoint certificates cannot be combined. An empty peer context
 cannot borrow the requesting endpoint's context. Timing stays local to that endpoint. -/
 theorem peer_contexts : (allModes.all fun m =>
     let s := peerWork m false [8]
@@ -5866,7 +5866,7 @@ theorem peer_contexts : (allModes.all fun m =>
     (orders split).all unsupported && unsupported (peerWork m false []) &&
       [t,separate,fixed].all fun z => runs z && groupRun z) = true := by decide +kernel
 
-/-- R6-03. Installed membership and compatibility are independent. Only the claimed
+/-- Installed membership and compatibility are independent. Only the claimed
 package gets the wider comparison. Its failed check keeps the requesting endpoint key. -/
 theorem peer_components : (allModes.all fun m =>
     let s := peerWork m false [7]
@@ -5954,9 +5954,9 @@ theorem peer_inventory_use_status : (active.all fun m =>
 
 end AdmissionRegression
 
-/-! ## `HAMMER-FIX-B` `H2-11b` / `H2-11c`: adoption words, cited revisions and dual clock faults -/
+/-! ## Adoption words, cited revisions and dual clock faults -/
 
-/-- (`H2-11c`, `req~ssr-mode-entry-provider-failed-error~1`): a failing time-provider setup check
+/-- (`req~ssr-mode-entry-provider-failed-error~1`): a failing time-provider setup check
 is named whether or not the wall clock is readable. -/
 theorem core_errors_provider_failed_any_clock (s : Setup)
     (hBad : s.check ≠ ⟨s.provider, s.contract, true⟩) :
@@ -5969,7 +5969,7 @@ theorem core_errors_provider_failed_any_clock (s : Setup)
     simp [coreErrors, hBad]
   exact ⟨hCore, by simp [setupErrors, hCore]⟩
 
-/-- (`H2-11c`, `req~ssr-mode-entry-clock-unreadable-error~1`,
+/-- (`req~ssr-mode-entry-clock-unreadable-error~1`,
 `req~ssr-mode-entry-provider-failed-error~1`): when the wall clock is unreadable and the
 time-provider setup check fails at once, both independent faults are named; neither masks the
 other. -/
@@ -5981,7 +5981,7 @@ theorem core_errors_dual_clock_faults (s : Setup) (hNone : s.utcNs = none)
   ⟨(core_errors_clock_unreadable_names_provider s hNone).2,
     (core_errors_provider_failed_any_clock s hBad).2⟩
 
-/-- (`H2-11c` flipped, non-vacuous): the probe's dual-fault setup now carries both causes, in
+/-- (flipped, non-vacuous): the probe's dual-fault setup now carries both causes, in
 the order clock first, provider second; the single-fault controls are unchanged. -/
 theorem hammer_b_h2_11c_blocked :
     let dual : Setup :=
@@ -6007,7 +6007,7 @@ theorem adoptionWord_nonBlank (w : Option String) : nonBlank (adoptionWord w) = 
 theorem adoptionWord_some (w : String) :
     adoptionWord (some w) = if nonBlank w then w else "Draft" := rfl
 
-/-- (`H2-11b`, `req~ssr-strict-report-status-words-adoption~1`): every reported status row,
+/-- (`req~ssr-strict-report-status-words-adoption~1`): every reported status row,
 single-setup or group, carries a non-blank adoption word and is otherwise the governed
 `statusAt` row. -/
 theorem statusAtReported_word (repository : String) (statuses : List ItemStatus) (sid : String) :
@@ -6017,7 +6017,7 @@ theorem statusAtReported_word (repository : String) (statuses : List ItemStatus)
     ∃ w, row.adoption = some w ∧ nonBlank w = true :=
   ⟨rfl, _, rfl, adoptionWord_nonBlank _⟩
 
-/-- (`H2-11b` flipped, universal over the probe's shape): a single matching record with any
+/-- (flipped, universal over the probe's shape): a single matching record with any
 adoption string `adopt` is reported verbatim exactly when `adopt` is non-blank, and as Draft
 otherwise (including `""` and whitespace-only strings). -/
 theorem statusAtReported_single (repo sid adopt : String) (rev : Nat)
@@ -6042,13 +6042,13 @@ theorem statusAt_revision (repository : String) (statuses : List ItemStatus) (si
     exact this.2
   · rfl
 
-/-- (`H2-11b`): a malformed cited identifier is refused by name, never given revision `0`. -/
+/-- A malformed cited identifier is refused by name, never given revision `0`. -/
 theorem statusAtChecked_malformed (repository : String) (statuses : List ItemStatus)
     (sid : String) (bad : sidRevision? sid = none) :
     statusAtChecked repository statuses sid = .error (.malformedSid sid) := by
   simp [statusAtChecked, bad]
 
-/-- (`H2-11b`): every row the checked lookup returns has the strict, positive revision of its
+/-- Every row the checked lookup returns has the strict, positive revision of its
 identifier, and is the reported row. -/
 theorem statusAtChecked_ok (repository : String) (statuses : List ItemStatus) (sid : String)
     (row : ItemStatus) (ok : statusAtChecked repository statuses sid = .ok row) :
@@ -6089,7 +6089,7 @@ theorem statusAtChecked_ok (repository : String) (statuses : List ItemStatus) (s
       · contradiction
     exact ⟨rfl, rev ▸ hn, rev ▸ pos⟩
 
-/-- (`H2-11b` flipped, non-vacuous): for every identifier and repository, an empty or
+/-- (flipped, non-vacuous): for every identifier and repository, an empty or
 whitespace-only recorded adoption is reported as Draft (malformed identifiers:
 `statusAtChecked_malformed`, with the evaluated witnesses in `Examples.Safety`). -/
 theorem hammer_b_h2_11b_blocked (repo sid : String) (rev : Nat)
@@ -6099,7 +6099,7 @@ theorem hammer_b_h2_11b_blocked (repo sid : String) (rev : Nat)
   refine ⟨?_, ?_⟩ <;>
     rw [statusAtReported_single _ _ _ _ hrev] <;> decide
 
-/-! ## `SPW-4-SAFETY`: universal laws driving every remaining `Startup` public `T1_CRITICAL`
+/-! ## Universal laws driving every remaining `Startup` public `T1_CRITICAL`
 declaration (and `Setup.withSelection`) to `T4_WELL_PROVED` with zero unpinned error ctors -/
 
 /-- `reviewed` accepts two empty inventories for any review list. -/
@@ -7195,7 +7195,7 @@ theorem enterGroupDisposed_lockConflict_refused (g : GroupCall)
     enterGroupDisposed g = (⟨[], false, some (.policy strictLockFinding), none⟩, []) := by
   simp [enterGroupDisposed, enterGroupLocked, hunif, hconf, groupDispositions]
 
-/-! ## Wave 0D `P4-X8`: capacity and setup preparation under lock drift
+/-! ## Capacity and setup preparation under lock drift
 
 `Locked` is selectable only on a locked image (`image_locked`). A setup that runs `Locked` but
 whose own lock flag is unset has drifted from its image. The capacity preflight charged the
@@ -7208,7 +7208,7 @@ theorem strictLockConflict_locked_mode (s : Setup) (b : Bool) (h : s.mode = .loc
     strictLockConflict { s with locked := b } = false := by
   simp [strictLockConflict, h, selectMode]
 
-/-- (`P4-X8`, off-by-one closed): for a setup running `Locked`, the capacity preflight is the
+/-- (off-by-one closed): for a setup running `Locked`, the capacity preflight is the
 same whatever the lock flag says, so lock drift can no longer under-size it by one row. -/
 theorem requiredCapacity_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
     requiredCapacity { s with locked := b } = requiredCapacity s := by
@@ -7217,7 +7217,7 @@ theorem requiredCapacity_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked
   rename_i locked owned
   cases b <;> cases locked <;> rfl
 
-/-- (`P4-X8`): the worst-case finding bound of a setup running `Locked` ignores the lock flag. -/
+/-- The worst-case finding bound of a setup running `Locked` ignores the lock flag. -/
 theorem findingBound_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
     findingBound { s with locked := b } = findingBound s := by
   cases s
@@ -7225,7 +7225,7 @@ theorem findingBound_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
   rename_i locked owned
   cases b <;> cases locked <;> rfl
 
-/-- (`P4-X8`): setup preparation of a setup running `Locked` is the same whatever the lock flag
+/-- Setup preparation of a setup running `Locked` is the same whatever the lock flag
 says: same builds, refusals, report, stored report and dispositions. Binding the flag to a
 locked image therefore changes nothing for a setup that already runs `Locked`. -/
 theorem prepare_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
@@ -7235,7 +7235,7 @@ theorem prepare_lock_drift (s : Setup) (b : Bool) (h : s.mode = .locked) :
   rename_i locked owned
   cases b <;> cases locked <;> rfl
 
-/-- (`P4-X8`): `requiredCapacity` charges the lock row as one additive summand, exactly `1` for a
+/-- `requiredCapacity` charges the lock row as one additive summand, exactly `1` for a
 locked setup or a setup running `Locked` and `0` otherwise, so a setup with neither is sized
 exactly as before. -/
 theorem requiredCapacity_lock_row (s : Setup) :
@@ -7262,7 +7262,7 @@ theorem requiredCapacity_lock_row (s : Setup) :
   · rintro ⟨h, m⟩
     simp [h, m]
 
-/-- (`P4-X8`, no build under a refused state): under a strict-lock conflict setup preparation
+/-- (no build under a refused state): under a strict-lock conflict setup preparation
 runs no route build in any mode and always refuses. -/
 theorem prepare_lock_conflict_runs_nothing (s : Setup) (conflict : strictLockConflict s = true) :
     (prepare s).builds = [] ∧ (prepare s).errors ≠ [] := by
@@ -7274,7 +7274,7 @@ theorem prepare_lock_conflict_runs_nothing (s : Setup) (conflict : strictLockCon
     · rfl
     · simp [buildsFor, conflict]
 
-/-- (`P4-X8`): binding a non-`Locked` deployment state to a locked image is a strict-lock
+/-- Binding a non-`Locked` deployment state to a locked image is a strict-lock
 conflict, so the image-bound preparation runs no route build and refuses. -/
 theorem prepare_image_bound_refuses (s : Setup) (i : Image) (lockedImage : i.locked = true)
     (nonLocked : s.mode ≠ .locked) :
@@ -7285,7 +7285,7 @@ theorem prepare_image_bound_refuses (s : Setup) (i : Image) (lockedImage : i.loc
     cases hm : s.mode <;> simp_all [strictLockConflict, selectMode]
   exact ⟨conflict, prepare_lock_conflict_runs_nothing _ conflict⟩
 
-/-- (`P4-X8`): binding a setup to the lock of the image whose state it may run changes neither
+/-- Binding a setup to the lock of the image whose state it may run changes neither
 its preparation nor its capacity. On a locked image the admitted state is `Locked`; on an
 unlocked image a setup claiming no lock is already bound. -/
 theorem prepare_image_bound (s : Setup) (i : Image) (allowed : imageMode i s.mode = true)
@@ -7305,7 +7305,7 @@ theorem prepare_image_bound (s : Setup) (i : Image) (allowed : imageMode i s.mod
     rw [same]
     exact ⟨rfl, rfl⟩
 
-/-! ### Build, release and route-rule guards (v0.8.0, HOLD-020 and HOLD-021) -/
+/-! ### Build, release and route-rule guards -/
 
 /-- An embedded panic check without abort fails the build gate. -/
 theorem buildGate_embedded_requires_abort (i : Image) (e : i.embedded = true)
@@ -7363,5 +7363,33 @@ theorem routeRules_detector_no_neither (s : Setup) (r : Route)
       "req~ssr-qos-neither-asil-reported~2" ∉ routeRules s r := by
   by_cases hu : r.uses = [] <;> by_cases hm : s.mode = .report <;>
     simp [routeRules, hd, siteRules, membershipRule, useRule, budgetRule, hu, hm]
+
+theorem strict_nonempty (w : StrictWitness) (ok : strictIssue w = none) :
+    w.routes ≠ [] ∧ w.reset.members ≠ [] ∧ w.returns.2 ≠ 0 := by
+  simp [strictIssue] at ok
+  grind
+
+private def strictPositive : StrictWitness :=
+  let g : Graph := ⟨[], [⟨.release .element, 1,2,3,4,5,none,0⟩,
+    ⟨.release .binding, 6,7,8,9,10,none,0⟩], []⟩
+  ⟨[(7,[9],[12])], [7], ⟨7,1,[.init 1],[⟨3,true⟩],[1]⟩, ["req~ssr-mode-one-way~2"],
+    (⟨1,true,true⟩,1024), (g,1), (⟨⟨1,4096⟩,.push,1024,0,1,some 1⟩,
+    ⟨512,0,10,10,2048,4096⟩), (72,72)⟩
+
+#guard let w := strictPositive
+       strictIssue w == none && strictIssue { w with routes := [8] } == some .coverage &&
+         strictIssue { w with coverage := [(7,[],[1])] } == some .coverage &&
+         strictIssue { w with coverage := [(7,[1],[])] } == some .coverage &&
+         strictIssue { w with reset.members := [] } == some .participants &&
+         strictIssue { w with reset.participants := [] } == some .participants &&
+         strictIssue { w with waits := (w.waits.1,0) } == some .wait &&
+         strictIssue { w with citations := ["bad"] } == some .citation &&
+         strictIssue { w with returns := (w.returns.1,0) } == some .slots &&
+         strictIssue { w with timing := (w.timing.1, { w.timing.2 with ftti := 1 }) } ==
+           some .budget && strictIssue { w with header := (72,71) } == some .header
+
+#guard match statusAtChecked "snapshot" [] "bad" with
+       | .error (.malformedSid "bad") => true
+       | _ => false
 
 end UPProtocol.Safety

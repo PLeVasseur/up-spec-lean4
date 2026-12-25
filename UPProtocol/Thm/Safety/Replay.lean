@@ -1069,7 +1069,7 @@ private def coveredAdoption (h : History) (duplicate overflow : Bool) : Bool :=
     h.neverArrived == { value := 2^32 - 1, saturated := true }
 
 -- ============================================================================
--- SPW-3: Universal branch and induction theorems for continuous
+-- Universal branch and induction theorems for continuous
 -- ============================================================================
 
 /-- The empty trace is unconditionally continuous from any replay state. -/

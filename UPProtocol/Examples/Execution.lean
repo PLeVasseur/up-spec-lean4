@@ -809,8 +809,8 @@ private def rpFinish : Discovery.Hop := .finish (fun _ => none)
   (.parent ⟨rpDomain, [recB], ⟨rpDispatch, false⟩, none⟩)).result == some (.error .unavailable)
 end ReconciliationPrecedence
 
-section Tier1BRegressions
--- Tier-1B regression (RPC-01): strict `t > D` deadline boundary; delivery at exact equality
+section DeadlinesDiscoveryAndRetries
+-- Strict `t > D` deadline boundary; delivery at exact equality
 -- `t = D` succeeds, while abandoning at `t = D + 1` commits `DeadlineExceeded` first.
 private def t1bRequest (prot : Bool) : Rpc.Request :=
   ⟨0, 100, method, client, 10, .cs4, none, prot, false⟩
@@ -841,7 +841,7 @@ private def cancelAtD : Rpc.Action := .abandon {}
 #guard (atDeadline [.clockFailed, acceptAtD]).outcome ==
   some (.delivered (Rpc.Delivery.ofUCode .deadlineExceeded))
 
--- Tier-1B regression (RPC-05): failed required deadline-clock read records `clockFailed = true`
+-- Failed required deadline-clock read records `clockFailed = true`
 -- and `DeadlineExceeded` while preserving the last admitted advisory ahead of ordinary refusals.
 private def t1bProt : Rpc.Slot :=
   Rpc.drive (Rpc.beginCall 0 0 100 { t1bCall with protectedRoute := true }) 0 100 (.submit .ok)
@@ -876,7 +876,7 @@ private def tryRefusal (a : Rpc.Arrival) := Rpc.drive t1bProt 0 110 (.response a
   let s := tryRefusal { x with packet := { x.packet with serial := 2 } }
   s.outcome.isNone && s.processed.isEmpty
 
--- Tier-1B regression (DISC-01): distinct equal-rank writers on one topic produce an order-
+-- Distinct equal-rank writers on one topic produce an order-
 -- independent deterministic winner in `Discovery.upwardWinner`.
 private def t1bTopic : Uri := ⟨"ecu1", 0x8123, 1, 2, 0x8002⟩
 private def t1bRec (p : UInt32) : Discovery.Topic :=
@@ -897,7 +897,7 @@ private def asFresh (e : Discovery.Entry) :=
 #guard Discovery.Provenance.inBranch .localAuth &&
   (asFresh t1bParentLocal).any (fun e => !e.provenance.inBranch && e.metadataUntil == some 59100)
 
--- Tier-1B regression (SUB-04): stop retry retains the logical stop command identity `stopCmdOf`.
+-- Stop retry retains the logical stop command identity `stopCmdOf`.
 -- Settlement is attributed to the logical stop at `U1`, observed at the exact boundary `t = D`
 -- BEFORE `U2` arrives; `U2` is then idempotent (no send, debt or second settlement).
 private def t1bSubPol : Subscription.Policy := { orderedPeer := false, rpcTimeout := some 360000 }
@@ -921,14 +921,14 @@ private def t1bSettled := Subscription.run t1bSubPol
 #guard t1bSettled.settledStops == [0] && !t1bSettled.debt && t1bSettled.calls.isEmpty &&
   Subscription.sends t1bSettled == Subscription.sends t1bU1 &&
   Subscription.wireSends t1bSettled == Subscription.wireSends t1bU1
-end Tier1BRegressions
+end DeadlinesDiscoveryAndRetries
 
 end UPProtocol.Execution.Examples
 
-/-! ## Host-grammar regressions relocated from `Spec/Execution/Wire.lean` (B20)
+/-! ## Wire authority host grammar
 
-Concrete regression guards for `04:WIRE-01` (T2 host grammar and T3 128-character authority
-limit), moved verbatim out of the Spec module so `Spec/` carries no executable tests. -/
+The guards check the host grammar and the 128-character authority limit
+for both standalone hosts and topic URIs. -/
 
 namespace UPProtocol.Execution
 
@@ -949,7 +949,7 @@ namespace UPProtocol.Execution
 #guard (Uri.checked "vcu.example" 7 0 1 32768).isNone = true
 #guard (Uri.checked "vcu.example" 7 1 1 32768).isSome = true
 
-/-! ## Cross-layer authority and schema-field regressions (`M1`, `S4-2`, `S4-3`) -/
+/-! ## Cross-layer authority and schema-field regressions -/
 
 #guard !validHost "[::1_2.0.0.1]"
 #guard (Uri.checked "[::1_2.0.0.1]" 1 1 1 1).isNone = true

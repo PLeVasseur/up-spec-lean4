@@ -283,7 +283,7 @@ private def agreeResult (c : Configured) (d : Locality) : Sum Problem Bool :=
   | .error e => .inl e
   | .ok b => .inr b
 
--- CA-08:B01 Request zero-sender regressions and matching control.
+-- Request zero-sender regressions and matching control.
 #guard enableError ⟨emptyReqKey, [], .name "node"⟩ ==
   some ⟨emptyReqKey, "receiver", none, .authorityMismatch, []⟩
 #guard enableError ⟨{emptyReqKey with locality := .named "node"}, [], .unconfigured⟩ ==
@@ -292,7 +292,7 @@ private def agreeResult (c : Configured) (d : Locality) : Sum Problem Bool :=
   some ⟨emptyReqKey, "receiver", none, .invalidConfiguration, []⟩
 #guard (enable ⟨emptyReqKey, [], .unconfigured⟩).toOption.map Enabled.ids == some []
 
--- CA-08:B01 Notification zero-sender regressions and matching control.
+-- Notification zero-sender regressions and matching control.
 #guard enableError ⟨emptyNotifKey, [], .name "node"⟩ ==
   some ⟨emptyNotifKey, "receiver", none, .authorityMismatch, []⟩
 #guard enableError ⟨{emptyNotifKey with locality := .named "node"}, [], .unconfigured⟩ ==
@@ -341,7 +341,7 @@ private def relExp : Relation := ⟨"explicit", srcExp, pubKey, .unconfigured⟩
   .inr true
 #guard agreeResult (Configured.ofLocality (.named "local.example")) .explicitNone == .inr false
 
-/-! ## Systemic property wave SPW-1: resource domains, canonical tuples and authority agreement -/
+/-! ## Resource domains, canonical tuples and authority agreement -/
 
 /-- A publish route is in domain exactly when source and route are both topic numbers. -/
 theorem resourceDomain_publish (src route : Nat) :
@@ -699,11 +699,11 @@ theorem tuple_bad_locality (k : RouteKey) (s : RawSource) (bad : context k.local
     tuple k s = none := by
   simp [tuple, bad]
 
-/-! ### `validRouteKey`: fixed-sink conjuncts (v0.9.0, HOLD-031) -/
+/-! ### `validRouteKey`: fixed-sink conjuncts -/
 
-/-- A valid fixed-sink Request key needs every conjunct at once: an in-range method, a sink
-that canonicalizes (valid authority, in-range fields) and a sink resource naming that same
-method. An in-range method alone never validates the key. -/
+/-- A valid fixed-sink Request key has a method in `1..0x7fff` and some authority result
+for the sink. Its instance ID is positive and its resource is nonnegative, with natural
+value equal to the method. These projections alone do not establish full normalization. -/
 theorem validRouteKey_request_sound (m : Nat) (dest : RawSource) (loc : Locality)
     (h : validRouteKey ⟨.request, m, some dest, loc⟩ = true) :
     1 ≤ m ∧ m ≤ 0x7fff ∧ (∃ name, authority dest.authority = some name) ∧
@@ -732,8 +732,8 @@ theorem validRouteKey_request_bad_sink (m : Nat) (dest : RawSource) (loc : Local
     rw [bad] at ha
     cases ha
 
-/-- A valid fixed-sink Notification key has an in-range topic and a canonical sink whose
-resource is zero. -/
+/-- A valid fixed-sink Notification key has a topic in `0x8000..0xfffe`. The sink has
+some authority result, a positive instance ID and a resource equal to zero. -/
 theorem validRouteKey_notification_sound (t : Nat) (dest : RawSource) (loc : Locality)
     (h : validRouteKey ⟨.notification, t, some dest, loc⟩ = true) :
     0x8000 ≤ t ∧ t < 0xffff ∧ (∃ name, authority dest.authority = some name) ∧

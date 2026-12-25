@@ -35,6 +35,7 @@ Documentary checks read the original text, including citations inside comments a
     (`by`) in `UPProtocol/Spec/`, except the enumerated proof-carrying evidence fields in
     `SPEC_EVIDENCE_TACTIC_ALLOWLIST` (unique qualified definitions and evidence sites).
   - Strict DAG (zero import cycles via Kahn's algorithm)
+  - No transitive concrete codec dependency from neutral definitions, proofs or umbrellas
   - Zero profile/safety SID, path, or language-profile citations (`safety/*`, `safety-*`, `ssr-*`,
     `seooc-*`, `asil-*`, `strict-*`, `seooc`, `asil`, `up-rust`, `rust`) in Layer 0/1/2 neutral
     files; with `--spec-tree`, also zero neutral citations of any SID declared under `safety/`.
@@ -60,6 +61,7 @@ import os
 import re
 import string
 import sys
+import tomllib
 import unicodedata
 from collections import defaultdict, deque
 from collections.abc import Iterator
@@ -659,12 +661,25 @@ def external_import_allowed(path: str, target: str) -> bool:
 # Implicitly added by Lean to every non-`prelude` module's elaborated header.
 IMPLICIT_ELAB_IMPORTS = {"Init"}
 
+# Evaluation executes during elaboration. Only the terminal dependency audit in
+# the Safety example is approved. Pin the command, including its local open and
+# raw string contents, independently of any other edits to the example.
+EVAL_AUDIT_PATH = "UPProtocol/Examples/Safety.lean"
+EVAL_AUDIT_SHA256 = "d2facce01c47d2bf4061a74c806ee5c6c4f04676bc06292544c1362a8d180489"
 FORBIDDEN_CODE_RE = re.compile(
-    r"(?<![\w'.!?])(sorry|admit|native_decide|unsafe|implemented_by|extern|skipKernelTC|"
+    # Lean accepts a term immediately after either command, even a digit or identifier.
+    r"#(?:eval|reduce)|"
+    # Keep the Startup action constructor `| initialize` and its dotted uses.
+    r"(?<![\w.])(?:builtin_)?initialize(?![\w'!?])|"
+    # Match attributes on the whole masked file, including comments and line breaks
+    # between tokens and initializers later in a list of attributes.
+    r"(?:@|(?<![\w.])attribute)\s*\[(?:[^\[\]]|\[[^\[\]]*\])*?"
+    r"(?<![\w.])(?:builtin_)?init(?![\w'!?])|"
+    r"(?<![\w.])(sorry|admit|native_decide|unsafe|implemented_by|extern|skipKernelTC|"
     r"addDecl|addAndCompile|modifyEnv|csimp|partial|axiom|run_cmd|run_meta|"
-    r"run_elab|elab|macro|syntax|maxHeartbeats)(?![\w'!?])"
+    r"run_elab|elab|macro|elab_rules|macro_rules|syntax|maxHeartbeats)(?![\w'!?])"
     r"|debug\.skipKernelTC"
-    r"|(?<!\| )(?<![\w'.!?])opaque(?![\w'!?])"
+    r"|(?<![\w.])opaque(?![\w'!?])"
 )
 NONCOMPUTABLE_RE = re.compile(r"(?<![\w'.!?])noncomputable(?![\w'!?])")
 SPEC_ROLE_RE = re.compile(
@@ -838,6 +853,24 @@ PLATFORM_RANK = {
 BRIDGE = "UPProtocol.Proof.Platform.AeneasBridge"
 
 
+CONCRETE_CODECS = {
+    "UPProtocol.Spec." + name for name in (
+        "Wires.Protobuf", "Wires.Xcdr", "Wires.Native", "Wires.Serialized",
+        "Profile.Wires.Native", "Profile.Wires.Serialized",
+    )
+}
+
+
+def neutral_root(mod: str) -> bool:
+    """Cover neutral domains at the umbrella itself and at every leaf in both roles."""
+    if mod == BRIDGE:
+        return True
+    parts = mod.split(".")
+    return (len(parts) >= 3 and parts[1] in {"Spec", "Thm"} and (
+        parts[2] in {"Prelude", "Basics", "Transport", "Execution", "Safety", "Platform"}
+        or parts[2:] in (["Wires", "Slots"], ["Profile", "Execution", "Clock"])))
+
+
 def classify_module(mod: str) -> tuple[str, str]:
     if mod == "UPProtocol":
         return "Root", "Root"
@@ -932,6 +965,8 @@ class LexResult:
         self.src = src
         self.code: list[str] = list(src)
         self.errors: list[tuple[int, str]] = []
+        self.char_spans: list[tuple[int, int]] = []
+        self.literal_spans: list[tuple[int, int]] = []
         self.interpolations: list[int] = []
         self.prefixes: set[str] = set()
 
@@ -978,9 +1013,11 @@ def _scan_string(r: LexResult, i: int, interp: bool) -> int:
             j += 2
             continue
         if c == '"':
+            r.literal_spans.append((seg, j))
             r.blank(seg, j)
             return j + 1
         if interp and c == "{":
+            r.literal_spans.append((seg, j))
             r.blank(seg, j)
             j = _scan_code(r, j + 1, in_interp=True)
             if j >= n or src[j] != "}":
@@ -1011,6 +1048,7 @@ def _scan_raw_string(r: LexResult, i: int) -> int | None:
         r.errors.append((r.line_of(i), "unterminated raw string literal"))
         r.blank(j + 1, n)
         return n
+    r.literal_spans.append((j + 1, end))
     r.blank(j + 1, end)
     return end + len(close)
 
@@ -1018,6 +1056,9 @@ def _scan_raw_string(r: LexResult, i: int) -> int | None:
 def _scan_code(r: LexResult, i: int, in_interp: bool = False) -> int:
     src, n = r.src, len(r.src)
     brace = 0
+    # Consume whole identifier tokens. A digit, closing quote or indexing suffix
+    # outside an identifier does not make the next quote an identifier prime.
+    ident_start = ident_end = 0
     while i < n:
         ch = src[i]
         prev = src[i - 1] if i > 0 else ""
@@ -1037,12 +1078,13 @@ def _scan_code(r: LexResult, i: int, in_interp: bool = False) -> int:
                 return n
             # Keep one non-keyword token, distinct from whitespace, with the original
             # source span. A quoted name must never impersonate an approved bare name.
+            r.literal_spans.append((i + 1, j))
             for k in range(i + 1, j):
                 if src[k] != "\n":
                     r.code[k] = "_"
             i = j + 1
             continue
-        if ch == "r" and not (prev and _is_ident_char(prev)):
+        if ch == "r":
             end = _scan_raw_string(r, i)
             if end is not None:
                 i = end
@@ -1053,9 +1095,7 @@ def _scan_code(r: LexResult, i: int, in_interp: bool = False) -> int:
             k = i
             while k > 0 and r.code[k - 1].isspace():
                 k -= 1
-            start = k
-            while start > 0 and _is_ident_char(r.code[start - 1]):
-                start -= 1
+            start = ident_start if k == ident_end else k
             prefix = "".join(r.code[start:k])
             qualified = start > 0 and r.code[start - 1] == "."
             interp = not qualified and prefix in r.prefixes
@@ -1063,15 +1103,24 @@ def _scan_code(r: LexResult, i: int, in_interp: bool = False) -> int:
                 r.interpolations.append(i)
             i = _scan_string(r, i, interp)
             continue
+        if ch.isalpha() or ch == "_":
+            ident_start = i
+            i += 1
+            while i < n and _is_ident_char(src[i]):
+                i += 1
+            ident_end = i
+            continue
         if ch == "'":
-            if prev and (_is_ident_char(prev) or prev == "]"):
-                i += 1  # identifier prime, or the `xs[i]'h` proof-carrying index form
+            if prev == "]":
+                i += 1  # the `xs[i]'h` proof-carrying index form
                 continue
             m = CHAR_LIT_RE.match(src, i)
             if not m:
                 r.errors.append((r.line_of(i), "malformed character literal or stray quote"))
                 i += 1
                 continue
+            r.literal_spans.append((i, m.end()))
+            r.char_spans.append((i, m.end()))
             r.blank(i + 1, m.end() - 1)
             i = m.end()
             continue
@@ -1182,7 +1231,7 @@ def parse_header(code: str) -> tuple[list[tuple[str, int]], list[str], int]:
 # spans by command tokens, even for a second declaration on the same line. Sections
 # add scope but no name. Quoted identifiers have already been shielded by the lexer.
 COMMAND_RE = re.compile(
-    r"(?<![\w'.!?])(?:namespace|section|end|private|protected|def|abbrev|"
+    r"(?<![\w'.!?])(?:namespace|section|mutual|end|private|protected|def|abbrev|"
     r"structure|class|instance|"
     r"inductive|theorem|lemma|example|variable|open|notation|attribute)(?![\w'!?])"
 )
@@ -1199,7 +1248,7 @@ def definition_spans(code: str) -> dict[str, list[tuple[int, int]]]:
         if kind == "end":
             if scopes:
                 scopes.pop()
-        elif kind == "section":
+        elif kind in ("section", "mutual"):
             scopes.append("")
         elif kind in ("def", "namespace"):
             ident = re.match(r"\s+([^\s:({\[]+)", code[head.end():stop])
@@ -1288,12 +1337,46 @@ def spec_role_findings(path: str) -> list[dict]:
     return findings
 
 
+def forbidden_constructs(path: str, src: str, code: str) -> list[tuple[int, str, str]]:
+    """Check the lexer's code view and require the unique approved audit at its source site."""
+    findings = []
+    approved = 0
+    # Lean resolves quoted attribute names too. Restore only these two identifiers
+    # at spans the lexer marked as quoted names, never inside a comment or literal.
+    def attribute_name(match):
+        name = src[match.start():match.end()]
+        return name if name in ("«init»", "«builtin_init»") else match.group()
+
+    code = re.sub(r"«_+»", attribute_name, code)
+    for m in FORBIDDEN_CODE_RE.finditer(code):
+        line = code.count("\n", 0, m.start()) + 1
+        constructors = {"UPProtocol/Spec/Basics/Startup.lean": "initialize",
+                        "UPProtocol/Spec/Transport/SomeIp.lean": "opaque"}
+        if m.group() == constructors.get(path) and re.fullmatch(
+                r"[ \t]+\|[ \t]*", code[code.rfind("\n", 0, m.start()) + 1:m.start()]):
+            continue
+        if path == EVAL_AUDIT_PATH and m.group() == "#eval":
+            start = m.start() - len("open Lean in\n")
+            if (start >= 0 and (start == 0 or code[start - 1] == "\n")
+                    and code.startswith("open Lean in\n", start)
+                    and hashlib.sha256(src[start:].encode()).hexdigest() == EVAL_AUDIT_SHA256):
+                approved += 1
+                continue
+        findings.append((line, m.group(), code.split("\n")[line - 1].strip()))
+    if path == EVAL_AUDIT_PATH and approved != 1:
+        findings.append((0, "missing or modified Safety dependency audit", ""))
+    return findings
+
+
 def source_scan(lean_files: list[str]) -> int:
     """verify.sh step 1: width, Spec computability and forbidden constructs on the code view."""
     width_bad, spec_noncomp, forbidden, lex_errors = [], [], [], []
     theorems = guards = 0
+    if EVAL_AUDIT_PATH not in lean_files:
+        forbidden.append((EVAL_AUDIT_PATH, 0, "missing Safety dependency audit file", ""))
     for path in lean_files:
-        src = Path(path).read_text(encoding="utf-8")
+        # Preserve line endings when hashing the approved audit.
+        src = Path(path).read_bytes().decode("utf-8")
         for lineno, raw in enumerate(src.splitlines(), 1):
             if len(raw) > 100:
                 width_bad.append((path, lineno, len(raw)))
@@ -1306,16 +1389,28 @@ def source_scan(lean_files: list[str]) -> int:
         for lineno, line in enumerate(code.splitlines(), 1):
             if path.startswith("UPProtocol/Spec/") and NONCOMPUTABLE_RE.search(line):
                 spec_noncomp.append((path, lineno, line.strip()))
-            for m in FORBIDDEN_CODE_RE.finditer(line):
-                forbidden.append((path, lineno, m.group(0), line.strip()))
+        forbidden.extend((path, *issue) for issue in forbidden_constructs(path, src, code))
         _, header_errs, _ = parse_header(code)
         lex_errors.extend((path, 0, e) for e in header_errs)
-    lakefile = Path("lakefile.toml").read_text(encoding="utf-8")
-    for lineno, raw in enumerate(lakefile.splitlines(), 1):
-        line = raw.split("#", 1)[0]
-        m = re.search(r"skipKernelTC|maxHeartbeats|moreLeanArgs", line)
-        if m:
-            forbidden.append(("lakefile.toml", lineno, m.group(0), line.strip()))
+    # Only the reviewed package and library options are build inputs. Parsing
+    # resolves escaped keys, nested tables and quoted values before comparison.
+    if os.path.lexists("lakefile.lean"):
+        forbidden.append(("lakefile.lean", 0, "alternate Lake configuration", ""))
+    try:
+        with Path("lakefile.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+        expected = {
+            "name": "up-spec-lean4", "version": "0.11.2", "defaultTargets": ["UPProtocol"],
+            "leanOptions": {"autoImplicit": False, "relaxedAutoImplicit": False,
+                            "linter": {"unusedVariables": True, "missingDocs": True}},
+            "lean_lib": [
+                {"name": "UPProtocol", "globs": ["UPProtocol", BRIDGE]},
+                {"name": "UPProtocolCI", "leanOptions": {"warningAsError": True}}],
+        }
+        if json.dumps(config, sort_keys=True, default=str) != json.dumps(expected, sort_keys=True):
+            forbidden.append(("lakefile.toml", 0, "unreviewed package or library settings", ""))
+    except (OSError, ValueError) as exc:
+        forbidden.append(("lakefile.toml", 0, "invalid Lake configuration", str(exc)))
     print(
         f"SOURCE_SCAN_FILES={len(lean_files)} WIDTH_GT_100={len(width_bad)} "
         f"SPEC_NONCOMPUTABLE={len(spec_noncomp)} FORBIDDEN={len(forbidden)} "
@@ -1444,6 +1539,11 @@ def main() -> int:
     args = parser.parse_args()
 
     lean_files = sorted(glob.glob("UPProtocol/**/*.lean", recursive=True) + ["UPProtocol.lean"])
+    for path in lean_files:
+        mod = path_to_module(path)
+        if not MOD_NAME_RE.fullmatch(mod) or mod.replace(".", "/") + ".lean" != path:
+            print(f"INVALID_MODULE_PATH {path!r}")
+            return 1
     if args.source_scan:
         return source_scan(lean_files)
     spec_role_violations: list[dict] = []
@@ -1553,15 +1653,20 @@ def main() -> int:
                 q.append(v)
     cycles_detected = len(topo_order) != len(modules)
 
-    # Keep the entire dependency closure clean, including indirect profile imports.
-    protobuf = "UPProtocol.Spec.Wires.Protobuf"
-    reaches_wire = {protobuf}
+    # Dependencies precede importers. Retain one concrete path per reachable codec,
+    # including hops through adapters that have no neutrality obligation themselves.
+    paths = {}
+    neutral_roots = sorted(mod for mod in modules if neutral_root(mod))
     for mod in topo_order:
-        if reaches_wire.intersection(modules[mod]["local_imports"]):
-            reaches_wire.add(mod)
-            if mod == BRIDGE or mod.split(".")[2:3] == ["Platform"]:
-                import_violations.append({"from": mod, "to": protobuf,
-                                          "reason": "Platform reaches Protobuf"})
+        found = {mod: [mod]} if mod in CONCRETE_CODECS else {}
+        for dep in modules[mod]["local_imports"]:
+            for codec, path in paths.get(dep, {}).items():
+                found.setdefault(codec, [mod, *path])
+        paths[mod] = found
+        if neutral_root(mod):
+            for codec, path in sorted(found.items()):
+                import_violations.append({"from": mod, "to": codec,
+                                          "reason": "neutral dependency: " + " -> ".join(path)})
 
     # Check neutral layer citation and vocabulary purity
     for mod, info in sorted(modules.items()):
@@ -1721,6 +1826,8 @@ def main() -> int:
         },
         "profile_to_neutral_edge_count": len(profile_to_neutral_edges),
         "safety_to_profile_edges": safety_to_profile_edges,
+        "concrete_codecs": sorted(CONCRETE_CODECS),
+        "neutral_roots": neutral_roots,
         "topological_order": topo_order,
         "modules": {k: modules[k] for k in sorted(modules)},
         "edges": project_edges,

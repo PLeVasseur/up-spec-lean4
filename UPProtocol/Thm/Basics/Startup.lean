@@ -462,8 +462,8 @@ private theorem foldl_load_add (acc : Load) (ls : List Load) :
     simp only [Load.sum, List.foldl_cons] at *
     rw [ih (Load.add acc x), ih (Load.add Load.zero x), load_zero_add, load_add_assoc]
 
-/-- Simultaneous joint demand is invariant under any permutation of setups sharing a memory
-(`CA-02-B01`). -/
+/-- Simultaneous joint demand is invariant under any permutation of setups sharing a memory.
+-/
 theorem load_sum_perm {xs ys : List Load} (h : xs.Perm ys) : Load.sum xs = Load.sum ys := by
   induction h with
   | nil => rfl
@@ -476,18 +476,18 @@ theorem load_sum_perm {xs ys : List Load} (h : xs.Perm ys) : Load.sum xs = Load.
   | trans _ _ ih₁ ih₂ => exact ih₁.trans ih₂
 
 /-- Empty storage (such as `Memory.initial load`) never satisfies `coversLoad`, regardless of its
-computed budget (`CA-02-B02`, `req~sdk-memory-static~2`). -/
+computed budget (`req~sdk-memory-static~2`). -/
 theorem empty_not_coversLoad (budget : Nat) (load : Load) :
     coversLoad { budget, regions := [], objects := [] } load = false := by
   simp [coversLoad, bytesKind]
 
-/-- `Memory.initial` is empty and therefore never passes `coversLoad` on its own (`CA-02-B02`). -/
+/-- `Memory.initial` is empty and therefore never passes `coversLoad` on its own. -/
 theorem initial_not_coversLoad (load : Load) :
     coversLoad (Memory.initial load).linked load = false :=
   empty_not_coversLoad (placedBudget load) load
 
 /-- Static-only startup rejects every heap-origin source, declared provider, and undeclared heap
-(`CA-02-B06`, `req~sdk-memory-minimal-origin~1`). -/
+(`req~sdk-memory-minimal-origin~1`). -/
 theorem static_only_rejects_heap (pol : OriginPolicy) (h : pol.staticOnly = true) (id : Nat) :
     pol.permits .staticNonHeap = true ∧
     pol.permits (.heapSource id) = false ∧
@@ -496,7 +496,7 @@ theorem static_only_rejects_heap (pol : OriginPolicy) (h : pol.staticOnly = true
   simp [OriginPolicy.permits, h]
 
 /-- Heap-backed startup admits only static/caller non-heap memory, configured heap sources, and
-configuration-declared providers; undeclared heap suppliers are always refused (`CA-02-B06`,
+configuration-declared providers; undeclared heap suppliers are always refused (
 `req~sdk-memory-heap-origin~1`). -/
 theorem heap_origin_policy_exact (pol : OriginPolicy) (id : Nat) :
     pol.permits .undeclaredHeap = false ∧
@@ -506,8 +506,8 @@ theorem heap_origin_policy_exact (pol : OriginPolicy) (id : Nat) :
       pol.staticOnly = false ∧ id ∈ pol.heapSources) := by
   simp [OriginPolicy.permits]
 
-/-- Unconfigured or forbidden-origin sources are refused at `admitRequest` without modifying state
-(`CA-02-B06`). -/
+/-- Unconfigured or forbidden-origin sources are refused at `admitRequest` without modifying state.
+-/
 theorem unpermitted_source_refused (s : Memory) (p id source : Nat)
     (h : ∀ src ∈ s.sources, src.id = source → s.originPolicy.permits src.origin = false) :
     admitRequest s p id source = s := by
@@ -627,7 +627,7 @@ private def heapPol : OriginPolicy :=
   { staticOnly := false, heapSources := [], declaredProviders := [998, 999] }
 private def regFrom (orig : Origin) : Region := ⟨1, 4096, 2048, 0, regIntake, orig⟩
 
--- CA-02-B06: two traces requesting identical backing from providers 998 and 999 retain distinct
+-- Two traces requesting identical backing from providers 998 and 999 retain distinct
 -- provenance in `recorded`; static-only rejects both; undeclared provider 777 is refused; a
 -- returned region claiming an undeclared heap origin is never linked.
 #guard
@@ -687,7 +687,7 @@ theorem configured_intake_and_separation :
 
 end OriginRegressions
 
-/-! ## Systemic property wave SPW-1: region and placement checks, request intake and step arms -/
+/-! ## Region and placement checks, request intake and step arms -/
 
 /-- One-step characterization of the region check: the head is admitted, it has a fresh identity
 and a disjoint extent against every later region, and the tail is valid. -/
@@ -987,7 +987,7 @@ theorem recorded_eq_iff (s t : Memory) :
       s.history = t.history := by
   simp [recorded]
 
-/-! ## Wave 0D BM-04: target layout (pointer width and largest single extent)
+/-! ## Target layout (pointer width and largest single extent)
 
 The governed `admitted` and `fits` keep their 64-bit address ceiling. `admittedOn` and `fitsOn`
 add the target's own address limit and its largest single extent, and the placement decision,
@@ -1346,7 +1346,7 @@ private def beyond32 : Region := ⟨1, 0xfffffff0, 32, 0, grant32, .staticNonHea
 private def edge32 : Region := ⟨1, 0xfffffff0, 16, 0, grant32, .staticNonHeap⟩
 private def tail16 : Object := ⟨7, 1, 0xfffffff0, 16, 16, .other⟩
 
-/-- BM-04 witness. The governed 64-bit checks accept a region and a placement whose end lies
+/-- Witness. The governed 64-bit checks accept a region and a placement whose end lies
 beyond a 32-bit address space. The 32-bit layout refuses both, and still accepts the control
 region ending exactly at `2 ^ 32`. -/
 theorem bm04_32bit_witness :
@@ -1366,7 +1366,7 @@ theorem bm04_32bit_extent_cap :
         .staticNonHeap⟩ :=
   ⟨by decide, by decide, by decide, by decide⟩
 
--- BM-04 end to end on a 32-bit memory: a placement in the out-of-range region is refused as
+-- End to end on a 32-bit memory: a placement in the out-of-range region is refused as
 -- `noSpace` and never becomes reachable; the same trace on the in-range control region is ready;
 -- a returned out-of-range region is retained unlinked; entry refuses prelinked out-of-range
 -- backing; the default 64-bit layout keeps every one of these traces as before.
@@ -1395,5 +1395,12 @@ theorem bm04_32bit_extent_cap :
     bad.history.map (·.outcome) == [.retained 1] &&
     good.linked.regions == [edge32] && good.stage 1 == some .active &&
     wide.linked.regions == [beyond32] && bad.linked.layout == layout32
+
+theorem static_prohibits_heap (pol : OriginPolicy) (id : Nat) (h : pol.staticOnly) :
+    pol.permits (.heapSource id) = false := by simp [OriginPolicy.permits, h]
+
+#guard OriginPolicy.permits {} .staticNonHeap
+#guard !OriginPolicy.permits {} .undeclaredHeap
+#guard OriginPolicy.permits { staticOnly := false, heapSources := [9] } (.heapSource 9)
 
 end UPProtocol.Basics.Startup

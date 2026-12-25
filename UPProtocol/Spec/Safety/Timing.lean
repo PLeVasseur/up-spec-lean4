@@ -284,8 +284,8 @@ linearization time (`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pu
 binding stamps the report independently and may emit it after an interleaved service point or a
 later queue boundary. The report closes the current gap at its own emission tick, charging it
 once if it is a miss not yet credited, advances the gap serial exactly once and anchors the next
-gap at that emission tick: the last real emission stays the ordering key and the gap origin
-(OQ-84). A miss already published for the open gap is attributed by `creditCarried`, never
+gap at that emission tick. The last real emission stays the ordering key and the gap origin.
+A miss already published for the open gap is attributed by `creditCarried`, never
 charged twice and never taken back (`req~ssr-qos-gap-counted-once~1`). The linearization time
 never moves backward. This is exactly `recordReport` whenever the report is not behind the
 monitor (`recordDelayedReport_eq_recordReport`). -/

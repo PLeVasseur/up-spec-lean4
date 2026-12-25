@@ -1247,7 +1247,7 @@ private def shortage : Setup := { setup with capacity := 0, evidence := { strict
     out.stored == out.report && out.stored.any fun r =>
       r == reportFor s && rows r ≤ c && r.refusals == out.errors
 
--- R2-SAF-03 (Q191): dual recovery + throughput claims surface both named refusals while keeping
+-- Dual recovery + throughput claims surface both named refusals while keeping
 -- recovery as the primary control cause, and fit requiredCapacity.
 private def dualRoute : Route := { route with recovery := some 10, throughput := some 4 }
 private def dualSetup : Setup := { setup with mode := .report, routes := [dualRoute] }
@@ -1255,7 +1255,7 @@ private def dualSetup : Setup := { setup with mode := .report, routes := [dualRo
 #guard advance (.init 0) (.enter 0 dualSetup) =
   (.init 1, some ⟨.route 12, .recovery 10, none, .setter .claimSupport, []⟩)
 #guard rows (reportFor dualSetup) ≤ requiredCapacity dualSetup
--- R2-SAF-06 (Cov-4:A05/A06): advance preserves route 12, provider identity, and distinguishes
+-- Advance preserves route 12, provider identity, and distinguishes
 -- report-capacity shortage from physical placement failure.
 #guard advance (.init 0) (.enter 0 { setup with routes := [zeroDepth] }) =
   (.init 1, some ⟨.route 12, .depth, none, .setter .queueDepth, []⟩)
@@ -1267,7 +1267,7 @@ private def dualSetup : Setup := { setup with mode := .report, routes := [dualRo
 #guard (advance (.init 0) (.enter 0 shortage)).2 ≠
   (advance (.init 0) (.enter 0 { setup with placed := false })).2
 
--- W0C-SAF-02 (DMC2-A07): strict-build lock refuses Off (even at capacity 0), Report, and explicit
+-- Strict-build lock refuses Off (even at capacity 0), Report, and explicit
 -- Enforce across prepare, advance, enterGroup, install, and installChecked, while admitting
 -- Locked and keeping unlocked defaults invariant.
 #guard [Mode.off, .report, .enforce].all fun m =>
@@ -1293,7 +1293,7 @@ private def dualSetup : Setup := { setup with mode := .report, routes := [dualRo
     advance (.init 0) (.enter 0 lockedOk) == (.running [route], none) &&
     (enterGroup g).success && (install platform pkg pkg lockedOk 1).isSome
 
--- W0C-SAF-04 (DMC2-A03): refused initialization completes one pre-established disposition per
+-- Refused initialization completes one pre-established disposition per
 -- owned resource on the refusing path (Returned, Destroyed, Retained) while leaving unowned /
 -- already-transferred resources untouched; stale token stays refused with empty dispositions,
 -- and fresh token recomputes everything from scratch.
@@ -1320,7 +1320,7 @@ private def trackedResources : List SetupResource :=
     advance res.1 (.enter 2 setup) == (.running [route], none) &&
     (prepare { setup with ownedResources := trackedResources }).dispositions == []
 
--- W0C-SAF-05 (DMC2-A04 / DEEP-32:F-L-01): element actions never unfreeze a running or safe-stop
+-- Element actions never unfreeze a running or safe-stop
 -- member; an unterminated participant leaves `wholeDomainEnded = false`; whole-domain restart
 -- requires an external-supervisor `SupervisorDomainEnd` witness with fresh incarnation & tokens.
 #guard
@@ -1332,7 +1332,7 @@ private def trackedResources : List SetupResource :=
     endedGroupEvidence.domain.wholeDomainEnded == true &&
     restartGroup endedGroup endedGroupEvidence == [.init 5, .init 5]
 
--- W0C2-SAF-01 (EC6 / Opus F-02): custom platform naming no contract-test evidence records a
+-- Custom platform naming no contract-test evidence records a
 -- forbidden finding in Report without refusing, refuses in Enforce and Locked across prepare,
 -- advance, enterGroup, install, and installChecked, admits when named evidence is supplied, and
 -- leaves non-custom findingBound/requiredCapacity unchanged.
@@ -1368,7 +1368,7 @@ private def trackedResources : List SetupResource :=
     findingBound setup == findingBound { setup with customEvidence := some "ignored" } &&
     requiredCapacity setup == requiredCapacity { setup with customEvidence := some "ignored" }
 
--- W0C2-SAF-03 (D22-04 / Opus F-04): providers 4 vs 5 with unreadable wall clock produce distinct
+-- Providers 4 vs 5 with unreadable wall clock produce distinct
 -- errors across all four modes through coreErrors, prepare, enterGroup, advance, and
 -- installChecked; unreadability stays distinct from provider-check failure; both setter and
 -- non-setter diagnosis alternatives are supported.
@@ -1396,7 +1396,7 @@ private def trackedResources : List SetupResource :=
       (.init 1, some ⟨.transport, .clocks 5 .providerSetter, some 5,
         .setter .clockProvider, []⟩)
 
--- W0C2-SAF-02 (D22-03 / Opus F-01 + F-03): seven distinct-cause guards (one per QoS field)
+-- Seven distinct-cause guards (one per QoS field)
 -- proving every QoS capability mismatch produces a distinct named `Cause.qosMismatch` through
 -- `ordinary`, `prepare`, `advance`, and `installChecked` while leaving nullary `Cause.capability`
 -- and governed `enterGroup` byte-identical.
@@ -1755,7 +1755,7 @@ private def waitIntr : List WaitEvent :=
 #guard (admitWait { wakeLimit := 2, absorbsInterruptions := true, boundedFinalization := true }
   10) == some waitStart
 
--- Tier-1B regression (E05-01/02): guarantee admission is order-independent when conflicting
+-- Guarantee admission is order-independent when conflicting
 -- declarations appear in either order, and rejects incomplete scope declarations.
 private def badAcquireDecl : GuaranteeDecl := { acquireDecl with state := .failed }
 #guard (reportFor { setup with guarantees := [acquireDecl, badAcquireDecl] }).guarantees.map
@@ -1772,12 +1772,12 @@ private def waitEarlyResume : WaitLoop :=
       .timerResume 5 false, .timerResume 8 false, .timerResume 10 true ]
 #guard waitEarlyResume.passes == 4 && waitEarlyResume.stage == .done .ready
 
--- Tier-1B regression (E05-13): E2E admission trace short-circuits at `[.preflight, .ttl]` on an
+-- E2E admission trace short-circuits at `[.preflight, .ttl]` on an
 -- expired push offer (never entering `.protection`), while a timely arrival enters all three.
 #guard pushCheckTrace channel good (some 15) == (none, [.preflight, .ttl, .protection]) &&
   pushCheckTrace channel good (some 16) == (some .expired, [.preflight, .ttl])
 
--- Tier-1B regression (E05-17): independent configured authorities are enforced on empty-authority
+-- Independent configured authorities are enforced on empty-authority
 -- sources; unconfiguring the receiver authority triggers `.authorityMismatch` separately from
 -- `.localityConflict`.
 #guard !(channelReady { localPublisher with receiverConfigured := .unconfigured }) &&
@@ -1822,7 +1822,7 @@ private def waitEarlyResume : WaitLoop :=
     (allFindings s).isEmpty
 
 
--- `RTFIX-B` (`CL-4A` part 3): on the locked package image, the governed `installChecked` reports a
+-- On the locked package image, the governed `installChecked` reports a
 -- deployment-selected `Enforce` only as `.notQualified`; the image-bound wrapper names the
 -- strict-lock refusal, rejects lock drift, and still installs the image's own `Locked` setup.
 #guard
@@ -1838,7 +1838,7 @@ private def waitEarlyResume : WaitLoop :=
   qualifiedLocked pkg { setup with locked := true } &&
   ((installImageBound platform pkg pkg setup 1).toOption.any fun r => r.instanceId == 1)
 
--- `RTFIX-B` (`RT-12`, `CL-4A` part 2): the setup helper keeps an image lock, the image-bound
+-- The setup helper keeps an image lock, the image-bound
 -- constructor takes the lock from the image, and a mixed-lock group runs nobody.
 #guard
   let relaxed := (setup.withSelection .locked).withSelection .off
@@ -1848,7 +1848,7 @@ private def waitEarlyResume : WaitLoop :=
   (enterGroupLocked ⟨.locked, [⟨1, 1, 1, setup⟩, ⟨2, 1, 1, { setup with locked := true }⟩], [],
     16384, setup.repository, setup.statuses⟩).outcomes.isEmpty
 
--- `RTFIX-B` (`CL-4B`, `CL-4C`, `CL-4D`): whitespace evidence keeps the finding, duplicate and
+-- Whitespace evidence keeps the finding, duplicate and
 -- unlawful dispositions never double-destroy or retain non-startup storage.
 private def rtfixFailing : Setup :=
   { setup with
@@ -1865,7 +1865,7 @@ private def rtfixFailing : Setup :=
 
 end Examples
 
-/-! ## Element configurations (moved from the Safety Spec root, S10)
+/-! ## Element configurations
 
 `req~ssr-element-configurations~3`: a configuration with no supported composition package is
 not a supported configuration; the examples check the package and compatibility
@@ -1926,9 +1926,9 @@ private def uncited : Route :=
 
 end ElementConfigurations
 
-/-! ## `HAMMER-FIX-B` replay of the Hammer-3/Hammer-2 exploit traces against the hardened paths
+/-! ## Pull timing and rejection traces
 
-Fixtures are copied verbatim from `Hammer3DistributedProbes.H3_01`. Every trace is driven by
+The fixtures exercise pending credits and delayed reports. Every trace is driven by
 `stepTimely`, which equals the governed `step` on every offer, take, service and observation
 (`stepTimely_eq_step`). -/
 namespace HammerFixB
@@ -2051,7 +2051,7 @@ def rx0 : Receiver pkg := { instanceId := 1 }
 def rxAfterOffer : Receiver pkg :=
   (stepTimely pkg rx0 (.offer pkg.writer rawEnvelope none ⟨10, 1, 0⟩)).next
 
-/-- Prong A: a service tick at `30` runs before occurrence `0` is reported. -/
+/-- A service tick at `30` runs before occurrence `0` is reported. -/
 def rxAfterService30 : Receiver pkg :=
   (stepTimely pkg rxAfterOffer (.observe (.service 30))).next
 
@@ -2059,11 +2059,11 @@ def rxAfterService30 : Receiver pkg :=
 def timelyReport20 : QueueReport :=
   { actual := 10, recorded := 20, instanceId := 1, occurrence := 0 }
 
-/-- Prong B: the completed take at `35` drains the queue and frees every owner cell. -/
+/-- The completed take at `35` drains the queue and frees every owner cell. -/
 def rxB : Receiver pkg :=
   (stepTimely pkg rxAfterOffer (.received 0 35 none false)).next
 
-/-- Prong C: a second offer at `35` (dropped as newest) advances the queue boundary to `35`. -/
+/-- A second offer at `35` (dropped as newest) advances the queue boundary to `35`. -/
 def rxC : Receiver pkg :=
   (stepTimely pkg rxAfterOffer (.offer pkg.writer rawEnvelope none ⟨35, 1, 1⟩)).next
 
@@ -2076,7 +2076,7 @@ private theorem rx_facts :
     rxC.monitor.origin = 0 ∧ rxC.lastBoundary = 35 := by
   decide +kernel
 
-/-- **`H3-01` prong A blocked:** after the interleaved service tick the timely report is
+/-- After the interleaved service tick the timely report is
 accepted, spends its credit and advances the gap serial to the acquisition count. -/
 theorem h3_01_prongA_blocked :
     let out := stepTimely pkg rxAfterService30 (.report timelyReport20)
@@ -2095,7 +2095,7 @@ private theorem occ0_accepted (s : Receiver pkg) (inst : s.instanceId = 1)
   have pull : pkg.timing.binding = .pull true := rfl
   simp [freshCredit, pull, inst, hi, ho, ha, acq, pend]
 
-/-- **`H3-01` prong B blocked (universal):** on the drained state every stamp-valid report of
+/-- On the drained state every stamp-valid report of
 occurrence `0`, timely or late, is accepted, and after it same-backing reinstallation is exactly
 a fresh installation at serial `2` (which succeeds, by the evaluated guard below). -/
 theorem h3_01_prongB_blocked :
@@ -2111,12 +2111,12 @@ theorem h3_01_prongB_blocked :
     rw [r, i]
 
 -- The fresh installation at serial `2` succeeds, so the drained receiver is no longer deadlocked;
--- the governed `step` path still refuses the same report (the OQ-84 boundary).
+-- the governed `step` path still refuses the same report.
 #guard (install platform pkg pkg setup 2).isSome &&
   (reinstall platform pkg pkg setup (stepTimely pkg rxB (.report timelyReport20)).next).isSome &&
   (step pkg rxB (.report timelyReport20)).refusal == some .arrivalReport
 
-/-- **`H3-01` prong C blocked (universal):** the later queue boundary at `35` no longer blocks
+/-- The later queue boundary at `35` allows
 any stamp-valid report of occurrence `0`; both credits are then spent in emission order and the
 gap serial reaches the acquisition count. -/
 theorem h3_01_prongC_blocked :
@@ -2139,7 +2139,7 @@ theorem h3_01_emission_order_kept :
       late.next.monitor = r0.monitor := by
   decide +kernel
 
--- `H2-11b` blocked: blank adoption words are reported as Draft; recorded words are kept; a
+-- Blocked: blank adoption words are reported as Draft; recorded words are kept; a
 -- malformed identifier is refused by name instead of being given revision `0`. Malformed
 -- identifiers are assembled from pieces so that no source literal looks like a cited item.
 private def adoptionSid : String := "req~ssr-strict-report-status-words-adoption~1"

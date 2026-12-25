@@ -262,7 +262,7 @@ theorem reply_stops (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
   simp [receiveReply,receiveReplyClocked,tied,Rpc.screen,missing,Rpc.Screen.trace,Rpc.step,
     Rpc.Failure.chargesFrame,timely]
 
-/-- RTFIX-A `RT-09`: the same membership refusal read after `D` keeps its gate and charge,
+/-- The same membership refusal read after `D` keeps its gate and charge,
 records the refusal and expires the call at that instant instead of leaving it open. -/
 theorem reply_stops_late (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)
     (p : Rpc.Packet) (now : Nat) (avail : Bool) (token : Rpc.Claim c)
@@ -534,7 +534,7 @@ theorem xcdr_identifier_agreed (dep : Rpc.Deployment) (extra : List Rpc.Grammar)
   simp only [xcdrIdentifierValid, Bool.and_eq_true, decide_eq_true_eq] at ok
   exact ⟨ok.1.2, ok.2⟩
 
-/-- Private-identifier exclusivity against native protection (`LRC-52`, `03:W02`): no enabled
+/-- Private-identifier exclusivity against native protection: no enabled
 serialized composition can reuse the deployment's native identifier for its inner or detail
 grammar. -/
 theorem private_grammar_ne_native (d : Composition α) (ok : setup d = true)
@@ -550,7 +550,7 @@ theorem private_grammar_ne_native (d : Composition α) (ok : setup d = true)
   simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at hg
   exact hg.1.1.2
 
-/-- Private-identifier exclusivity against outer serialized IDs (`LRC-52`, `03:W02`): no enabled
+/-- Private-identifier exclusivity against outer serialized IDs: no enabled
 serialized composition can share a private inner or detail identifier with any outer serialized
 composition identifier in the same deployment. -/
 theorem private_grammar_ne_outer (d : Composition α) (ok : setup d = true)
@@ -596,7 +596,7 @@ theorem same_private_id_same_grammar (d e : Composition α) (okd : setup d = tru
   have := h' heq.symm
   exact ⟨this.1.symm, this.2.symm⟩
 
-/-- `operational_ceiling_unique` (ODD-B-B11, TB-09 LRC-59 / P13): two operationally enabled
+/-- `operational_ceiling_unique`: two operationally enabled
 routes checked against one deployment policy with one outer identifier use one `P_max`, while
 their local route bounds `B` may differ. -/
 theorem operational_ceiling_unique (d e : Composition α) (okd : setup d = true)
@@ -609,7 +609,7 @@ theorem operational_ceiling_unique (d e : Composition α) (okd : setup d = true)
   exact unique_value d.policy.ceilings hv.1.2 d.outer d.maxExtent e.maxExtent hd he
 
 /-- Counted strings expose their finite grammar bound to `effectiveMaxInput`; raw strings remain
-unbounded (`LRC-59`, `03:W11`). -/
+unbounded. -/
 theorem effective_max_input_bytes (f : Format) :
     (bytesContract f).effectiveMaxInput =
       if f.codec = .counted then some (4 + (2^32 - 1)) else none := by
@@ -682,7 +682,7 @@ theorem check_reply_ok_bounded (c : Rpc.Client) (d : Composition α) (p : Rpc.Pa
     · exact Nat.le_of_not_lt (by assumption)
   next => cases ok
 
-/-- `reply_extent_fits_admitted` (PRECHECK B09): an accepted reply never exceeds the
+/-- An accepted reply never exceeds the
 conservative admitted input bound over every response branch. The selected branch bound is
 checked only after integrity, identity and echo, and `admitted_input_covers_branches` places
 it below the admitted bound. -/
@@ -721,7 +721,7 @@ theorem forbidden_body_corrupt (c : Rpc.Client) (d : Composition α) (p : Rpc.Pa
   simp [checkReply, hs, hk, known, hc, none, row, body, integrity, bind, Except.bind, throw,
     throwThe, MonadExceptOf.throw]
 
-/-- Refusal precedence at the screened reply boundary (CA-07:B04): within the physical ceiling,
+/-- Refusal precedence at the screened reply boundary: within the physical ceiling,
 a failed integrity check from a declared sender is reported as corruption whether or not that
 sender binds, whatever the identity, echo or status (`req~wire-e2e-corrupt-first~1`). -/
 theorem integrity_precedes (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet) (avail : Bool)
@@ -767,7 +767,7 @@ theorem echo_precedes_grammar (c : Rpc.Client) (d : Composition α) (p : Rpc.Pac
     throw, throwThe, MonadExceptOf.throw]
   simp
 
-/-! ### RTFIX-A `CL-3A`: corrupt first, undeclared before mismatch, whatever the sender -/
+/-! ### Corrupt first, undeclared before mismatch, whatever the sender -/
 
 /-- The physical ceiling precedes source binding: on a response route a reply from a declared
 sender longer than `outerCeiling` is `.encoding` whether or not that sender binds. -/
@@ -867,7 +867,7 @@ theorem reply_extent_fits (c : Rpc.Client) (d : Composition α) (p : Rpc.Packet)
   unfold Composition.outerCeiling at h
   omega
 
-/-- `emit_reply_fits_reservation` (PRECHECK B09, `req~wire-e2e-header-format-method~1`,
+/-- `emit_reply_fits_reservation` (`req~wire-e2e-header-format-method~1`,
 `req~wire-e2e-common-length-value~1`): every successful response, success or detail, is the
 48-byte method header (a checked 40-byte prefix and its eight CRC octets) followed by its body,
 and `Length` carries the complete extent `48 + body`. That the extent fits `reservation d` is a
@@ -889,7 +889,7 @@ theorem emit_reply_fits_reservation (d : Composition α) (r : Reply) (input : Bo
     simp only [List.length_append, length_write_be, hl, List.length_nil] <;> omega
 
 /-- Under one `DeploymentPolicy`, two enabled compositions sharing an outer identifier agree on
-both their format description AND their physical composition ceiling `P_max` (`LRC-59`), while
+both their format description AND their physical composition ceiling `P_max`, while
 local `routeBound` values may still differ. -/
 theorem same_policy_same_ceiling (pol : DeploymentPolicy) (d e : Composition α)
     (lim₁ lim₂ : Option Nat)
@@ -919,7 +919,7 @@ theorem same_policy_same_ceiling (pol : DeploymentPolicy) (d e : Composition α)
   simp only [Rpc.Deployment.assigns, List.contains_eq_mem, decide_eq_true_eq] at hassD hassE
   exact ⟨unique_value _ nd _ _ _ hassD hassE, hceilEq⟩
 
--- Concrete `#guard` verification for LRC-52 (`03:W02`, P12 + XV10) and LRC-59 (`03:W11`, S02).
+-- Check identifier exclusivity and operational ceilings.
 private def errOf {ε α : Type} : Except ε α → Option ε
   | .error e => some e
   | .ok _ => none
@@ -942,7 +942,7 @@ private def baseDep : Rpc.Deployment :=
 #guard !xcdrIdentifierValid baseDep [] 0xf005 2            -- collides with outer serialized ID
 #guard !xcdrIdentifierValid baseDep [] 0xf004 1            -- collides with XCDR2 version 2
 #guard !xcdrIdentifierValid baseDep [⟨0xf004, 9, 1⟩] 0xf004 2 -- conflicting additional assignment
--- CA-09:B11 / P37: no agreement assigns the version, so neither version 2 nor 3 passes.
+-- No agreement assigns the version, so neither version 2 nor 3 passes.
 #guard !xcdrIdentifierValid ⟨none, []⟩ [] 0xf004 2 && !xcdrIdentifierValid ⟨none, []⟩ [] 0xf004 3
 -- A matching standalone agreement passes; a conflicting standalone pair fails.
 #guard xcdrIdentifierValid ⟨none, []⟩ [⟨0xf004, 3, 2⟩] 0xf004 2
@@ -959,7 +959,7 @@ private def otherDep : Rpc.Deployment :=
 private def otherRaw : Contract Bytes := bytesContract ⟨.raw, 0xf002, 1, false, false⟩
 private def otherComp (k : Contract Bytes) : Composition Bytes :=
   ⟨k, otherDep, 0xf010, .request, 100, 100, none, none, ⟨otherDep, [(0xf010, 100)], []⟩⟩
--- CA-09:B12 / P38: rebinding a valid contract's identifier invalidates its setup evidence.
+-- Rebinding a valid contract's identifier invalidates its setup evidence.
 #guard errOf (setupCheck (otherComp { otherRaw with encoding := 0xf004 })) == some .innerInvalid
 #guard errOf (setupCheck (otherComp { otherRaw with grammar := 3 })) == some .innerInvalid
 #guard errOf (setupCheck (otherComp { otherRaw with version := 2 })) == some .innerInvalid
@@ -989,7 +989,7 @@ private def rawCompLocal60 : Composition Bytes :=
 #guard rawComp100.declaredMaxLength == none
 #guard rawCompLocal60.outerCeiling == 60
 
--- ODD-B-B11: the operational setup, emitters and receivers all require the policy ceiling.
+-- The operational setup, emitters and receivers all require the policy ceiling.
 -- The 48/100 pair under one policy registering `(0xF006, 100)`: only 100 operates.
 #guard setup rawComp100 && !setup rawComp48 && setup rawCompLocal60
 #guard errOf (setupCheck rawComp48) == some .ceilingPolicyMismatch
@@ -1020,9 +1020,9 @@ private def boundedComp (m pmax b : Nat) : Composition Bytes :=
 #guard (boundedComp 68 100 60).declaredMaxLength == some 100
 #guard (boundedComp 68 100 60).attainableOutputMax == 60
 
--- PRECHECK B09: response reservations and admitted bounds cover every body branch.
+-- Response reservations and admitted bounds cover every body branch.
 private def countedFmt : Format := ⟨.counted, 0xf001, 1, false, false⟩
--- CA-09:B02 / P10, P35: counting includes the length word, even under a small route ceiling.
+-- Counting includes the length word, even under a small route ceiling.
 private def countedRequest (k : Contract Bytes) : Composition Bytes :=
   ⟨k, baseDep, 0xf003, .request, 100, 100, none, none, ⟨baseDep, [(0xf003, 100)], []⟩⟩
 private def fullCount := countedRequest (bytesContract countedFmt)
@@ -1069,7 +1069,7 @@ private def okReply : Reply := ⟨1, 1, ⟨0, 1⟩, 0, .ok, 0⟩
 #guard errOf (Serialized.emitReply (resp (some rawFmt) none) okReply
   (.value (List.replicate 9 0)) true) == some .extent
 
--- ODD-B-B11 on the response path: the one-byte Value pair under one policy registering
+-- Response path: the one-byte Value pair under one policy registering
 -- `(0xF006, 100)` through setup, emit and receive. Only the registered ceiling operates.
 private def rawResp (pmax : Nat) : Composition Bytes :=
   ⟨bytesContract rawFmt, respDep none none, 0xf006, .response, pmax, 100, none, none,
@@ -1085,7 +1085,7 @@ private def onePkt : Rpc.Packet := ⟨List.replicate 49 0, ⟨"s", 1, 1, 1, 1⟩
 #guard errOf (checkReply cl (rawResp 48) onePkt true) == some .setup
 #guard errOf (checkReply cl (rawResp 100) onePkt true) != some .setup
 
--- ODD-B-B12: the named tuple check precedes body dispatch in the serialized producer.
+-- The named tuple check precedes body dispatch in the serialized producer.
 #guard errOf (Serialized.emitReply (resp (some rawFmt) none) {okReply with result := 4}
   (.value [1]) true) == some (.fieldOutOfRange .result)
 #guard errOf (Serialized.emitReply (resp (some rawFmt) none) {errReply with status := .ok}
@@ -1104,7 +1104,7 @@ private def xe17Frame : Bytes := [0, 9, 0, 3, 1, 0, 0, 0, 1, 0, 0, 0]
 #guard (readXcdr xe17Ep xe17Frame true).toOption == some [[1], [0x12, 0x34]]
 #guard errOf (readXcdr xe17Ep xe17Frame false) == some .allocationFailed
 
--- CA-09:B03 / P46: this two-value grammar is independent of baseDep's XCDR2 use of 0xf004.
+-- This two-value grammar is independent of baseDep's XCDR2 use of 0xf004.
 private def sparse : Contract Bool :=
   { valid := true, encoding := 0xf004, minimum := 1, maximum := some 3
     encode := fun v => some (if v then [1,2,3] else [0])
@@ -1123,7 +1123,7 @@ private def sparseSend (bound : Nat) (v : Bool) :=
 #guard errOf (sparseSend 50 true) == some .extent
 #guard (sparseSend 51 true).toOption.map List.length == some 51
 
--- CA-09:B08 / P23: use the real derived server Data-ID and recompute the CRC after each edit.
+-- Use the real derived server Data-ID and recompute the CRC after each edit.
 private def server : RawSource := ⟨"server.example",13107,3,2,257⟩
 private def method : RouteKey := ⟨.response,257,none,.explicitNone⟩
 private def caller : Rpc.Client :=
@@ -1169,7 +1169,7 @@ private def longBody : Bytes := List.replicate 9 1
   .wrongCall
 #guard charged (packet response longBody 17) .outerStatus
 #guard charged {goodPacket with bytes := goodPacket.bytes.set 0 0} (.wire .corrupt)
--- CA-09:B09 / P27: a wall failure closes the tied call. Missing membership wins even then.
+-- A wall failure closes the tied call. Missing membership wins even then.
 private def failedClock (p : Rpc.Packet) :=
   receiveReplyClocked caller caller.tenure fieldless p ⟨none,none,none,true⟩ true
 #guard (failedClock goodPacket).charge.isNone &&
@@ -1180,7 +1180,7 @@ private def failedClock (p : Rpc.Packet) :=
 #guard (receiveReply caller caller.tenure fieldless goodPacket 31 true).charge ==
   some (Rpc.debit method .ttl)
 
--- CA-09:B03 / P11: clamping an aligned 12/16-byte grammar to 13 leaves a sizing gap.
+-- Clamping an aligned 12/16-byte grammar to 13 leaves a sizing gap.
 private def xField : XCDR2.Field := {name := "x", kind := .u8}
 private def yField : XCDR2.Field := {name := "y", kind := .u32}
 private def evolved : XCDR2.Endpoint := ⟨[xField], [[xField,yField]], 16⟩
@@ -1200,7 +1200,7 @@ private def evolvedAt (bound : Nat) (p : Rpc.Packet) :=
 #guard (evolvedAt 64 evolvedPacket).result.bind Except.toOption == some (.value [[5]])
 
 
-/-! ## W0C-HAMMERFIX-A1 `H2-07`: one input bound and one setup order -/
+/-! ## One input bound and one setup order -/
 
 /-- On a route's own policy, `setupUnderPolicy` is `setupCheck`: both entry points name the same
 refusal for every dual fault. -/
@@ -1398,7 +1398,7 @@ private def comp : Composition Bytes :=
 private def dualFault : Composition Bytes :=
   { comp with outer := 0xF001, policy := { deployment := dep, ceilings := [(0xF010, 80)] } }
 
-/-- `H2-07b/c` regression on the Hammer-2 fixture: both setup entry points name
+/-- Regression on the fixture: both setup entry points name
 `.unassignedOuter` for the dual fault, and the bounded setup refuses `P_max = 100` against a
 10-octet extent arithmetic. -/
 theorem h2_07bc_setup_regression :
@@ -1408,7 +1408,7 @@ theorem h2_07bc_setup_regression :
     setupCheckBounded comp (some 100) = .ok () :=
   ⟨rfl, rfl, rfl, rfl⟩
 
-/-- `H2-07a` pre-decode boundary on the Hammer-2 fixture: the 32-octet topic header plus
+/-- Pre-decode boundary on the fixture: the 32-octet topic header plus
 `maxInput = 4` admits 36 octets. A committed refusal-free 37-octet frame is refused as
 `.invalidInput` with one element debit and the same result for every decoder, so the decode
 branch is not entered; a 36-octet frame hands the decoder its 4-octet body. -/
@@ -1448,7 +1448,7 @@ theorem h2_07a_predecode_boundary_regression :
 
 end HammerFixA1
 
-/-! ## W0D P4-X1 and S1-2: the claim-threaded reply and the shared checked body -/
+/-! ## The claim-threaded reply and the shared checked body -/
 
 /-- The claim-threaded serialized reply is observationally `receiveReplyClocked`. -/
 theorem receiveReplyClaimed_eq (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α)

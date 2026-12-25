@@ -594,10 +594,15 @@ def register (s : Service) (k : Registration) : UCode × Service :=
                       generations := (k, s.nextGeneration) :: s.generations
                       nextGeneration := s.nextGeneration + 1 })
 
-/-- Both entry points use the same order. For a new valid tuple either capacity ceiling
-takes priority over resolved-authority denial, including wildcard and empty-local aliases. -/
+/-- Both waiting APIs fence the exact current generation. An old token cannot
+block a fresh replacement. -/
+def retiring (s : Service) (k : Registration) : Bool :=
+  s.draining.any (fun (d,g) => d == k && generation s k == some g) ||
+    s.pendingUnregister.any (fun p => p.key == k && generation s k == some p.generation)
+
+/-- An idempotent repeat is safe only outside the retirement interval. -/
 def registerChecked (s : Service) (k : Registration) : UCode × Service :=
-  register s k
+  if retiring s k then (.failedPrecondition, s) else register s k
 
 /-- Commit one invocation per matching registration and append to a supported pull queue. -/
 def arrive (s : Service) (pdu : Option Message) (now : Nat) : Service :=
@@ -612,10 +617,13 @@ def arrive (s : Service) (pdu : Option Message) (now : Nat) : Service :=
     next := s.next + calls.length
     fifo := if c.pull && !denied then s.fifo ++ [pdu] else s.fifo }
 
-/-- Purge denied entries even from a pre-existing FIFO before matching in arrival order.
+/-- After validating and authorizing the pattern, purge denied FIFO entries before matching.
 A pull that runs out of candidates reports NotFound. -/
 def receive (s : Service) (p : Pattern) (now : Nat) : Except UCode Message × Service :=
   if !s.config.pull then (.error .unimplemented, s)
+  else if !p.valid then (.error .invalidArgument, s)
+  else if patternDenied s.config p then (.error .permissionDenied, s)
+  else if !s.config.supportsPattern p then (.error .outOfRange, s)
   else
     let clean := s.fifo.filter fun pdu => !pdu.any (messageDenied s.config)
     let (m, rest) := scan p s.config.localName now clean

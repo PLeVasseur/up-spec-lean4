@@ -58,7 +58,7 @@ theorem admitted_reuse (events : List (Nat × Entry)) (rates : Rates)
   | peer _ => exact ready.2.2
 
 -- ============================================================================
--- SPW-3: Universal branch and boundary theorems for Entry.window, supervise, rateFor
+-- Universal branch and boundary theorems for Entry.window, supervise, rateFor
 -- ============================================================================
 
 /-- Every call-slot entry has generation window `2^28`. -/
