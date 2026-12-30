@@ -1,5 +1,5 @@
 name = "up-spec-lean4"
-version = "0.11.2"
+version = "0.11.3"
 defaultTargets = ["UPProtocol"]
 
 [leanOptions]
@@ -11,7 +11,3 @@ linter.missingDocs = true
 [[lean_lib]]
 name = "UPProtocol"
 globs = ["UPProtocol", "UPProtocol.Proof.Platform.AeneasBridge"]
-
-[[lean_lib]]
-name = "UPProtocolCI"
-leanOptions = { warningAsError = true }

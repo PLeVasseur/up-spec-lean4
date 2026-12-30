@@ -2091,3 +2091,1894 @@ theorem supersede_not_live (c : Call) (hp : c.phase ≠ .live) : supersede c = c
   simp [supersede, hp]
 
 end UPProtocol.Execution.Subscription
+
+namespace UPProtocol.Execution.Subscription.Causal
+
+/-- A tracked survivor of either kind prevents v4 cancellation. -/
+theorem surviving_peer (p : Policy) (st : State) (who : Uri) (h : Holder)
+    (v4 : p.version = .v4) (mem : h ∈ st.holders) (other : h.uri ≠ who) :
+    peerDeparture p st (some who) = false := by
+  have nonempty : (st.holders.filter (·.uri != who)).isEmpty = false :=
+    List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_mem (List.mem_filter.mpr ⟨mem,by simp [other]⟩))
+  simp [peerDeparture, nonempty, remaining_prevents_stop p _ _ v4]
+
+/-- Cancellation agrees with the actual send decision, including validation failures.
+The counter can advance only when encoding the authorized stop succeeds. -/
+theorem departure_agrees (p : Policy) (st : State) (id : Nat) :
+    let key := st.resolveHandleUri p id
+    let rows := st.holders.filter fun h => key.any (fun k => h.uri != k)
+    let t := retire p (persist p st rows true)
+    (leave p st id).next =
+      if peerDeparture p st key then (issue p t .stop {}).next else st.next := by
+  simp only [leave,leaveKey,peerDeparture]
+  split
+  · rfl
+  cases st.resolveHandleUri p id with
+  | none => rfl
+  | some k =>
+    simp only [Option.any_some]
+    split
+    · simp_all
+    · simp_all [retire,persist]
+      split <;> rfl
+
+/-- No speculative handoff when the journal is full. -/
+theorem full_journal (p : Policy) (s : Journal) (now j h : Nat) (k : Kind)
+    (full : j ≤ s.pending.length) : reserveRelay p s now j h k = none := by
+  simp [reserveRelay, guard, Nat.not_lt.mpr full]
+
+/-- An empty peer aggregate on its own is insufficient authorization. -/
+theorem no_stop_without_debt (p : Policy) (s : Journal) (now j h : Nat)
+    (no : s.debt ≠ some .stop) : reserveRelay p s now j h .stop = none := by
+  simp [reserveRelay,guard,no]
+
+/-- A successful stop always reopens unmet demand. -/
+theorem repair_stop (o g : Options) : repairFor (some o) .stop g = some .start := rfl
+
+/-- Terminal attribution is consumed. Duplicate evidence has no further effect. -/
+theorem unmatched (s : Journal) (p : Peer) (t id : Nat) (e : Option Uri) (g : Options)
+    (h : s.pending.filter (·.id == id) = []) :
+    confirmEffect s p t id e g = s := by simp [confirmEffect, h]
+
+/-- No retry extends the original deadline. -/
+theorem retry_deadline (t d n i cap k : Nat) (h : backoff t d n i cap = some k) : k ≤ d := by
+  unfold backoff at h
+  split at h <;> simp_all
+
+/-- A stale boot image cannot regress the transmission counter. -/
+theorem stale_boot (s : Journal) (auth clockTrusted : Bool) (b n f : Nat) (h : s.next < f) :
+    restoreBoot s auth clockTrusted b n f = none := by
+  simp [restoreBoot, guard, Nat.not_le.mpr h]
+
+/-- A concurrent update invalidates even a completed empty fetch. -/
+theorem concurrent_change (s x : Snapshot) (r cap : Nat) (n c : Bool) (h : s.revision ≠ r) :
+    replaceSnapshot s x r n c cap = none := by simp [replaceSnapshot, guard, h]
+
+/-- Closing the listener revokes all pending dynamic routes. -/
+theorem closed_observer (s : Snapshot) (o : Uri) (b : Nat) (a : Bool) (xs : List Uri) :
+    noticesFor s o b a false xs = [] := by simp [noticesFor]
+
+/-- Method identity cannot authenticate a reset. -/
+theorem reset_fence (p : Policy) (t : Option (Int × Int)) : methodGate p 9 false t = false := by
+  cases hv : p.version <;> simp [methodGate,hv]
+
+private def topic : Uri := ⟨"b",1,1,1,32768⟩
+private def a : Attempt := ⟨0,0,1,topic,.start,{},10⟩
+private def journal : Journal := ⟨1,1,1,none,[a],[],none,[],false,none,none,.none,0,false,false⟩
+private def success (s : Journal) (id : Nat) :=
+  confirmEffect s .unordered 10 id (some topic) {}
+private def later := { a with id := 1, command := 1, kind := .stop }
+private def retryPair := { journal with next := 3, pending := [later,{ later with id := 2 }] }
+#guard (success journal 0).debt == some .stop
+#guard success (success journal 0) 0 == success journal 0
+#guard (success (success retryPair 2) 1).settled == [1]
+#guard confirmEffect journal .unordered 10 0 none {} == journal
+#guard confirmEffect journal .unordered 11 0 (some topic) {} == journal
+#guard repairFor (some {}) .start { expiry := some 8 } == some .start
+#guard (restoreBoot journal true false 2 1000 1).map Journal.debt == some (some .stop)
+#guard restoreBoot journal false false 2 1000 1 == none
+#guard backoff 8 10 2 0 1 == some 10 && backoff 8 10 3 0 1 == none
+#guard (reserveRelay { version := .v3 } journal 0 2 1 .stop).isNone
+#guard (reserveRelay { version := .v3 } (success journal 0) 0 2 1 .stop).isSome
+#guard (restoreBoot {journal with pending := [],outbox := [a]} true false 2 0 1).map
+  Journal.debt == some (some .stop)
+#guard (reserveRelay { version := .v3 } journal 0 1 1 .stop).isNone
+#guard !methodGate {version := .v3} 9 false none && !methodGate {version := .v3} 5 true none
+#guard validTopic .v4 { topic with major := 255 } && !validTopic .v3 { topic with major := 255 }
+
+/-- A regressive tick cannot age holders or create a second stop. -/
+theorem age_order (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (h : now < st.now) : ageIntent p s st now = (s,st) := by simp [ageIntent, updateIntent, h]
+
+private theorem leaseBound_retire_activeAt (b : LeaseBound) (now : Nat) :
+    (b.retire now).activeAt now = b.activeAt now := by
+  cases b with
+  | none => rfl
+  | indefinite => rfl
+  | finite e =>
+    by_cases h : e < now
+    · simp [LeaseBound.retire, LeaseBound.activeAt, h, Nat.not_le.mpr h]
+    · simp [LeaseBound.retire, LeaseBound.activeAt, h, Nat.le_of_not_lt h]
+
+private theorem residualRelease_retire (p : Policy) (s : Journal) (before after : State)
+    (now : Nat) (cond : Bool) :
+    residualRelease p
+      { s with leaseBound := if cond then s.leaseBound.retire now else s.leaseBound }
+      before after now =
+    residualRelease p s before after now := by
+  cases cond <;> simp [residualRelease, leaseBound_retire_activeAt]
+
+private theorem reconcileState_holders (p : Policy) (s : Journal) (st : State) :
+    (reconcileState p s st).holders =
+      if s.untrustedFinite then st.holders.filter (·.options.expiry.isNone) else st.holders := by
+  unfold reconcileState
+  split <;> simp [retire_rows, persist]
+
+private theorem advance_holders (p : Policy) (st : State) (now : Nat) :
+    (advance p st now).holders = st.holders.filter (alive now ·.options) := by
+  unfold advance
+  split
+  · simp only [issue, ageAll, retire_rows, persist]
+    split <;> simp
+  · simp [ageAll, retire_rows, persist]
+
+private theorem advance_reconcile_empty (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (drained : (advance p st now).holders = []) :
+    (advance p (reconcileState p s st) now).holders = [] := by
+  rw [advance_holders, reconcileState_holders]
+  rw [advance_holders] at drained
+  split
+  · exact List.filter_eq_nil_iff.mpr fun h hm =>
+      (List.filter_eq_nil_iff.mp drained) h (List.mem_filter.mp hm).1
+  · exact drained
+
+private theorem ageIntent_fields (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (h : st.now ≤ now) :
+    let after := advance p (reconcileState p s st) now
+    let wanted := (after.demand p).filter (·.status != .off)
+    (ageIntent p s st now).1.untrustedFinite = false ∧
+    (ageIntent p s st now).1.tracked = !after.holders.isEmpty ∧
+    (ageIntent p s st now).1.demand =
+      if wanted.isEmpty then none else some (aggregate p wanted) := by
+  unfold ageIntent updateIntent
+  simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  split <;> split <;> split <;> simp
+
+/-- Aging carries prior debt, reconciles unvalidated pre-boot finite holders after an
+untrusted restart, and clears reusable coverage whenever a stop is owed. -/
+theorem age_agrees (p : Policy) (s : Journal) (st : State) (now : Nat) (h : st.now ≤ now) :
+    let base := reconcileState p s st
+    let adv := advance p base now
+    (ageIntent p s st now).2 =
+      (if s.debt == some .stop || (expiryStopDue p base now || residualRelease p s st adv now)
+       then { adv with established := none, remoteStatus := .off } else adv) ∧
+    ((ageIntent p s st now).1.debt = some .stop ↔
+      s.debt = some .stop ∨ (expiryStopDue p base now || residualRelease p s st adv now)) := by
+  unfold ageIntent updateIntent
+  simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  rw [residualRelease_retire]
+  refine ⟨rfl, ?_⟩
+  by_cases owed : s.debt = some .stop
+  · simp [owed]
+  · cases due : (expiryStopDue p (reconcileState p s st) now ||
+        residualRelease p s st (advance p (reconcileState p s st) now) now)
+    · by_cases hw :
+          (((advance p (reconcileState p s st) now).demand p).filter
+            (·.status != .off)).isEmpty = true <;>
+        simp [hw, owed] <;> split <;> simp [owed]
+    · simp [owed]
+
+/-- Without active remote lease or residual evidence, aging agrees with `expiryStopDue`. -/
+theorem age_ordered_agrees (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (noLease : s.leaseBound.activeAt now = false) (noDemand : s.demand.any (alive now) = false)
+    (noResidual : st.leases.any (alive now ·.options) = false) (h : st.now ≤ now) :
+    let base := reconcileState p s st
+    let adv := advance p base now
+    (ageIntent p s st now).2 =
+      (if s.debt == some .stop || expiryStopDue p base now then
+        { adv with established := none, remoteStatus := .off } else adv) ∧
+    ((ageIntent p s st now).1.debt = some .stop ↔
+      s.debt = some .stop ∨ expiryStopDue p base now) := by
+  simpa [residualRelease, noLease, noDemand, noResidual] using age_agrees p s st now h
+
+/-- If the RPC expires first, an unexpired request still needs release at
+final holder expiry on either peer ordering, even if the service has no copy of its lease. -/
+theorem pruned_start_needs_stop (p : Policy) (s : Journal) (st : State) (t now : Nat)
+    (remote : p.remote = true) (sent : s.next ≠ 0) (live : s.demand.any (alive now) = true)
+    (pruned : (expireCommands s t).pending = []) (forward : st.now ≤ now)
+    (holders : st.holders.isEmpty = false) (last : (advance p st now).holders.isEmpty = true) :
+    (ageIntent p (expireCommands s t) st now).1.debt = some .stop := by
+  apply (age_agrees p _ st now forward).2.mpr
+  right
+  have next : (expireCommands s t).next ≠ 0 := sent
+  have active : (expireCommands s t).demand.any (alive now) = true := live
+  have hlast :
+      (advance p (reconcileState p (expireCommands s t) st) now).holders.isEmpty = true := by
+    rw [advance_reconcile_empty p _ st now (List.isEmpty_iff.mp last)]
+    rfl
+  simp [residualRelease, remote, next, active, pruned, holders, hlast]
+
+/-- A departure retains a required stop even if no second stop is due, and clears
+reusable coverage whenever a stop is owed. -/
+theorem leave_agrees (p : Policy) (s : Journal) (st : State) (id : Nat) :
+    let base := reconcileState p s st
+    let lv := leave p base id
+    (leaveIntent p s st id).2 =
+      (if s.debt == some .stop ||
+          (peerDeparture p base (base.resolveHandleUri p id) || residualRelease p s st lv st.now)
+       then { lv with established := none, remoteStatus := .off } else lv) ∧
+    ((leaveIntent p s st id).1.debt = some .stop ↔ s.debt = some .stop ∨
+      (peerDeparture p base (base.resolveHandleUri p id) || residualRelease p s st lv st.now)) := by
+  unfold leaveIntent updateIntent
+  simp only [Nat.lt_irrefl, ↓reduceIte]
+  rw [residualRelease_retire]
+  refine ⟨rfl, ?_⟩
+  by_cases owed : s.debt = some .stop
+  · simp [owed]
+  · cases due :
+        (peerDeparture p (reconcileState p s st)
+          ((reconcileState p s st).resolveHandleUri p id) ||
+        residualRelease p s st (leave p (reconcileState p s st) id) st.now)
+    · by_cases hw :
+          (((leave p (reconcileState p s st) id).demand p).filter
+            (·.status != .off)).isEmpty = true <;>
+        simp [hw, owed] <;> split <;> simp [owed]
+    · simp [owed]
+
+/-- Without active remote lease or residual evidence, departure agrees with `peerDeparture`. -/
+theorem leave_ordered_agrees (p : Policy) (s : Journal) (st : State) (id : Nat)
+    (noLease : s.leaseBound.activeAt st.now = false) (noDemand : s.demand.any (alive st.now) = false)
+    (noResidual : st.leases.any (alive st.now ·.options) = false) :
+    let base := reconcileState p s st
+    let lv := leave p base id
+    (leaveIntent p s st id).2 =
+      (if s.debt == some .stop || peerDeparture p base (base.resolveHandleUri p id) then
+        { lv with established := none, remoteStatus := .off } else lv) ∧
+    ((leaveIntent p s st id).1.debt = some .stop ↔
+      s.debt = some .stop ∨ peerDeparture p base (base.resolveHandleUri p id)) := by
+  simpa [residualRelease, noLease, noDemand, noResidual] using leave_agrees p s st id
+
+/-- Both aging and departure keep the same unconfirmed command and all its handoffs. -/
+theorem intent_keeps_stop (p : Policy) (s : Journal) (st : State) (id : Option Nat) (now : Nat)
+    (owed : s.debt = some .stop) :
+    let t := (updateIntent p s st id now).1
+    t.debt = some .stop ∧ t.command = s.command ∧ t.outbox = s.outbox ∧ t.pending = s.pending := by
+  cases id <;> by_cases h : now < st.now <;> simp [updateIntent, h, owed]
+
+private theorem retire_next (p : Policy) (s : State) : (retire p s).next = s.next := by
+  unfold retire; split <;> rfl
+
+private theorem retire_seq (p : Policy) (s : State) : (retire p s).seq = s.seq := by
+  unfold retire; split <;> rfl
+
+private theorem issue_counters_of (p : Policy) (s t : State) (k : Kind) (o : Options)
+    (hn : t.next = s.next) (hs : t.seq = s.seq) :
+    s.next ≤ (issue p t k o).next ∧ s.seq ≤ (issue p t k o).seq ∧
+      (s.seq = s.next → (issue p t k o).seq = (issue p t k o).next) := by
+  rw [← hn, ← hs]
+  cases h : encodeCall p (newCall p t k o) <;> simp [issue, h]
+
+/-- Reconciling a directory carries the durable counter floor `s.next` onto both `next` and `seq`
+without lowering a higher service counter, and preserves `seq = next` across `updateIntent`
+(covering both `ageIntent` and `leaveIntent`). -/
+theorem updateIntent_next_ge (p : Policy) (s : Journal) (st : State) (id : Option Nat)
+    (now : Nat) (h : st.now ≤ now) :
+    let out := (updateIntent p s st id now).2
+    s.next ≤ out.next ∧ st.next ≤ out.next ∧
+      s.next ≤ out.seq ∧ st.seq ≤ out.seq ∧
+      (st.seq = st.next → out.seq = out.next) := by
+  have hrec : (reconcileState p s st).next = max st.next s.next ∧
+      (reconcileState p s st).seq = max st.seq s.next := by
+    unfold reconcileState; dsimp only; split <;> simp [retire_next, retire_seq, persist]
+  suffices hstep :
+      (reconcileState p s st).next ≤ (updateIntent p s st id now).2.next ∧
+      (reconcileState p s st).seq ≤ (updateIntent p s st id now).2.seq ∧
+      ((reconcileState p s st).seq = (reconcileState p s st).next →
+        (updateIntent p s st id now).2.seq = (updateIntent p s st id now).2.next) by
+    rcases hrec with ⟨hn, hs⟩
+    rcases hstep with ⟨hgn, hgs, heq⟩
+    refine ⟨Nat.le_trans (Nat.le_max_right _ _) (hn ▸ hgn),
+      Nat.le_trans (Nat.le_max_left _ _) (hn ▸ hgn),
+      Nat.le_trans (Nat.le_max_right _ _) (hs ▸ hgs),
+      Nat.le_trans (Nat.le_max_left _ _) (hs ▸ hgs), fun hst => heq ?_⟩
+    rw [hs, hn, hst]
+  unfold updateIntent; simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  cases id with
+  | none =>
+    have ha : (reconcileState p s st).next ≤ (advance p (reconcileState p s st) now).next ∧
+        (reconcileState p s st).seq ≤ (advance p (reconcileState p s st) now).seq ∧
+        ((reconcileState p s st).seq = (reconcileState p s st).next →
+          (advance p (reconcileState p s st) now).seq =
+            (advance p (reconcileState p s st) now).next) := by
+      unfold advance; split
+      · exact issue_counters_of p _ _ .stop {}
+          (by simp [ageAll, retire_next, persist]) (by simp [ageAll, retire_seq, persist])
+      · simp [ageAll, retire_next, retire_seq, persist]
+    dsimp only; split <;> split <;> exact ha
+  | some i =>
+    have hl : (reconcileState p s st).next ≤ (leave p (reconcileState p s st) i).next ∧
+        (reconcileState p s st).seq ≤ (leave p (reconcileState p s st) i).seq ∧
+        ((reconcileState p s st).seq = (reconcileState p s st).next →
+          (leave p (reconcileState p s st) i).seq = (leave p (reconcileState p s st) i).next) := by
+      unfold leave leaveKey; split
+      · simp [invalid]
+      · split
+        · simp [invalid]
+        · dsimp only; split
+          · exact issue_counters_of p _ _ .stop {}
+              (by simp [retire_next, persist]) (by simp [retire_seq, persist])
+          · simp [retire_next, retire_seq, persist]
+    dsimp only; split <;> split <;> exact hl
+
+/-- Expiry preserves the stop. Only losing a competing start or clearing a pre-reboot start barrier
+changes its command. -/
+theorem expire_keeps_stop (s : Journal) (t : Nat) (owed : s.debt = some .stop) :
+    (expireCommands s t).debt = some .stop ∧ (expireCommands s t).command =
+      if s.quiesceUntil.any (· < t) ||
+          s.pending.any (fun a => a.kind == .start && !(a.boot == s.boot && t ≤ a.due))
+      then s.command + 1 else s.command := by
+  simp [expireCommands, owed]
+
+/-- Pruning even a superseded start fences stops issued while it was unsettled. -/
+theorem expired_start_fences_stop (s : Journal) (now : Nat) (owed : s.debt = some .stop)
+    (lost : ∃ a ∈ s.pending, a.kind = .start ∧ (a.boot ≠ s.boot ∨ a.due < now)) :
+    let t := expireCommands s now
+    t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] := by
+  simp [expireCommands, owed, lost]
+
+/-- Once no holder remains, losing the last evidence of a start requires cleanup
+unless a current stop has already settled. -/
+theorem expired_start_needs_stop (s : Journal) (now : Nat) (empty : s.demand = none)
+    (untracked : s.tracked = false) (openCmd : s.command ∉ s.settled)
+    (lost : ∃ a ∈ s.pending, a.kind = .start ∧ (a.boot ≠ s.boot ∨ a.due < now)) :
+    let t := expireCommands s now
+    t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] ∧
+      finishShutdown t 0 0 none = none := by
+  simp [expireCommands, empty, untracked, openCmd, lost, finishShutdown, Journal.needsOwner, guard]
+
+/-- No older start or stop can displace a required stop, for either peer ordering. -/
+theorem superseded_keeps_stop (s : Journal) (peer : Peer) (now id : Nat) (echo : Option Uri)
+    (g : Options) (a : Attempt) (hit : s.pending.filter (·.id == id) = [a])
+    (stale : a.command ≠ s.command) (owed : s.debt = some .stop) :
+    let t := confirmEffect s peer now id echo g
+    t.debt = some .stop ∧
+      ((peer ≠ .unordered ∨ a.kind ≠ .start) → t.command = s.command ∧ t.outbox = s.outbox) := by
+  cases peer <;> simp [confirmEffect,hit,stale,owed] <;> split <;> (try split) <;> simp_all
+
+/-- An attributable unordered start fences every stop issued before its reply. -/
+theorem unordered_start_fences_stop (s : Journal) (now id : Nat) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (start : a.kind = .start) (owed : s.debt = some .stop) :
+    let t := confirmEffect s .unordered now id (some a.topic) g
+    t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] := by
+  simp [confirmEffect,hit,boot,Nat.not_lt.mpr fresh,start,owed]
+
+/-- Authenticated recovery fences all prior attempts. An unsettled stop takes precedence over
+both finite and indefinite demand, even with only a queued record. -/
+theorem restore_keeps_stop (s t : Journal) (auth clockTrusted : Bool) (b n f : Nat)
+    (owed : s.debt = some .stop ∨
+      (∃ a ∈ s.pending, a.kind = .stop ∧ a.command ∉ s.settled) ∨
+      (∃ a ∈ s.outbox, a.kind = .stop ∧ a.command ∉ s.settled))
+    (ok : restoreBoot s auth clockTrusted b n f = some t) :
+    t.debt = some .stop ∧ t.boot = b ∧ t.command = s.command + 1 ∧
+      t.pending = [] ∧ t.outbox = [] ∧ t.next = s.next := by
+  have stop : (s.debt == some .stop ||
+      s.pending.any (fun a => a.kind == .stop && !s.settled.contains a.command) ||
+      s.outbox.any (fun a => a.kind == .stop && !s.settled.contains a.command)) = true := by
+    simpa [or_assoc] using owed
+  simp only [restoreBoot, stop, ↓reduceIte, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  subst t
+  simp
+
+/-- New starts wait until the stop is actually confirmed. -/
+theorem stop_blocks_start (p : Policy) (s : Journal) (now j h : Nat)
+    (owed : s.debt = some .stop) : reserveRelay p s now j h .start = none := by
+  simp [reserveRelay, guard, owed]
+
+/-- An ownerless shutdown cannot discard a stop, even after listeners and callbacks drain. -/
+theorem stop_blocks_shutdown (s : Journal) (l c : Nat) (owed : s.debt = some .stop) :
+    finishShutdown s l c none = none := by
+  simp [finishShutdown, Journal.needsOwner, guard, owed, bind, Option.bind]
+  split <;> rfl
+
+/-- Even an attributable current stop cannot settle across an unsettled unordered start. -/
+theorem unordered_stop_waits_for_start (s : Journal) (now id : Nat) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (current : a.command = s.command) (stop : a.kind = .stop) (owed : s.debt = some .stop)
+    (pending : (s.pending.filter (·.id != id)).any (·.kind == .start) = true) :
+    let t := confirmEffect s .unordered now id (some a.topic) g
+    t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] ∧
+      t.pending = s.pending.filter (·.id != id) ∧ finishShutdown t 0 0 none = none := by
+  simp [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, current, stop, owed, pending,
+    finishShutdown, Journal.needsOwner, guard]
+
+/-- A surviving direct client protects against both premature release and
+ownerless shutdown after the last attempt expired. -/
+theorem tracked_needs_owner (s : Journal) (tracked : s.tracked = true)
+    (sent : s.next ≠ 0) (openCmd : s.command ∉ s.settled) :
+    finishShutdown s 0 0 none = none := by
+  simp [finishShutdown, Journal.needsOwner, guard, tracked, sent, openCmd]
+
+/-- Retained StopRecords correspond to real transmitted attempts. -/
+theorem stop_witness (s : Journal) (r : StopRecord) (h : r ∈ stopRecords s) :
+    ∃ a ∈ s.pending, a.kind = .stop ∧ a.id = r.id ∧ a.due = r.rpcDue := by
+  simp [stopRecords] at h
+  obtain ⟨a,mem,eq⟩ := h
+  refine ⟨a,mem,?_⟩
+  obtain ⟨hk,rfl⟩ := eq
+  exact ⟨hk,rfl,rfl⟩
+
+/-- The current boot and deadline fence every retained attempt. -/
+theorem retained_until (s : Journal) (t : Nat) (a : Attempt)
+    (h : a ∈ (expireCommands s t).pending) : a.boot = s.boot ∧ t ≤ a.due := by
+  simp [expireCommands] at h
+  exact h.2
+
+/-- When an unsettled command expires, retry live demand as a start.
+An otherwise tracked client prevents a missing demand from manufacturing a stop. -/
+theorem tracked_expiry (s : Journal) (now : Nat) (tracked : s.tracked = true)
+    (clear : s.debt = none)
+    (expired : ∃ a ∈ s.pending, a.command = s.command ∧ (a.boot ≠ s.boot ∨ a.due < now) ∧
+      a.command ∉ s.settled) :
+    (expireCommands s now).debt = if s.demand.isSome then some .start else none := by
+  have ex : s.pending.any (fun a => a.command == s.command &&
+      !(a.boot == s.boot && now ≤ a.due) && !s.settled.contains a.command) = true := by
+    obtain ⟨a,mem,cmd,late,unsettled⟩ := expired
+    refine List.any_eq_true.mpr ⟨a,mem,?_⟩
+    rcases late with h | h <;> simp_all
+  simp only [expireCommands, ex, clear, tracked]
+  cases s.demand <;> simp
+
+#guard (expireCommands {retryPair with debt := some .stop, demand := some {}} 11).debt ==
+  some .stop
+#guard (restoreBoot {journal with demand := some {},pending := [later],next := 2}
+  true false 2 10 2).map Journal.debt == some (some .stop)
+
+private def crossedAttempts (p : Policy) (survivor : Bool) : Option (Journal × State) := do
+  let st := run p (if survivor then [.join 1 {}, .join 2 {expiry := some 10}] else [.join 1 {}])
+  let init : Journal := ⟨1,0,0,some {},[],[],some .start,[],true,none,none,.none,0,true,false⟩
+  let started ← reserveRelay p init 0 8 8 .start
+  let (owed,rest) := leaveIntent p started st 1
+  let sent ← reserveRelay p owed 1 8 8 .stop
+  return (sent,rest)
+
+-- An earlier stop cannot settle the command after an unordered start.
+private def crossedReplies (p : Policy) (survivor : Bool) : Bool :=
+  (crossedAttempts p survivor).any fun (sent,rest) =>
+    let observed := confirmEffect sent .unordered 2 0 (some p.topic) {}
+    let aged := if survivor then (ageIntent p observed rest 11).1 else observed
+    let done := confirmEffect aged .unordered (if survivor then 12 else 3) 1 (some p.topic) {}
+    observed.demand.isSome == survivor && observed.command == 2 && observed.outbox.isEmpty &&
+      done.pending.isEmpty && done.demand.isNone && done.debt == some .stop &&
+      (finishShutdown done 0 0 none).isNone
+
+#guard crossedReplies {version := .v4, orderedPeer := false} false
+#guard crossedReplies {version := .v3, orderedPeer := false} false
+#guard crossedReplies {version := .v3, orderedPeer := false, indefinite := false} true
+
+-- A blocked shutdown must still admit a fresh stop and complete after its confirmation.
+private def cleanupReady (p : Policy) (s : Journal) (now : Nat) : Bool :=
+  s.debt == some .stop && s.demand.isNone && s.pending.isEmpty && s.outbox.isEmpty &&
+    finishShutdown s 0 0 none == none && finishShutdown s 0 0 (some 5) == some (some 5) &&
+    (reserveRelay p s now 8 8 .start).isNone && (reserveRelay p s now 8 8 .stop).any fun sent =>
+      let done := confirmEffect sent .unordered (now+1) s.next (some p.topic) {}
+      done.debt.isNone && done.pending.isEmpty && done.outbox.isEmpty &&
+        done.settled.contains s.command && finishShutdown done 0 0 none == some none
+
+-- The start expires strictly after D. The stop is still attributable at D+1.
+private def reverseTimeout (p : Policy) (pruneFirst : Bool) : Bool :=
+  (crossedAttempts p false).any fun (sent,_) =>
+    let d := p.rpcDeadline
+    let seen := confirmEffect sent .unordered 2 1 (some p.topic) {}
+    let due := expireCommands seen d
+    let pruned := expireCommands sent (d+1)
+    let last := if pruneFirst then confirmEffect pruned .unordered (d+1) 1 (some p.topic) {}
+                else expireCommands due (d+1)
+    due == { seen with clock := d } && seen.pending.map Attempt.id == [0] && seen.debt == some .stop &&
+      seen.command == 2 && seen.outbox.isEmpty && finishShutdown due 0 0 none == none &&
+      pruned.pending.map Attempt.id == [1] && pruned.command == 2 && pruned.outbox.isEmpty &&
+      pruned.debt == some .stop && last.command == (if pruneFirst then 2 else 3) &&
+      last.settled == [1] && !last.settled.contains last.command && cleanupReady p last (d+2)
+
+private def reverseBoth (p : Policy) : Bool :=
+  (crossedAttempts p true).any fun (sent,rest) =>
+    let seen := confirmEffect sent .unordered 2 1 (some p.topic) {}
+    let replied := confirmEffect seen .unordered 3 0 (some p.topic) {}
+    let (aged,st) := ageIntent p replied rest 11
+    seen.command == 2 && seen.debt == some .stop && seen.pending.map Attempt.id == [0] &&
+      replied.command == 3 && replied.demand == some {expiry := some 10} &&
+      replied.pending.isEmpty && replied.debt == some .stop && st.holders.isEmpty &&
+      aged.command == 3 && cleanupReady p aged 12
+
+-- Indefinite upstream request for a finite local holder. Exercise both timer orders.
+private def lostFinite (p : Policy) (pruneFirst : Bool) : Bool :=
+  let st := run p [.join 1 {expiry := some 10}]
+  let init : Journal :=
+    ⟨1, 0, 0, some (aggregate p (st.demand p)), [], [], some .start, [], true, none, none, .none, 0,
+     false, false⟩
+  (reserveRelay p init 0 8 8 .start).any fun sent =>
+    let timeout := p.rpcDeadline + 1
+    let now := max 11 timeout
+    let (aged,after) := if pruneFirst then ageIntent p (expireCommands sent timeout) st now
+                        else ageIntent p sent st 11
+    let done := if pruneFirst then aged else expireCommands aged now
+    sent.pending.any (·.grant.expiry.isNone) && after.holders.isEmpty && !aged.tracked &&
+      aged.demand.isNone && finishShutdown aged 0 0 none == none && cleanupReady p done (now+1)
+
+private def unordered3 : Policy := {version := .v3, orderedPeer := false}
+private def unordered4 : Policy := {version := .v4, orderedPeer := false}
+#guard reverseTimeout unordered3 false
+#guard reverseTimeout unordered4 false
+#guard reverseTimeout unordered3 true
+#guard reverseTimeout unordered4 true
+#guard reverseBoth {unordered3 with indefinite := false}
+#guard lostFinite unordered3 false
+#guard lostFinite unordered4 false
+#guard lostFinite unordered3 true
+#guard lostFinite unordered4 true
+#guard lostFinite {unordered3 with rpcTimeout := some 5} true
+#guard lostFinite {unordered4 with rpcTimeout := some 5} true
+
+-- A stop from the previous cycle can remain in State.calls after a fresh
+-- stop settles and the journal reopens an indefinite start for the survivor.
+private def reopenedRelease (rpc : Option Nat) (retryAt startAt expiry : Nat)
+    (lost := false) (stopFirst := false) : Bool :=
+  let p : Policy := {version := .v3, orderedPeer := false, rpcTimeout := rpc}
+  let st := run p [.join 1 {}, .join 2 {expiry := some expiry}]
+  let init : Journal := ⟨1,0,0,some {},[],[],some .start,[],true,none,none,.none,0,true,false⟩
+  let confirm := fun s t id => confirmEffect s .unordered t id (some p.topic) {}
+  let reply := fun s t id r => step p (step p s (.tick t)) (.reply id r)
+  (reserveRelay p init 0 8 8 .start).any fun started =>
+    let (owed,rest) := leaveIntent p started st 1
+    (reserveRelay p owed 1 8 8 .stop).any fun sent =>
+      let (retry,prior) := if stopFirst then
+          (confirm (confirm sent 2 1) 3 0, rest)  -- reverseBoth, journal only
+        else
+          let active := reply rest 2 0 (Reply.ok p .active)
+          let timed := step p (step p active (.tick retryAt)) (.timer 1)
+          (expireCommands (confirm sent 2 0) retryAt,
+           step p timed (.reply 1 (if rpc.isSome then .confirmed else .failure)))
+      (reserveRelay p retry retryAt 8 8 .stop).any fun fresh =>
+        let reopen := confirm fresh (retryAt+1) 2
+        let stopped := if stopFirst then prior else reply prior (retryAt+1) 2 .confirmed
+        (reserveRelay p reopen startAt 8 8 .start).any fun sentAgain =>
+          let before := if stopFirst || lost then stopped
+                        else reply stopped (startAt+1) 3 (Reply.ok p .active)
+          let now := expiry + 1
+          -- The lost start sent at 8 is still pending at 9, through inclusive D=10.
+          let j := if lost then expireCommands (expireCommands sentAgain 9) now
+                   else confirm sentAgain (startAt+1) 3
+          let (final,after) := ageIntent p j before now
+          reopen.debt == some .start && j.demand == some {} && j.pending.isEmpty &&
+            j.debt == (if lost then some .start else none) &&
+            before.calls.any (fun c => c.id == 1 && c.kind == .stop &&
+              c.phase == (if rpc.isSome || stopFirst then .live else .timedOut)) &&
+            residualRelease p j before after now && final.debt == some .stop &&
+            (finishShutdown final 0 0 none).isNone
+
+#guard reopenedRelease (some 5) 7 8 10
+#guard reopenedRelease (some 2) 7 8 10 (lost := true)
+#guard reopenedRelease none 4 6 10 (stopFirst := true)
+#guard reopenedRelease none 300002 300004 300010
+
+-- The direct holder outlives both peer demand and its RPC. It delays the
+-- stop but cannot authorize dropping the residual lease without an owner.
+private def lostMixed (pruneFirst : Bool) : Bool :=
+  let p := {unordered4 with rpcTimeout := some (if pruneFirst then 5 else 12)}
+  let st := run p [.joinUri 7 ⟨"b",7,1,1,0⟩ {expiry := some 20}, .join 1 {expiry := some 10}]
+  let init : Journal := ⟨1,0,0,some {},[],[],some .start,[],true,none,none,.none,0,false,false⟩
+  (reserveRelay p init 0 8 8 .start).any fun sent =>
+    let pruned := if pruneFirst then expireCommands sent 6 else sent
+    let (aged,rest) := ageIntent p pruned st 11
+    let direct := expireCommands aged 13
+    let (left,_) := leaveIntent p direct rest 7
+    let (ended,_) := ageIntent p direct rest 21
+    direct.pending.isEmpty && direct.debt.isNone && direct.demand.isNone && direct.tracked &&
+      (reserveRelay p direct 13 8 8 .stop).isNone && finishShutdown direct 0 0 none == none &&
+      finishShutdown direct 0 0 (some 7) == some (some 7) &&
+      cleanupReady p left 14 && cleanupReady p ended 22 &&
+      (restoreBoot direct true false 2 13 1).any (fun z => cleanupReady p z 14)
+
+#guard lostMixed false
+#guard lostMixed true
+
+private def orderedKeepsStop (k : Kind) : Bool :=
+  let s := {journal with next := 2, pending := [later,{a with kind := k}],
+                         debt := some .stop, outbox := [later]}
+  let t := confirmEffect s (.ordered true) 2 0 none {}
+  t.pending == [later] && t.debt == some .stop && t.command == s.command && t.outbox == s.outbox
+
+#guard orderedKeepsStop .start
+#guard orderedKeepsStop .stop
+
+private def ends : Holder := ⟨1,⟨"a",1,1,1,0⟩,.active,{expiry := some 5},none⟩
+private def wants := { journal with demand := some {} }
+private def mixed := run {} [.joinUri 7 ⟨"b",7,1,1,0⟩ {}, .join 1 {expiry := some 5}]
+private def cancel3 := run {version := .v3} [.join 1 {}, .join 2 {}]
+#guard (ageIntent {version := .v3} wants {holders := [ends],now := 5} 6).1.debt == none
+#guard (ageIntent {version := .v3} wants {holders := [ends],now := 5} 5).2.holders == [ends]
+#guard mixed.holders.length == 2 && (leaveIntent {} wants mixed 1).1.debt == none &&
+  (leave {} mixed 1).next == mixed.next
+#guard (ageIntent {} wants mixed 6).1.debt == none && (advance {} mixed 6).next == mixed.next
+#guard (ageIntent rtMixed (ageIntent rtMixed wants rtMixedState 11).1
+  (advance rtMixed rtMixedState 11) 101).1.debt == some .stop
+#guard (leaveIntent {version := .v3} wants cancel3 1).1.debt == some .stop &&
+  (leave {version := .v3} cancel3 1).next == cancel3.next + 1
+#guard (stopRecords retryPair).map StopRecord.cmdId == [1,1]
+#guard (expireCommands retryPair 10).pending.length == 2
+#guard (expireCommands retryPair 11).debt == some .stop
+#guard (expireCommands {retryPair with tracked := true} 11).debt == none
+#guard (expireCommands {retryPair with tracked := true,demand := some {}} 11).debt == some .start
+
+/-- No unauthenticated command reaches the method table. -/
+theorem authentication (p : Policy) (s : State) (u : Uri) (id h o b : Nat) (e : Event) :
+    handleMethod p s false u id h o b e = none := by simp [handleMethod,guard]
+
+/-- Caller-visible relay and storage identities coincide. -/
+theorem pending_id (p : Policy) (s : Journal) (a : Attempt) (c : Call) (r : Relay)
+    (ok : pendingCall p s a = some (c,r)) : c.id = a.id ∧ c.rpcDue = a.due := by
+  simp [pendingCall,guard,bind,Option.bind] at ok
+  split at ok <;> simp_all
+  split at ok <;> simp_all
+  obtain ⟨rfl,rfl⟩ := ok
+  exact ⟨rfl,rfl⟩
+
+/-- Neither disconnect nor listener removal constitutes a positive stop. -/
+theorem unresolved (s : Journal) (k : Kind) (h : s.debt = some k) :
+    finishShutdown s 0 0 none = none := by simp [finishShutdown,Journal.needsOwner,guard,h]
+
+/-- A stale recovery image cannot be installed, even with an empty history. -/
+theorem monotone_boot (n f t c : Nat) (d : Option Nat) (xs : List (Nat × Nat)) (h : n ≤ f) :
+    recoverDedup n f t d c xs = none := by simp [recoverDedup,guard,Nat.not_lt.mpr h]
+
+/-- One attributable attempt cannot settle twice or cause a second repair. -/
+theorem duplicate_no_effect (s : Journal) (p : Peer) (now id : Nat) (echo : Option Uri)
+    (g : Options) :
+    let next := confirmEffect s p now id echo g
+    confirmEffect next p now id echo g = next := by
+  have cleared : (s.pending.filter (·.id != id)).filter (·.id == id) = [] := by
+    simp [List.filter_filter,List.filter_eq_nil_iff]
+  generalize h : confirmEffect s p now id echo g = next
+  by_cases same : next = s
+  · rw [same]
+    exact h.trans same
+  have moved : next.pending = s.pending.filter (·.id != id) := by
+    unfold confirmEffect at h
+    split at h
+    · cases p <;> dsimp only at h <;> split at h
+      all_goals first | exact False.elim (same h.symm) |
+                          split at h <;> split at h <;> rw [← h]
+    · exact False.elim (same h.symm)
+  simp only [confirmEffect,moved,cleared]
+
+private def identity : Uri := ⟨"a",1,1,1,0⟩
+#guard ([1,2,3,6,7,8,9] : List Nat).all fun n => methodGate {version := .v3} n true none
+#guard ([1,2,3,4,5,6] : List Nat).all fun n => methodGate {version := .v4} n true none
+#guard !methodGate {} 6 false none && !methodGate {} 8 true none
+#guard !methodGate {} 1 true (some (0,1000000000))
+#guard (handleMethod {} {} true identity 4 1 1 8 (.watchUri identity)).isSome
+#guard (handleMethod {} {} true identity 6 1 1 8 (.reset 0)).isNone
+#guard (handleMethod {} {} true identity 4 1 0 8 (.watchUri identity)).isNone
+#guard finishShutdown retryPair 0 0 none == none
+#guard finishShutdown retryPair 0 0 (some 7) == some (some 7)
+#guard recoverDedup 2 1 0 (some 5) 2 [(7,5),(8,4)] == some [(7,0)]
+#guard recoverDedup 2 1 0 none 2 [(7,5)] == none
+
+/-- A notification cannot race ahead of or lag behind its page. -/
+theorem notice_revision (s n : Snapshot) (start rev cap : Nat) (x done a l : Bool)
+    (ts : List Uri) (bad : rev ≠ n.revision) :
+    installRevision s n start rev cap x done a l ts = none := by
+  simp [installRevision, guard, bad]
+
+/-- Even an empty page needs negotiated, comparable revisions. -/
+theorem unversioned_page (s n : Snapshot) (start rev cap : Nat) (done a l : Bool)
+    (ts : List Uri) : installRevision s n start rev cap false done a l ts = none := by
+  have no : replaceSnapshot s n start false done cap = none := by simp [replaceSnapshot, guard]
+  simp [installRevision, no, guard]
+
+private def priorCut : Snapshot := ⟨identity,3,5,identity,[topic]⟩
+private def nextCut := {priorCut with revision := 6}
+#guard installRevision priorCut nextCut 5 6 3 true true true true [topic,identity,topic] ==
+  some (nextCut,[topic])
+#guard installRevision priorCut nextCut 5 5 3 true true true true [topic] == none
+#guard installRevision priorCut nextCut 5 6 3 false true true true [] == none
+#guard installRevision priorCut {nextCut with topics := []} 4 6 3 true true true true [] == none
+#guard installRevision priorCut {nextCut with epoch := 4} 5 6 3 true true true true [] == none
+#guard installRevision priorCut nextCut 5 6 3 true true true false [topic] == none
+
+/-! ### Pre-reboot quiescence barrier and settled-stop sibling deduplication -/
+
+/-- Exact case split for `quiesceAt` on the shared monotonic Unix-millisecond clock. -/
+theorem quiesceAt_cases (lastClock now d : Nat) :
+    (d < now → quiesceAt lastClock now true (some d) = none) ∧
+    (now ≤ d → quiesceAt lastClock now true (some d) = some d) ∧
+    (d < lastClock → quiesceAt lastClock now false (some d) = none) ∧
+    (lastClock ≤ d → quiesceAt lastClock now false (some d) = some (now + (d - lastClock))) := by
+  refine ⟨fun h => ?_, fun h => ?_, fun h => ?_, fun h => ?_⟩
+  · simp [quiesceAt, guard, Nat.not_le.mpr h]
+  · simp [quiesceAt, guard, h]
+  · simp [quiesceAt, guard, Nat.not_le.mpr h]
+  · simp [quiesceAt, guard, h]
+
+/-- Physical lower bound, ceiling, and clearing characterization of `quiesceAt` when
+`lastClock ≤ now`. -/
+theorem quiesceAt_upper_bound (lastClock now d : Nat) (clockTrusted : Bool)
+    (mono : lastClock ≤ now) :
+    (d < lastClock → quiesceAt lastClock now clockTrusted (some d) = none) ∧
+    (clockTrusted = true → d < now → quiesceAt lastClock now clockTrusted (some d) = none) ∧
+    (∀ q, quiesceAt lastClock now clockTrusted (some d) = some q →
+      d ≤ q ∧ q ≤ now + (d - lastClock)) := by
+  refine ⟨fun h => ?_, fun ht h => ?_, fun q hq => ?_⟩
+  · cases clockTrusted
+    · simp [quiesceAt, guard, Nat.not_le.mpr h]
+    · simp [quiesceAt, guard, Nat.not_le.mpr (Nat.lt_of_lt_of_le h mono)]
+  · subst ht
+    simp [quiesceAt, guard, Nat.not_le.mpr h]
+  · cases clockTrusted with
+    | false =>
+      by_cases hcd : lastClock ≤ d
+      · simp only [(quiesceAt_cases lastClock now d).2.2.2 hcd, Option.some.injEq] at hq
+        omega
+      · simp [(quiesceAt_cases lastClock now d).2.2.1 (Nat.lt_of_not_le hcd)] at hq
+    | true =>
+      by_cases hnd : now ≤ d
+      · simp only [(quiesceAt_cases lastClock now d).2.1 hnd, Option.some.injEq] at hq
+        omega
+      · simp [(quiesceAt_cases lastClock now d).1 (Nat.lt_of_not_le hnd)] at hq
+
+private theorem foldl_maxDue_ge (xs : List Attempt) (init : Option Nat) (b : Nat)
+    (hinit : ∃ m, init = some m ∧ b ≤ m) :
+    ∃ m, xs.foldl (fun acc a => some (acc.elim a.due (max · a.due))) init = some m ∧ b ≤ m := by
+  induction xs generalizing init with
+  | nil => exact hinit
+  | cons x xs ih =>
+    obtain ⟨m, rfl, hbm⟩ := hinit
+    exact ih (some (max m x.due)) ⟨max m x.due, rfl, Nat.le_trans hbm (Nat.le_max_left m x.due)⟩
+
+private theorem foldl_maxDue_mem (xs : List Attempt) (init : Option Nat) (a : Attempt)
+    (hmem : a ∈ xs) :
+    ∃ m, xs.foldl (fun acc x => some (acc.elim x.due (max · x.due))) init = some m ∧ a.due ≤ m := by
+  induction xs generalizing init with
+  | nil => cases hmem
+  | cons x xs ih =>
+    cases hmem with
+    | head =>
+      cases init with
+      | none => exact foldl_maxDue_ge xs (some a.due) a.due ⟨a.due, rfl, Nat.le_refl _⟩
+      | some v =>
+        exact foldl_maxDue_ge xs (some (max v a.due)) a.due
+          ⟨max v a.due, rfl, Nat.le_max_right v a.due⟩
+    | tail _ h => exact ih _ h
+
+private theorem foldl_maxDue_le (xs : List Attempt) (init : Option Nat) (bound : Nat)
+    (hinit : init.all (· ≤ bound) = true) (hxs : ∀ a ∈ xs, a.due ≤ bound) :
+    ∀ m, xs.foldl (fun acc x => some (acc.elim x.due (max · x.due))) init = some m → m ≤ bound := by
+  induction xs generalizing init with
+  | nil =>
+    intro m hm
+    simp at hm
+    rw [hm] at hinit
+    simpa using hinit
+  | cons x xs ih =>
+    intro m hm
+    have hx : x.due ≤ bound := hxs x (List.mem_cons_self ..)
+    have hnext : (some (init.elim x.due (max · x.due))).all (· ≤ bound) = true := by
+      cases init with
+      | none => simpa using hx
+      | some v =>
+        have hv : v ≤ bound := by simpa using hinit
+        simpa [Nat.max_le] using ⟨hv, hx⟩
+    exact ih _ hnext (fun a ha => hxs a (List.mem_cons_of_mem _ ha)) m hm
+
+/-- Any pending or queued attempt of kind `k`, or any prior barrier of kind `k`, establishes a lower
+bound on `maxDue s k`. -/
+theorem maxDue_bounds (s : Journal) (k : Kind) :
+    (∀ a ∈ s.pending ++ s.outbox, a.kind = k → ∃ m, maxDue s k = some m ∧ a.due ≤ m) ∧
+    (∀ b, (match k with | .start => s.quiesceUntil | .stop => s.quiesceStopUntil) = some b →
+      ∃ m, maxDue s k = some m ∧ b ≤ m) := by
+  constructor
+  · intro a hmem hkind
+    exact foldl_maxDue_mem _ _ a (List.mem_filter.mpr ⟨hmem, by simp [hkind]⟩)
+  · intro b hb
+    cases k <;> exact foldl_maxDue_ge _ _ b ⟨b, hb, Nat.le_refl _⟩
+
+/-- Upper bound on `maxDue s k` when every attempt and carried barrier of kind `k` is bounded. -/
+theorem maxDue_le (s : Journal) (k : Kind) (bound : Nat)
+    (hPrior : (match k with | .start => s.quiesceUntil | .stop => s.quiesceStopUntil).all
+      (· ≤ bound) = true)
+    (hAttempts : ∀ a ∈ s.pending ++ s.outbox, a.kind = k → a.due ≤ bound) :
+    ∀ m, maxDue s k = some m → m ≤ bound := by
+  apply foldl_maxDue_le _ _ bound hPrior
+  intro a ha
+  obtain ⟨hmem, hkind⟩ := List.mem_filter.mp ha
+  exact hAttempts a hmem (by simpa using hkind)
+
+/-- An active pre-reboot start barrier blocks ownerless shutdown even after listeners drain. -/
+theorem barrier_blocks_shutdown (s : Journal) (l c b : Nat) (hb : s.quiesceUntil = some b) :
+    finishShutdown s l c none = none := by
+  simp [finishShutdown, Journal.needsOwner, guard, hb, bind, Option.bind]
+  split <;> rfl
+
+/-- On an unordered peer, a current stop cannot settle while a pre-reboot start barrier is active:
+debt stays `.stop`, the command advances, outbox clears, and ownerless shutdown stays blocked. -/
+theorem barrier_blocks_unordered_stop (s : Journal) (now id b : Nat) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (current : a.command = s.command) (stop : a.kind = .stop) (owed : s.debt = some .stop)
+    (barrier : s.quiesceUntil = some b) :
+    let t := confirmEffect s .unordered now id (some a.topic) g
+    t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] ∧
+      t.quiesceUntil = some b ∧ finishShutdown t 0 0 none = none := by
+  simp [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, current, stop, owed, barrier,
+    finishShutdown, Journal.needsOwner, guard]
+
+/-- Clearing an expired pre-reboot start barrier while stop debt is owed fences every
+pre-quiescence stop and still requires a causally later post-quiescence stop before shutdown. -/
+theorem expired_barrier_fences_stop (s : Journal) (now b : Nat) (owed : s.debt = some .stop)
+    (barrier : s.quiesceUntil = some b) (past : b < now) :
+    let t := expireCommands s now
+    t.quiesceUntil = none ∧ t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] ∧
+      finishShutdown t 0 0 none = none := by
+  simp [expireCommands, owed, barrier, past, finishShutdown, Journal.needsOwner, guard]
+
+/-- Rebooting with an in-flight attempt or prior barrier of kind `k` whose deadline `d` is still
+live (`now ≤ d` when `clockTrusted = true`, or `s.clock ≤ d` when `clockTrusted = false`) retains
+a durable barrier `q ≥ d` on the new boot (and blocks ownerless shutdown when `k = .start`). -/
+theorem restore_retains_barrier (s t : Journal) (auth clockTrusted : Bool) (b now f d : Nat)
+    (k : Kind)
+    (witness : (∃ a ∈ s.pending ++ s.outbox, a.kind = k ∧ d ≤ a.due) ∨
+      ∃ prior, (match k with | .start => s.quiesceUntil | .stop => s.quiesceStopUntil) =
+        some prior ∧ d ≤ prior)
+    (live : if clockTrusted then now ≤ d else s.clock ≤ d)
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    ∃ q, (match k with | .start => t.quiesceUntil | .stop => t.quiesceStopUntil) = some q ∧
+      d ≤ q ∧ (clockTrusted = false → now + (d - s.clock) ≤ q) ∧
+      (k = .start → finishShutdown t 0 0 none = none) := by
+  have hm : ∃ m, maxDue s k = some m ∧ d ≤ m := by
+    rcases witness with ⟨a, hmem, hkind, hda⟩ | ⟨prior, hprior, hdp⟩
+    · obtain ⟨m, hm, ham⟩ := (maxDue_bounds s k).1 a hmem hkind
+      exact ⟨m, hm, Nat.le_trans hda ham⟩
+    · obtain ⟨m, hm, hpm⟩ := (maxDue_bounds s k).2 prior hprior
+      exact ⟨m, hm, Nat.le_trans hdp hpm⟩
+  obtain ⟨m, hmax, hdm⟩ := hm
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  have hmono : s.clock ≤ now := by
+    rename_i hg
+    exact hg.2.2.1
+  subst t
+  cases clockTrusted with
+  | true =>
+    have hnm : now ≤ m := Nat.le_trans live hdm
+    refine ⟨m, ?_, hdm, fun h => by simp at h, ?_⟩
+    · cases k <;> simp [hmax, quiesceAt, guard, hnm]
+    · rintro rfl
+      simp [finishShutdown, Journal.needsOwner, guard, hmax, quiesceAt, hnm]
+  | false =>
+    have hcm : s.clock ≤ m := Nat.le_trans live hdm
+    have hsub : d - s.clock ≤ m - s.clock := Nat.sub_le_sub_right hdm s.clock
+    refine ⟨now + (m - s.clock), ?_, by omega, fun _ => Nat.add_le_add_left hsub now, ?_⟩
+    · cases k <;> simp [hmax, quiesceAt, guard, hcm]
+    · rintro rfl
+      simp [finishShutdown, Journal.needsOwner, guard, hmax, quiesceAt, hcm]
+
+/-- Upper-bound, physical lower-bound, and clearing theorem for `quiesceUntil`/`quiesceStopUntil`
+across `restoreBoot` on the shared monotonic Unix-millisecond clock. -/
+theorem restore_barrier_upper_bound (s t : Journal) (auth clockTrusted : Bool)
+    (b now f rawMax : Nat) (k : Kind) (hmax : maxDue s k = some rawMax)
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    let bar := match k with | .start => t.quiesceUntil | .stop => t.quiesceStopUntil
+    (rawMax < s.clock → bar = none) ∧
+    (clockTrusted = true → rawMax < now → bar = none) ∧
+    (∀ q, bar = some q → rawMax ≤ q ∧ q ≤ now + (rawMax - s.clock)) := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  have hmono : s.clock ≤ now := by
+    rename_i hg
+    exact hg.2.2.1
+  subst t
+  cases k <;> simpa [hmax] using quiesceAt_upper_bound s.clock now rawMax clockTrusted hmono
+
+/-- Deadline-bounded corollary for `quiesceUntil`/`quiesceStopUntil`: when every pre-reboot attempt
+and carried barrier of kind `k` lies within `s.clock + D`, any restored barrier stays within
+`now + D` and drops immediately when `clockTrusted = true` and `s.clock + D < now`. -/
+theorem restore_barrier_le_deadline (s t : Journal) (auth clockTrusted : Bool)
+    (b now f D : Nat) (k : Kind)
+    (hPrior : (match k with | .start => s.quiesceUntil | .stop => s.quiesceStopUntil).all
+      (· ≤ s.clock + D) = true)
+    (hAttempts : ∀ a ∈ s.pending ++ s.outbox, a.kind = k → a.due ≤ s.clock + D)
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    let bar := match k with | .start => t.quiesceUntil | .stop => t.quiesceStopUntil
+    (∀ q, bar = some q → q ≤ now + D) ∧
+    (clockTrusted = true → s.clock + D < now → bar = none) := by
+  cases hm : maxDue s k with
+  | none =>
+    simp only [restoreBoot, guard, bind, Option.bind] at ok
+    split at ok <;> simp_all
+    subst t
+    cases k <;> simp [hm, quiesceAt]
+  | some m =>
+    have hle : m ≤ s.clock + D := maxDue_le s k (s.clock + D) hPrior hAttempts m hm
+    have hrem : m - s.clock ≤ D := by omega
+    obtain ⟨_, hclear, hub⟩ := restore_barrier_upper_bound s t auth clockTrusted b now f m k hm ok
+    cases k with
+    | start =>
+      exact ⟨fun q hq => Nat.le_trans (hub q hq).2 (Nat.add_le_add_left hrem now),
+        fun ht hgt => hclear ht (by omega)⟩
+    | stop =>
+      exact ⟨fun q hq => Nat.le_trans (hub q hq).2 (Nat.add_le_add_left hrem now),
+        fun ht hgt => hclear ht (by omega)⟩
+
+/-- Monotonic Unix-millisecond recovery rejects any clock rewind (`now < s.clock`). -/
+theorem restore_rejects_clock_rewind (s : Journal) (auth clockTrusted : Bool) (b now f : Nat)
+    (h : now < s.clock) : restoreBoot s auth clockTrusted b now f = none := by
+  simp [restoreBoot, guard, Nat.not_le.mpr h]
+
+/-- End-to-end transit quiescence soundness across `restoreBoot`: for any pre-reboot packet `c`
+whose `rpcDue` is bounded by `maxDue s c.kind`, once the shared monotonic clock advances strictly
+past the restored barrier (`t' ≥ now`), `applyPeer` drops `c` with zero peer or log mutation. -/
+theorem restore_transit_quiescence_sound (p : Policy) (s t : Journal) (st' : State)
+    (auth clockTrusted : Bool) (b now f d t' : Nat) (c : Call)
+    (ok : restoreBoot s auth clockTrusted b now f = some t)
+    (hmax : maxDue s c.kind = some d) (hdue : c.rpcDue ≤ d) (hnow : now ≤ t')
+    (cleared : (if c.kind == .start then t.quiesceUntil else t.quiesceStopUntil).all (· < t') = true)
+    (htime : t' ≤ st'.now) (hfind : st'.transit.find? (·.id == c.id) = some c) :
+    c.rpcDue < st'.now ∧
+      (applyPeer p st' c.id).peer = st'.peer ∧
+      (applyPeer p st' c.id).log = st'.log := by
+  have hbar : (match c.kind with | .start => t.quiesceUntil | .stop => t.quiesceStopUntil).all
+      (· < t') = true := by
+    cases hk : c.kind <;> simpa [hk] using cleared
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  have hmono : s.clock ≤ now := by
+    rename_i hg
+    exact hg.2.2.1
+  subst t
+  have hlt : c.rpcDue < st'.now := by
+    cases clockTrusted with
+    | true =>
+      by_cases hnd : now ≤ d
+      · have hdlt : d < t' := by
+          cases hk : c.kind <;> rw [hk] at hmax
+          · simpa [hk, hmax, (quiesceAt_cases s.clock now d).2.1 hnd] using hbar
+          · simpa [hk, hmax, (quiesceAt_cases s.clock now d).2.1 hnd] using hbar
+        omega
+      · omega
+    | false =>
+      by_cases hcd : s.clock ≤ d
+      · have hqlt : now + (d - s.clock) < t' := by
+          cases hk : c.kind <;> rw [hk] at hmax
+          · simpa [hk, hmax, (quiesceAt_cases s.clock now d).2.2.2 hcd] using hbar
+          · simpa [hk, hmax, (quiesceAt_cases s.clock now d).2.2.2 hcd] using hbar
+        omega
+      · omega
+  exact ⟨hlt, by simp [applyPeer, hfind, hlt], by simp [applyPeer, hfind, hlt]⟩
+
+/-- Monotonic Unix-millisecond recovery preserves live wire expiries bit-for-bit when
+`clockTrusted = true` and fails closed on finite demand when `clockTrusted = false`. -/
+theorem restore_preserves_wire_expiry (s t : Journal) (auth clockTrusted : Bool)
+    (b now f : Nat) (o' : Options)
+    (ok : restoreBoot s auth clockTrusted b now f = some t)
+    (want : t.demand = some o') :
+    s.demand = some o' ∧ alive now o' = true ∧ (clockTrusted = false → o'.expiry = none) := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok
+  · contradiction
+  · injection ok with ht
+    subst ht
+    dsimp only at want
+    cases hs : s.demand with
+    | none => simp [hs] at want
+    | some o =>
+      cases hct : clockTrusted <;> cases hu : s.untrustedFinite
+      all_goals
+        simp only [hs, hct, hu, Bool.false_or, Bool.true_or, Bool.not_false, Bool.not_true,
+          Bool.false_eq_true, ↓reduceIte, Option.filter_some] at want
+        split at want
+        · cases want
+          rename_i hcond
+          first
+          | exact ⟨rfl, hcond, fun h => by cases h⟩
+          | exact ⟨rfl, by simp [alive, Option.isNone_iff_eq_none.mp hcond],
+              fun _ => Option.isNone_iff_eq_none.mp hcond⟩
+        · cases want
+
+/-- Already-expired finite demand (`e < now`, including `e < s.clock ≤ now`) is never revived by
+`restoreBoot` regardless of `clockTrusted`. -/
+theorem restore_retires_expired_demand (s t : Journal) (auth clockTrusted : Bool)
+    (b now f e : Nat) (o : Options)
+    (want : s.demand = some o) (fin : o.expiry = some e) (expired : e < now)
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    t.demand = none := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  subst t
+  cases clockTrusted <;> cases s.untrustedFinite <;> simp [alive, fin, Nat.not_le.mpr expired]
+
+/-- Clearing an expired pre-reboot stop barrier while demand survives and no stop is owed clears
+the barrier, bumps `command`, drops stale outbox work, and opens `.start` debt so a fresh
+post-quiescence start is authorized. -/
+theorem expired_stop_barrier_refreshes_demand (s : Journal) (now b : Nat) (o : Options)
+    (want : s.demand = some o) (noStop : s.debt ≠ some .stop)
+    (barrier : s.quiesceStopUntil = some b) (past : b < now) :
+    let t := expireCommands s now
+    t.quiesceStopUntil = none ∧ t.debt = some .start ∧ t.command = s.command + 1 ∧
+      t.outbox = [] := by
+  simp [expireCommands, want, noStop, barrier, past]
+
+/-- Pruning an expired unsettled `.stop` attempt (whose reply was lost) while demand survives and
+no stop is owed also fences prior starts and opens `.start` debt. -/
+theorem expired_unsettled_stop_refreshes_demand (s : Journal) (now : Nat) (o : Options)
+    (want : s.demand = some o) (noStop : s.debt ≠ some .stop)
+    (lost : ∃ a ∈ s.pending, a.kind = .stop ∧ (a.boot ≠ s.boot ∨ a.due < now) ∧
+      a.command ∉ s.settled) :
+    let t := expireCommands s now
+    t.debt = some .start ∧ t.command = s.command + 1 ∧ t.outbox = [] := by
+  obtain ⟨a, hmem, hkind, hlate, hunset⟩ := lost
+  have hstop : s.pending.any (fun x => x.kind == .stop && !(x.boot == s.boot && now ≤ x.due) &&
+      !s.settled.contains x.command) = true := by
+    refine List.any_eq_true.mpr ⟨a, hmem, ?_⟩
+    rcases hlate with h | h <;> simp_all
+  simp only [expireCommands, hstop, want]
+  simp [noStop]
+
+/-- Clearing an expired pre-reboot stop barrier with no demand, no start barrier, no pending
+attempts, and no debt creates zero spurious start or stop debt. -/
+theorem expired_stop_barrier_no_spurious_start (s : Journal) (now b : Nat)
+    (empty : s.demand = none) (noDebt : s.debt = none) (noStartBarrier : s.quiesceUntil = none)
+    (noPending : s.pending = []) (barrier : s.quiesceStopUntil = some b) (past : b < now) :
+    let t := expireCommands s now
+    t.quiesceStopUntil = none ∧ t.debt = none ∧ t.command = s.command := by
+  simp [expireCommands, empty, noDebt, noStartBarrier, noPending, barrier, past]
+
+/-- Confirming an attributable superseded `.stop` attempt while newer stop debt is owed records
+its logical command receipt in `settled` while preserving the newer stop debt, command fence,
+and outbox (`req~usubscription-v4-remote-stale-stop-duplicate-no-repair-send~1`). -/
+theorem superseded_stop_under_debt_records_settled (s : Journal) (peer : Peer) (now id : Nat)
+    (echo : Option Uri) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (stale : a.command ≠ s.command) (stop : a.kind = .stop) (owed : s.debt = some .stop)
+    (attr : match peer with
+      | .unordered => echo = some a.topic
+      | .ordered v => v = true ∧ echo.all (· == a.topic) = true) :
+    let t := confirmEffect s peer now id echo g
+    a.command ∈ t.settled ∧ t.debt = some .stop ∧ t.command = s.command ∧
+      t.outbox = s.outbox ∧ t.pending = s.pending.filter (·.id != id) := by
+  cases peer with
+  | unordered =>
+    by_cases hmem : a.command ∈ s.settled <;>
+      simp [confirmEffect, hit, attr, boot, Nat.not_lt.mpr fresh, stale, stop, owed, hmem]
+  | ordered v =>
+    obtain ⟨rfl, hall⟩ := attr
+    by_cases hmem : a.command ∈ s.settled <;>
+      simp [confirmEffect, hit, hall, boot, Nat.not_lt.mpr fresh, stale, stop, owed, hmem]
+
+/-- Confirming an attributable raced current `.stop` on an unordered peer records its logical
+command receipt in `settled` while keeping stop debt, advancing `command`, and clearing the
+outbox so a delayed retry sibling cannot trigger a duplicate repair later. -/
+theorem raced_stop_under_debt_records_settled (s : Journal) (now id : Nat) (g : Options)
+    (a : Attempt) (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot)
+    (fresh : now ≤ a.due) (current : a.command = s.command) (stop : a.kind = .stop)
+    (owed : s.debt = some .stop)
+    (race : (s.pending.filter (·.id != id)).any (·.kind == .start) = true ∨
+      s.quiesceUntil.isSome = true) :
+    let t := confirmEffect s .unordered now id (some a.topic) g
+    a.command ∈ t.settled ∧ t.debt = some .stop ∧ t.command = s.command + 1 ∧
+      t.outbox = [] ∧ t.pending = s.pending.filter (·.id != id) := by
+  rcases race with hpend | hbar
+  · by_cases hmem : s.command ∈ s.settled <;>
+      simp [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, current, stop, owed, hpend, hmem]
+  · by_cases hmem : s.command ∈ s.settled <;>
+      simp [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, current, stop, owed, hbar, hmem]
+
+/-- No start relay may be reserved unless `.start` debt is actively owed. -/
+theorem no_start_without_debt (p : Policy) (s : Journal) (now j h : Nat)
+    (no : s.debt ≠ some .start) : reserveRelay p s now j h .start = none := by
+  simp [reserveRelay, guard, no]
+
+/-- Confirming a sibling attempt of an already-settled logical stop consumes only that attempt
+from `pending` and `outbox` (retaining any remaining physical stop sibling's deadline in
+`quiesceStopUntil` on an unordered peer), advancing `clock` while preserving `command`, `debt`,
+`settled`, `leaseBound`, and unrelated outbox work
+(`req~usubscription-v4-remote-stale-stop-duplicate-no-repair-send~1`). -/
+theorem settled_stop_sibling_no_repair (s : Journal) (peer : Peer) (now id : Nat)
+    (echo : Option Uri) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (stop : a.kind = .stop) (done : a.command ∈ s.settled) (noStop : s.debt ≠ some .stop)
+    (attr : match peer with
+      | .unordered => echo = some a.topic
+      | .ordered v => v = true ∧ echo.all (· == a.topic) = true) :
+    confirmEffect s peer now id echo g =
+      { s with pending := s.pending.filter (·.id != id),
+               outbox := s.outbox.filter (·.id != id),
+               quiesceStopUntil :=
+                 if peer == .unordered then
+                   maxDue { s with pending := s.pending.filter (·.id != id), outbox := [] } .stop
+                 else s.quiesceStopUntil,
+               clock := max s.clock now } := by
+  cases peer with
+  | unordered =>
+    simp [confirmEffect, hit, attr, boot, Nat.not_lt.mpr fresh, stop, done, noStop]
+  | ordered v =>
+    obtain ⟨rfl, hall⟩ := attr
+    simp [confirmEffect, hit, hall, boot, Nat.not_lt.mpr fresh, stop, done, noStop]
+
+/-- An unsettled stale stop on an unordered peer still repairs renewed demand once and marks its
+logical command settled so any later sibling triggers zero additional repairs. -/
+theorem unsettled_stale_stop_repairs_once (s : Journal) (now id : Nat) (g opts : Options)
+    (a : Attempt) (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot)
+    (fresh : now ≤ a.due) (stop : a.kind = .stop) (unsettled : a.command ∉ s.settled)
+    (noStop : s.debt ≠ some .stop) (want : s.demand = some opts) :
+    let z := confirmEffect s .unordered now id (some a.topic) g
+    z.debt = some .start ∧ z.command = s.command + 1 ∧ z.outbox = [] ∧
+      z.settled = a.command :: s.settled := by
+  simp [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, stop, unsettled, noStop, want, repairFor,
+    Option.filter, Option.or]
+
+/-! ### Stop-sibling quiescence, weaker-start expiry, and lease ownership -/
+
+/-- Confirming any attributable `.stop` attempt on an unordered peer records a stop quiescence
+barrier at least as late as every remaining pending `.stop` attempt, across all settlement and
+debt branches. -/
+theorem unordered_stop_records_sibling_barrier (s : Journal) (now id : Nat) (g : Options)
+    (a b : Attempt) (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot)
+    (fresh : now ≤ a.due) (stopA : a.kind = .stop)
+    (memB : b ∈ s.pending) (neB : b.id ≠ id) (stopB : b.kind = .stop) :
+    ∃ q, (confirmEffect s .unordered now id (some a.topic) g).quiesceStopUntil = some q ∧
+      b.due ≤ q := by
+  have hrest : b ∈ s.pending.filter (·.id != id) := List.mem_filter.mpr ⟨memB, by simp [neB]⟩
+  have hmem : b ∈ ({ s with pending := s.pending.filter (·.id != id), outbox := [] } : Journal).pending ++
+      ({ s with pending := s.pending.filter (·.id != id), outbox := [] } : Journal).outbox := by
+    simp [hrest]
+  obtain ⟨q, hq, hle⟩ := (maxDue_bounds
+    { s with pending := s.pending.filter (·.id != id), outbox := [] } .stop).1 b hmem stopB
+  refine ⟨q, ?_, hle⟩
+  simp only [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, stopA, beq_self_eq_true,
+    bne_self_eq_false, decide_false, Bool.not_true, Bool.false_or, Bool.and_true,
+    Bool.false_eq_true, ↓reduceIte]
+  split
+  · split <;> exact hq
+  · split <;> exact hq
+
+/-- Settling a lone `.stop` attempt with no other pending stops and no prior stop barrier leaves
+`quiesceStopUntil = none` (zero spurious post-quiescence refresh). -/
+theorem single_stop_no_spurious_barrier (s : Journal) (now id : Nat) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (stopA : a.kind = .stop) (noPrior : s.quiesceStopUntil = none)
+    (noOther : ∀ b ∈ s.pending, b.id ≠ id → b.kind ≠ .stop) :
+    (confirmEffect s .unordered now id (some a.topic) g).quiesceStopUntil = none := by
+  have hnil : (s.pending.filter (·.id != id)).filter (·.kind == .stop) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro b hb
+    obtain ⟨hmem, hne⟩ := List.mem_filter.mp hb
+    simp [noOther b hmem (by simpa using hne)]
+  have hbar : maxDue { s with pending := s.pending.filter (·.id != id), outbox := [] } .stop =
+      none := by
+    simp [maxDue, hnil, noPrior]
+  simp only [confirmEffect, hit, boot, Nat.not_lt.mpr fresh, stopA, beq_self_eq_true,
+    bne_self_eq_false, decide_false, Bool.not_true, Bool.false_or, Bool.and_true,
+    Bool.false_eq_true, ↓reduceIte]
+  split
+  · split <;> exact hbar
+  · split <;> exact hbar
+
+/-- Pruning an expired superseded `.start` attempt whose grant does not cover live demand
+reopens `.start` debt, advances `command`, and clears the outbox when no stop is owed. -/
+theorem expired_weaker_start_refreshes_demand (s : Journal) (now : Nat) (d : Options)
+    (want : s.demand = some d) (noStop : s.debt ≠ some .stop)
+    (lost : ∃ a ∈ s.pending, a.kind = .start ∧ (a.boot ≠ s.boot ∨ a.due < now) ∧
+      covers a.grant d = false) :
+    let t := expireCommands s now
+    t.debt = some .start ∧ t.command = s.command + 1 ∧ t.outbox = [] := by
+  obtain ⟨a, hmem, hkind, hlate, hweak⟩ := lost
+  simp [expireCommands, want, noStop]
+  refine ⟨fun _ _ _ hall => by simp [hall a hmem hkind hlate] at hweak,
+    fun _ _ _ => ⟨a, hmem, hkind, hlate, hweak⟩,
+    fun _ _ _ hall => by simp [hall a hmem hkind hlate] at hweak⟩
+
+/-- Control: an expired superseded `.start` whose grant already covers live demand creates no
+spurious refresh when no barrier, unsettled current command, or unsettled stop expired. -/
+theorem expired_covering_start_no_spurious_refresh (s : Journal) (now : Nat) (d : Options)
+    (want : s.demand = some d) (clear : s.debt = none)
+    (noStartBarrier : s.quiesceUntil = none) (noStopBarrier : s.quiesceStopUntil = none)
+    (noCurrentExpired : ∀ a ∈ s.pending, a.command = s.command → a.command ∉ s.settled →
+      a.boot = s.boot ∧ now ≤ a.due)
+    (noUnsettledStop : ∀ a ∈ s.pending, a.kind = .stop → a.command ∉ s.settled →
+      a.boot = s.boot ∧ now ≤ a.due)
+    (allCovering : ∀ a ∈ s.pending, a.kind = .start → (a.boot ≠ s.boot ∨ a.due < now) →
+      covers a.grant d = true) :
+    let t := expireCommands s now
+    t.debt = none ∧ t.command = s.command := by
+  have h1 : ∀ x ∈ s.pending, x.kind = .stop → (¬x.boot = s.boot ∨ x.due < now) →
+      x.command ∈ s.settled := by
+    intro x hx hk hlate
+    by_cases hns : x.command ∈ s.settled
+    · exact hns
+    · obtain ⟨hb, hd⟩ := noUnsettledStop x hx hk hns
+      rcases hlate with h | h <;> omega
+  have h2 : ∀ x ∈ s.pending, x.command = s.command → (¬x.boot = s.boot ∨ x.due < now) →
+      x.command ∈ s.settled := by
+    intro x hx hc hlate
+    by_cases hns : x.command ∈ s.settled
+    · exact hns
+    · obtain ⟨hb, hd⟩ := noCurrentExpired x hx hc hns
+      rcases hlate with h | h <;> omega
+  simp [expireCommands, want, clear, noStartBarrier, noStopBarrier]
+  refine ⟨?_, h1, allCovering⟩
+  split
+  · rename_i h
+    rcases h with ⟨x, hx, ⟨hk, hlate⟩, hns⟩ | ⟨x, hx, ⟨hk, hlate⟩, hcov⟩
+    · exact False.elim (hns (h1 x hx hk hlate))
+    · simp [allCovering x hx hk hlate] at hcov
+  · split
+    · rename_i h
+      obtain ⟨x, hx, ⟨hc, hlate⟩, hns⟩ := h
+      exact False.elim (hns (h2 x hx hc hlate))
+    · rfl
+
+/-- Stop-priority control: an expired weaker `.start` never displaces active `.stop` debt; it
+fences the stop command and preserves `debt = some .stop`. -/
+theorem expired_weaker_start_keeps_stop (s : Journal) (now : Nat) (d : Options)
+    (owed : s.debt = some .stop)
+    (lost : ∃ a ∈ s.pending, a.kind = .start ∧ (a.boot ≠ s.boot ∨ a.due < now) ∧
+      covers a.grant d = false) :
+    let t := expireCommands s now
+    t.debt = some .stop ∧ t.command = s.command + 1 ∧ t.outbox = [] := by
+  obtain ⟨a, hmem, hkind, hlate, _⟩ := lost
+  exact expired_start_fences_stop s now owed ⟨a, hmem, hkind, hlate⟩
+
+/-- Any non-empty remote lease bound blocks ownerless shutdown even after listeners drain. -/
+theorem leaseBound_blocks_shutdown (s : Journal) (l c : Nat) (held : s.leaseBound ≠ .none) :
+    finishShutdown s l c none = none := by
+  simp [finishShutdown, Journal.needsOwner, guard, held, bind, Option.bind]
+  split <;> rfl
+
+/-- Reserving a remote `.start` retains the pending attempt and blocks ownerless shutdown. -/
+theorem reserve_start_blocks_shutdown (p : Policy) (s t : Journal) (now j h : Nat)
+    (ok : reserveRelay p s now j h .start = some t) :
+    finishShutdown t 0 0 none = none := by
+  simp only [reserveRelay, guard, bind, Option.bind] at ok
+  split at ok
+  · cases ok
+  · cases hr : relay p.version p.host p.localInstance p.peerInstance p.topic .start
+      (s.demand.getD {}) p.rpcDeadline with
+    | none => simp [hr] at ok
+    | some r =>
+      simp [hr] at ok
+      subst t
+      simp [finishShutdown, Journal.needsOwner, guard]
+
+/-- Confirming an attributable `.start` attempt joins the confirmed grant's expiry into
+`leaseBound` across both stop-debt and normal branches. -/
+theorem confirm_start_joins_leaseBound (s : Journal) (peer : Peer) (now id : Nat)
+    (echo : Option Uri) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (start : a.kind = .start)
+    (attr : match peer with
+      | .unordered => echo = some a.topic
+      | .ordered v => v = true ∧ echo.all (· == a.topic) = true) :
+    (confirmEffect s peer now id echo g).leaseBound =
+      s.leaseBound.join (LeaseBound.ofOptions g) := by
+  cases peer with
+  | unordered =>
+    simp only [confirmEffect, hit, attr, boot, Nat.not_lt.mpr fresh, start, beq_self_eq_true,
+      bne_self_eq_false, decide_false, Bool.not_true, Bool.false_or, Bool.and_true,
+      Bool.false_eq_true, ↓reduceIte]
+    split
+    · split <;> rfl
+    · split
+      · contradiction
+      · rfl
+  | ordered v =>
+    obtain ⟨rfl, hall⟩ := attr
+    simp only [confirmEffect, hit, hall, boot, Nat.not_lt.mpr fresh, start, beq_self_eq_true,
+      bne_self_eq_false, decide_false, Bool.not_true, Bool.false_or, Bool.and_true,
+      Bool.false_eq_true, ↓reduceIte]
+    split
+    · split <;> rfl
+    · split
+      · contradiction
+      · rfl
+
+/-- Confirming a shorter finite grant never lowers an older longer confirmed finite lease bound. -/
+theorem confirm_finite_preserves_longer_grant (s : Journal) (peer : Peer) (now id e1 e2 : Nat)
+    (echo : Option Uri) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (start : a.kind = .start) (prior : s.leaseBound = .finite e1) (short : g.expiry = some e2)
+    (longer : e2 ≤ e1)
+    (attr : match peer with
+      | .unordered => echo = some a.topic
+      | .ordered v => v = true ∧ echo.all (· == a.topic) = true) :
+    (confirmEffect s peer now id echo g).leaseBound = .finite e1 := by
+  rw [confirm_start_joins_leaseBound s peer now id echo g a hit boot fresh start attr,
+    prior, LeaseBound.ofOptions, short]
+  simp [LeaseBound.join, Nat.max_eq_left longer]
+
+/-- Losing an unconfirmed `.start` attempt or clearing a pre-reboot start barrier promotes
+`leaseBound` to `.indefinite` until a post-quiescence stop confirms. -/
+theorem expire_start_sets_indefinite_leaseBound (s : Journal) (now : Nat)
+    (lost : s.quiesceUntil.any (· < now) = true ∨
+      ∃ a ∈ s.pending, a.kind = .start ∧ (a.boot ≠ s.boot ∨ a.due < now)) :
+    (expireCommands s now).leaseBound = .indefinite := by
+  have hex : (s.quiesceUntil.any (· < now) ||
+      s.pending.any (fun a => a.kind == .start && !(a.boot == s.boot && now ≤ a.due))) = true := by
+    rcases lost with h | ⟨a, hmem, hk, hlate⟩
+    · simp [h]
+    · simp only [Bool.or_eq_true]
+      right
+      refine List.any_eq_true.mpr ⟨a, hmem, ?_⟩
+      rcases hlate with h | h <;> simp_all
+  simp only [expireCommands, hex, ↓reduceIte]
+
+private theorem needsOwner_settled_stops (s : Journal) (noDebt : s.debt = none)
+    (noDemand : s.demand = none) (noBar : s.quiesceUntil = none) (noLease : s.leaseBound = .none)
+    (untracked : s.tracked = false)
+    (hp : ∀ a ∈ s.pending, a.kind = .stop ∧ a.command ∈ s.settled)
+    (ho : ∀ a ∈ s.outbox, a.kind = .stop ∧ a.command ∈ s.settled) :
+    s.needsOwner = false := by
+  simp [Journal.needsOwner, noDebt, noDemand, noBar, noLease, untracked]
+  exact ⟨fun a ha => ⟨by simp [(hp a ha).1], (hp a ha).2⟩,
+    fun a ha => ⟨by simp [(ho a ha).1], (ho a ha).2⟩⟩
+
+/-- Aging strictly past a proven finite lease bound with no pending starts, no start barrier, no
+prior stop debt, no surviving holders or service leases, and no unsettled stops retires
+`leaseBound` to `.none` and permits ownerless shutdown. -/
+theorem finite_lease_expires_cleanly (p : Policy) (s : Journal) (st : State) (now e : Nat)
+    (bound : s.leaseBound = .finite e) (past : e < now)
+    (noStarts : s.pending.any (·.kind == .start) = false) (noBar : s.quiesceUntil = none)
+    (noStop : s.debt ≠ some .stop) (consistent : s.demand = none → s.debt = none)
+    (noDemand : s.demand.any (alive now) = false)
+    (noResidual : st.leases.any (alive now ·.options) = false)
+    (forward : st.now ≤ now) (drained : (advance p st now).holders = [])
+    (settledPend : ∀ a ∈ s.pending, a.kind = .stop ∧ a.command ∈ s.settled)
+    (settledOut : ∀ a ∈ s.outbox, a.kind = .stop ∧ a.command ∈ s.settled) :
+    let t := (ageIntent p s st now).1
+    t.leaseBound = .none ∧ t.debt = none ∧ finishShutdown t 0 0 none = some none := by
+  have hret : s.leaseBound.retire now = .none := by simp [bound, LeaseBound.retire, past]
+  have hdrain : (advance p (reconcileState p s st) now).holders = [] :=
+    advance_reconcile_empty p s st now drained
+  have hexp : expiryStopDue p (reconcileState p s st) now = false := by
+    have hleases : (reconcileState p s st).leases = st.leases := by
+      unfold reconcileState
+      dsimp only
+      split
+      · unfold retire persist
+        split <;> rfl
+      · rfl
+    simp [expiryStopDue, hleases, noResidual]
+  have hres : residualRelease p s st (advance p (reconcileState p s st) now) now = false := by
+    simp [residualRelease, bound, LeaseBound.activeAt, Nat.not_le.mpr past, noDemand, noResidual]
+  have hdem :
+      ((advance p (reconcileState p s st) now).demand p).filter (·.status != .off) = [] := by
+    simp [State.demand, hdrain]
+  have hstep : (ageIntent p s st now).1 =
+      if s.debt == some .stop || none == s.demand then
+        { s with demand := none, tracked := false, trackedIndefinite := false,
+                 untrustedFinite := false, leaseBound := .none, clock := max s.clock now }
+      else
+        { s with command := s.command + 1, demand := none, tracked := false,
+                 trackedIndefinite := false, untrustedFinite := false, outbox := [],
+                 leaseBound := .none, clock := max s.clock now, debt := none } := by
+    unfold ageIntent updateIntent
+    simp only [Nat.not_lt.mpr forward, ↓reduceIte]
+    rw [residualRelease_retire]
+    simp only [noStarts, Bool.not_false, noBar, Option.isNone_none, Bool.and_self, ↓reduceIte,
+      hret, hexp, hres, Bool.or_self, hdem, List.isEmpty_nil, hdrain, Bool.not_true,
+      Bool.true_and, Bool.false_eq_true, Option.map_none, List.any_nil]
+  by_cases hnone : s.demand = none
+  · have hd : s.debt = none := consistent hnone
+    have ht : (ageIntent p s st now).1 =
+        { s with demand := none, tracked := false, trackedIndefinite := false,
+                 untrustedFinite := false, leaseBound := .none, clock := max s.clock now } := by
+      simpa [hnone] using hstep
+    have hown : (ageIntent p s st now).1.needsOwner = false := by
+      rw [ht]
+      exact needsOwner_settled_stops _ hd rfl noBar rfl rfl settledPend settledOut
+    exact ⟨by simp [ht], by simp [ht, hd], by simp [finishShutdown, guard, hown]⟩
+  · have hne : (none == s.demand) = false := by
+      cases hs : s.demand with
+      | none => exact absurd hs hnone
+      | some _ => rfl
+    have hns : (s.debt == some .stop) = false := by simp [noStop]
+    have ht : (ageIntent p s st now).1 =
+        { s with command := s.command + 1, demand := none, tracked := false,
+                 trackedIndefinite := false, untrustedFinite := false, outbox := [],
+                 leaseBound := .none, clock := max s.clock now, debt := none } := by
+      simpa [hns, hne] using hstep
+    have hown : (ageIntent p s st now).1.needsOwner = false := by
+      rw [ht]
+      exact needsOwner_settled_stops _ rfl rfl noBar rfl rfl settledPend (by simp)
+    exact ⟨by simp [ht], by simp [ht], by simp [finishShutdown, guard, hown]⟩
+
+/-- Authenticated recovery never forgets an uncertain start, an indefinite lease, or a live
+finite lease bound across reboot, and blocks ownerless shutdown on the new boot. -/
+theorem restore_preserves_leaseBound (s t : Journal) (auth clockTrusted : Bool) (b now f : Nat)
+    (possible : (∃ a ∈ s.pending, a.kind = .start) ∨ (∃ a ∈ s.outbox, a.kind = .start) ∨
+      s.quiesceUntil.isSome = true ∨ s.leaseBound = .indefinite ∨
+      (∃ e, s.leaseBound = .finite e ∧ (if clockTrusted then now ≤ e else s.clock ≤ e)))
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    t.leaseBound ≠ .none ∧ finishShutdown t 0 0 none = none := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  subst t
+  rcases possible with hp | ho | hb | hind | ⟨e, hfin, hlive⟩
+  · have hP : ((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨ ∃ x, x ∈ s.outbox ∧ x.kind = .start) ∨
+        s.quiesceUntil.isSome = true := Or.inl (Or.inl hp)
+    simp [hP, finishShutdown, Journal.needsOwner, guard]
+  · have hP : ((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨ ∃ x, x ∈ s.outbox ∧ x.kind = .start) ∨
+        s.quiesceUntil.isSome = true := Or.inl (Or.inr ho)
+    simp [hP, finishShutdown, Journal.needsOwner, guard]
+  · have hP : ((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨ ∃ x, x ∈ s.outbox ∧ x.kind = .start) ∨
+        s.quiesceUntil.isSome = true := Or.inr hb
+    simp [hP, finishShutdown, Journal.needsOwner, guard]
+  · by_cases hP : ((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨ ∃ x, x ∈ s.outbox ∧ x.kind = .start) ∨
+        s.quiesceUntil.isSome = true
+    · simp [hP, finishShutdown, Journal.needsOwner, guard]
+    · simp [hP, hind, finishShutdown, Journal.needsOwner, guard]
+  · by_cases hP : ((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨ ∃ x, x ∈ s.outbox ∧ x.kind = .start) ∨
+        s.quiesceUntil.isSome = true
+    · simp [hP, finishShutdown, Journal.needsOwner, guard]
+    · cases clockTrusted with
+      | true =>
+        simp only [↓reduceIte] at hlive
+        simp [hP, hfin, (quiesceAt_cases s.clock now e).2.1 hlive, finishShutdown,
+          Journal.needsOwner, guard]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at hlive
+        simp [hP, hfin, (quiesceAt_cases s.clock now e).2.2.2 hlive, finishShutdown,
+          Journal.needsOwner, guard]
+
+/-- Rebooting after a confirmed finite lease with no uncertain starts retires `leaseBound` to
+`.none` whenever the finite lease expired before crash (`e < s.clock`) or before a trusted boot
+clock (`clockTrusted = true` and `e < now`). -/
+theorem restore_retires_expired_finite_lease (s t : Journal) (auth clockTrusted : Bool)
+    (b now f e : Nat)
+    (noPendStart : s.pending.any (·.kind == .start) = false)
+    (noOutStart : s.outbox.any (·.kind == .start) = false)
+    (noBar : s.quiesceUntil = none)
+    (fin : s.leaseBound = .finite e)
+    (expired : e < s.clock ∨ (clockTrusted = true ∧ e < now))
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    t.leaseBound = .none := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  have hmono : s.clock ≤ now := by
+    rename_i hg
+    exact hg.2.2.1
+  have hnoSt : ¬((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨
+      ∃ x, x ∈ s.outbox ∧ x.kind = .start) := by
+    rintro (⟨x, hx, hk⟩ | ⟨x, hx, hk⟩)
+    · exact noPendStart x hx hk
+    · exact noOutStart x hx hk
+  subst t
+  rcases expired with hlt | ⟨rfl, hlt⟩
+  · cases clockTrusted with
+    | true =>
+      simp [hnoSt, (quiesceAt_cases s.clock now e).1 (Nat.lt_of_lt_of_le hlt hmono)]
+    | false =>
+      simp [hnoSt, (quiesceAt_cases s.clock now e).2.2.1 hlt]
+  · simp [hnoSt, (quiesceAt_cases s.clock now e).1 hlt]
+
+/-- Rebooting with surviving indefinite demand and only already-settled stop siblings does NOT
+resurrect logical `.stop` debt; it opens `.start` debt instead so active coverage is not revoked. -/
+theorem restore_settled_stop_no_revocation (s t : Journal) (auth clockTrusted : Bool)
+    (b now f : Nat) (o : Options)
+    (noStop : s.debt ≠ some .stop)
+    (indef : s.demand = some o) (noExp : o.expiry = none)
+    (settledPend : ∀ a ∈ s.pending, a.kind = .stop → a.command ∈ s.settled)
+    (settledOut : ∀ a ∈ s.outbox, a.kind = .stop → a.command ∈ s.settled)
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    t.debt = some .start := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  subst t
+  cases clockTrusted <;> cases s.untrustedFinite <;> simp [alive, noExp] <;>
+    exact ⟨settledPend, settledOut⟩
+
+/-- Settled stop retry siblings with no demand, no lease bound, no start barrier, and no active
+debt allow ownerless shutdown both before and after reboot. -/
+theorem settled_stop_no_demand_allows_shutdown (s t : Journal) (auth clockTrusted : Bool)
+    (b now f : Nat)
+    (noDebt : s.debt = none) (noDemand : s.demand = none) (noBar : s.quiesceUntil = none)
+    (noLease : s.leaseBound = .none) (untracked : s.tracked = false)
+    (settledPend : ∀ a ∈ s.pending, a.kind = .stop ∧ a.command ∈ s.settled)
+    (settledOut : ∀ a ∈ s.outbox, a.kind = .stop ∧ a.command ∈ s.settled)
+    (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    finishShutdown s 0 0 none = some none ∧
+      t.debt = none ∧ finishShutdown t 0 0 none = some none := by
+  have hS : finishShutdown s 0 0 none = some none := by
+    have hown := needsOwner_settled_stops s noDebt noDemand noBar noLease untracked
+      settledPend settledOut
+    simp [finishShutdown, guard, hown]
+  refine ⟨hS, ?_⟩
+  have hmax : maxDue s .start = none := by
+    have hnil : (s.pending ++ s.outbox).filter (·.kind == .start) = [] := by
+      rw [List.filter_eq_nil_iff]
+      intro a ha
+      rcases List.mem_append.mp ha with h | h
+      · simp [(settledPend a h).1]
+      · simp [(settledOut a h).1]
+    simp [maxDue, hnil, noBar]
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  subst t
+  have hnoU : ¬((∃ x, x ∈ s.pending ∧ x.kind = .stop ∧ x.command ∉ s.settled) ∨
+      ∃ x, x ∈ s.outbox ∧ x.kind = .stop ∧ x.command ∉ s.settled) := by
+    rintro (⟨x, hx, _, hns⟩ | ⟨x, hx, _, hns⟩)
+    · exact hns (settledPend x hx).2
+    · exact hns (settledOut x hx).2
+  have hnoSt : ¬((∃ x, x ∈ s.pending ∧ x.kind = .start) ∨
+      ∃ x, x ∈ s.outbox ∧ x.kind = .start) := by
+    rintro (⟨x, hx, hk⟩ | ⟨x, hx, hk⟩)
+    · exact absurd hk (by simp [(settledPend x hx).1])
+    · exact absurd hk (by simp [(settledOut x hx).1])
+  exact ⟨by simp [quiesceAt, hnoU],
+    by simp [finishShutdown, Journal.needsOwner, guard, quiesceAt, hnoU, hnoSt]⟩
+
+/-- A conclusive current `.stop` confirmation clears `leaseBound` to `.none`, allowing ownerless
+shutdown once no other recovery obligations remain. -/
+theorem conclusive_stop_clears_leaseBound (s : Journal) (peer : Peer) (now id : Nat)
+    (echo : Option Uri) (g : Options) (a : Attempt)
+    (hit : s.pending.filter (·.id == id) = [a]) (boot : a.boot = s.boot) (fresh : now ≤ a.due)
+    (current : a.command = s.command) (stop : a.kind = .stop) (owed : s.debt = some .stop)
+    (unsettled : a.command ∉ s.settled)
+    (noStart : (s.pending.filter (·.id != id)).any (·.kind == .start) = false)
+    (noBar : s.quiesceUntil = none)
+    (attr : match peer with
+      | .unordered => echo = some a.topic
+      | .ordered v => v = true ∧ echo.all (· == a.topic) = true) :
+    (confirmEffect s peer now id echo g).leaseBound = .none := by
+  rw [current] at unsettled
+  cases peer with
+  | unordered =>
+    simp [confirmEffect, hit, attr, boot, Nat.not_lt.mpr fresh, current, stop, owed, unsettled,
+      noStart, noBar]
+  | ordered v =>
+    obtain ⟨rfl, hall⟩ := attr
+    simp [confirmEffect, hit, hall, boot, Nat.not_lt.mpr fresh, current, stop, owed, unsettled,
+      noStart, noBar]
+
+/-- When holders drain (including after a direct survivor leaves or expires, or after a reset
+clears holders while restored demand remains), an active remote lease bound triggers residual
+release on either ordered or unordered peers. -/
+theorem leaseBound_residual_release (p : Policy) (s : Journal) (before after : State)
+    (now : Nat) (remote : p.remote = true) (sent : s.next ≠ 0)
+    (noStart : s.pending.any (·.kind == .start) = false)
+    (hadHolder : before.holders.isEmpty = false ∨ s.demand.isSome = true ∨ s.tracked = true)
+    (empty : after.holders.isEmpty = true) (held : s.leaseBound.activeAt now = true) :
+    residualRelease p s before after now = true := by
+  rcases hadHolder with h | h | h <;>
+    simp [residualRelease, remote, sent, noStart, h, empty, held]
+
+/-- After `restoreBoot` carries an active remote lease bound with restored demand or a tracked
+holder onto an empty `reset` service state, `ageIntent` opens `.stop` debt and blocks ownerless
+shutdown rather than silently dropping the lease. -/
+theorem restore_reset_age_owes_stop (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (remote : p.remote = true) (sent : s.next ≠ 0)
+    (held : s.leaseBound.activeAt now = true)
+    (had : s.demand.isSome = true ∨ s.tracked = true) (noPend : s.pending = [])
+    (cleared : st.holders = []) (forward : st.now ≤ now) :
+    let t := (ageIntent p s st now).1
+    t.debt = some .stop ∧ finishShutdown t 0 0 none = none := by
+  have hEmpty : (advance p (reconcileState p s st) now).holders.isEmpty = true := by
+    rw [advance_holders, reconcileState_holders]
+    simp [cleared]
+  have hRes : residualRelease p s st (advance p (reconcileState p s st) now) now = true := by
+    rcases had with h | h <;> simp [residualRelease, remote, sent, noPend, h, hEmpty, held]
+  have hDebt : (ageIntent p s st now).1.debt = some .stop :=
+    (age_agrees p s st now forward).2.mpr (Or.inr (by simp [hRes]))
+  exact ⟨hDebt, stop_blocks_shutdown _ 0 0 hDebt⟩
+
+/-- Direct-only control: a journal that never issued a remote relay owes no residual stop and
+permits ownerless shutdown once idle. -/
+theorem direct_only_no_stop (p : Policy) (s : Journal) (before after : State) (now : Nat)
+    (unsent : s.next = 0) (noLease : s.leaseBound = .none) (noDebt : s.debt = none)
+    (noDemand : s.demand = none) (noPend : s.pending = []) (noOut : s.outbox = [])
+    (noBar : s.quiesceUntil = none) :
+    residualRelease p s before after now = false ∧ finishShutdown s 0 0 none = some none := by
+  simp [residualRelease, finishShutdown, Journal.needsOwner, guard, unsent, noLease, noDebt,
+    noDemand, noPend, noOut, noBar]
+
+/-! ### Restart survivor preservation and untrusted finite-demand reconciliation -/
+
+/-- A trusted reboot (or untrusted reboot with an indefinite tracked holder) without prior stop
+debt or live peer demand never fabricates a `.stop`, while keeping `tracked = true` and recovery
+ownership whenever residual upstream coverage remains. -/
+theorem restore_tracked_no_spurious_stop (p : Policy) (s t : Journal) (auth clockTrusted : Bool)
+    (b now now' f j h : Nat) (noStop : s.debt ≠ some .stop)
+    (settledPend : ∀ a ∈ s.pending, a.kind = .stop → a.command ∈ s.settled)
+    (settledOut : ∀ a ∈ s.outbox, a.kind = .stop → a.command ∈ s.settled)
+    (tracked : s.tracked = true)
+    (survives : (clockTrusted = true ∧ s.untrustedFinite = false) ∨ s.trackedIndefinite = true)
+    (noDemand : t.demand = none) (ok : restoreBoot s auth clockTrusted b now f = some t) :
+    t.debt = none ∧ reserveRelay p t now' j h .stop = none ∧
+      (t.quiesceUntil.isSome = true ∨ t.leaseBound ≠ .none →
+        t.tracked = true ∧ finishShutdown t 0 0 none = none) := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok
+  · contradiction
+  · injection ok with ht
+    subst ht
+    dsimp only at noDemand ⊢
+    have hstop : (s.debt == some .stop ||
+        s.pending.any (fun a => a.kind == .stop && !s.settled.contains a.command) ||
+        s.outbox.any (fun a => a.kind == .stop && !s.settled.contains a.command)) = false := by
+      simp [noStop]
+      exact ⟨settledPend, settledOut⟩
+    have hkeep : (if !(s.untrustedFinite || !clockTrusted) then s.tracked
+        else s.tracked && s.trackedIndefinite) = true := by
+      rcases survives with ⟨hct, hu⟩ | hind <;> simp_all
+    generalize quiesceAt s.clock now clockTrusted (maxDue s .start) = q at *
+    generalize (if (s.pending.any (·.kind == .start) || s.outbox.any (·.kind == .start) ||
+        s.quiesceUntil.isSome) = true then LeaseBound.indefinite
+      else match s.leaseBound with
+      | .finite e => (quiesceAt s.clock now clockTrusted (some e)).elim .none .finite
+      | b => b) = lb at *
+    simp only [hstop, noDemand, hkeep, Bool.false_eq_true, ↓reduceIte, Option.isSome_none,
+      Bool.false_or, Bool.true_and, Bool.not_and_self]
+    refine ⟨trivial, by simp [reserveRelay, guard], fun hcov => ?_⟩
+    rcases hcov with hq | hl
+    · exact ⟨by simp [hq], by simp [finishShutdown, Journal.needsOwner, guard, hq]⟩
+    · exact ⟨by simp [hl], by simp [finishShutdown, Journal.needsOwner, guard, hl]⟩
+
+/-- Aging after a restart without prior stop debt never fabricates a `.stop` while any
+reconciled holder survives at `now`. -/
+theorem age_surviving_holder_no_stop (p : Policy) (s : Journal) (st : State) (now j cap : Nat)
+    (noStop : s.debt ≠ some .stop) (forward : st.now ≤ now)
+    (survives : ∃ h ∈ (reconcileState p s st).holders, alive now h.options = true) :
+    let t := (ageIntent p s st now).1
+    t.debt ≠ some .stop ∧ t.tracked = true ∧ reserveRelay p t now j cap .stop = none := by
+  obtain ⟨h, hmem, hal⟩ := survives
+  have hne : ((reconcileState p s st).holders.filter (alive now ·.options)).isEmpty = false :=
+    List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_mem (List.mem_filter.mpr ⟨hmem, hal⟩))
+  have hadv : (advance p (reconcileState p s st) now).holders.isEmpty = false := by
+    rw [advance_holders]
+    exact hne
+  have hnd : (ageIntent p s st now).1.debt ≠ some .stop := fun hd =>
+    (age_agrees p s st now forward).2.mp hd |>.elim noStop
+      (by simp [expiryStopDue, residualRelease, hne, hadv])
+  exact ⟨hnd, by simpa [hadv] using (ageIntent_fields p s st now forward).2.1,
+    no_stop_without_debt p _ now j cap hnd⟩
+
+/-- An untrusted reboot marks `untrustedFinite = true` and refuses any `.start` relay until
+directory reconciliation drops unvalidated pre-boot finite rows. -/
+theorem restore_untrusted_blocks_start (p : Policy) (s t : Journal) (auth : Bool)
+    (b now now' f j h : Nat) (ok : restoreBoot s auth false b now f = some t) :
+    t.untrustedFinite = true ∧ reserveRelay p t now' j h .start = none := by
+  simp only [restoreBoot, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  subst t
+  exact ⟨rfl, by simp [reserveRelay, guard]⟩
+
+/-- Reconciling after an untrusted reboot drops pre-boot finite holders from `State.holders`,
+clears `untrustedFinite`, and when only finite holders were stored drains the directory and
+invalidates reusable coverage and active starts. -/
+theorem age_untrusted_drops_finite (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (untrusted : s.untrustedFinite = true) (forward : st.now ≤ now) :
+    let r := ageIntent p s st now
+    r.1.untrustedFinite = false ∧ (∀ h ∈ r.2.holders, h.options.expiry = none) ∧
+      ((∀ h ∈ st.holders, h.options.expiry.isSome = true) →
+        r.2.holders = [] ∧ r.2.established = none ∧ r.2.remoteStatus = .off ∧
+          currentStart r.2 = none ∧ r.1.demand = none ∧ r.1.tracked = false) := by
+  have hf := ageIntent_fields p s st now forward
+  have hst := (age_agrees p s st now forward).1
+  have hadvHold : (ageIntent p s st now).2.holders = (advance p (reconcileState p s st) now).holders := by
+    rw [hst]; split <;> rfl
+  have hhold : (ageIntent p s st now).2.holders =
+      (st.holders.filter (·.options.expiry.isNone)).filter (alive now ·.options) := by
+    rw [hadvHold, advance_holders, reconcileState_holders, untrusted]; rfl
+  refine ⟨hf.1, fun h hm => by
+    rw [hhold] at hm
+    exact Option.isNone_iff_eq_none.mp (List.mem_filter.mp (List.mem_filter.mp hm).1).2, fun hfin => ?_⟩
+  have hnil : st.holders.filter (·.options.expiry.isNone) = [] :=
+    List.filter_eq_nil_iff.mpr fun h hm => by
+      cases he : h.options.expiry with
+      | none => exact absurd (hfin h hm) (by simp [he])
+      | some _ => simp
+  have ha : (ageIntent p s st now).2.holders = [] := by simp [hhold, hnil]
+  have ha' : (advance p (reconcileState p s st) now).holders = [] := by rwa [← hadvHold]
+  have hbase : (reconcileState p s st).holders = [] ∧ (reconcileState p s st).established = none ∧
+      (reconcileState p s st).remoteStatus = .off ∧ ∀ c ∈ (reconcileState p s st).calls, c.kind = .stop := by
+    simp [reconcileState, untrusted, hnil, retire, persist, State.demand]
+  have hadv : (advance p (reconcileState p s st) now).established = none ∧
+      (advance p (reconcileState p s st) now).remoteStatus = .off ∧
+      currentStart (advance p (reconcileState p s st) now) = none := by
+    simp [advance, expiryStopDue, ageAll, hbase.1, hbase.2.1, hbase.2.2.1, retire, persist,
+      State.demand, currentStart, List.find?_eq_none]
+    intro c hc _
+    simp [hbase.2.2.2 c hc]
+  have hout : (ageIntent p s st now).2.established = none ∧
+      (ageIntent p s st now).2.remoteStatus = .off ∧ currentStart (ageIntent p s st now).2 = none := by
+    rw [hst]
+    split
+    · exact ⟨rfl, rfl, hadv.2.2⟩
+    · exact hadv
+  exact ⟨ha, hout.1, hout.2.1, hout.2.2, by simpa [State.demand, ha'] using hf.2.2,
+    by simpa [ha'] using hf.2.1⟩
+
+/-- On an empty directory with cleared coverage, a valid remote `joinWithUri` (including via
+`handleMethod`) emits a fresh wire `.start`, returns `.pending`, and suppresses `sample`. -/
+theorem drained_without_grant_joins_pending (p : Policy) (s : State) (id : Nat)
+    (who key : Uri) (o : Options) (bs : List (Nat × Uri))
+    (empty : s.holders = []) (noEst : s.established = none) (noCur : currentStart s = none)
+    (remote : p.remote = true) (topic : validTopic p.version p.topic = true)
+    (cal : o.validFor .start = true) (ttl : validTTL p.rpcDeadline = true)
+    (ok : p.endpointsValid = true) (caller : p.canonicalCallerUri who = some key)
+    (peer : p.usesPeer key = true) (bound : s.bindHandle id key = some bs)
+    (live : alive s.now o = true) :
+    let u := joinWithUri p s id (some who) o
+    u.read id = .pending ∧ u.log.getLast? = some (.subscribed p.topic .pending) ∧
+      wireSends u = wireSends s ++ [s.next] ∧ (step p u .sample).log = u.log := by
+  let h := renewal s id key o
+  let t : State := { s with handleBindings := bs }
+  let b := persist p t [{ h with status := .pending }]
+  let t' := { b with episode := t.episode + 1 }
+  have hagg : (aggregate p [h]).validFor .start = true := by
+    cases hi : p.indefinite
+    · simpa [aggregate, hi, h, renewal] using cal
+    · simp [aggregate, hi, Options.validFor]
+  have hneed : needsStart p t [h] = true := by
+    have hcur : currentStart t = none := noCur
+    have hest : t.established = none := noEst
+    simp [needsStart, remote, hcur, hest]
+  have hdem : t.demand p = [] := by simp [State.demand, t, empty]
+  have hjoin : joinWithUri p s id (some who) o =
+      { issue p t' .start (aggregate p [h]) with
+        log := (issue p t' .start (aggregate p [h])).log ++ [.subscribed p.topic .pending] } := by
+    have hstep : joinWithUri p s id (some who) o = acceptJoin p t h [] := by
+      simp [joinWithUri, State.caller, topic, cal, ttl, ok, caller, bound, empty, live, t, h]
+    rw [hstep]
+    have huri : h.uri = key := rfl
+    simp [acceptJoin, huri, peer, hneed, hdem, b, t']
+  obtain ⟨r, hr⟩ := Option.isSome_iff_exists.mp
+    (encode_total p ok (newCall p t' .start (aggregate p [h])) hagg)
+  have hset : setAll p t' .pending = t' := by
+    simp [setAll, persist, t', b, t, empty, h, renewal, peer]
+  have hnotices (st : State) (c : Change) :
+      (notices p st c false false).filterMap
+        (fun e => match e with | .transmitted n _ => some n | _ => none) = [] := by
+    unfold notices
+    split <;> simp [List.filterMap_append, List.filterMap_map, Function.comp_def]
+  rw [hjoin]
+  unfold issue
+  dsimp only
+  rw [hr]
+  simp only [beq_self_eq_true, ↓reduceIte, hset]
+  refine ⟨by simp [State.read, t', b, persist, t, empty, h, renewal], by simp, ?_,
+    by simp [step, sample, t', b, persist, t, empty]⟩
+  simp [wireSends, newCall, t', b, persist, t, empty, List.filterMap_append]
+  rw [← List.filterMap_eq_nil_iff]
+  exact hnotices _ _
+
+/-! ### Compact single-clock smoke checks -/
+
+private def v4UnordSix : Policy := { version := .v4, orderedPeer := false, rpcTimeout := some 360000 }
+
+#guard
+  let t0 := 1800000000000
+  let p : Policy := { v4UnordSix with indefinite := false }
+  let fin : Options := { expiry := some (t0 + 5000) }
+  let s : Journal :=
+    ⟨1, 1, 1, some fin, [], [], none, [], true, none, none, .finite (t0 + 5000), t0,
+     false, false⟩
+  restoreBoot s true true 2 (t0 - 1) 1 == none &&
+    (restoreBoot s true true 2 (t0 + 2000) 1).any (fun r =>
+      r.demand == some fin && r.leaseBound == .finite (t0 + 5000) && r.debt == some .start) &&
+    (restoreBoot s true false 2 (t0 + 2000) 1).any (fun r =>
+      r.demand.isNone && r.leaseBound == .finite (t0 + 7000) && r.debt == some .stop &&
+        r.untrustedFinite && finishShutdown r 0 0 none == none) &&
+    (restoreBoot s true true 2 (t0 + 5001) 1).any (fun r =>
+      r.demand.isNone && r.leaseBound == .none && r.debt.isNone &&
+        finishShutdown r 0 0 none == some none) &&
+    (reserveRelay p { s with debt := some .start } (t0 + 5001) 8 8 .start).isNone
+
+#guard
+  let t0 := 1000000000
+  let startA : Attempt := ⟨0, 0, 1, v4UnordSix.topic, .start, {}, t0 + 360000⟩
+  let s : Journal :=
+    ⟨1, 1, 1, none, [startA], [], some .stop, [], false, none, none, .none, t0, false, false⟩
+  (restoreBoot s true true 2 (t0 + 1000) 1).any (fun r =>
+    r.quiesceUntil == some (t0 + 360000) && r.leaseBound == .indefinite &&
+      finishShutdown r 0 0 none == none) &&
+    (restoreBoot s true true 2 (t0 + 360001) 1).any (fun r =>
+      r.quiesceUntil.isNone && r.leaseBound == .indefinite && r.debt == some .stop) &&
+    (restoreBoot s true false 2 (t0 + 1000) 1).any (fun r =>
+      r.quiesceUntil == some (t0 + 361000) &&
+        (restoreBoot (expireCommands r (t0 + 201000)) true false 3 (t0 + 201000) 1).any (fun r2 =>
+          r2.quiesceUntil == some (t0 + 361000)))
+
+-- Direct survivor blocks spurious remote stop on restart while reset and departure clean up;
+-- untrusted reboot drops pre-boot finite demand without authorizing a fresh start.
+#guard
+  let t0 := 1800000000000
+  let p : Policy := { version := .v4, orderedPeer := false }
+  let establish := fun (pol : Policy) (ev : List Event) => do
+    let st ← (runChecked pol (.tick t0 :: ev)).toOption
+    let init : Journal :=
+      ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
+    let (need, s) := ageIntent pol init st t0
+    let sent ← reserveRelay pol need t0 8 8 .start
+    return (confirmEffect sent .unordered (t0 + 1) 0 (some pol.topic) (sent.demand.getD {}),
+      step pol (step pol (step pol s (.peer 0)) (.tick (t0 + 1))) (.reply 0 (Reply.ok pol .active)))
+  let directSafe := fun (expiry trusted : Bool) =>
+    let o : Options := if expiry then { expiry := some (t0 + 5) } else {}
+    (establish p [.joinUri 7 ⟨"b", 7, 1, 1, 0⟩ {}, .join 1 o]).any fun (j, s) =>
+      let (pre, rest) := if expiry then ageIntent p j s (t0 + 6) else leaveIntent p j s 1
+      (restoreBoot pre true trusted 2 (t0 + 7) 1).any fun r =>
+        let (aged, after) := ageIntent p r (step p rest .restart) (t0 + 7)
+        r.debt.isNone && r.tracked && finishShutdown r 0 0 none == none &&
+          aged.debt.isNone && aged.tracked && after.read 7 == .active &&
+          (reserveRelay p aged (t0 + 7) 8 8 .stop).isNone &&
+          cleanupReady p (leaveIntent p aged after 7).1 (t0 + 8) &&
+          (leaveIntent p aged after 7).2.established.isNone &&
+          cleanupReady p (ageIntent p r (step p rest (.reset 0)) (t0 + 7)).1 (t0 + 8)
+  let untrustedSafe := fun (indefinite : Bool) =>
+    let pf : Policy := { p with indefinite }
+    let who : Uri := ⟨"a", 2, 1, 1, 0⟩
+    let expiry := if indefinite then none else some (1800000004, 0)
+    (establish pf [.join 1 { expiry := some (t0 + 5000) }]).any fun (j, s) =>
+      (restoreBoot j true false 2 (t0 + 2000) 1).any fun r =>
+        let (aged, after) := ageIntent pf r (step pf s .restart) (t0 + 2000)
+        (reserveRelay pf aged (t0 + 2000) 8 8 .stop).any fun stop =>
+          let done := confirmEffect stop .unordered (t0 + 2001) 1 (some pf.topic) {}
+          let ready := step pf (step pf after (.tick (t0 + 2001))) (.reply 1 .confirmed)
+          let (clean, final) := ageIntent pf done ready (t0 + 2002)
+          (handleMethod pf final true who 1 8 8 8 (.joinWire 2 (some who) expiry none)).any fun u =>
+            let (need, st) := ageIntent pf clean u (t0 + 2002)
+            (reserveRelay pf need (t0 + 2002) 8 8 .start).any fun tx =>
+              tx.pending.head?.any fun a => (pendingCall pf tx a).any fun (c, _) =>
+                let n := t0 + 2003
+                let j' := confirmEffect tx .unordered n c.id (some pf.topic) c.options
+                let wait := step pf st (.tick n)
+                let dup := step pf wait (.reply 1 .confirmed)
+                let got := step pf dup (.reply c.id (Reply.ok pf .active))
+                aged.demand.isNone && after.holders.isEmpty && final.established.isNone &&
+                  done.debt.isNone && (reserveRelay pf done (t0 + 2002) 8 8 .start).isNone &&
+                  finishShutdown done 0 0 none == some none && clean.next == 2 && final.next == 2 &&
+                  final.seq == 2 && u.read 2 == .pending &&
+                  u.log.getLast? == some (.subscribed pf.topic .pending) &&
+                  wireSends u == [0, 2] && (currentStart u).map Call.id == some 2 &&
+                  (currentStart u).map Call.seq == some c.seq &&
+                  (step pf u .sample).log == u.log && need.debt == some .start && c.id == 2 &&
+                  c.seq == 2 && c.kind == .start && j'.debt.isNone && j'.pending.isEmpty &&
+                  !dup.failed && dup.log == wait.log && (currentStart dup).map Call.id == some 2 &&
+                  got.read 2 == .active && !got.failed &&
+                  (step pf got .sample).log.getLast? == some (.sampled 2)
+  directSafe false true && directSafe true true && directSafe false false &&
+    untrustedSafe false && untrustedSafe true
+
+-- Ordered-peer post-recovery liveness: after untrusted reboot and a journal-only recovery stop
+-- (`id = 1, seq = 1`, `peerSeq = some 1`), `reconcileState` raises both `next` and `seq` to `2`
+-- so a fresh subscriber emits `Call { id := 2, seq := 2 }` and `applyPeer` accepts it.
+#guard
+  let t0 := 1800000000000
+  let p : Policy := { version := .v4, orderedPeer := true, indefinite := false }
+  let init : Journal :=
+    ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
+  let ok := do
+    let st ← (runChecked p [.tick t0, .join 1 { expiry := some (t0 + 5000) }]).toOption
+    let (need, s0) := ageIntent p init st t0
+    let sent ← reserveRelay p need t0 8 8 .start
+    let j := confirmEffect sent (.ordered true) (t0 + 1) 0 (some p.topic) (sent.demand.getD {})
+    let s := step p (step p (step p s0 (.peer 0)) (.tick (t0 + 1))) (.reply 0 (Reply.ok p .active))
+    let r ← restoreBoot j true false 2 (t0 + 2000) 1
+    let (aged, after) := ageIntent p r (step p s .restart) (t0 + 2000)
+    let stop ← reserveRelay p aged (t0 + 2000) 8 8 .stop
+    let a1 ← stop.pending.head?
+    let (cStop, _) ← pendingCall p stop a1
+    let onWire := { after with transit := cStop :: after.transit }
+    let afterPeerStop := step p (step p onWire (.tick (t0 + 2001))) (.peer cStop.id)
+    let done := confirmEffect stop (.ordered true) (t0 + 2001) 1 (some p.topic) {}
+    let ready := step p afterPeerStop (.reply 1 .confirmed)
+    let (clean, final) := ageIntent p done ready (t0 + 2002)
+    let u := step p final (.join 2 { expiry := some (t0 + 4000) })
+    let delivered := step p u (.peer 2)
+    return s.peerSeq == some 0 && cStop.id == 1 && cStop.seq == 1 && cStop.kind == .stop &&
+      afterPeerStop.peer.isNone && afterPeerStop.peerSeq == some 1 &&
+      clean.next == 2 && final.next == 2 && final.seq == 2 &&
+      (currentStart u).map Call.id == some 2 && (currentStart u).map Call.seq == some 2 &&
+      delivered.transit.isEmpty && delivered.peer.isSome && delivered.peerSeq == some 2
+  ok == some true
+
+end UPProtocol.Execution.Subscription.Causal

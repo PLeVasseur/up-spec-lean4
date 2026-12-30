@@ -913,3 +913,237 @@ def PassMonitor.run (p : PassMonitor) (es : List MonitorEvent) : PassMonitor :=
   es.foldl PassMonitor.step p
 
 end UPProtocol.Execution.Streamer
+
+namespace UPProtocol.Execution.Streamer.Fenced
+
+/-- Physical custody belongs to each child-local ordinal, including after journal discard. -/
+def freeChild (gs : Grouped) (p : Nat × Nat) : Bool :=
+  gs.states.any (fun (r,_) => r.id == p.1) &&
+  gs.states.all fun (r,s) => r.id != p.1 ||
+    ((s.journal p.2).isSome && !s.occupied.contains p.2 && (s.activeSlot p.2).isNone &&
+      s.busy != some p.2)
+
+/-- Only the combination of storage release and terminal journal frees ingress. -/
+def reconcilePhysical (gs : Grouped) : Grouped :=
+  gs.release (fun _ p => freeChild gs p)
+
+/-- One sparse observation stream. A late pass observes the old anchor before advancing. -/
+def supervised (p : PassMonitor) (recorded : Nat) (e : MonitorEvent) : PassMonitor × Nat :=
+  match e with
+  | .passCompleted i t =>
+    if i != p.incarnation || t < recorded then (p,recorded)
+    else ((p.step (.observe (some t))).step e,t)
+  | .restart i t =>
+    if t < recorded || i ≤ p.incarnation then (p,recorded) else (p.step e,t)
+  | .observe (some t) =>
+    if t < recorded then (p.step (.observe none),recorded) else (p.step e,t)
+  | _ => (p.step e,recorded)
+
+/-- The worker spends its own bounded budget and records a pass only on completion. -/
+def pumpPass (r : Route) (s : State) (budget : Nat) (es : List Input)
+    (p : PassMonitor) (last now : Nat) : State × PassMonitor × Nat :=
+  if budget == 0 || s.occupied.length > r.capacity || now < last then
+    (s, supervised p last (.observe (some now)))
+  else (worker r s budget es, supervised p last (.passCompleted p.incarnation now))
+
+/-- Qualified ingress and egress ports. Equal authorities alone do not identify ports. -/
+structure Edge where
+  /-- Physical ingress. -/
+  input : Nat
+  /-- Egress. -/
+  output : Nat
+  /-- Reverse mapping. -/
+  reverse : Nat
+  /-- Listener fence. -/
+  generation : Nat
+  deriving DecidableEq
+
+/-- Bounded graph search. A simple path needs at most the edge count. -/
+def reaches (edges : List Edge) (dst : Nat) : Nat → Nat → Bool
+  | 0, src => src == dst
+  | fuel+1, src => src == dst || edges.any fun e =>
+    e.input == src && reaches edges dst fuel e.output
+
+/-- Reserve both legs and the reverse ID before initiating listener registration. -/
+def reserveRoute (active : List Edge) (capacity maxId : Nat) (e : Edge) : Option (List Edge) :=
+  if active.length < capacity && e.reverse < maxId &&
+      !active.any (fun a => a.reverse == e.reverse ||
+        (a.input == e.input && a.output == e.output)) &&
+      !reaches active e.input active.length e.output then some (e :: active) else none
+
+/-- An asynchronous readiness refusal rolls back the complete reservation. -/
+def installRoute (active : List Edge) (capacity maxId : Nat) (e : Edge)
+    (ready cancelled : Bool) : List Edge :=
+  match reserveRoute active capacity maxId e with
+  | some routes => if ready && !cancelled then routes else active
+  | none => active
+
+/-- Logical identity survives regenerated wire IDs. Windows never restart at a gateway. -/
+structure Transit where
+  /-- Stable ingress authority. -/
+  origin : Nat
+  /-- Idempotency key at that origin. -/
+  logical : Nat
+  /-- Original time in milliseconds. -/
+  created : Nat
+  /-- Original lifetime. -/
+  ttl : Nat
+  /-- Traversed ports. -/
+  path : List Nat
+  deriving DecidableEq
+
+/-- Only the authenticated shard owner may answer, including busy responses. -/
+def responder (owner epoch current candidate now skew retries limit : Nat) (trusted : Bool)
+    (x : Transit) (seen : List (Nat × Nat)) : Bool :=
+  trusted && current == epoch && owner == candidate && x.ttl > 0 &&
+    x.created ≤ now + skew && now ≤ x.created + x.ttl && retries ≤ limit &&
+    !x.path.contains candidate && !(seen.contains (x.origin,x.logical))
+
+/-- Non-default explicit conversion clears the old protection claim and rejects SHM. -/
+def translateBody (fromId toId : UInt16) (pairs : List (UInt16 × UInt16))
+    (payload : Payload) (codec : Bytes → Option (Bytes × Bytes)) :
+    Option (Payload × Bytes × Bool) := do
+  let .serialized id bs := payload | none
+  guard (fromId == id && fromId != 8 && toId != 8 && fromId != 0 && toId != 0 &&
+    pairs.contains (fromId,toId))
+  let (body,encoded) ← codec bs
+  guard (!encoded.isEmpty)
+  return (.serialized toId body,encoded,false)
+
+/-- Preserve next-hop detail even when the route maps it to a different RPC status. -/
+inductive Disposition where
+  /-- Local response and detailed cause. -/
+  | mapped (cause : Cause) (rpc : UCode)
+  /-- May have crossed the physical boundary. -/
+  | unknownConfirmation
+  /-- No admitted cause. -/
+  | unmapped
+  deriving DecidableEq
+
+/-- The existing carrier table is authoritative in both directions. -/
+def disposition (cause : Option Cause) (uncertain : Bool) : Disposition :=
+  if uncertain then .unknownConfirmation
+  else match cause with
+    | some why => .mapped why (code why)
+    | none => .unmapped
+
+/-- Removal never needs a new slot. The durable owner retains stalled reverse work. -/
+structure Drain where
+  /-- Exact directory covered by this fence, including reverse IDs and endpoints. -/
+  directory : List Edge
+  /-- Issued fence. -/
+  generation : Nat
+  /-- New admissions refused. -/
+  closing : Bool
+  /-- Signal the pulling worker. -/
+  wake : Bool
+  /-- Remaining replies. -/
+  reverse : List Nat
+  /-- Outstanding storage returns. -/
+  physical : List Nat
+  /-- In-flight invocations. -/
+  callbacks : Nat
+  /-- One shared report. -/
+  final : Option Nat
+  deriving DecidableEq
+
+/-- Fencing precedes waiting. A parent closure counts only under the issued generation. -/
+def removeRoute (s : Drain) (generation report : Nat) (parentClosed : Bool) : Drain :=
+  if generation != s.generation || s.final.isSome then s
+  else if parentClosed && s.reverse.isEmpty && s.physical.isEmpty && s.callbacks == 0 then
+    { s with closing := true, wake := false, final := some report }
+  else { s with closing := true, wake := true }
+
+/-- The physical ledger counts every ordinal advance, even a take discarded at ingress.
+The pre- and post-state of each child are paired before any journal filtering. -/
+def stagePhysical (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (wall : Option Nat)
+    (who : CounterOwner) (rev : Reverse) : Grouped :=
+  if f.source != gs.group.source then gs
+  else if f.kind != .publish then { gs with refused := gs.refused + 1 }
+  else
+  let moves := gs.states.map fun (r,s) =>
+    ((r,s), receiveFrame r s (.message f) (cap r.id) wall who rev)
+  let taken := (moves.filter fun x => x.2.next == x.1.2.next + 1).map fun x =>
+    (x.1.1.id, x.1.2.next)
+  { gs with states := moves.map (fun x => (x.1.1,x.2)), next := gs.next + 1,
+            reservations := gs.reservations ++ [⟨gs.next,taken⟩] }
+
+/-- Reconcile old and new obligations together. Empty reservations disappear on reconciliation. -/
+def ingestPhysical (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (wall : Option Nat)
+    (who : CounterOwner) (rev : Reverse) : Grouped :=
+  if f.source != gs.group.source then gs
+  else if f.kind != .publish then { gs with refused := gs.refused + 1 }
+  else reconcilePhysical (stagePhysical gs f cap wall who rev)
+
+/-- The child's own worker must complete the return before dropping the reservation. -/
+def workerPhysical (gs : Grouped) (child : Nat) (a : Input) : Grouped :=
+  let next := childStep gs child a
+  reconcilePhysical {next with reservations := gs.reservations}
+
+/-- Reverse mappings keep logical ownership separate from local correlation IDs. -/
+structure ReverseRow where
+  /-- Logical request. -/
+  call : Transit
+  /-- Authenticated generation captured at admission. -/
+  generation : Nat
+  /-- Chosen ingress. -/
+  port : Nat
+  /-- Regenerated ID. -/
+  wireId : Nat
+  /-- Original expiry, never renewed. -/
+  deadline : Nat
+  /-- Retained terminal outcome. -/
+  result : Option UCode
+  deriving DecidableEq
+
+/-- The replica's authenticated assignment and retry budget. -/
+structure Mandate where
+  /-- Permitted responder. -/
+  owner : Nat
+  /-- Granted generation. -/
+  epoch : Nat
+  /-- Currently observed generation. -/
+  current : Nat
+  /-- Authentication result. -/
+  authenticated : Bool
+  /-- Attempt count. -/
+  retries : Nat
+  /-- Deployment cap. -/
+  limit : Nat
+
+/-- The deadline is inclusive. Eviction after timeout releases only the reverse ID,
+never an independent physical reservation. -/
+def retireReverse (s : List ReverseRow) (now : Nat) : List ReverseRow :=
+  s.filter (fun r => now ≤ r.deadline)
+
+/-- Bounded reservation refuses a loop, a reused ID or a second execution under translation. -/
+def openReverse (a : Mandate) (s : List ReverseRow) (x : Transit)
+    (port id count cap hops now skew : Nat) :
+    Option (List ReverseRow) := do
+  let held := retireReverse s now
+  guard (held.length < cap && id < count && x.path.length < hops &&
+    !held.any (fun r => r.port == port && r.wireId == id) &&
+    responder a.owner a.epoch a.current port now skew a.retries a.limit a.authenticated x
+      (held.map (fun r => (r.call.origin,r.call.logical))))
+  return (⟨x,a.epoch,port,id,x.created+x.ttl,none⟩ :: held)
+
+/-- A retransmission uses the cached result only within the original lifetime. -/
+def rememberResult (s : List ReverseRow) (request : Transit) (generation port id now : Nat)
+    (result : UCode) :
+    List ReverseRow :=
+  s.map fun r =>
+    if r.call == request && r.generation == generation && r.port == port && r.wireId == id &&
+        now ≤ r.deadline && r.result.isNone then
+      {r with result := some result}
+    else r
+
+/-- Directory installation is atomic. Old reverse and physical owners must have drained. -/
+def refreshRoutes (current : List Edge) (proposed : List Edge) (auth : Bool)
+    (owner candidate epoch next cap ids : Nat) (s : Drain) : List Edge :=
+  if !auth || owner != candidate || next ≤ epoch || s.generation != epoch ||
+      s.directory != current || !current.all (·.generation == epoch) ||
+      !s.closing || s.wake || s.final.isNone || !s.reverse.isEmpty ||
+      !s.physical.isEmpty || s.callbacks != 0 || !proposed.all (·.generation == next) then current
+  else (proposed.foldlM (fun acc e => reserveRoute acc cap ids e) []).getD current
+
+end UPProtocol.Execution.Streamer.Fenced

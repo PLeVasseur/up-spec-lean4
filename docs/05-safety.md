@@ -445,12 +445,11 @@ atomic publication and physical completion need independent evidence.
 ## Verification boundary
 
 This model targets the sealed Stage 5 up-spec tree
-`44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. The Safety examples check proof dependencies
-by defining module, including private and generated declarations. The
-[project verifier](../scripts/verify.sh) separately checks source policy, import coverage,
-the full build, fresh kernel replay and declaration dependencies. Supply the sealed tree
-for the pinned SID check. The results concern the stated Lean properties and grant no SDK
-or certification credit.
+`44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Run `up verify --stage lean` to build all libraries
+with `lake --no-cache --wfail build`, audit layering, wire neutrality, source hygiene and kernel
+axioms via `up-lean-check spec-audit`, and replay exported roots through `nanoda_bin`. Run
+`up boundary` to check the repository layout. The results concern the stated Lean properties and
+grant no SDK or certification credit.
 
 [topic]: ../UPProtocol/Thm/Safety/ProtectedTopic.lean
 [replay]: ../UPProtocol/Thm/Safety/Replay.lean

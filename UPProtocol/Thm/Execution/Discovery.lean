@@ -1634,7 +1634,7 @@ private def a : Topic :=
 private def b : Topic :=
   { a with uri := { a.uri with resource := 32769 }, id := 32769, name := "B" }
 private def otherHost : Topic := { a with uri := { a.uri with host := "b" } }
-private def denied : Topic := { a with permission := some 3 }
+private def denied : Topic := { a with permission := some 0 }
 private def svc : Uri := { a.uri with resource := 0 }
 private def remote : Uri := { svc with host := "b" }
 private def method : Uri := { svc with resource := 1 }
@@ -1644,6 +1644,13 @@ private def findQ : Query :=
   { site := leaf, policy := fun _ => .visible, method := .find, pattern := some wildcard
     recursive := true, permitted := true, level := 1, ttl := 500 }
 private def topics : Query := { findQ with method := .topics }
+private def cap := { topics with maxLevel := 3 }
+#guard allowed cap (.topic { a with permission := some 3 }) && allowed cap (.topic a)
+#guard allowed { cap with level := 3 } (.topic { a with permission := none })
+#guard !allowed { cap with level := 4 } (.topic { a with permission := none })
+#guard !allowed cap (.topic denied) && allowed { cap with level := 0 } (.topic denied)
+#guard !allowed cap (.topic { a with permission := some 4 })
+
 private def own (x : Topic) (writer := 1) (seq := 0) : Entry :=
   fromParent 0 0 0 (.topic x) .localAuth seq writer none writer
 private def service (u : Uri) : Entry := fromParent 0 0 0 (.service u) .localAuth
@@ -2882,7 +2889,7 @@ theorem preDispatch : earlierReply.origin < (grant 501).created ∧
     (visit done 501 (.finish staleHook)).result =
       some (.error .unavailable) := by decide +kernel
 
-private def rq := {q with site := top, level := 3, ttl := 1900}
+private def rq := {q with site := top, level := 0, ttl := 1900}
 private def learned := fromFreshParent 100 100 1900 (.topic {peerT with ttl := 1})
 private def via (rows : List Entry) (r : Entry) :=
   visit (start q 100 rows 0) 100 (.root ⟨top, [r], ⟨grant 100, true⟩, none⟩)
@@ -2895,14 +2902,14 @@ theorem lostFloor :
       some (.error .unavailable) := by decide
 private def lateGrant : Dispatch := ⟨a, b, .topics, some wild, 100, 1900⟩
 private def shortRoot : Level :=
-  ⟨top, [atTop 1 3], ⟨lateGrant, true⟩, none⟩
+  ⟨top, [atTop 1 0], ⟨lateGrant, true⟩, none⟩
 
 /-- Even a hidden parent or a higher-ranked local duplicate cannot mask failure. -/
 theorem maskedFailure :
-    resolve rq 100 [atTop 1 3] 1900 = .error .unavailable ∧
+    resolve rq 100 [atTop 1 0] 1900 = .error .unavailable ∧
     (visit (visit (start q 100 [timed 0] 0) 100 (.root shortRoot)) 100 (.finish)).result =
       some (.error .unavailable) ∧
-    (via [fromParent 0 0 0 (.topic peerT) .localAuth] (atTop 1 3)).result =
+    (via [fromParent 0 0 0 (.topic peerT) .localAuth] (atTop 1 0)).result =
       some (.error .unavailable) := by decide
 
 private def mid : Level :=
@@ -4186,9 +4193,9 @@ theorem delayed_survivor :
     result ((delivered t).step (.send 90000 none 90000 t.uri)) 90000 = .data [.topic t] := by
   decide +kernel
 
-private def restricted := { t with permission := some 3 }
+private def restricted := { t with permission := some 0 }
 private def wide (l : Link) (now : Nat) :=
-  reconciliationResolve { query with level := 3 } now (l.sender.rows.map l.sender.rowEntry) 2000
+  reconciliationResolve { query with level := 0 } now (l.sender.rows.map l.sender.rowEntry) 2000
 
 /-- The low-permission version can no longer leak through the parent after delivery. -/
 theorem delayed_restricted :
@@ -4638,22 +4645,28 @@ theorem allowed_topic_false_of_hidden (q : Query) (t : Topic)
     allowed q (.topic t) = false := by
   simp [allowed, h]
 
-/-- A topic whose required permission strictly exceeds `q.level` is disallowed. -/
+/-- Lower trust than the winning declaration permits is denied. -/
 theorem allowed_topic_false_of_low_level (q : Query) (t : Topic)
-    (h : q.level < t.permission.getD 0) :
+    (h : t.permission.getD q.maxLevel < q.level) :
     allowed q (.topic t) = false := by
-  have hge : ¬(t.permission.getD 0 ≤ q.level) := by
-    intro hle
-    exact Nat.not_lt.mpr hle h
-  simp [allowed, hge]
+  have bad : ¬(q.level ≤ t.permission.getD q.maxLevel) := fun le => Nat.not_lt.mpr le h
+  simp [allowed, bad]
+
+/-- A declaration above the deployment ceiling never falls back to absence. -/
+theorem invalid_declaration (q : Query) (t : Topic)
+    (h : q.maxLevel < t.permission.getD q.maxLevel) :
+    allowed q (.topic t) = false := by
+  simp [allowed]
+  intros
+  omega
 
 /-- Exact permission boundary: a permitted, unhidden topic with `q.level = permission` is
 allowed. -/
 theorem allowed_topic_true_at_exact_level (q : Query) (t : Topic) (hp : q.permitted = true)
     (hh : exportKey q.site.host t.uri ∉ q.hidden.map (exportKey q.site.host))
-    (hl : q.level = t.permission.getD 0) :
+    (hl : q.level = t.permission.getD q.maxLevel) (hv : q.level ≤ q.maxLevel) :
     allowed q (.topic t) = true := by
-  simp [allowed, hp, hh, hl]
+  simp [allowed, hp, hh, ← hl, hv]
 
 -- 7. grantsValid
 

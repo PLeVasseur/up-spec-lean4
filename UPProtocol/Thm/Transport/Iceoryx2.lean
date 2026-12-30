@@ -328,3 +328,119 @@ theorem width_update_regression :
   decide
 
 end UPProtocol.Transport.Iceoryx2
+
+namespace UPProtocol.Transport.Iceoryx2.Shared
+
+/-- An accepted mapping is non-overlapping, with even the empty start address in range. -/
+theorem mapped_bounds (r : Limits) (h : Layout) (n : Nat) (m : Mapping) (ok : mappedAt r h n m) :
+    m.region + h.offset.toNat ≤ r.addressMax ∧
+    m.region + h.offset.toNat + h.payload.toNat ≤ r.addressMax ∧
+    (m.user + 40 ≤ m.region ∨ m.region + n ≤ m.user) := by
+  simp [mappedAt] at ok
+  omega
+
+/-- A sender cannot establish compatibility on its local mapping alone. -/
+theorem peer_order (r : Limits) (f : Frame) (ps : List (Mapping × Endian)) (m : Mapping)
+    (o : Endian) (h : sharedLayout r f ps) (mem : (m,o) ∈ ps) : o = r.order := by
+  simp only [sharedLayout, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at h
+  exact (h.2 (m,o) mem).1.1
+
+/-- Exactly one charged row or one observable loss per attempted recipient. -/
+theorem offer_account (s : Bank) (peer cap depth : Nat) :
+    let t := offerCredit s peer cap depth .queued
+    t.rows.length + t.lost = s.rows.length + s.lost + 1 := by
+  unfold offerCredit
+  split <;> simp <;> omega
+
+/-- Crash handling preserves every physical slot. -/
+theorem crash_debt (s : Bank) (peer : Nat) :
+    (peerDied s peer).rows.length = s.rows.length := by simp [peerDied]
+
+/-- A worker in a different instance cannot reclaim this credit. -/
+theorem foreign_return (s : Bank) (k : Token) (h : k.pool ≠ s.pool) :
+    physicalReturn s k = s := by simp [physicalReturn, h]
+
+private def lim : Limits :=
+  { metadata := 4, payload := 8, alignment := 4, addressMax := 255 }
+private def frame : Frame := ⟨8,header .littleEndian ⟨1,4,4,4⟩,244,List.replicate 8 0⟩
+#guard sharedLayout lim frame [(⟨8,120⟩,.littleEndian)]
+#guard !sharedLayout lim frame [(⟨8,121⟩,.littleEndian)]
+#guard !sharedLayout lim frame [(⟨8,120⟩,.bigEndian)]
+#guard !mappedAt lim ⟨0,8,0,4⟩ 8 ⟨8,248⟩
+#guard !mappedAt lim ⟨0,4,0,4⟩ 8 ⟨8,12⟩
+private def sent := offerCredit ⟨3,0,[],0⟩ 2 1 1 .queued
+#guard (offerCredit sent 4 1 1 .queued).lost == 1
+#guard (physicalReturn sent ⟨3,2,0⟩).rows.length == 1
+#guard (physicalReturn (peerDied sent 2) ⟨3,2,0⟩).rows == []
+
+/-- Logical release alone never discharges an unrelated token. -/
+theorem physical_evidence (s : Bank) (k : Token) (h : physicalReturn s k ≠ s) :
+    s.rows.lookup k = some .returning := by
+  unfold physicalReturn at h
+  split at h
+  · rename_i ok
+    simpa using (Bool.and_eq_true _ _ |>.mp ok).2
+  · contradiction
+
+/-- No message can be borrowed twice by transferring an existing token. -/
+theorem conserve (p q : Pool) (n : Nat) (k : Token) (b : Bool)
+    (h : transferCredit p n k b = some q) : q.bank.rows.length = p.bank.rows.length := by
+  cases b <;> simp [transferCredit,guard,bind,Option.bind] at h
+  all_goals split at h <;> simp_all
+  all_goals split at h <;> simp_all
+  all_goals try split at h <;> simp_all
+  all_goals subst q; simp
+
+/-- A frozen publisher cannot acquire new capacity on a worker wake. -/
+theorem freeze_reserve (p : Pool) (n a g : Nat) (w : Bool) (h : p.frozen) :
+    reserveStatus p n a g w = none := by simp [reserveStatus,h]
+
+/-- A missing publisher identity refuses the whole operation. -/
+theorem foreign_publisher (p : Pool) (n : Nat) (r : Limits) (f : Frame)
+    (ps : List (Nat × Mapping × Endian)) (h : n ≠ p.producer) :
+    broadcast p n r f ps = none := by simp [broadcast,guard,h]
+
+/-- A charged broadcast passes the checked decoder at both ends of every remapping. -/
+theorem broadcast_checked (p q : Pool) (n : Nat) (r : Limits) (f : Frame)
+    (ps : List (Nat × Mapping × Endian)) (ok : broadcast p n r f ps = some q) :
+    checkedCheck r f = none ∧ ∀ x ∈ ps,
+      checkedCheck r {f with headerBase := x.2.1.user, base := x.2.1.region} = none := by
+  simp [broadcast,guard] at ok
+  split at ok
+  · next h =>
+      simp only [Bool.and_eq_true, Option.isNone_iff_eq_none, List.all_eq_true] at h
+      exact ⟨h.1.2, h.2⟩
+  · contradiction
+
+private def examplePool : Pool := ⟨1,sent,1,1,1,0,false⟩
+private def narrow : Limits := {metadata := 1,payload := 2,alignment := 1,addressMax := 65535}
+private def nearTop (base : Nat) : Frame := ⟨8,header .littleEndian ⟨1,1,2,1⟩,base,[1,2,3]⟩
+private def deliver (a b : Nat) :=
+  broadcast {examplePool with capacity := 2} 1 narrow (nearTop a) [(3,⟨8,b⟩,.littleEndian)]
+#guard (deliver 65532 65532).isSome
+#guard (deliver 65533 65532).isNone && (deliver 65532 65533).isNone
+#guard (deliver 65534 65532).isNone && (deliver 65532 65534).isNone
+private def credit : Token := ⟨3,2,0⟩
+#guard (transferCredit examplePool 2 credit false).map (·.bank.rows) == some [(credit,.borrowed)]
+#guard transferCredit examplePool 1 credit true == none
+#guard ((transferCredit examplePool 2 credit true).bind
+  (fun p => transferCredit p 2 credit true)).isNone
+#guard reserveStatus examplePool 8 4 8 false == some (false,false)
+#guard reserveStatus examplePool 8 4 8 true == some (false,true)
+#guard reserveStatus examplePool 9 4 8 true == none
+#guard (broadcast {examplePool with capacity := 2} 1 lim frame
+  [(2,⟨8,120⟩,.littleEndian),(3,⟨8,120⟩,.littleEndian)]).map
+    (fun p => (p.bank.lost,p.bank.rows.length)) == some (1,2)
+
+/-- Neither history rotation nor the lack of a history credit loses a recipient. -/
+theorem rotation_loss (s : Bank) (p c d : Nat) :
+    (rotateHistory s p c d).lost = s.lost := by
+  have noLoss (b : Bank) : (offerCredit b p c d .history).lost = b.lost := by
+    unfold offerCredit
+    split <;> rfl
+  unfold rotateHistory
+  split
+  · rfl
+  · exact noLoss _
+
+end UPProtocol.Transport.Iceoryx2.Shared

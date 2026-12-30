@@ -488,10 +488,11 @@ both revoke the old view, including after storage reissue under a new generation
 (`read_in_store_requires_lease`, `image_release_revokes_reads`,
 `custody_revocation_persists`).
 
-For a profile native refusal use the single `ProfileCharge` from `transitionCharge` and
-observe `ChargeDetail.counter`. Post only against its frame base and generation, plan,
-route and cause. A wrong target cannot consume it (`wrong_then_correct`). Reposting
-cannot count the same frame again (`profile_charge_at_most_once`). Never add a second
+For a profile native refusal, obtain the debit with `chargeChecked x` and call
+`postChecked history x debit` on that same arrival. Inspect `debit.detail.counter`.
+Keep the returned history across arrivals. It keys each debit by route, frame base
+and generation, and also by arrival ID at a null base (`debit_other_route`,
+`debit_distinct_null`). Reposting is idempotent (`debit_once`). Never add a second
 neutral charge for the same frame.
 
 ## Additional wire and profile invariants

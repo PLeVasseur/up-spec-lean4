@@ -602,4 +602,80 @@ theorem static_route_controls :
     (check route 64 73).isNone = true ∧
     (check { route with fixed := false } 64 72).isNone = true := by decide +kernel
 
+/-- A mapping whose zero-size start is unrepresentable is refused at setup. -/
+theorem stride_start (r : Limits) (h : Fields) (b n : Nat) (others : List Nat)
+    (ok : strideOK r h b n others) : b + h.offset ≤ r.addressMax := by
+  simp [strideOK] at ok
+  exact ok.2.1.2
+
+/-- No malformed metadata reaches the hint matcher or retained list. -/
+theorem no_rejected_retention (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
+    (matchesNow : Message → Bool) (n b d : Nat) (s t : Receiver cfg) (bs : Bytes)
+    (rest : List Bytes) (h : s.queue = bs :: rest) (why : Cause)
+    (bad : screenedSample cfg parse n bs = .error why)
+    (step : screenedPull cfg parse matchesNow n b d s = some t) :
+    t.retained = s.retained ∧ t.pending = (s.next,bs) :: s.pending ∧
+    chargedOwners t = chargedOwners s + 1 := by
+  simp [screenedPull, h, bad, guard, bind, Option.bind] at step
+  split at step <;> simp_all
+  subst t
+  simp [chargedOwners]
+  omega
+
+/-- The newest-k queue has bounded size and exact overrun accounting. -/
+theorem newest_loss (d : Nat) (xs ys : List Bytes) :
+    (newestBatch d xs ys).1.length ≤ d ∧
+    (newestBatch d xs ys).1.length + (newestBatch d xs ys).2 = xs.length + ys.length := by
+  simp [newestBatch]
+  omega
+
+/-- A forgotten handle remains a destruction barrier even after listener close. -/
+theorem forgotten_barrier (cfg : ProfileSetup) (s : Receiver cfg) (closed allocating : Bool)
+    (h : 0 < s.forgotten.length) : canDestroy cfg s closed allocating = false := by
+  have ne : chargedOwners s ≠ 0 := by unfold chargedOwners; omega
+  simp [canDestroy, ne]
+
+#guard newestBatch 2 [[1]] [[2],[3],[4]] == ([[4],[3]],2)
+#guard !strideOK ⟨1,1,1,255,true⟩ ⟨1,0,32,7,0⟩ 224 32 []
+#guard strideOK ⟨1,1,1,255,true⟩ ⟨1,1,31,6,0⟩ 224 32 []
+
+/-- A physical failure is charged as an envelope error before any metadata callback. -/
+theorem physical_first (c : ProfileSetup) (f : Bytes → Option Metadata.Decoded)
+    (n : Nat) (bs : Bytes) (bad : inspectChecked c.limits c.base bs = none) :
+    screenedSample c f n bs = .error .envelope := by
+  simp [screenedSample, bad]
+  rfl
+
+/-- A second handle cannot replace the allocatee. -/
+theorem single_writer (s : Channel) (g n x b : Nat) (who : SlotToken) (w : Bool)
+    (h : s.permit = some who) :
+    (trySlot s g n x b w).1.permit = some who ∧ (trySlot s g n x b w).2 = false := by
+  simp [trySlot,h]
+  split <;> simp_all
+
+/-- Contention cannot consume the outstanding permit. -/
+theorem busy_owner (s : Channel) (a : SlotToken) (x : Option Bytes) (b : Bool) :
+    finishSlot s a true x b = (s,none) := by simp [finishSlot]
+
+/-- A physical failure never releases a debt. -/
+theorem no_return (s : Channel) (a : SlotToken) : returnedSlot s a false = s := by
+  simp [returnedSlot]
+
+/-- Destruction implies physical quiescence. -/
+theorem closed_empty (s : Channel) (r c : Nat) (ok : deleteChannel s r c) :
+    s.closing ∧ s.awaiting = [] ∧ s.permit = none ∧ r = 0 ∧ c = 0 := by
+  simp [deleteChannel] at ok
+  grind
+
+private def readyTx : Channel := ⟨3,false,true,none,0,[],[],false⟩
+private def heldTx := (trySlot readyTx 3 9 1 2 false).1
+private def failedTx := (finishSlot {heldTx with contents := [8,9]} ⟨3,9,0⟩ false none false).1
+#guard !(trySlot {readyTx with live := false} 3 9 1 2 true).2
+#guard !(trySlot heldTx 3 10 1 2 true).2 && (trySlot heldTx 3 10 1 2 true).1.wake
+#guard failedTx.contents == [0,0] && failedTx.awaiting == [⟨3,9,0⟩]
+#guard (finishSlot heldTx ⟨3,9,0⟩ false (some [1,2]) true).2 == none
+#guard returnedSlot failedTx ⟨2,9,0⟩ true == failedTx
+#guard !deleteChannel {failedTx with closing := true,live := false} 0 0
+#guard deleteChannel {returnedSlot failedTx ⟨3,9,0⟩ true with closing := true,live := false} 0 0
+
 end UPProtocol.Profile.Transport.LoLa

@@ -693,3 +693,261 @@ def renderFields : List Field → Bytes
 end
 
 end UPProtocol.Wires.Protobuf
+
+namespace UPProtocol.Wires.Protobuf.External
+
+open UPProtocol.Basics
+
+/-- Descriptor choice is made by the direction of travel, never by trial decoding. -/
+inductive Schema where
+  /-- Current five-field address. -/
+  | split
+  /-- All ancestor fields physically present. -/
+  | strict
+  /-- Explicitly negotiated proto3 defaults. -/
+  | implicitLegacy
+  deriving DecidableEq
+
+/-- The observation retains raw occurrence information for diagnostics. -/
+def addressView (schema : Schema) (bs : Bytes) : Option (Fields × UUri) := do
+  let d := if schema == .split then Descriptor.current else .packedAdapter
+  let f ← fields? (some d) bs.length {} bs
+  let used := if schema == .implicitLegacy then
+      { f with host := some (f.host.getD ""), entity := some (f.entity.getD 0),
+               third := some (f.third.getD 0), fourth := some (f.fourth.getD 0) }
+    else f
+  return (f, ← convert? d used)
+
+/-- Host substitution and bidirectional instance checking happen after raw interpretation. -/
+def projectAddress (schema : Schema) (trusted : String) (rows : List (Id16 × Id16))
+    (bs : Bytes) : Option UUri := do
+  let (_, u) ← addressView schema bs
+  guard (decide (rows.map Prod.fst).Nodup && decide (rows.map Prod.snd).Nodup)
+  let actual ← rows.lookup u.instanceId
+  guard ((rows.map Prod.swap).lookup actual == some u.instanceId)
+  let v := { u with instanceId := actual,
+                    authorityName := if u.authorityName.isEmpty then trusted else u.authorityName }
+  guard (v.wellFormed && !v.authorityName.isEmpty && v.authorityName != "*" &&
+    v.typeId != 65535 && v.instanceId != 0 && v.instanceId != 65535 && v.major != 255 &&
+    v.resourceId != 65535)
+  return v
+
+/-- Reverse projection emits mandatory zero fields in strict mode and checks its own image. -/
+def emitAddress (schema : Schema) (u : UUri) : Option Bytes := do
+  guard (u.authorityName.toUTF8.size < 2^31)
+  let field := fun (k : UInt8) (v : Nat) =>
+    if schema == .strict then k :: varint 5 v else scalar k v
+  let host := if schema == .strict || !u.authorityName.isEmpty then
+      block 10 u.authorityName.toUTF8.toList else []
+  let bs := if schema == .split then uri u else
+    host ++ field 16 (u.typeId.val + 65536 * u.instanceId.val) ++
+      field 24 u.major.val ++ field 32 u.resourceId.val
+  guard ((addressView schema bs).map Prod.snd == some u)
+  return bs
+
+/-- Envelope identity includes generation and schema, distinct from payload packing. -/
+structure Codec where
+  /-- Negotiated outer codec. -/
+  envelope : Nat
+  /-- Installed generation. -/
+  generation : Nat
+  /-- Directional endpoint grammar. -/
+  schema : Schema
+  deriving DecidableEq
+
+/-- Payload labels derive from packing, never from the envelope codec. -/
+def payloadLabel (packed : Bool) : Nat := if packed then 1 else 2
+
+/-- Route capability is independent of understanding an opaque payload. Only a
+process-local SHM reference is confined to its original domain. Interpretation
+requires an assigned portable ID or an applicable contract/private agreement. -/
+def encodingGate (agreed : List Nat) (forwarding sameDomain : Bool) (n : Nat) : Bool :=
+  agreed.contains n && n < 65536 &&
+    (if forwarding then n != 8 || sameDomain else n ≤ 7 || (0xF000 ≤ n && n < 65535))
+
+/-- An allowed opaque hop carries the original bytes and identifier without decoding. -/
+def carry (routes : List Nat) (sameDomain : Bool) (n : Nat) (bs : Bytes) :
+    Option (Nat × Bytes) :=
+  if encodingGate routes true sameDomain n then some (n,bs) else none
+
+/-- One allocation account covers repeated elements, nested backing and group context. -/
+structure Budget where
+  /-- Bytes still available including reserve growth. -/
+  remaining : Nat
+  /-- Permitted field occurrences. -/
+  elements : Nat
+  /-- Maximum nested scope. -/
+  depth : Nat
+  deriving DecidableEq
+
+/-- Charge before reserve. Old and new capacities coexist during growth. -/
+def chargeGrowth (s : Budget) (bytes old new : Nat) : Option Budget :=
+  if s.elements = 0 ∨ old > new ∨ bytes + new > s.remaining then none
+  else some { s with remaining := s.remaining - (bytes + new) + old, elements := s.elements - 1 }
+
+/-- Descend only into descriptor-declared children. Payloads remain opaque. -/
+inductive ObjectKind where
+  /-- A message contains attributes. -/
+  | message
+  /-- Attributes contain UUIDs and URIs. -/
+  | attributes
+  /-- Status details contain Any envelopes. -/
+  | status
+  /-- UUID, UUri or Any. -/
+  | leaf
+  deriving DecidableEq
+
+/-- Length delimiters alone never establish a nested object. -/
+def nested : ObjectKind → Nat → Option ObjectKind
+  | .message, 1 => some .attributes
+  | .attributes, n => if [1,3,4,9].contains n then some .leaf else none
+  | .status, 3 => some .leaf
+  | _, _ => none
+
+/-- Walk fields before expansion. Groups close on the exact number, never by depth alone.
+A caller supplies the item cost for its descriptor, including backing growth. -/
+def scanTree (cost : Nat → Nat) :
+    ObjectKind → Nat → Budget → List Nat → Bytes → Option Budget
+  | _, _, b, [], [] => some b
+  | _, 0, _, _, _ | _, _, _, _ :: _, [] => none
+  | schema, fuel + 1, b, stack, x :: xs => do
+    let (key, rest) ← readVar 5 (x :: xs)
+    guard (keyValid key)
+    let n := key / 8
+    let wt := key % 8
+    let a ← chargeGrowth b (cost n) 0 0
+    if wt == 3 then
+      guard (stack.length < min 64 b.depth)
+      scanTree cost schema fuel a (n :: stack) rest
+    else if wt == 4 then
+      guard (stack.head? == some n)
+      scanTree cost schema fuel a stack.tail rest
+    else if wt == 2 then
+      let (len, body) ← readVar 5 rest
+      guard (len < 2^31 && len ≤ body.length && len ≤ a.remaining)
+      let paid := { a with remaining := a.remaining - len }
+      let child := if stack.isEmpty then nested schema n else none
+      let next ← match child with
+        | none => some paid
+        | some kind => do
+          guard (paid.depth > 0)
+          let sub ← scanTree cost kind fuel {paid with depth := paid.depth - 1} [] (body.take len)
+          pure {sub with depth := paid.depth}
+      scanTree cost schema fuel next stack (body.drop len)
+    else scanTree cost schema fuel a stack (← skipFieldValue n wt rest)
+
+/-- Merge singular Any fields in wire order. A present empty value replaces an earlier
+one. Unknown fields and groups do not change the selected scalar values. -/
+def anyFields : Nat → Option String → Option Bytes → Bytes →
+    Option (Option String × Option Bytes)
+  | _, url, value, [] => some (url,value)
+  | 0, _, _, _ :: _ => none
+  | k+1, url, value, x :: xs => do
+    let (key,rest) ← readVar 5 (x :: xs)
+    guard (keyValid key)
+    let field := key / 8
+    let wt := key % 8
+    if field == 1 || field == 2 then
+      guard (wt == 2)
+      let (bs,after) ← readBlock rest
+      if field == 1 then anyFields k (some (← string? bs)) value after
+      else anyFields k url (some bs) after
+    else anyFields k url value (← skipFieldValue field wt rest)
+
+/-- A typed contract requires the final exact URL and an explicit value. Preflight the
+group stack at the same limit as the other external codec entry points. -/
+def typedValue (name : String) (bs : Bytes) : Option Bytes := do
+  guard (!name.isEmpty && name.toList.all (fun c => c.isAlphanum || c == '.' || c == '_'))
+  let _ ← scanTree (fun _ => 0) .leaf bs.length ⟨bs.length,bs.length,64⟩ [] bs
+  let (url,value) ← anyFields bs.length none none bs
+  guard (url == some ("type.googleapis.com/" ++ name))
+  value
+
+/-- The top-level message shares all remaining credits with its nested objects. -/
+def scanFields (cost : Nat → Nat) := scanTree cost .message
+
+/-- Distinguish missing attributes from an explicit empty submessage. -/
+def messageParts : Nat → Bool → Bytes → Option Bool
+  | _, seen, [] => some seen
+  | 0, _, _ :: _ => none
+  | fuel + 1, seen, b :: bs => do
+    let (key,rest) ← readVar 5 (b :: bs)
+    guard (keyValid key)
+    messageParts fuel (seen || key == 10) (← skipFieldValue (key / 8) (key % 8) rest)
+
+/-- Freeze identity and physical size before decode, then validate the merged open kind. -/
+def checkedMessage (expected supplied : Codec) (size : Option Nat) (budget : Budget)
+    (bs : Bytes) : Option WireMessage := do
+  guard (expected == supplied && expected.envelope == encodingId.val &&
+    expected.schema == .split && size == some bs.length &&
+    bs.length < 2^31 && bs.length ≤ budget.remaining)
+  let _ ← scanFields (fun _ => 16) bs.length budget [] bs
+  guard (messageParts bs.length false bs == some true)
+  let m ← umessage? .current bs
+  guard ([1,2,3,4].contains m.attributes.kind)
+  return m
+
+/-- Bounded output with a separately observable scrubbed region. -/
+structure Output where
+  /-- Original bytes plus successful output only. -/
+  committed : Bytes
+  /-- Cleared initialized but uncommitted storage. -/
+  wiped : Bytes
+  /-- Cleared temporary storage. -/
+  scratch : Bytes
+  /-- Callback and budget both succeeded. -/
+  ok : Bool
+  deriving DecidableEq
+
+/-- Check the wide total before appending. A failed callback never commits its partial tail. -/
+def appendChecked (saved written scratch : Bytes) (measured : Option Nat)
+    (cap overhead : Nat) (callback : Bool) : Output :=
+  let clean := List.replicate scratch.length (0 : UInt8)
+  if callback && measured == some written.length && written.length < 2^31 &&
+      saved.length + written.length + overhead ≤ min cap (2^31 - 1) then
+    ⟨saved ++ written, [], clean, true⟩
+  else ⟨saved, List.replicate written.length 0, clean, false⟩
+
+/-- Actual message emission retains all twelve attributes and the optional payload. -/
+def appendMessage (m : WireMessage) (packed : Bool) (saved : Bytes) (cap h : Nat) :
+    Option Output := do
+  guard (m.attributes.encoding.isSome == m.payload.isSome &&
+    m.payload.all fun p => m.attributes.encoding.map Fin.val == some (payloadLabel packed) &&
+      (!packed || anyValid p))
+  let bs ← writeMessage? m
+  return appendChecked saved bs [] (some bs.length) cap h true
+
+/-- Length-prefixed blocks are checked before combining a batch or allocating a detail. -/
+def blockCost (n : Nat) : Option Nat :=
+  if n < 2^31 then some (1 + (varint 5 n).length + n) else none
+
+/-- Include the initialized prefix and all protection bytes in a wide total. -/
+def fitBlocks (sizes : List Nat) (count saved overhead limit : Nat) : Option Nat := do
+  guard (sizes.length ≤ count)
+  let costs ← sizes.mapM blockCost
+  let n := saved + overhead + costs.sum
+  guard (n ≤ limit && n < 2^31)
+  return n
+
+/-- Charge each nested Any before handing the complete status to the typed decoder. -/
+def statusBounded (s : Budget) (bs : Bytes) : Option UStatus := do
+  guard (bs.length ≤ s.remaining && bs.length < 2^31)
+  let _ ← scanTree (fun _ => 16) .status bs.length s [] bs
+  status? bs
+
+/-- Inversion validates both the emitted descriptor and the exact forward projection. -/
+def returnAddress (schema : Schema) (host : String) (rows : List (Id16 × Id16))
+    (u : UUri) : Option Bytes := do
+  let external ← (rows.map Prod.swap).lookup u.instanceId
+  let bs ← emitAddress schema {u with instanceId := external}
+  guard (projectAddress schema host rows bs == some u)
+  return bs
+
+/-- Reject missing reply images and stale calls without manufacturing a new lifetime. -/
+def replyRoute (schema : Schema) (host : String) (rows : List (Id16 × Id16))
+    (sender recipient : UUri) (birth now ttl : Nat) : Option (Bytes × Bytes × Nat) := do
+  guard (birth ≤ now && 0 < ttl && now < birth + ttl && ttl < 2^32)
+  return (← returnAddress schema host rows recipient, ← returnAddress schema host rows sender,
+    birth + ttl - now)
+
+end UPProtocol.Wires.Protobuf.External

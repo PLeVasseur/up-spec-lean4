@@ -986,7 +986,7 @@ private def via (m : Memory) (r : Heap.Route) : Option AdmittedReturn :=
 private def cite (p : Heap.Policy) : Heap.SetupSite :=
   { actor := .source 8, acquisition := p, disposition := calm }
 
--- C1 and C10. A real named grant is not anonymous. A bare caller placement still succeeds.
+-- A real named grant is not anonymous; a bare caller placement still succeeds.
 #guard let m := supplied (bank terminating)
        m.history.any (fun rec => rec.provider == 8 && rec.outcome == .linked 1 &&
          rec.contract == some (bank terminating)) && reachable m 1 && reachable m 2 &&
@@ -1005,7 +1005,7 @@ private def cite (p : Heap.Policy) : Heap.SetupSite :=
        (via m { connected with setup := [cite calm] }).isSome &&
        (via (backedMemory frame) connected).isSome
 
--- C2. A truthful disclosure without a stronger demand reports the adverse contract.
+-- A truthful disclosure without a stronger demand reports the adverse contract.
 private def promise : Heap.Route := { connected with
   setup := [cite calm]
   guarantees := [⟨.source 8, .startup, .recover, true, some 9⟩]
@@ -1034,7 +1034,7 @@ private def promise : Heap.Route := { connected with
          fun m => !(reliance m).isEmpty && (via m connected).isNone &&
            (via m promise).isNone && (via m { connected with setup := [cite terminating] }).isSome
 
--- C6. The real setup-only owner participates in process 7, including on staggered entry.
+-- The real setup-only owner participates in process 7, including on staggered entry.
 private def peerBank (actual stated : Heap.Policy) : Fleet :=
   let a : Fleet := { live := [], memory := fun m =>
     if m == 0 then supplied (bank actual) else backedMemory frame }

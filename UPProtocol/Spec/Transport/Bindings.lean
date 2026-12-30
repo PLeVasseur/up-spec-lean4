@@ -590,3 +590,334 @@ def reconnect (s : Session) (present : Bool) : Session × SubscriptionActions :=
                  issuedSubscribe := [], issuedUnsubscribe := [] } actions
 
 end UPProtocol.Transport.Classic
+
+namespace UPProtocol.Transport.Classic.Broker
+
+/-- Names are bounded by middleware bytes, not Unicode character count. -/
+def iceName (localHost : String) (m : Message) : Option String :=
+  (serviceName localHost m).filter (fun x => x.utf8ByteSize ≤ 255)
+
+/-- Zenoh operators and recursive wildcards cannot occur in literal authority segments. -/
+def zenohHostOk (host : String) : Bool :=
+  hostNameOk host && !host.toList.any (fun c => "/*$?#{}".toList.contains c)
+
+/-- Eleven canonical segments for PUT. Publish scope remains encoded in metadata. -/
+def putKey (host : String) (m : Message) : Option String := do
+  guard (m.valid && substitutionOk .zenoh host m &&
+    (substitutedAddresses .zenoh m).all (fun u => zenohHostOk (emitted host u)))
+  let pad := if m.kind == .publish then "/{}/{}/{}/{}/{}" else ""
+  let key := "up/" ++ topic host m ++ pad
+  guard ((key.splitOn "/").length == 11)
+  return key
+
+/-- Only the current generation of a PUT can enqueue an admitted message. -/
+def admitPut (host : String) (isPut : Bool) (installed supplied now : Nat)
+    (res : Resource) (parse : Bytes → Option Message) : Option Message := do
+  guard (isPut && installed == supplied)
+  let m ← zenohReceive (some res.attachment) res.body parse
+  guard (putKey host m == some res.key && m.fresh now)
+  return m
+
+/-- Validate a complete image independently of the other side of the match. A
+Publish sink is five placeholders. Only patterns admit whole-field wildcards. -/
+def keyShape (pattern : Bool) (parts : List String) : Bool :=
+  let sink := parts.drop 6
+  parts.length == 11 && parts.head? == some "up" &&
+    (!sink.contains "{}" || sink.all (· == "{}")) &&
+    (parts.zipIdx.all fun (v,i) =>
+      if i == 0 then true
+      else if pattern && v == "*" then true
+      else if i ≥ 6 && v == "{}" then true
+      else if i == 1 || i == 6 then zenohHostOk v
+      else
+        let major := i == 4 || i == 9
+        !v.isEmpty && v.length ≤ (if major then 2 else 4) &&
+          v != (if major then "FF" else "FFFF") && ((i != 3 && i != 8) || v != "0") &&
+          (v.length == 1 || !v.startsWith "0") &&
+          v.toList.all (fun c => c.isHexDigit && !c.isLower))
+
+/-- Whole-segment filter compilation. Numeric fields use minimal uppercase hex. -/
+def compiledMatch (pattern key : List String) (registered cap : Nat) : Bool :=
+  registered < cap && keyShape true pattern && keyShape false key &&
+    (pattern.zip key).all (fun (p,v) => p == "*" || p == v)
+
+/-- Bounded per-priority queue outcomes are local observations only. -/
+inductive Offer where
+  /-- Cancelled or listener gone. -/
+  | stopped
+  /-- Retry on capacity wake. -/
+  | blocked
+  /-- Observable congestion loss. -/
+  | dropped
+  /-- Committed locally. -/
+  | queued (priority : Nat)
+  deriving DecidableEq
+
+/-- The stock descending codes map CS0 through CS6 to 7 through 1. -/
+def congestion (p : UPriority) (n cap : Nat) (blockOnFull cancelled : Bool) : Offer :=
+  if cancelled then .stopped
+  else if n ≥ cap then if blockOnFull then .blocked else .dropped
+  else .queued (8 - (effectivePriority p).rank)
+
+/-- Refusal preserves the old slab. Only a live attested POSIX provider may issue a loan. -/
+def replaceSlab (old new : Bytes) (request alignment cap : Nat)
+    (posix attested live : Bool) : Bool × Bytes :=
+  if posix && attested && live && 0 < alignment && (alignment &&& (alignment - 1)) == 0 &&
+      request ≤ cap && new.length == request then (true,new) else (false,old)
+
+/-- Explicit TTL dialect. Legacy seconds are accepted only under the bounded profile. -/
+inductive Dialect where
+  /-- Stage 5. -/
+  | strict
+  /-- v1.6 alpha.7. -/
+  | legacy
+  deriving DecidableEq
+
+/-- Exact transmit dialect, omitting field 6 only for integral legacy seconds. -/
+def publishPacket (dialect : Dialect) (host : String) (remote : Bool)
+    (m : Message) : Except UCode Packet := do
+  let p ← mqtt host remote m
+  if dialect == .legacy && m.ttl.getD 0 % 1000 == 0 then
+    return { p with properties := p.properties.filter (·.1 != "6") }
+  return p
+
+/-- An original millisecond value wins even if a broker reports zero interval. -/
+def ttlReceipt (d : Dialect) (raw : List String) (sec : Option Nat) : Option (Nat × Bool) := do
+  guard (sec.all (· < 2^32))
+  if raw.isEmpty && sec.isSome && d != .legacy then none
+  else return (← restoreTtl raw sec, raw.isEmpty && sec.isSome)
+
+/-- UTF-8 is decoded by the String boundary. Exclude null, controls and noncharacters. -/
+def mqttText (s : String) : Bool :=
+  mqttStringOk s && s.toList.all fun c =>
+    let n := c.toNat
+    n ≥ 32 && (n < 127 || n > 159) && (n < 64976 || n > 65007) && n % 65536 < 65534
+
+/-- Exact PUBLISH extent for the mapped fields. PFI has a two-byte property cost. -/
+def packetExtent (p : Packet) (qos : Nat) (pid : Option Nat) (pfi : Option Nat)
+    (limit backing : Nat) : Option Nat := do
+  guard (qos ≤ 2 && (if qos == 0 then pid.isNone else pid.any (fun x => 0 < x && x < 65536)) &&
+    pfi.all (· ≤ 1) && (pfi != some 1 || (String.fromUTF8? ⟨p.body.toArray⟩).isSome) &&
+    !p.target.isEmpty && mqttText p.target && !p.target.contains '+' && !p.target.contains '#' &&
+    p.properties.all (fun x => mqttText x.1 && mqttText x.2) && p.contentType.all mqttText &&
+    p.correlation.all (·.length == 16) && p.expiry.all (· < 2^32))
+  let props := p.properties.foldl (fun n x => n + 1 + mqttStringSize x.1 + mqttStringSize x.2) 0 +
+    (if p.expiry.isSome then 5 else 0) + (if p.correlation.isSome then 19 else 0) +
+    (p.contentType.map (fun x => 1 + mqttStringSize x)).getD 0 + (if pfi.isSome then 2 else 0)
+  let rem := mqttStringSize p.target + (if qos > 0 then 2 else 0) + varIntSize props +
+    props + p.body.length
+  let total := 1 + varIntSize rem + rem
+  guard (rem ≤ 268435455 && total ≤ limit && total ≤ backing)
+  return total
+
+/-- A checked PUBLISH uses the original UUID clock and reconstructs the actual routing target.
+The trusted emitter resolves shorthand. A D2D destination must match the receiving
+authority independently. Response Topic cannot override the sink. -/
+def receivePacket (parser : TextParser) (d : Dialect) (emitter receiver : String) (remote : Bool)
+    (p : Packet) (qos : Nat) (pid pfi : Option Nat) (limit backing now : Nat) :
+    Except UCode Message := do
+  let some _ := packetExtent p qos pid pfi limit backing | throw .outOfRange
+  let raw := (p.properties.filter (·.1 == "6")).map Prod.snd
+  let some (ttl,_) := ttlReceipt d raw p.expiry | throw .invalidArgument
+  let m ← unmqtt parser p
+  -- unmqtt has checked unique keys, parsed decimals, in-width URIs and presence.
+  if !mqttDomain emitter remote m || p.target != mqttTarget emitter remote m ||
+      (p.properties.lookup "1").map String.toLower != some (idText m.id) ||
+      m.ttl.getD 0 != ttl then throw .invalidArgument
+  if remote && (m.sink.map Uri.authority != some receiver ||
+      emitted emitter m.source != emitter) then throw .invalidArgument
+  if !m.fresh now then throw .deadlineExceeded
+  return if remote then {m with source.authority := emitter} else m
+
+/-- Protocol state retains ambiguity across a lost acknowledgment. -/
+inductive Phase where
+  /-- QoS 1. -/
+  | puback
+  /-- QoS 2 first exchange. -/
+  | pubrec
+  /-- PUBREL issued. Retain the broker’s PUBREC observation through replay. -/
+  | pubcomp (zeroRecipients : Bool)
+  /-- No positive recipient count is inferred. -/
+  | done (zeroRecipients : Bool)
+  /-- Terminal broker result. -/
+  | refused (reason : Nat)
+  deriving DecidableEq
+
+/-- An attempt is bound to a connection epoch and a quarantined packet identifier. -/
+structure Attempt where
+  /-- Connection generation. -/
+  epoch : Nat
+  /-- Packet identifier. -/
+  packet : Nat
+  /-- Next expected exchange. -/
+  phase : Phase
+  deriving DecidableEq
+
+/-- Only the packet-specific acknowledgment advances the attempt. -/
+def acknowledgedStep (a : Attempt) (epoch packet kind reason : Nat) : Option Attempt := do
+  guard (epoch == a.epoch && packet == a.packet && packet > 0 && packet < 65536)
+  let allowed := [0,0x10,0x80,0x83,0x87,0x90,0x91,0x97,0x99]
+  let phase ← match a.phase with
+    | .puback => do
+      guard (kind == 4 && allowed.contains reason)
+      pure (if reason ≥ 128 then Phase.refused reason else .done (reason == 16))
+    | .pubrec => do
+      guard (kind == 5 && allowed.contains reason)
+      pure (if reason ≥ 128 then Phase.refused reason else .pubcomp (reason == 16))
+    | .pubcomp zero => do
+      guard (kind == 7 && (reason == 0 || reason == 0x92))
+      pure (if reason == 0 then Phase.done zero else .refused reason)
+    | _ => none
+  return { a with phase }
+
+/-- Reject stale, negative or insufficient SUBACKs before installing a filter. -/
+def grantFilter (s : Session) (f : String) (issueId minimum grant : Nat)
+    (hasShared noLocal wildAvailable sharedAvailable idAvailable useId : Bool) :
+    Option Session := do
+  guard (s.connected && s.issuedSubscribe.lookup f == some issueId && minimum ≤ grant &&
+    grant ≤ 2 && (!hasShared || (sharedAvailable && !noLocal)) && (!useId || idAvailable) &&
+    (wildAvailable || (!f.contains '+' && !f.contains '#')))
+  return s.ackSubscribe f issueId
+
+/-- Yield on takeover and require a credential change after authorization failure. -/
+def retryAt (now delay deadline remaining reason : Nat) (closed refreshed : Bool) : Option Nat :=
+  if !closed && remaining > 0 && delay > 0 && now + delay ≤ deadline &&
+      ![0x8E,0x95].contains reason && (reason != 0x87 || refreshed) then some (now + delay)
+  else none
+
+/-- Retain packet attempts and duplicate history independently from filter state. -/
+structure Connection where
+  /-- Broker subscription knowledge. -/
+  session : Session
+  /-- Transport incarnation. -/
+  epoch : Nat
+  /-- Oldest first, including uncertain submissions. -/
+  pending : List Attempt
+  /-- Packet IDs and inclusive exclusion times. -/
+  quarantine : List (Nat × Nat)
+  /-- Inbound QoS 2 ownership. True means PUBREL received, PUBCOMP still owed. -/
+  received : List (Nat × Bool)
+  /-- Absolute ping response deadline. -/
+  pingDue : Option Nat
+  /-- Forbid reconnect and further exposure. -/
+  closing : Bool
+  /-- Outstanding user invocations. -/
+  callbacks : Nat
+  deriving DecidableEq
+
+/-- QoS zero settles at the write. Other levels reserve an ID before exposure. -/
+def startPublish (c : Connection) (qos pid now cap : Nat) : Option Connection := do
+  guard (c.session.connected && !c.closing && qos ≤ 2)
+  if qos == 0 then
+    guard (pid == 0)
+    return c
+  guard (0 < pid && pid < 65536 && c.pending.length < cap &&
+    !c.pending.any (·.packet == pid) && !c.quarantine.any (fun x => x.1 == pid && now ≤ x.2))
+  let phase := if qos == 1 then Phase.puback else .pubrec
+  return { c with pending := c.pending ++ [⟨c.epoch,pid,phase⟩] }
+
+/-- Keep unresolved attempts ordered. Quarantine an ID only at terminal settlement. -/
+def settlePublish (c : Connection) (epoch pid kind reason now delay : Nat) :
+    Option (Phase × Connection) := do
+  guard (c.session.connected && c.epoch == epoch)
+  let old ← c.pending.find? (·.packet == pid)
+  let next ← acknowledgedStep old epoch pid kind reason
+  if let .pubcomp _ := next.phase then
+    return (next.phase, { c with pending := c.pending.replace old next })
+  let held := (pid,now+delay) :: c.quarantine.filter (fun x => now ≤ x.2)
+  return (next.phase, { c with pending := c.pending.erase old, quarantine := held })
+
+/-- A ping timeout disconnects, preserving uncertainty and unsubscribe debt. -/
+def pingTick (c : Connection) (now : Nat) : Connection :=
+  if c.pingDue.any (· < now) then { c with session := c.session.disconnect } else c
+
+/-- An owned PID cannot run the listener twice, regardless of the DUP flag. -/
+def incomingOnce (c : Connection) (pid cap : Nat) (_dup : Bool) : Bool × Connection :=
+  if c.closing || !c.session.connected || pid == 0 || pid ≥ 65536 ||
+      (c.received.lookup pid).isSome || c.received.length ≥ cap then (false,c)
+  else (true, { c with received := (pid,false) :: c.received })
+
+/-- PUBREL is idempotent. Repetition cannot allocate a second return or callback. -/
+def incomingRel (c : Connection) (epoch pid : Nat) : Connection :=
+  if c.session.connected && c.epoch == epoch then
+    {c with received := c.received.replace (pid,false) (pid,true)}
+  else c
+
+/-- Only a completed PUBCOMP write for this link releases the owned PID. -/
+def incomingComp (c : Connection) (epoch pid : Nat) (written : Bool) : Connection :=
+  if c.session.connected && c.epoch == epoch && written then
+    {c with received := c.received.erase (pid,true)}
+  else c
+
+/-- Close is available offline. Deferred callbacks prevent premature destruction. -/
+def closeLink (c : Connection) : Connection × Bool :=
+  ({ c with closing := true, session := c.session.disconnect }, c.callbacks == 0)
+
+/-- Each local queue contains full canonical PUTs. A blocked writer owns its message. -/
+structure Scheduler where
+  /-- Listener fence. -/
+  generation : Nat
+  /-- Admission stopped. -/
+  closed : Bool
+  /-- Priority and immutable content. -/
+  jobs : List (Nat × Message)
+  /-- Observable congestion. -/
+  dropped : Nat
+  /-- Independent receive pump. -/
+  inbound : List Message
+  deriving DecidableEq
+
+/-- Bounded priority submission. Neither blocking nor cancellation mutates receive progress. -/
+def enqueuePut (s : Scheduler) (host : String) (generation cap : Nat)
+    (blockOnFull cancelled : Bool) (m : Message) : Offer × Scheduler :=
+  let rank := 8 - (effectivePriority m.priority).rank
+  let used := (s.jobs.filter (·.1 == rank)).length
+  let stop := cancelled || s.closed || s.generation != generation || (putKey host m).isNone
+  match congestion m.priority used cap blockOnFull stop with
+  | .queued i => (.queued i,{s with jobs := s.jobs ++ [(i,m)]})
+  | .dropped => (.dropped,{s with dropped := s.dropped + 1})
+  | other => (other,s)
+
+/-- A waiting writer does not own the receive pump. A stale listener cannot dequeue. -/
+def dispatchInbound (s : Scheduler) (g : Nat) : Option (Message × Scheduler) := do
+  guard (!s.closed && s.generation == g)
+  let m :: rest := s.inbound | none
+  return (m,{s with inbound := rest})
+
+/-- The local completion records transfer to the transport only. -/
+def flushOne (s : Scheduler) : Option (Message × Scheduler) := do
+  guard (!s.closed)
+  let i ← (s.jobs.map Prod.fst).min?
+  let job ← s.jobs.find? (·.1 == i)
+  return (job.2,{s with jobs := s.jobs.erase job})
+
+/-- Freeze the actual packet, backing size and attempt together before a direct write. -/
+def prepareWrite (c : Connection) (d : Dialect) (host : String) (remote : Bool) (m : Message)
+    (qos granted pid now cap limit backing : Nat) (pfi : Option Nat) :
+    Except UCode (Packet × Nat × Connection) := do
+  if qos > granted || granted > 2 then throw .unimplemented
+  let p ← publishPacket d host remote m
+  let some size := packetExtent p qos (if qos == 0 then none else some pid) pfi limit backing
+    | throw .outOfRange
+  if !m.fresh now then throw .deadlineExceeded
+  let some reserved := startPublish c qos pid now cap | throw .resourceExhausted
+  return (p,size,reserved)
+
+/-- The only replay entry checks disconnect and negotiated Session Present. MQTT 5
+§3.1.2.11.2 reserves the all-ones interval for sessions that never expire. Without
+Session Present the old attempts are returned as uncertain and never replayed. -/
+def recoverSession (c : Connection) (present wild shared : Bool) (lostAt now : Nat) :
+    Option (Connection × List Attempt × List Attempt × SubscriptionActions) := do
+  guard (!c.session.connected && lostAt ≤ now &&
+    (!present || c.session.sessionExpiry.toNat == 0xFFFFFFFF ||
+      now < lostAt + 1000 * c.session.sessionExpiry.toNat))
+  guard (!c.closing && (!present || (!c.session.cleanStart && c.session.sessionExpiry > 0)))
+  guard (c.session.active.all fun f => (wild || (!f.contains '#' && !f.contains '+')) &&
+    (shared || !f.startsWith "$share/"))
+  let (session,actions) := reconnect c.session present
+  let replay := if present then c.pending.map (fun a => { a with epoch := c.epoch+1 }) else []
+  let next := { c with session, epoch := c.epoch+1, pending := replay, pingDue := none,
+                       received := if present then c.received else [] }
+  return (next,replay,if present then [] else c.pending,actions)
+
+end UPProtocol.Transport.Classic.Broker

@@ -669,3 +669,151 @@ theorem preflight_selects (t : Table) (a : Arrival) (n : Numbers)
   rfl
 
 end UPProtocol.Wires.Replay
+
+namespace UPProtocol.Wires.Replay.Checked
+
+open E2E
+
+/-- A short frame is corrupt once the outer gates have passed. -/
+theorem below_minimum (p : AdmissionPolicy) (bus enc : Nat) (t : Table) (a : Arrival)
+    (outer : screenTopic p bus enc t a = none) (small : a.payload.length < 32) :
+    topicEntry p bus enc t a = ⟨t,.integrity .corrupt⟩ := by
+  simp [topicEntry, outer, extentOK, Nat.not_le.mpr small]
+
+/-- Physical and policy bounds are simultaneous prerequisites. -/
+theorem feasible (p : AdmissionPolicy) (n : Nat) (ok : policyOK p) (h : extentOK p n) :
+    32 ≤ n ∧ n ≤ p.maxFrame ∧ 2 ≤ p.confirmations ∧ p.confirmations ≤ 255 := by
+  simp [extentOK, policyOK] at h ok
+  omega
+
+/-- The guarded entry preserves the entire window invariant for the selected cell. -/
+theorem windowWF (rules : Policy) (st : State) (s : Stamp) (hp : eligible rules)
+    (valid : Valid rules st) (ok : stampWF s) :
+    Valid rules (dispatch rules st s).next := by
+  simp [stampWF] at ok
+  exact dispatch_preserves rules st s hp valid ok.1 ok.2
+
+/-- Even a forged direct claim cannot decrease the committed epoch. -/
+theorem monotone_floor (s : Ledger) (x : Stamp) (ok : Bool) (n : Nat) :
+    s.floor ≤ (finishJoin s x ok n).floor := by
+  unfold finishJoin
+  split
+  · exact Nat.le_refl _
+  · split
+    · exact Nat.le_refl _
+    · rename_i h
+      simp at h
+      exact h.1.2
+
+/-- An aborted join never overwrites accepted state. -/
+theorem abort_preserves (s : Ledger) (x : Stamp) (n : Nat) :
+    (finishJoin s x false n).high = s.high := by
+  simp [finishJoin]
+  split <;> rfl
+
+/-- Even a successful sample cannot erase a stall observed before its completion. -/
+theorem late_latches (s r : Watch) (a t d n hi lo : Nat) (v : Option Bool)
+    (h : observeSample s a t d n hi lo v = some r) (late : s.lastGood + d < t) :
+    r.stalled = true := by
+  simp [observeSample, guard, bind, Option.bind, late] at h
+  split at h <;> simp_all
+  subst r
+  rfl
+
+private def testPolicy : AdmissionPolicy := ⟨1,true,1,2,1,32,64,2⟩
+private def testSource : RawSource := ⟨"a",1,1,1,32769⟩
+private def testKey : RouteKey := ⟨.publish,32769,none,.explicitNone⟩
+private def testPlan : Plan :=
+  ⟨testKey,[⟨"a",testSource,testKey,.unconfigured⟩],.unconfigured⟩
+private def testTable : Table :=
+  ⟨testPlan,fun _ => ⟨.topic,true,false,⟨2,by decide,by decide⟩⟩,fun _ => {}⟩
+private def front : Bytes :=
+  originHeader ⟨.ofNat 32 ((deriveID testKey testSource).getD 0),0,1,0⟩ 32 false
+private def sample : Arrival := ⟨testSource,front ++ writeBE 8 (crc front).toNat,true,true⟩
+
+#guard !extentOK testPolicy 31 && extentOK testPolicy 32
+#guard !policyOK { testPolicy with confirmations := 1 }
+#guard !policyOK { testPolicy with confirmations := 256 }
+#guard policyOK { testPolicy with confirmations := 255 }
+#guard stampWF ⟨2^48-1,2^80-1⟩ && !stampWF ⟨2^48,0⟩ && !stampWF ⟨0,2^80⟩
+#guard (topicEntry testPolicy 1 2 testTable { sample with payload := [] }).stage ==
+  .integrity .corrupt
+#guard (topicEntry testPolicy 1 2 testTable sample).stage ==
+  .committed (dispatch (testTable.policy 0) .init (stamp sample.payload))
+#guard (topicEntry { testPolicy with profile := 2 } 1 2 testTable sample).stage == .unprotected
+#guard (topicEntry { testPolicy with isolated := false } 1 2 testTable sample).stage == .unprotected
+#guard (topicEntry testPolicy 1 2 testTable { sample with payload := List.replicate 32 0 }).stage ==
+  .integrity .corrupt
+#guard (finishJoin ⟨7,some 5,some ⟨6,6⟩,[]⟩ ⟨6,6⟩ true 1).floor == 7
+#guard observeSample ⟨0,0,[],false,false⟩ 11 11 10 4 3 1 (some true) ==
+  some ⟨11,11,[false],true,false⟩
+#guard observeSample ⟨0,0,[],false,false⟩ 11 10 10 4 3 1 none == none
+
+/-- A malformed high-water mark cannot reach the replay transition. -/
+theorem high_width (p : Policy) (r : Reference) (ok : historyOK p r) :
+    r.window.floor ≤ r.window.high ∧ r.window.high < 2^48 := by
+  simp [historyOK] at ok
+  omega
+
+/-- The resynchronization run cannot exceed its configured threshold. -/
+theorem run_limit (p : Policy) (r : Reference) (u : Run) (h : stateOK p (.resyncing r u)) :
+    u.count < p.limit.value ∧ u.last < 2^48 ∧ u.candidate < 2^80 := by
+  simp [stateOK] at h
+  omega
+
+/-- No second joiner may overwrite another stamp, even with the same identity. -/
+theorem exclusive_join (s : Ledger) (x y : Stamp) (h : s.held = some y) :
+    beginJoin s x = none := by simp [beginJoin,h,guard]
+
+/-- Admission, abort and commit preserve the durable monotone floor. -/
+theorem durable_floor (s : Ledger) (x : Stamp) (v : Bool) (n : Nat) :
+    s.floor ≤ (recordJoin s x v n).floor := by
+  unfold recordJoin
+  split
+  · exact Nat.le_refl _
+  · rename_i a eq
+    have same : s.floor = a.floor := by
+      simp [beginJoin,guard,bind,Option.bind] at eq
+      split at eq <;> simp_all
+      subst a
+      rfl
+    exact same ▸ monotone_floor a x v n
+
+private def freshLedger : Ledger := ⟨5,none,none,[]⟩
+#guard recordJoin freshLedger ⟨1,5⟩ false 1 == freshLedger
+#guard (recordJoin freshLedger ⟨1,6⟩ true 1).retired == [5]
+#guard (beginJoin ⟨5,some 4,none,[]⟩ ⟨4,5⟩).isNone
+private def broken : Reference := ⟨1,start (2^48),1,none⟩
+#guard (topicEntry testPolicy 1 2 {testTable with cells := fun _ => {state := .synced broken}}
+    sample).stage == .setup
+#guard (topicEntry testPolicy 1 2 {testTable with policy := fun _ =>
+    ⟨.topic,true,false,⟨1,by decide,by decide⟩⟩} sample).stage == .setup
+#guard (topicEntry {testPolicy with slots := 0} 1 2 testTable sample).stage == .setup
+#guard (topicEntry testPolicy 1 2 testTable {sample with onTime := false}).stage == .ttl
+#guard (topicEntry testPolicy 2 2 testTable sample).stage == .unprotected
+
+/-- Once the new outer checks pass, both paths return the exact first preflight failure.
+Neither path runs a replay transaction or changes any sender's cell. -/
+theorem paired_refusal (p : AdmissionPolicy) (t : Table) (a : Arrival) (why : Stage)
+    (size : extentOK p a.payload.length) (outer : screenTopic p p.bus p.encoding t a = none)
+    (fault : preflight t a = .error why) :
+    topicEntry p p.bus p.encoding t a = ⟨t,why⟩ ∧ receive t a = ⟨t,why⟩ := by
+  simp [topicEntry, outer, size, fault, receive]
+
+/-- Every screened refusal leaves the whole table unchanged. -/
+theorem outer_preserves (p : AdmissionPolicy) (b e : Nat) (t : Table) (a : Arrival)
+    (why : Stage) (h : screenTopic p b e t a = some why) :
+    topicEntry p b e t a = ⟨t,why⟩ := by simp [topicEntry,h]
+
+/-- The four leading stages have priority over any encoding or integrity fault. -/
+theorem screen_order (p : AdmissionPolicy) (t : Table) (a : Arrival) :
+    (¬member t.plan a.sender → screenTopic p p.bus p.encoding t a = some .membership) ∧
+    (member t.plan a.sender → ¬a.onTime → screenTopic p p.bus p.encoding t a = some .ttl) ∧
+    (member t.plan a.sender → a.onTime → ¬p.isolated →
+      screenTopic p p.bus p.encoding t a = some .unprotected) ∧
+    (member t.plan a.sender → a.onTime → p.isolated → p.profile = 1 → ¬topicInstalled p t →
+      screenTopic p p.bus p.encoding t a = some .setup) := by
+  simp [screenTopic]
+  grind
+
+end UPProtocol.Wires.Replay.Checked

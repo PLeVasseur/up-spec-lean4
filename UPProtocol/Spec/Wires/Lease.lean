@@ -724,3 +724,198 @@ inductive PreparedTxReachable (pr : PreparedRoute) : Tx → Prop where
       PreparedTxReachable pr a → PreparedTxStep pr a b → PreparedTxReachable pr b
 
 end UPProtocol.Wires.Native
+
+namespace UPProtocol.Wires.Native.Checked
+
+open E2E
+
+/-- Typed flat-record member retaining its resolved primitive and field declaration. -/
+structure Member where
+  /-- Source identifier, including a possible raw prefix. -/
+  name : String
+  /-- Resolved primitive type. -/
+  atom : Atom
+  /-- Scalar or fixed array extent. -/
+  count : Nat
+  deriving DecidableEq
+
+/-- Interpret the admitted ASCII grammar on character boundaries, with raw names normalized. -/
+def memberName (raw : String) : Option String := do
+  let n := if raw.startsWith "r#" then (raw.drop 2).toString else raw
+  guard (n != "_" && n.utf8ByteSize ≤ 128 && n.toList.all
+    (fun c => c.isAlphanum || c == '_') && n.toList.head?.any (fun c => c.isAlpha || c == '_'))
+  return n
+
+/-- Compute C field placement from primitives. The target supplies the scalar alignment cap. -/
+def expandFields (wordMax alignCap : Nat) :
+    List Member → Nat → List String → Option (List Leaf × Nat)
+  | [], off, _ => some ([],off)
+  | m :: ms, off, seen => do
+    let name ← memberName m.name
+    let a := min alignCap (width m.atom)
+    let pos := off + (a - off % a) % a
+    let n := width m.atom * m.count
+    guard (a > 0 && m.count > 0 && pos + n ≤ wordMax && !seen.contains name)
+    let (tail,last) ← expandFields wordMax alignCap ms (pos+n) (name :: seen)
+    return (⟨[name],m.atom,⟨pos,n⟩⟩ :: tail,last)
+
+/-- Admit flat C fields with scalar or fixed-array contents. Validate intervals
+without expanding a potentially very large array into individual byte positions. -/
+def structuredWith (room align alignCap : Nat) : Layout → Option (List Leaf)
+  | .field name off size a (.scalar k count bytes) => do
+    guard (!name.isEmpty && count > 0 && size == bytes && bytes == width k * count &&
+      a == min alignCap (width k) && 0 < a && a ≤ align && (a &&& (a - 1)) == 0 &&
+      off % a == 0 && size % a == 0 && off + size ≤ room)
+    return [⟨[name],k,⟨off,size⟩⟩]
+  | .pair l r => do
+    let xs ← structuredWith room align alignCap l
+    let ys ← structuredWith room align alignCap r
+    let left ← xs.getLast?
+    let right ← ys.head?
+    guard (left.range.offset + left.range.size ≤ right.range.offset)
+    return xs ++ ys
+  | _ => none
+
+/-- Both expansion paths must match actual fields, rounded target size and full identity. -/
+def layoutAgrees (source emitted : List Member) (localABI peer : Identity)
+    (wordBits alignCap : Nat) : Bool :=
+  localABI == peer && source == emitted && !source.isEmpty && source.length ≤ 64 &&
+  (wordBits == 32 || wordBits == 64) && (alignCap == 4 || alignCap == 8) &&
+  localABI.size ≤ 2^(wordBits-1)-1 &&
+  match expandFields (2^(wordBits-1)-1) alignCap source 0 [] with
+  | some (fs,last) =>
+    let a := source.foldl (fun acc m => max acc (min alignCap (width m.atom))) 1
+    a == localABI.alignment && last + (a - last % a) % a == localABI.size &&
+      structuredWith localABI.size a alignCap localABI.layout == some fs
+  | none => false
+
+/-- Empty spans still require representable non-null starts. -/
+def rangeOK (top base capacity n : Nat) : Bool :=
+  0 < base && base ≤ top && n ≤ capacity && capacity ≤ top / 2 && base + capacity ≤ top + 1
+
+/-- Check both actual mappings before deciding whether the copy is permitted. -/
+def copyOK (top src dst room available n alignment : Nat) : Bool :=
+  rangeOK top src available n && rangeOK top dst room n && 0 < alignment &&
+    dst % alignment == 0 && (n == 0 || src + n ≤ dst || dst + n ≤ src)
+
+/-- A protected role fixes the header grammar even at equal extent. -/
+def branchFor (role : Option Kind) (extentBytes : Nat) (bs : Bytes) : Option Branch := do
+  match role with
+  | none =>
+    guard (bs.length == extentBytes)
+    return .value
+  | some kind =>
+    guard (headerSize kind ≤ bs.length && bs.length < 2^32 && field bs 4 4 == bs.length &&
+      methodOK kind bs)
+    if kind == .response && field bs 29 1 != 0 then
+      guard (bs.length == 48)
+      return .headerOnly
+    guard (bs.length == extentBytes)
+    return .value
+
+/-- Screened, role-bound transmission uses the same partition after the deadline check. -/
+def issueChecked (pr : PreparedRoute) (role : Option Kind) (bs : Bytes)
+    (senderId now created ttl : Nat) : Option Tx := do
+  let a := pr.agreement
+  let h := (role.map headerSize).getD 0
+  guard (h == pr.headerLen && created ≤ now && now ≤ created + ttl && ttl > 0)
+  let b ← branchFor role (extent a h) bs
+  let part ← layoutPartition a h b
+  guard (part.padding.all fun i => bs[i]? == some 0)
+  if let some k := role then
+    let body := if b == .headerOnly then [] else meaningful a h bs
+    guard (field bs 0 4 == senderId && integrity k bs body true)
+  let tx ← writeOnce (.granted pr.transport (extent a h)) a h bs
+  guard (tx == .initialized pr.transport bs part)
+  return tx
+
+/-- A live arrival, deployment and key are required to reuse a screened view. -/
+def readChecked (m : Mode) (a : Agreement) (f : Frame) (wait : Wait)
+    (created ttl : Option Nat) (store : LeaseStore) (k : Key) (name : List String)
+    (i : Nat) : Option Word := do
+  let (v,l) ← (borrow m a f wait created ttl).loan
+  guard (k == l.identity && store k == some l && sameReadable m a l.bytes f.packet.bytes)
+  readInStore store v k name i
+
+end UPProtocol.Wires.Native.Checked
+
+namespace UPProtocol.Wires.Replay.Checked
+
+open E2E
+
+/-- The actual native route, acquired frame and call. Storage tenure and RPC tenure
+are independent. The operation clock is sampled separately from the call clock. -/
+structure NativeReply where
+  /-- Installed layout and meaningful spans. -/
+  agreement : Native.Agreement
+  /-- Pending client with its admitted source plan. -/
+  client : Rpc.Client
+  /-- Correlation observed on arrival. -/
+  tie : Rpc.Tenure
+  /-- Acquired storage and writer metadata. -/
+  frame : Native.Frame
+  /-- Independent bounded operation. -/
+  operation : Native.Bound .monotonic
+
+/-- Installed whole-body decoders. A missing detail grammar selects header-only.
+Native routes never carry detail bytes in any nonzero row. -/
+inductive ReplyGrammar where
+  /-- Native success requires the full screened acquisition. -/
+  | native (spec : NativeReply)
+  /-- A declared grammar must consume and validate the complete suffix, even if empty. -/
+  | serialized (value : Bytes → Bool) (error control : Option (Bytes → Bool))
+
+/-- A validated control detail does not turn a refusal into an ordinary response. -/
+def checkedReplyBody (grammar : ReplyGrammar) (row : Nat) (body : Bytes) :
+    Option (Option Bytes) := do
+  match grammar with
+  | .native spec =>
+    if row == 0 then
+      let i := spec.agreement.expected
+      guard (body.length == i.size)
+      return some (Native.emitNative i (some body))
+    guard body.isEmpty
+    return none
+  | .serialized value error control =>
+    if row == 0 then
+      guard (value body)
+      return some body
+    let some valid := (if row == 1 then error else control) |
+      if body.isEmpty then some none else none
+    guard (valid body)
+    return if row == 1 then some body else none
+
+/-- Select and verify the response via the native receiver. It binds the actual caller,
+checks the row-dependent extent and hashes only meaningful spans. Read a Value only
+from the resulting held lease, clearing padding in the returned private image. -/
+def inspectNative (x : NativeReply) (numbers : Numbers) (wire : Bytes) (owner now : Nat) :
+    Option (Option Bytes) := do
+  let f := x.frame
+  guard (owner == f.generation && wire == f.packet.bytes &&
+    bindSource x.client.plan f.packet.sender == .bound numbers)
+  let w := Native.Wait.bounded x.operation (some ⟨x.client.deadline,some now⟩)
+  let acq := Native.borrow (.reply x.client x.tie) x.agreement f w
+  let .ok shape := acq.report.outcome | none
+  let row := field wire 29 1
+  if shape == .responseValue then
+    let (_,loan) ← acq.loan
+    guard (loan.identity == Native.key f x.agreement.path && loan.owner == .held && row == 0)
+    checkedReplyBody (.native x) row (loan.bytes.drop (Native.offset x.agreement 48))
+  else
+    guard (row != 0 && acq.loan.isNone)
+    checkedReplyBody (.native x) row (wire.drop 48)
+
+/-- A consumed, expired or mismatched owner cannot expose either kind of reply. -/
+def inspectReply (grammar : ReplyGrammar) (numbers : Numbers) (call : Call) (wire : Bytes)
+    (owner live expiry now : Nat) (consumed : Bool) : Option (Nat × Option Bytes) := do
+  guard (owner == live && !consumed && now ≤ expiry)
+  let result := field wire 29 1
+  let body ← match grammar with
+    | .native spec => inspectNative spec numbers wire owner now
+    | .serialized .. => do
+      guard (verifySerialized .response numbers wire == none)
+      checkedReplyBody grammar result (wire.drop 48)
+  guard (echoes call wire)
+  return (result,body)
+
+end UPProtocol.Wires.Replay.Checked

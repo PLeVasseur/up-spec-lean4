@@ -100,7 +100,7 @@ structure Topic where
   message : String
   /-- Repeated descriptor field 4, in wire order. -/
   resources : List String
-  /-- Optional minimum read permission, distinct from explicit zero. -/
+  /-- Optional maximum caller level, distinct from explicit zero. -/
   permission : Option UInt32
   /-- Seconds. Zero is indefinite. -/
   ttl : UInt32
@@ -319,6 +319,8 @@ structure Query where
   parentReconciliation : Bool := false
   /-- Reply crosses an authority boundary even without recursion. -/
   interNode : Bool := false
+  /-- Platform CAP ceiling. The full uint32 domain is the default deployment. -/
+  maxLevel : UInt32 := 0xFFFFFFFF
 
 /-- Checked operations at the RPC client boundary. -/
 def checked (q : Query) : Bool := q.ttl != 0 && q.pattern.any Uri.valid
@@ -383,7 +385,7 @@ def allowed (q : Query) (x : Item) : Bool :=
   q.permitted && match x with
     | .service u => q.policy (exportKey q.site.host u) == .visible
     | .topic t => !(q.hidden.map (exportKey q.site.host)).contains (exportKey q.site.host t.uri) &&
-        q.level ≥ t.permission.getD 0
+        q.level ≤ t.permission.getD q.maxLevel && t.permission.getD q.maxLevel ≤ q.maxLevel
 
 /-- Key of a timed selection, before any TTL narrowing. -/
 def Entry.key (e : Entry) : Uri := e.item.key

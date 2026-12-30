@@ -181,11 +181,11 @@ def selfAdmission (r : Limits) (h : Handle) (decode : MetadataDecoder)
         (f.region.drop (layout r.order f.headerBytes).offset.toNat).take t.length
       (Metadata.view (library h decode t) slice).mapError Refusal.element
 
-/-- Checked iceoryx2 channel binding an admitted R02 `ProfileHandle` (carrying direction,
+/-- Checked iceoryx2 channel binding an admitted `ProfileHandle` (carrying direction,
 sender minimum, and neutral extents), matching physical limits, and the route's selected
 metadata decoder `decode`. -/
 structure BoundChannel where
-  /-- Admitted R02 profile route handle. -/
+  /-- Admitted profile route handle. -/
   profile : ProfileHandle
   /-- Receiver/transmitter physical limits. -/
   limits : Limits
@@ -334,7 +334,7 @@ private def MappedPool.install (p : MappedPool) (q : ZeroCopy.Pool) (a : Tenure)
     MappedPool :=
   ⟨q, ⟨a :: p.live.filter (·.key.index != a.key.index)⟩⟩
 
-/-- Linked iceoryx2 transmit state indexed by the admitted R02 `ProfileHandle` and selected
+/-- Linked iceoryx2 transmit state indexed by the admitted `ProfileHandle` and selected
 `MetadataDecoder`, fixing layout geometry at grant time, retaining the full `L`-byte region
 through publication, and carrying codec round-trip proof evidence for `.initialized` states.
 `grantAttrs` is proof-only grant provenance; accessible physical shared-memory state is
@@ -501,7 +501,7 @@ structure SubmitOutcome (ph : ProfileHandle) (decode : MetadataDecoder) where
   /-- Successor transmit state carrying the updated `ZeroCopy.Pool` and terminal phase. -/
   state : TransmitState ph decode
 
-/-- Acquire a linked iceoryx2 transmit grant bound to an admitted R02 `ProfileHandle` and
+/-- Acquire a linked iceoryx2 transmit grant bound to an admitted `ProfileHandle` and
 selected `decode`. The route is resolved first: a closed, unbound or non-Zero-Copy pool
 fails with `.notFound` before every other check, whatever `requested` is
 (`req~utransport-zerocopy-unknown-route-grant-not-found~1`,

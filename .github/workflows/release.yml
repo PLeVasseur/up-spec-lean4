@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+# PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO
+# QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  # Pinned to published v2.0.1 SHA; bump to published v2.0.2 SHA once v2.0.2 ships.
+  UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
+  UP_HARNESS_REF: "d2b494647c41afb35ecd33c35a3d6b398b6ae1ea"
+  UP_RELEASE_TAG: "v2.0.1"
+  UP_DISCLOSURES: >-
+    PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
+    QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+
+jobs:
+  verify:
+    # Reusable workflow `uses:`/`with:` cannot read workflow `env:`; keep literals in sync.
+    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@d2b494647c41afb35ecd33c35a3d6b398b6ae1ea # v2.0.1
+    with:
+      harness-repo: "PLeVasseur/up-verify-harness"
+      harness-ref: "d2b494647c41afb35ecd33c35a3d6b398b6ae1ea"
+      release-tag: "v2.0.1"
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          fetch-depth: 0
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: "${{ env.UP_HARNESS_REPO }}"
+          ref: "${{ env.UP_HARNESS_REF }}"
+          path: harness
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          GITHUB_REF: "${{ github.ref }}"
+          GITHUB_REF_NAME: "${{ github.ref_name }}"
+          GITHUB_SHA: "${{ github.sha }}"
+        run: |
+          set -euo pipefail
+          sha12="${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            printf 'tag=%s\npublish=true\nsha12=%s\n' "$GITHUB_REF_NAME" "$sha12" >>"$GITHUB_OUTPUT"
+          else
+            printf 'tag=dry-run-%s\npublish=false\nsha12=%s\n' "$sha12" "$sha12" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate release tag syntax
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          TAG: "${{ steps.meta.outputs.tag }}"
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+
+      - name: Check tag matches lakefile.toml
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          TAG: "${{ steps.meta.outputs.tag }}"
+        run: |
+          set -euo pipefail
+          base_ver="${TAG#v}"
+          base_ver="${base_ver%%-*}"
+          if ! grep -Fxq -e "version = \"${TAG#v}\"" -e "version = \"${base_ver}\"" repo/lakefile.toml; then
+            echo "::error::Release tag ($TAG) does not match repo/lakefile.toml version"
+            exit 1
+          fi
+
+      - uses: ./harness/.github/actions/ci-setup
+        with:
+          lane: lean
+          install-mise: "false"
+          build-up: "false"
+          require-nanoda: "false"
+
+      - name: Pack and verify relocatable Lean RO store
+        shell: bash
+        env:
+          SHA12: "${{ steps.meta.outputs.sha12 }}"
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          archive="dist/up-spec-lean4-${SHA12}.tar.zst"
+          ./harness/scripts/pack-lean-spec.sh repo "$archive"
+          zstd -tq -- "$archive"
+          (cd dist && sha256sum -c --strict SHA256SUMS)
+
+      - name: Attest build provenance
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/up-spec-lean4-*.tar.zst
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GITHUB_REPOSITORY: "${{ github.repository }}"
+          REL_TAG: "${{ steps.meta.outputs.tag }}"
+          SHA12: "${{ steps.meta.outputs.sha12 }}"
+          REL_NOTES: |
+            Relocatable prebuilt Lean 4 read-only specification store (`UPProtocol` and
+            `UPProtocol.Proof.Platform.AeneasBridge`) packed deterministically with
+            `pack-lean-spec.sh`, plus LF-only `SHA256SUMS`.
+
+            ### Mandatory Scope & Safety Disclosures
+            - `PRODUCTION = NO-GO`
+            - `SILICON_QUALIFICATION = NO-GO`
+            - `ASIL-B = NO-GO`
+            - `QEMU_EMULATED_ONLY`
+            - `PRODUCT_QUALIFICATION_PASS = false`
+        run: |
+          set -euo pipefail
+          gh release create --repo "$GITHUB_REPOSITORY" "$REL_TAG" \
+            "dist/up-spec-lean4-${SHA12}.tar.zst" dist/SHA256SUMS \
+            --verify-tag --title "up-spec-lean4 ${REL_TAG}" --notes "$REL_NOTES"
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        env:
+          REL_TAG: "${{ steps.meta.outputs.tag }}"
+        run: |
+          printf '### release (%s)\n> %s\n' "${REL_TAG:-unknown}" "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"

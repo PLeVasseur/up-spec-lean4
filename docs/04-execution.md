@@ -473,6 +473,19 @@ a local input error, a server decision and the result observed by the RPC caller
 
 ### Keys, visibility and time
 
+Apply CAP to the winning topic after freshness selection. Set `Query.maxLevel` to the
+deployment ceiling N. Its default is the largest representable UInt32. A permitted,
+unhidden caller passes exactly when caller ≤ threshold ≤ N. Only absence selects N.
+An explicit zero admits only caller zero. Invalid declarations fail closed. See
+`basics/permissions.adoc` lines 34–39 and 150–165,
+`dsn~permissions-declared-level-used~1` and
+`dsn~permissions-missing-declaration-most-permissive~1`.
+
+The upstream example in `up-l3/udiscovery/v3/service.adoc` lines 332–336 describes
+a change from 1 to 3 as restrictive. That reverses CAP. For caller 1 a fresher 0
+demonstrates revocation. Parent visibility assurance, hidden topics, service policy
+and the independent expiry check are unchanged.
+
 `Discovery.stub` rejects missing or invalid input and recursive FindServices without
 a wildcard authority. The service rejects a wildcard service type. `Discovery.invoke`
 uses the configured local authority for RPC correlation. A service denial accepted at D

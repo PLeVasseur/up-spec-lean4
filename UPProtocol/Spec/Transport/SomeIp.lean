@@ -668,3 +668,184 @@ def sdLateAckDecision (key : SdKey) (policy : SdSelector) : Option SdLateAckOutc
   return ⟨a, if shared then 0 else 1⟩
 
 end UPProtocol.Transport.SomeIp
+
+namespace UPProtocol.Transport.SomeIp.Direct
+
+/-- A datagram has no continuation. A closed stream cannot withhold data. -/
+inductive Link where
+  /-- A complete datagram. -/
+  | udp
+  /-- Stream with a possible continuation. -/
+  | tcp
+  /-- Final stream input. -/
+  | eof
+  deriving DecidableEq
+
+/-- The splitter consumes exactly one unit, before control or application lookup. -/
+inductive Split where
+  /-- Need more TCP bytes. -/
+  | wait
+  /-- Terminal framing error. -/
+  | reject
+  /-- The unconsumed suffix must be split again. -/
+  | emit (unit tail : Bytes)
+  deriving DecidableEq
+
+/-- Check the wide extent before allocating, parsing or recognizing SD. -/
+def splitUnit (link : Link) (cap : Nat) (bs : Bytes) : Split :=
+  let short := if link == .tcp then Split.wait else .reject
+  match declaredLength? bs with
+  | none => short
+  | some n =>
+    if n < 8 || n + 8 > cap then .reject
+    else if bs.length < n + 8 then short
+    else if link == .udp && bs.length != n + 8 then .reject
+    else .emit (bs.take (n + 8)) (bs.drop (n + 8))
+
+/-- Checked TP fragment. Coordinates are byte offsets in one logical body. -/
+structure Part where
+  /-- Byte offset after scaling by sixteen. -/
+  start : Nat
+  /-- TP word removed. -/
+  data : Bytes
+  /-- False identifies the unique end. -/
+  more : Bool
+  deriving DecidableEq
+
+/-- A bounded flow carries endpoints, connection, direction and the invariant header. -/
+structure Flow where
+  /-- Authenticated transport metadata where provided. -/
+  ctx : Context
+  /-- Original header with body and length cleared. -/
+  base : Wire
+  /-- Absolute local timeout. -/
+  untilMs : Nat
+  /-- Held ranges in arrival order. -/
+  parts : List Part
+  deriving DecidableEq
+
+/-- Resource limits apply before retention. -/
+structure Limits where
+  /-- Shared table limit. -/
+  contexts : Nat
+  /-- Maximum fragments per reassembly. -/
+  fragments : Nat
+  /-- Maximum logical payload. -/
+  bytes : Nat
+  /-- Maximum time in milliseconds. -/
+  lifetime : Nat
+  deriving DecidableEq
+
+/-- Segment validation also refuses a second final extent and a range past a known end. -/
+def insertPart (cap : Limits) (held : List Part) (w : Wire) : Option (List Part) := do
+  guard (w.protocol == 1 && [32,34,160,161].contains w.kind && w.session != 0 &&
+    w.length.toNat == 8 + w.body.length && w.length ≥ 12 && held.length < cap.fragments)
+  let word := number w.body 0 4
+  let p : Part := ⟨word / 16 * 16, w.body.drop 4, word % 2 == 1⟩
+  let stop := p.start + p.data.length
+  guard (word % 16 < 2 && stop ≤ cap.bytes && 8 + stop < 2^32 &&
+    (!p.more || (!p.data.isEmpty && p.data.length % 16 == 0)))
+  guard (held.all fun q =>
+    let last := q.start + q.data.length
+    (stop ≤ q.start || last ≤ p.start) && (p.more || q.more) &&
+    (q.more || stop ≤ last) && (p.more || last ≤ stop))
+  return p :: held
+
+/-- An end marker is necessary, and the next fragment must start at the exact cursor. -/
+def contiguous (pos : Nat) : List Part → Option Bytes
+  | [] => none
+  | p :: rest => do
+    guard (p.start == pos)
+    if p.more then return p.data ++ (← contiguous (pos + p.data.length) rest)
+    guard rest.isEmpty
+    return p.data
+
+/-- One flow step. On completion the context is removed before delivery. -/
+def reassemble (enabled : Bool) (cap : Limits) (others now : Nat) (ctx : Context)
+    (w : Wire) (prior : Option Flow) : Stage × Option Flow :=
+  let header := { w with length := 0, body := [] }
+  let f := prior.getD ⟨ctx, header, now + cap.lifetime, []⟩
+  if !enabled then (.unsupportedSegment, none)
+  else if others ≥ cap.contexts || now ≥ f.untilMs || f.ctx != ctx || f.base != header then
+    (.reassemblyFailed, none)
+  else match insertPart cap f.parts w with
+    | none => (.reassemblyFailed, none)
+    | some parts =>
+      match contiguous 0 (parts.mergeSort (fun a b => a.start ≤ b.start)) with
+      | none => (.withheld, some { f with parts })
+      | some body => (finishReassembly w body, none)
+
+/-- Only an explicitly negotiated ERROR slot may expose detail. -/
+inductive SomeIpFailureBodyPolicy where
+  /-- No ERROR payload. -/
+  | emptyOnly
+  /-- The declared encoding carries even empty values. -/
+  | declaredError81 (encoding limit : Nat)
+  deriving DecidableEq
+
+/-- Enforce the wire direction and length. Return the original status separately. -/
+def replyBody (policy : SomeIpFailureBodyPolicy) (success : Slot) (w : Wire) :
+    Option (UInt8 × Option Bytes) := do
+  guard (w.protocol == 1 && w.session != 0 && w.length.toNat == 8 + w.body.length)
+  if w.kind == 128 then
+    if w.code != 0 then return (w.code, none)
+    guard (success.encoding.all fun n => n == 4 || n == 5)
+    return (0, ← success.decode w.body)
+  guard (w.kind == 129 && w.code != 0)
+  match policy with
+  | .emptyOnly =>
+    guard w.body.isEmpty
+    return (w.code, none)
+  | .declaredError81 enc n =>
+    guard ((enc == 4 || enc == 5) && w.body.length ≤ n)
+    return (w.code, some w.body)
+
+/-- Generate application failures only for admitted request shapes, checking presence. -/
+def failureWire (policy : SomeIpFailureBodyPolicy) (req : Wire) (code : UInt8)
+    (detail : Option Bytes) : Option Wire := do
+  let bs := detail.getD []
+  guard (req.kind == 0 && req.code == 0 && req.protocol == 1 && req.session != 0 &&
+    wireDomain .method req.resource.toNat && wireDomain .service req.service.toNat &&
+    req.length.toNat == 8 + req.body.length && bs.length + 8 < 2^32)
+  let w := { req with kind := 129, code, length := (bs.length + 8).toUInt32, body := bs }
+  guard (replyBody policy {} w == some (code, detail))
+  return w
+
+/-- External identity is scoped by endpoint and service. -/
+structure InstanceTable where
+  /-- Concrete server. -/
+  server : Endpoint
+  /-- Service ID from the image. -/
+  service : UInt16
+  /-- Deployment to SD instance. -/
+  rows : List (Nat × Nat)
+  deriving DecidableEq
+
+/-- Check both directions of the entire declared relation before using an entry. -/
+def instancePair (t : InstanceTable) (server : Endpoint) (i : Image) (localId : Nat) : Bool :=
+  t.server == server && t.service == i.service && (conflict .instanceId t.rows).isNone &&
+  t.rows.lookup localId == some i.instanceId.toNat &&
+  (t.rows.map Prod.swap).lookup i.instanceId.toNat == some localId
+
+/-- Legacy assignment requires an explicit agreement on both ends. -/
+inductive SomeIpEventIdPolicy where
+  /-- 0x8002 -/
+  | canonical
+  /-- 0x8001 -/
+  | legacy (negotiated : Bool)
+  deriving DecidableEq
+
+/-- A generic Event ID uses the negotiated range. The default topic (resource
+0x8000) has no direct image and uses the designated table entry only. -/
+def eventImage (policy : SomeIpEventIdPolicy) (defaultTopic : Bool) (id : UInt16) : Bool :=
+  match policy with
+  | .canonical => 0x8002 ≤ id && id < 0xFFFF && (!defaultTopic || id == 0x8002)
+  | .legacy agreed => agreed && 0x8001 ≤ id && id < 0xFFFF && (!defaultTopic || id == 0x8001)
+
+/-- Publish and Notification share event wire type, independently of the event ID. -/
+def eventEligible (policy : SomeIpEventIdPolicy) (active : Bool) (w : Wire) : Bool :=
+  w.kind == 2 && w.client == 0 && w.code == 0 && w.protocol == 1 &&
+  w.length.toNat == 8 + w.body.length && (w.session != 0) == active &&
+  eventImage policy false w.resource
+
+end UPProtocol.Transport.SomeIp.Direct

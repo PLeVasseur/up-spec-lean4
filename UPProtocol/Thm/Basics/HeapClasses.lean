@@ -1694,7 +1694,7 @@ private def cleanup5 : Requirement := { recovery with property := .cleanup }
 private def slow71 : Policy := { calm with acquisition := .waits (some 71) (some true) }
 private def disposing (p : Policy) : SetupSite := { badCleanupSite with disposition := p }
 
--- C3, C7. The same wait on the direct allocator or on any allocating edge fails.
+-- A wait on the direct allocator or on any allocating edge fails.
 #guard !setupSupports acquire5 (disposing slow71) &&
   setupSupports acquire5 { disposing slow71 with dispositionAllocates := false } &&
   setupSupports { acquire5 with property := .release } (disposing slow71)
@@ -1723,7 +1723,7 @@ private def losses : List Policy :=
 #guard setupSupports cleanup5 { disposing calm with acquisitionPaths := [⟨termStep, .allocation⟩] }
   && !setupSupports cleanup5 { disposing calm with acquisitionPaths := [⟨termStep, .both⟩] }
 
--- C5, C11. An independent return affects its trigger and part but never decoded destruction.
+-- An independent return affects its trigger and part but never decoded destruction.
 private def decodedClean : Requirement := ⟨.decode 2, .decoded, .cleanup, true, some 3⟩
 private def destructorRoute (p : SetupPath) (independent : Bool := false) : Route :=
   let d : Entry := { decWithReturn with

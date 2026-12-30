@@ -8,9 +8,10 @@ This chapter of the model targets the sealed Stage 5 `up-spec` tree
 [profile transport specs](../UPProtocol/Spec/Profile.lean),
 [profile proofs](../UPProtocol/Thm/Profile.lean), and
 [profile traces](../UPProtocol/Examples/Profile.lean).
-Import `UPProtocol.Spec.Transport` to evaluate the model. Run `./scripts/verify.sh` from the
-Lean project root to build the traces and audit theorem dependencies. A `#guard` checks one
-calculation. A theorem covers its stated premises. Neither establishes SDK conformance.
+Import `UPProtocol.Spec.Transport` to evaluate the model. Run `up verify --stage lean` from the
+Lean project root to build the traces, audit theorem dependencies (`up-lean-check spec-audit`) and
+replay proofs with `nanoda_bin`. A `#guard` checks one calculation. A theorem covers its stated
+premises. Neither establishes SDK conformance.
 
 ## Classic delivery and binding projections
 
@@ -588,7 +589,7 @@ individual proofs below.
 [Owned.takeBudgeted](../UPProtocol/Spec/Profile/Transport/Owned.lean) also checks receiver
 credit before taking a delivery. Use `returnBound` to settle it on its original binding.
 Both ZeroCopy steps use `takeNextChecked`. Legacy `Owned.receive`, `receiveBudgeted`
-and `Classic.register` remain compatibility functions for held controls.
+and `Classic.register` remain available for compatibility callers.
 
 [closePort](../UPProtocol/Spec/Safety/Custody.lean) puts queued tickets into pending
 returns. Repeating a close leaves that debt unchanged. The closed flag stops ingress.

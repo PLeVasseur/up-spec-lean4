@@ -3495,13 +3495,13 @@ private def missingId : Ack := { ack with suppliedIds := some [] }
 #guard enters (acked [ack]) && enters (acked [{ ack with revision := 1 }, ack])
 #guard !enters (acked [])
 #guard !enters (acked [{ ack with revision := 1 }])
--- A1 inverted: the missing identifier no longer discharges the deviation or invents reach.
+-- A missing identifier neither discharges the deviation nor invents reach.
 #guard current deviation missingId = false
 #guard (ackRows [route] (withAcks [missingId])).map (fun a => (a.valid, a.routes, a.unresolved)) =
   [(false, [], true)]
 #guard (deviationRows [route] (withAcks [missingId])).map (·.2.1) = [false]
 #guard !enters (acked [missingId])
--- Bundled and unknown supplied identifiers no longer pass.
+-- Bundled and unknown supplied identifiers are rejected.
 #guard !enters (acked [{ ack with suppliedIds := some [(none, 42), (none, 9)] }])
 #guard !enters (acked [{ ack with suppliedIds := some [(none, 9)] }])
 -- A missing revision is unmatched, invalid and unresolved even if the identifier resolves.

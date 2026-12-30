@@ -1,4 +1,3 @@
-import Lean
 import UPProtocol.Spec.Safety
 import UPProtocol.Spec.Wires.Window
 import UPProtocol.Thm.Safety
@@ -2168,30 +2167,3 @@ private def adoptionSid : String := "req~ssr-strict-report-status-words-adoption
 end HammerFixB
 
 end UPProtocol.Safety
-
-/-! ## Audit dependencies by defining module, including generated and private declarations -/
-
-open Lean in
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let mut inspected := 0
-  let mut theorems := 0
-  let mut other := 0
-  let mut seen := []
-  for (name, info) in env.constants.toList do
-    let idx := env.getModuleIdxFor? name
-    let owner := (idx.map fun i => env.header.moduleNames[i.toNat]!).getD env.mainModule
-    if [`UPProtocol.Spec.Safety, `UPProtocol.Thm.Safety, `UPProtocol.Examples.Safety].any
-        (fun root => root.isPrefixOf owner) then
-      inspected := inspected + 1
-      unless seen.contains owner do seen := owner :: seen
-      if let .thmInfo _ := info then
-        theorems := theorems + 1
-        if name.getRoot != `UPProtocol then other := other + 1
-      for ax in ← Lean.collectAxioms name do
-        unless [`propext, `Classical.choice, `Quot.sound].contains ax do
-          throwError "Disallowed dependency {ax} in {owner}, declaration {name}"
-  if theorems == 0 || !seen.contains `UPProtocol.Spec.Safety.Replay ||
-      !seen.contains `UPProtocol.Thm.Safety.Trace then
-    throwError "Missing Safety verification coverage"
-  IO.println s!"Safety checked {inspected} declarations, {theorems} theorems ({other} other roots)"

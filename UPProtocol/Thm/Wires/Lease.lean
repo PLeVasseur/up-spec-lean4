@@ -1482,6 +1482,29 @@ private def headerRoundTrip (a : Agreement) (r : Reply) : Bool :=
 #guard (writeOnce (.granted .owned 50) copyResponse 48
   ((replyFrame copyResponse (replyRow 1 0) none).packet.bytes.set 29 4)).isNone
 
+private def alignedReply : Agreement :=
+  let i : Identity := ⟨"Padded",8,4,.pair (.field "a" 0 1 1 (.scalar .u8 1 1))
+    (.field "b" 4 4 4 (.scalar .u32 1 4)),"le",true⟩
+  {copyResponse with
+    expected := i,built := i,
+    release := some ⟨i,0xf0e2,[⟨0,1⟩,⟨4,4⟩],"e2e-native-v1"⟩}
+private def inspectFixture (a : Agreement) (f : Frame) :=
+  let n := (deriveID ageKey ageSrc).getD 0
+  Replay.Checked.inspectReply (.native ⟨a,ageClient,ageClient.tenure,f,⟨9,some 9⟩⟩)
+    ⟨n,[n]⟩ ⟨1,⟨0,1⟩,f.packet.outer⟩ f.packet.bytes 7 7 20 20 false
+private def paddedFrame := replyFrame alignedReply (replyRow 0 0) (some [1,0,0,0,2,3,4,5])
+#guard inspectFixture alignedReply paddedFrame == some (0,some [1,0,0,0,2,3,4,5])
+#guard inspectFixture alignedReply
+  {paddedFrame with packet.bytes := paddedFrame.packet.bytes.set 50 123} ==
+    some (0,some [1,0,0,0,2,3,4,5])
+#guard let bs := paddedFrame.packet.bytes
+       let bad := bs.take 40 ++ writeBE 8 (crc (bs.take 40 ++ bs.drop 48)).toNat ++ bs.drop 48
+       inspectFixture alignedReply {paddedFrame with packet.bytes := bad} == none
+#guard inspectFixture emptyResponse (replyFrame emptyResponse (replyRow 0 0) (some [])) ==
+  some (0,some [])
+#guard threeRows.all fun r =>
+  inspectFixture emptyResponse (replyFrame emptyResponse r none) == some (r.result,none)
+
 private def validResponse := replyFrame copyResponse (replyRow 0 0) (some [7,0])
 private def validTie := replyFrame emptyResponse (replyRow 0 0) (some [])
 #guard [validResponse, validTie].all fun f =>
@@ -1839,3 +1862,184 @@ theorem tombstone_excluded (store : LeaseStore) (live : DestinationLedger) (l ol
   simp [installExclusive, occupied]
 
 end UPProtocol.Wires.Native
+
+namespace UPProtocol.Wires.Native.Checked
+
+open E2E
+
+/-- Raw syntax cannot grant two distinct fields the same logical name. -/
+theorem duplicate_name (w a off : Nat) (m : Member) (ms : List Member) (names : List String)
+    (n : String) (found : memberName m.name = some n) (dup : n ∈ names) :
+    expandFields w a (m :: ms) off names = none := by
+  simp [expandFields, found, guard, dup]
+
+/-- Fingerprint equality alone never authorizes a different structure. -/
+theorem layout_identity (x y : List Member) (i j : Identity) (w a : Nat)
+    (h : layoutAgrees x y i j w a) : i = j ∧ x = y := by
+  simp only [layoutAgrees, Bool.and_eq_true, beq_iff_eq] at h
+  exact ⟨h.1.1.1.1.1.1.1,h.1.1.1.1.1.1.2⟩
+
+/-- Disjointness is useful only after both end calculations have succeeded. -/
+theorem both_ends (top x y c d n a : Nat) (h : copyOK top x y c d n a) :
+    x + n ≤ top + 1 ∧ y + n ≤ top + 1 ∧ (n = 0 ∨ x + n ≤ y ∨ y + n ≤ x) := by
+  simp [copyOK, rangeOK] at h
+  omega
+
+/-- No request can be initialized as a header-only response. -/
+theorem request_value (e : Nat) (bs : Bytes) : branchFor (some .request) e bs ≠ some .headerOnly :=
+  by simp [branchFor, guard, bind, Option.bind]; split <;> simp; split <;> simp
+
+/-- Both plain and protected issue reject a future creation time. -/
+theorem future_refused (pr : PreparedRoute) (r : Option Kind) (bs : Bytes) (i n c ttl : Nat)
+    (h : n < c) : issueChecked pr r bs i n c ttl = none := by
+  simp [issueChecked, guard, Nat.not_le.mpr h]
+
+/-- The physical return path can revoke a stale copy even with its old generation. -/
+theorem detached_read (m : Mode) (a : Agreement) (f : Frame) (w : Wait)
+    (c t : Option Nat) (store : LeaseStore) (k : Key) (name : List String) (i : Nat)
+    (h : store k = none) : readChecked m a f w c t store k name i = none := by
+  simp [readChecked, guard, h, readInStore]
+
+private def members : List Member := [⟨"x",.u8,1⟩,⟨"wide",.u64,1⟩]
+#guard expandFields 99 4 members 0 [] ==
+  some ([⟨["x"],.u8,⟨0,1⟩⟩,⟨["wide"],.u64,⟨4,8⟩⟩],12)
+#guard (expandFields 99 8 members 0 []).map Prod.snd == some 16
+#guard expandFields 99 4 [⟨"x",.u8,1⟩,⟨"r#x",.u8,1⟩] 0 [] == none
+#guard memberName "r#gen" == some "gen" && memberName "x.y" == none
+#guard !rangeOK 255 256 0 0 && rangeOK 255 255 1 1
+#guard !copyOK 255 254 4 4 4 4 4 && !copyOK 255 4 254 4 4 4 1
+#guard copyOK 255 4 8 4 4 4 4 && !copyOK 255 4 7 4 4 4 1
+#guard branchFor (some .request) 48 (List.replicate 48 0) == none
+#guard branchFor none 0 [] == some .value
+
+/-- Valid identifiers are bounded after removal of the raw prefix. -/
+theorem name_size (raw n : String) (h : memberName raw = some n) : n.utf8ByteSize ≤ 128 := by
+  simp [memberName, guard, bind, Option.bind] at h
+  split at h <;> simp_all
+
+#guard memberName "expect" == some "expect" && memberName "aé" == none
+#guard memberName "'a" == none && memberName "a#" == none
+
+/-- Flat C fields cannot smuggle a union into a fixed-array agreement. -/
+theorem no_union (r a k : Nat) (x y : Layout) :
+    structuredWith r a k (.union x y) = none := by simp [structuredWith]
+
+/-- The rounded ABI object fits the addressable target range. -/
+theorem rounded_size (x y : List Member) (i j : Identity) (w a : Nat)
+    (h : layoutAgrees x y i j w a) : i.size ≤ 2^(w-1)-1 := by
+  simp only [layoutAgrees, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2
+
+end UPProtocol.Wires.Native.Checked
+
+namespace UPProtocol.Wires.Replay.Checked
+
+open E2E
+
+/-- Already consumed replies cannot expose a second body. -/
+theorem once_only (g : ReplyGrammar) (n : Numbers) (c : Call) (bs : Bytes) (a b e t : Nat) :
+    inspectReply g n c bs a b e t true = none := by simp [inspectReply, guard]
+
+/-- Both grammars require the live owner, exact echo and inclusive deadline. -/
+theorem reply_checked (g : ReplyGrammar) (n : Numbers) (c : Call) (bs : Bytes) (a b e t : Nat)
+    (used : Bool) (r : Nat × Option Bytes) (h : inspectReply g n c bs a b e t used = some r) :
+    a = b ∧ used = false ∧ t ≤ e ∧ echoes c bs := by
+  simp [inspectReply, guard] at h
+  split at h
+  · next ok =>
+      refine ⟨ok.1.1,ok.1.2,ok.2,?_⟩
+      cases he : echoes c bs
+      · simp [he, Option.bind, failure] at h
+        repeat' first | contradiction | split at h
+      · rfl
+  · contradiction
+
+/-- A native refusal has exactly the header and no application or control body. -/
+theorem native_refusal (n : NativeReply) (row : Nat) (bs : Bytes) (h : row ≠ 0) :
+    checkedReplyBody (.native n) row bs = some none ↔ bs = [] := by
+  cases bs <;> simp [checkedReplyBody, h, guard, failure]
+
+/-- Exact serialized dispatch, including all failures and header-only rows. -/
+theorem serialized_agreement (v : Bytes → Bool) (err ctrl : Option (Bytes → Bool))
+    (n : Numbers) (c : Call) (bs : Bytes) (owner now : Nat) (echo : echoes c bs) :
+    let g := ReplyGrammar.serialized v err ctrl
+    inspectReply g n c bs owner owner now now false =
+      if verifySerialized .response n bs = none then
+        (checkedReplyBody g (field bs 29 1) (bs.drop 48)).map (field bs 29 1,·)
+      else none := by
+  by_cases h : verifySerialized .response n bs = none
+  · simp [inspectReply,guard,echo,h]
+    cases checkedReplyBody (.serialized v err ctrl) (field bs 29 1) (bs.drop 48) <;> rfl
+  · simp [inspectReply,guard,echo,h]
+
+/-- Both successful Values and header-only refusals use the same native receiver. -/
+theorem native_agreement (x : NativeReply) (n : Numbers) (c : Call) (bs : Bytes)
+    (owner now : Nat) (echo : echoes c bs) :
+    inspectReply (.native x) n c bs owner owner now now false =
+      (inspectNative x n bs owner now).map (field bs 29 1,·) := by
+  simp [inspectReply,guard,echo]
+  cases inspectNative x n bs owner now <;> rfl
+
+/-- A verified, tied native Value with its held loan exposes precisely the ABI image
+with non-meaningful padding cleared, including the size-zero case. -/
+theorem native_value (x : NativeReply) (n : Numbers) (c : Call) (now : Nat)
+    (bound : bindSource x.client.plan x.frame.packet.sender = .bound n)
+    (echo : echoes c x.frame.packet.bytes)
+    (row : field x.frame.packet.bytes 29 1 = 0) :
+    let f := x.frame
+    let w := Native.Wait.bounded x.operation (some ⟨x.client.deadline,some now⟩)
+    let acq := Native.borrow (.reply x.client x.tie) x.agreement f w
+    ∀ v l, acq.report.outcome = .ok .responseValue → acq.loan = some (v,l) →
+      l.identity = Native.key f x.agreement.path → l.owner = .held →
+      let body := l.bytes.drop (Native.offset x.agreement 48)
+      body.length = x.agreement.expected.size →
+      inspectReply (.native x) n c f.packet.bytes f.generation f.generation now now false =
+        some (0,some (Native.emitNative x.agreement.expected (some body))) := by
+  intro f w acq v l ok loan key held body len
+  rw [native_agreement _ _ _ _ _ _ echo]
+  unfold acq w f at ok loan
+  simp only [body,List.length_drop] at len
+  simp [f,body,inspectNative,guard,bound,ok,loan,key,held,row,checkedReplyBody,len]
+
+/-- A verified refusal has no loan and no bytes beyond the response header. -/
+theorem native_header (x : NativeReply) (n : Numbers) (c : Call) (now : Nat) (sh : Native.Shape)
+    (bound : bindSource x.client.plan x.frame.packet.sender = .bound n)
+    (echo : echoes c x.frame.packet.bytes) (refusal : sh ≠ .responseValue)
+    (row : field x.frame.packet.bytes 29 1 ≠ 0) (size : x.frame.packet.bytes.length = 48) :
+    let f := x.frame
+    let w := Native.Wait.bounded x.operation (some ⟨x.client.deadline,some now⟩)
+    let acq := Native.borrow (.reply x.client x.tie) x.agreement f w
+    acq.report.outcome = .ok sh → acq.loan = none →
+      inspectReply (.native x) n c f.packet.bytes f.generation f.generation now now false =
+        some (field f.packet.bytes 29 1,none) := by
+  intro f w acq ok loan
+  rw [native_agreement _ _ _ _ _ _ echo]
+  unfold acq w f at ok loan
+  have empty := List.drop_eq_nil_of_le (show x.frame.packet.bytes.length ≤ 48 by omega)
+  simp [f,inspectNative,guard,bound,ok,loan,refusal,row,checkedReplyBody,empty]
+
+/-- A native loan can never repair a wire refusal. -/
+theorem native_wire_refused (x : NativeReply) (n : Numbers) (bs : Bytes) (owner now : Nat)
+    (why : Native.Refusal)
+    (bad : (Native.verifyReplyWire x.client x.agreement x.frame.packet).outcome = .error why) :
+    inspectNative x n bs owner now = none := by
+  let w := Native.Wait.bounded x.operation (some ⟨x.client.deadline,some now⟩)
+  have refused : ∀ sh, (Native.borrow (.reply x.client x.tie) x.agreement x.frame w).report.outcome
+      ≠ .ok sh := by
+    intro sh
+    rw [Native.borrow_report]
+    simp only [Native.assessWithAge,Native.timedReply]
+    split
+    · simp [Native.reject]
+    · simp only [Native.screened]
+      split <;> try simp [Native.reject]
+      simp only [Native.inspectArrival]
+      split <;> try simp [Native.reject]
+      split <;> simp [Native.wireCheck,bad]
+  cases h : (Native.borrow (.reply x.client x.tie) x.agreement x.frame w).report.outcome with
+  | ok sh => exact False.elim (refused sh h)
+  | error err =>
+    unfold w at h
+    simp [inspectNative,guard,h]
+
+end UPProtocol.Wires.Replay.Checked

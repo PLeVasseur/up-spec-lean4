@@ -1,17 +1,26 @@
-name: Lean 4 Formal Verification CI
+# SPDX-License-Identifier: Apache-2.0
+# PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO
+# QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: leanprover/lean-action@v1
-        with:
-          build-args: ""
-      - name: Run full zero-warning build and kernel axiom audit
-        run: ./scripts/verify.sh
+    # Pinned to published v2.0.1 SHA; bump to published v2.0.2 SHA once v2.0.2 ships.
+    # Switch uses:/harness-repo: to eclipse-uprotocol/up-verify-harness for upstream PRs.
+    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@d2b494647c41afb35ecd33c35a3d6b398b6ae1ea # v2.0.1
+    with:
+      harness-repo: "PLeVasseur/up-verify-harness"
+      harness-ref: "d2b494647c41afb35ecd33c35a3d6b398b6ae1ea" # v2.0.1
+      release-tag: "v2.0.1"

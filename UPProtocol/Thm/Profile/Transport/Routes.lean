@@ -1,4 +1,6 @@
-import UPProtocol.Thm.Transport
+import UPProtocol.Spec.Transport.Adapter
+import UPProtocol.Spec.Transport.Owned
+import UPProtocol.Thm.Transport.ZeroCopy
 import UPProtocol.Thm.Profile.Transport.LoLa
 import UPProtocol.Thm.Execution.Streamer
 import UPProtocol.Thm.Execution.Rpc
@@ -7,11 +9,11 @@ import UPProtocol.Thm.Execution.Rpc
 # Profile Transport route minima, single-call reads, QoS composition and Zero-Copy completions
 
 Proves directional minimum enforcement (unstated serialized wire minimum defaults to 0,
-bidirectional routes check both send and receive minima, numeric binding floors, PA4/PA5/
-PA8/PA9 witnesses, profile encoder floor enforcement, normalized payload/role/extent
+bidirectional routes check both send and receive minima, numeric binding floors, directional
+and protected-response witnesses, profile encoder floor enforcement, normalized payload/role/extent
 consistency across setup and runtime predicates), ordered single-invocation typed
 reads agreeing with neutral `readFrame` on the decoding branch (including instrumented
-PP1 call-count proofs connected to R02 handles), multi-route QoS and endpoint capability
+single-call count proofs connected to admitted profile handles), multi-route QoS and endpoint capability
 checks, 64-bit setup-envelope obligations
 for `IntegratedSetupHandle`, and actor-specific Zero-Copy completion events independent of
 physical reclamation.
@@ -287,7 +289,7 @@ private def observedExtent (ph : ProfileHandle) (m : Message) : ReadEvent × Nat
   let obs := readFrameObserved ph m true Except.ok (rpcEvidence ph.core.route m)
   (obs.event, obs.read.calls)
 
-/-- R02 regression: conflicting payload descriptors and an oversized outer minimum are
+/-- Regression: conflicting payload descriptors and an oversized outer minimum are
 rejected through `checkSingleDeclaration` and `setupTransportProfile`
 (a serialized receiver on a nonzero-floor binding is never admitted by attaching a native or
 protected spec, and `senderMin = some 33` on a 32-byte route is never erased by
@@ -327,7 +329,7 @@ theorem r02_conflicting_forms_and_lost_floor_refused :
       (zeroHManagerEnvelope 1 1 (some (1, 1, 1))) ⟨true, true⟩ = none := by
   decide +kernel
 
-/-- R02 operational regression: on an admitted PA5 protected native RPC response handle
+/-- Operational regression: on an admitted protected native RPC response handle
 (`H = 48, E = 64`), `Route.accepts`, `acceptsSend`, `Metadata.compatibleFor`,
 `Owned.allocate`, and `readFrameObserved` all accept lengths `48` and `64` and refuse
 `16` and `56`; on a protected native topic (`H = 32, E = 48`) and RPC request
@@ -397,7 +399,7 @@ theorem r02_protected_extents_operational :
     respOk = true ∧ topicOk = true ∧ reqOk = true := by
   decide +kernel
 
-/-- R02 `E = H` regression (zero-sized inner native type `N = 0`, `H = E = 48`): setup
+/-- `E = H` regression (zero-sized inner native type `N = 0`, `H = E = 48`): setup
 admits the response even with `zeroLength = false`, runtime checks accept only `48` (never
 `0` or `16`), and branch classification requires the E2E header selector. -/
 theorem r02_e_eq_h_requires_header_selector :
@@ -716,10 +718,10 @@ theorem pp1_variants_single_decoder_call :
     cAbs = 0 ∧ rAbs.event = .payloadAbsent := by
   decide +kernel
 
-/-- R06 / R02 regression: exercise instrumented `readFrameObservedM` on an
-R02-admitted serialized receive `ProfileHandle` for (1) a typed present-empty payload
+/-- Instrumented single-call regression: exercise `readFrameObservedM` on an
+admitted serialized receive `ProfileHandle` for (1) a typed present-empty payload
 (`count = 1`), (2) an absent payload (`count = 0`, `.payloadAbsent`), and (3) a mismatched
-encoding identifier (`count = 0`, `.encodingMismatch`), and verify the PA5 protected native
+encoding identifier (`count = 0`, `.encodingMismatch`), and verify the protected native
 response handle invokes the decoder on `H = 48` and `E = 64` while rejecting `16` and `56` with
 `0` calls. -/
 theorem r06_readFrameObservedM_r02_instances :

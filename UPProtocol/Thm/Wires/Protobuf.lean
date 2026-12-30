@@ -2829,3 +2829,170 @@ theorem anyEnvelope_zero_fuel_iff (bs : Bytes) : anyEnvelope 0 bs = true ↔ bs 
   cases bs <;> simp [anyEnvelope]
 
 end UPProtocol.Wires.Protobuf
+
+namespace UPProtocol.Wires.Protobuf.External
+
+open UPProtocol.Basics
+
+/-- Packed identifier arithmetic is injective, including instance zero. -/
+theorem packed_halves (a b : Id16) :
+    (a.val + 65536 * b.val) % 65536 = a.val ∧ (a.val + 65536 * b.val) / 65536 = b.val := by
+  omega
+
+/-- Every emitted descriptor decodes under exactly its agreed schema. -/
+theorem selected_inverse (d : Schema) (u : UUri) (bs : Bytes)
+    (h : emitAddress d u = some bs) : (addressView d bs).map Prod.snd = some u := by
+  simp [emitAddress, guard, bind, Option.bind] at h
+  split at h <;> simp_all
+  split at h <;> simp_all
+
+/-- A raw failure cannot be repaired by trying a different descriptor. -/
+theorem no_retry (d : Schema) (host : String) (rows : List (Id16 × Id16)) (bs : Bytes)
+    (h : addressView d bs = none) : projectAddress d host rows bs = none := by
+  simp [projectAddress, h]
+
+/-- Failed or unavailable measurement cannot change an existing buffer. -/
+theorem rollback (s w t : Bytes) (n : Option Nat) (cap h : Nat) (ok : Bool)
+    (bad : (appendChecked s w t n cap h ok).ok = false) :
+    appendChecked s w t n cap h ok =
+      ⟨s, List.replicate w.length 0, List.replicate t.length 0, false⟩ := by
+  unfold appendChecked at *
+  dsimp only at *
+  split at bad <;> simp_all
+
+/-- Every admitted growth consumes one occurrence and cannot replenish the shared budget. -/
+theorem growth_bound (b c : Budget) (n old new : Nat) (h : chargeGrowth b n old new = some c) :
+    c.elements < b.elements ∧ c.remaining ≤ b.remaining ∧ n + new ≤ b.remaining := by
+  unfold chargeGrowth at h
+  split at h
+  · contradiction
+  · cases h
+    simp only
+    omega
+
+/-- The first field cannot be scanned when no occurrence credit remains. -/
+theorem empty_budget (cost : Nat → Nat) (k : Nat) (s : Budget) (x : UInt8) (xs : Bytes)
+    (h : s.elements = 0) : scanFields cost (k+1) s [] (x :: xs) = none := by
+  simp [scanFields, scanTree, chargeGrowth, h]
+
+/-- Even equal byte counts do not permit codec substitution. -/
+theorem negotiated_first (a b : Codec) (n : Option Nat) (s : Budget) (bs : Bytes)
+    (h : a ≠ b) : checkedMessage a b n s bs = none := by simp [checkedMessage, h, guard]
+
+/-- An empty stream cannot manufacture an attributes occurrence. -/
+theorem absent_attributes (fuel : Nat) : messageParts fuel false [] = some false := by
+  cases fuel <;> rfl
+
+/-- Local origination cannot use an unassigned label. -/
+theorem local_ids (xs : List Nat) (d : Bool) (n : Nat) (h : encodingGate xs false d n) :
+    n ∈ xs ∧ (n ≤ 7 ∨ (0xF000 ≤ n ∧ n < 65535)) := by
+  simp [encodingGate] at h
+  exact ⟨h.1.1,h.2⟩
+
+/-- Structural Any admission alone cannot supply typed data. -/
+theorem missing_url (name : String) : typedValue name [] = none := by
+  simp [typedValue, guard, scanTree, anyFields]
+
+/-- Output for a present body requires the label derived from its packing. -/
+theorem label_required (m : WireMessage) (packed : Bool) (s : Bytes) (n h : Nat)
+    (p : Bytes) (hp : m.payload = some p)
+    (bad : m.attributes.encoding.map Fin.val ≠ some (payloadLabel packed)) :
+    appendMessage m packed s n h = none := by simp [appendMessage, hp, bad, guard]
+
+private def omitted : Bytes := [16,1,24,1]
+private def explicitZero : Bytes := [10,0,16,1,24,1,32,0]
+private def amb : Bytes := [16,1,24,1,32,1,40,128,128,2]
+private def codec : Codec := ⟨2,1,.split⟩
+private def room : Budget := ⟨128,8,64⟩
+#guard addressView .strict omitted == none && addressView .strict explicitZero != none
+#guard (addressView .implicitLegacy omitted).map Prod.snd ==
+  (addressView .implicitLegacy explicitZero).map Prod.snd
+#guard (addressView .implicitLegacy [24,3,32,128,128,2]).map Prod.snd == some ⟨"",0,0,3,32768⟩
+#guard (addressView .implicitLegacy [16,1,32,128,128,2]).map Prod.snd == some ⟨"",1,0,0,32768⟩
+#guard (addressView .implicitLegacy amb).map Prod.snd == some ⟨"",1,0,1,1⟩
+#guard (addressView .split amb).map Prod.snd == some ⟨"",1,1,1,32768⟩
+#guard projectAddress .split "local" [(1,2),(3,2)] amb == none
+#guard emitAddress .strict ⟨"",1,0,1,0⟩ == some explicitZero
+#guard !encodingGate [8] true false 8 && !encodingGate [8] false true 8
+#guard payloadLabel true == 1 && payloadLabel false == 2
+#guard typedValue "T" (block 10 "type.googleapis.com/T".toUTF8.toList ++ [18,0]) == some []
+#guard anyValid [10,1,97] && typedValue "T" [10,1,97] == none
+#guard checkedMessage codec codec (some 2) room [10,0] == none
+#guard checkedMessage codec codec (some 2) room [18,0] == none
+#guard messageParts 2 false [10,0] == some true && messageParts 2 false [18,0] == some false
+#guard checkedMessage codec codec (some 8) room [10,2,16,9,10,2,16,1] != none
+#guard checkedMessage codec codec (some 8) room [10,2,16,1,10,2,16,9] == none
+#guard scanFields (fun _ => 0) 2 room [] [11,20] == none
+#guard scanFields (fun _ => 0) 2 room [] [11,12] != none
+#guard scanFields (fun _ => 65) 4 room [] [10,0,10,0] == none
+#guard readU64 (List.replicate 9 128 ++ [2]) == none
+#guard appendChecked [1] [2,3] [4] (some 2) 3 0 false == ⟨[1],[0,0],[0],false⟩
+#guard !(appendChecked [1] [2,3] [] (some 2) 3 1 true).ok
+#guard !(appendChecked [1] [2,3] [] none 3 0 true).ok
+#guard (appendChecked [1] [2,3] [] (some 2) 4 1 true).ok
+
+/-- Packing is recoverable from the label without consulting envelope identity. -/
+theorem packing_inverse (b : Bool) : (payloadLabel b == 1) = b := by cases b <;> rfl
+
+/-- Status details, prefix and E2E overhead must fit together. -/
+theorem block_limit (ns : List Nat) (k s h cap n : Nat) (ok : fitBlocks ns k s h cap = some n) :
+    n ≤ cap ∧ n < 2^31 := by
+  simp [fitBlocks, guard, bind, Option.bind] at ok
+  split at ok <;> simp_all
+  split at ok <;> simp_all
+  split at ok <;> simp_all
+
+/-- The first unrepresentable size cannot be narrowed. -/
+theorem field_overflow (n : Nat) (bad : 2^31 ≤ n) : blockCost n = none := by
+  simp [blockCost, Nat.not_lt.mpr bad]
+
+/-- An expired request cannot be re-originated through an ancestor projection. -/
+theorem reply_expired (d : Schema) (h : String) (xs : List (Id16 × Id16))
+    (a b : UUri) (t now ttl : Nat) (done : t + ttl ≤ now) :
+    replyRoute d h xs a b t now ttl = none := by simp [replyRoute, guard, Nat.not_lt.mpr done]
+
+/-- Opaque payload bytes do not allocate a nested attributes object. -/
+theorem payload_opaque : UPProtocol.Wires.Protobuf.External.nested .message 2 = none := rfl
+
+/-- Before allocation, the status reader rejects over-budget input. -/
+theorem status_capacity (b : Budget) (bs : Bytes) (h : b.remaining < bs.length) :
+    statusBounded b bs = none := by simp [statusBounded, guard, Nat.not_le.mpr h]
+
+/-- Two local endpoints with the same valid return image must agree. -/
+theorem reply_unique (d : Schema) (h : String) (xs : List (Id16 × Id16)) (u : UUri) (bs : Bytes)
+    (ok : returnAddress d h xs u = some bs) : projectAddress d h xs bs = some u := by
+  simp [returnAddress, bind, Option.bind, guard] at ok
+  split at ok <;> simp_all
+  split at ok <;> simp_all
+  split at ok <;> simp_all
+
+#guard nested .message 1 == some .attributes && nested .status 3 == some .leaf
+#guard nested .attributes 3 == some .leaf && nested .attributes 10 == none
+
+private def groupRun (n : Nat) := List.replicate n 11 ++ List.replicate n (12 : UInt8)
+#guard scanFields (fun _ => 0) 130 ⟨100,130,64⟩ [] (groupRun 64) != none
+#guard scanFields (fun _ => 0) 130 ⟨100,130,64⟩ [] (groupRun 65) == none
+#guard scanFields (fun _ => 0) 4 ⟨20,1,64⟩ [] [10,2,16,1] == none
+#guard scanFields (fun _ => 0) 4 ⟨20,2,0⟩ [] [10,2,16,1] == none
+#guard scanFields (fun _ => 0) 4 ⟨20,2,1⟩ [] [10,2,16,1] == some ⟨18,0,1⟩
+#guard fitBlocks [127,128] 2 2 32 294 == some 294
+#guard fitBlocks [127,128] 2 2 32 293 == none && fitBlocks [2^31] 1 0 0 (2^32) == none
+#guard (statusBounded room [8,17,18,0,26,0]).map (·.code) == some 17
+#guard statusBounded room [26,1,128] == none
+#guard encodingGate [65535] true true 65535 && !encodingGate [0xE000] false true 0xE000
+#guard returnAddress .strict "site" [(1,2),(3,2)] ⟨"site",1,2,1,0⟩ == none
+#guard (returnAddress .strict "site" [(1,2)] ⟨"site",1,2,1,0⟩).isSome
+#guard checkedMessage codec codec none room [10,2,16,1] == none
+#guard checkedMessage codec {codec with generation := 2} (some 4) room [10,2,16,1] == none
+
+/-- Opaque carriage preserves the full identifier and all bytes, including empty. -/
+theorem carry_exact (xs : List Nat) (d : Bool) (n : Nat) (bs : Bytes) (x : Nat × Bytes)
+    (h : carry xs d n bs = some x) : x = (n,bs) := by
+  unfold carry at h
+  split at h <;> simp_all
+
+/-- An agreed route cannot export a process-local reference. -/
+theorem shm_local (xs : List Nat) (bs : Bytes) : carry xs false 8 bs = none := by
+  simp [carry, encodingGate]
+
+end UPProtocol.Wires.Protobuf.External

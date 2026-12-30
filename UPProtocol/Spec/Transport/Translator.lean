@@ -575,3 +575,193 @@ def sendRequest (d : Deployment) (r : Runtime) (m : Message)
     settleRequest d.contract { d.service with cache := a } draft.tenure settledAt outcome .accepted
 
 end UPProtocol.Transport.SomeIp
+
+namespace UPProtocol.Transport.SomeIp.Direct
+
+/-- Result separates control observations, incomplete framing, TP state and delivery. -/
+inductive Input where
+  /-- Incomplete TCP. -/
+  | need
+  /-- Invalid or truncated unit. -/
+  | bad
+  /-- Exact directional TCP cookie. -/
+  | magic
+  /-- Fully validated by the selected SD stack. -/
+  | discovery (entries : List SdObservation)
+  /-- Gap remains. -/
+  | segment (held : Flow)
+  /-- Complete unit before IN5. -/
+  | application (w : Wire) (wasSegmented : Bool)
+  deriving DecidableEq
+
+/-- Never pass a prefix or overlong TCP concatenation to the unit parser. -/
+def ingestOne (link : Link) (frameCap : Nat) (bs : Bytes) (ctx : Context) (sd : SdStack)
+    (tp : Bool) (limits : Limits) (others now : Nat) (held : Option Flow) : Input × Bytes :=
+  match splitUnit link frameCap bs with
+  | .wait => (.need, bs)
+  | .reject => (.bad, [])
+  | .emit unit rest =>
+    let result := match parse unit with
+      | none => Input.bad
+      | some w =>
+        if w.protocol != 1 || w.length.toNat != 8 + w.body.length then .bad
+        else if w.service == 65535 && w.resource == 0x8100 then
+          ((sdResult sd unit).map Input.discovery).getD .bad
+        else if w.service == 65535 then
+          if link != .udp && cookie ctx w then .magic else .bad
+        else if [0,2,128,129].contains w.kind then .application w false
+        else if link != .udp then .bad
+        else match reassemble tp limits others now ctx w held with
+          | (.dispatch out, none) => .application out true
+          | (.withheld, some f) => .segment f
+          | _ => .bad
+    (result, rest)
+
+/-- TP provenance must be authorized by this method. Permission to reassemble
+does not enlarge the deployed limit for a plain unit. -/
+def frameAllowed (c : Contract) (w : Wire) (segmented : Bool) : Bool :=
+  if segmented then c.segment else decide (w.body.length ≤ c.maxBody)
+
+/-- A server checks all history before reconstruction, including a released incoming key. -/
+def serverStep (c : Contract) (s : Cache) (r : Runtime) (w : Wire) (result : Transfer)
+    (wasSegmented := false) : Cache :=
+  if w.protocol != 1 || w.length.toNat != w.body.length + 8 then count s .framing
+  else match judge c s r.ctx w with
+    | .reserve _ _ k =>
+      if !frameAllowed c w wasSegmented then count s .framing
+      else if blocked c s (.incoming k) r.now then count s .repeated else reserve c s r w result
+    | .reply code => offerGenerated s (generated w code) result
+    | .silent reason => count s reason
+
+/-- Keep the ordered request refusals (including wrong version and unknown method).
+Only a reservation candidate can enter the service under this framing agreement. -/
+def requestAllowed (c : Contract) (cache : Cache) (r : Runtime) (w : Wire) (seg : Bool) : Bool :=
+  match judge c cache r.ctx w with
+  | .reserve _ _ _ => frameAllowed c w seg
+  | _ => true
+
+/-- Derive the failure-body framing policy from the contract's optional failure slot. -/
+def failurePolicy (c : Contract) : SomeIpFailureBodyPolicy :=
+  match c.failure with
+  | none => .emptyOnly
+  | some slot => .declaredError81 (slot.encoding.getD 0) slot.limit
+
+/-- All roles use the same deployment and outer image checks. -/
+def dispatchUnit (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
+    (eventId : SomeIpEventIdPolicy) (group : UInt16) (recipient : Option Uri)
+    (w : Wire) (wasSegmented : Bool) (result : Transfer) : Option Service := do
+  let c := d.contract
+  let i ← image c
+  guard (c.server == r.ctx.server && instancePair t c.server i c.address.instanceId &&
+    (slotEncodings c).all (fun n => n == 4 || n == 5) && w.protocol == 1 &&
+    w.length.toNat == 8 + w.body.length)
+  if w.kind == 0 then
+    guard (c.kind == .request && requestAllowed c d.service.cache r w wasSegmented)
+    let id := d.service.cache.next
+    let cache := activate (serverStep c d.service.cache r w result wasSegmented) id
+    let some e := byTenure cache id | return { d.service with cache }
+    let (status,next) := deliverChecked { d.service with cache } e.draft.request r.now
+    return { next with cache := (settle c next.cache id r.now status result).2 }
+  guard (i.service == w.service && i.major == w.major && i.resource == w.resource)
+  if w.kind == 2 then
+    guard (c.kind != .request && frameAllowed c w wasSegmented &&
+      eventImage eventId (c.address.resource == 0x8000) w.resource &&
+      eventEligible eventId (c.eventSessions || wasSegmented) w &&
+      readyFor s ⟨c.server,i.service,i.instanceId,i.major,group⟩ true)
+    return receiveEvent c d.service r w recipient
+  guard (c.kind == .request && frameAllowed c w wasSegmented)
+  let (_, body) ← replyBody (failurePolicy c) c.success w
+  guard ((answerSlot c w).any (·.2 == body))
+  return receiveAnswer c d.service r w
+
+/-- Callback admission copies only the checked range and pins its generation. -/
+structure Callbacks where
+  /-- Token generation. -/
+  generation : Nat
+  /-- Reject all new work during drain. -/
+  closing : Bool
+  /-- Distinct callbacks with bounded private copies. -/
+  pinned : List (Nat × Bytes)
+  deriving DecidableEq
+
+/-- Admission is atomic. No reuse while a callback retains its payload. -/
+def callbackStep (s : Callbacks) (gen id limit cap : Nat) (data : Option (Bytes × Nat)) :
+    Option Callbacks := do
+  guard (gen == s.generation)
+  match data with
+  | none =>
+    guard ((s.pinned.lookup id).isSome)
+    return { s with pinned := s.pinned.filter (·.1 != id) }
+  | some (bs,n) =>
+    guard (!s.closing && n ≤ bs.length && n ≤ limit && s.pinned.length < cap &&
+      (s.pinned.lookup id).isNone)
+    return { s with pinned := (id,bs.take n) :: s.pinned }
+
+/-- Invalidate the old callback token at quiescence only. -/
+def recycle (s : Callbacks) : Option Callbacks :=
+  if s.closing && s.pinned.isEmpty then some ⟨s.generation + 1,false,[]⟩ else none
+
+/-- A local timeout fences only this attempt. Keep the selector through the duplicate window. -/
+def timeoutAttempt (s : History) (id : Nat) : History :=
+  if s.resolved.contains id then s else
+  let mark := fun (a : SdAttempt) => if a.attemptId == id then {a with expired := true} else a
+  {s with rows := s.rows.map (fun (a,t) => (mark a,t)), retired := s.retired.map mark}
+
+/-- Selector reclamation never shrinks a still-attributable request. -/
+def History.members (s : History) : List SdAttempt := s.rows.map Prod.fst ++ s.retired
+
+/-- A NACK or timeout is terminal. A late cleanup ACK also counts as resolved,
+so the independent failure bit must be clear for every original member. -/
+def History.complete (s : History) (id : Nat) : Bool :=
+  s.members.all fun a => a.requestId != id || (!a.expired && s.resolved.contains a.attemptId)
+
+/-- Restore completed requests across batches. The external active list supplies
+older subscribed requests whose correlation history is already gone. -/
+def History.users (s : History) : List (Nat × SdTarget) :=
+  (s.members.filter (fun a => s.complete a.requestId)).map fun a => (a.requestId,a.key.target)
+
+/-- ACKs are processed in wire order. Each step consults the full completion evidence,
+including the results of earlier batches and intervening selector compactions. -/
+def handleAcks (s : History) (now : Nat) (active : List (Nat × SdTarget)) :
+    List SdObservation → History × List (Option SdTarget × Option SdTarget)
+  | [] => (s,[])
+  | .ack k :: rest =>
+    let (next,e) := acceptSdAck s now (s.users ++ active) k
+    let (final,es) := handleAcks next now active rest
+    (final,e :: es)
+  | .nack k :: rest =>
+    let rows := s.rows.filter (fun a => now ≤ a.2)
+    match sdAttribute k ⟨rows.map Prod.fst,active⟩ with
+    | some a => handleAcks (timeoutAttempt s a.attemptId) now active rest
+    | none => handleAcks s now active rest
+  | .other :: rest => handleAcks s now active rest
+
+/-- Use the checked reverse entry and its stored request for every application failure. -/
+def issueFailure (c : Contract) (s : Cache) (r : Runtime) (m : Message) :
+    Except UCode (Wire × Cache) := do
+  let (e,_) ← reversePreflight c s r m
+  let some status := m.effectiveStatus | throw .outOfRange
+  if status == .ok || (m.trace.isSome && !c.lossDeclared) then throw .outOfRange
+  if m.encoding != (c.failure.bind Slot.encoding) then throw .outOfRange
+  let some w := failureWire (failurePolicy c) e.draft.wire (encodeCode c status) m.payload
+    | throw .outOfRange
+  return (w,store s { e with phase := .reverseOffer w })
+
+/-- Admit the actual event once, before any copies or segments can escape. -/
+def issueEvent (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subs : List Uri)
+    (table : InstanceTable) (p : SomeIpEventIdPolicy) (ready : Ready) (group : UInt16) :
+    Except UCode (Wire × DeliveryContext × Cache) := do
+  if !m.valid then throw .invalidArgument
+  if forbidden r m then throw .permissionDenied
+  let some i := image c | throw .outOfRange
+  if !instancePair table r.ctx.server i c.address.instanceId ||
+      !eventImage p (c.address.resource == 0x8000) i.resource ||
+      (!c.lossDeclared && (m.trace.isSome || m.token.isSome || m.permission.isSome)) ||
+      !(slotEncodings c).all (fun n => n == 4 || n == 5) then throw .outOfRange
+  let (w,d,next) ← sendEventCtx c s r m subs
+  if !readyFor ready ⟨c.server,i.service,i.instanceId,i.major,group⟩
+      (c.kind == .notification) then throw .unavailable
+  if !eventEligible p (c.eventSessions || m.bytes.length > c.maxBody) w then throw .outOfRange
+  return (w,d,next)
+
+end UPProtocol.Transport.SomeIp.Direct

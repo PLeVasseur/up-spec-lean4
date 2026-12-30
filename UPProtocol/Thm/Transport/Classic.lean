@@ -2808,3 +2808,303 @@ private def emptyRemoteSink : Message :=
   (fun _ ext => ext.isNone) = false
 
 end UPProtocol.Transport
+
+namespace UPProtocol.Transport.Classic.Broker
+
+/-- Installation enforces the UTF-8 byte bound on every role. -/
+theorem bounded_name (name : String) (m : Message) (x : String) (h : iceName name m = some x) :
+    x.utf8ByteSize ≤ 255 := by
+  simp [iceName, Option.filter_eq_some_iff] at h
+  exact h.2
+
+/-- The actual attachment must reconstruct the exact submitted key. -/
+theorem admitted_key (host : String) (g n : Nat) (r : Resource) (parse : Bytes → Option Message)
+    (m : Message) (h : admitPut host true g g n r parse = some m) :
+    putKey host m = some r.key ∧ m.fresh n = true := by
+  simp [admitPut, guard, bind, Option.bind] at h
+  split at h <;> simp_all
+  split at h <;> simp_all
+
+/-- Invalid generation stops processing before the attributes parser. -/
+theorem stale_put (h : String) (a b n : Nat) (r : Resource) (f : Bytes → Option Message)
+    (ne : a ≠ b) : admitPut h true a b n r f = none := by simp [admitPut, ne, guard]
+
+/-- A five-segment expression cannot be a compiled full key. -/
+theorem shape_required (p k : List String) (n c : Nat) (bad : p.length ≠ 11) :
+    compiledMatch p k n c = false := by simp [compiledMatch, keyShape, bad]
+
+/-- Delimiter injection cannot pass the literal host gate. -/
+theorem literal_host (s : String) (h : zenohHostOk s) : hostNameOk s = true := by
+  simp [zenohHostOk] at h
+  exact h.1
+
+/-- Cancellation is independent of available capacity. -/
+theorem cancel_first (p : UPriority) (n cap : Nat) (b : Bool) :
+    congestion p n cap b true = .stopped := by simp [congestion]
+
+/-- No implicit copy fallback after a refused loan. -/
+theorem slab_refusal (a b : Bytes) (n k cap : Nat) (p t l : Bool)
+    (h : (replaceSlab a b n k cap p t l).1 = false) :
+    (replaceSlab a b n k cap p t l).2 = a := by
+  unfold replaceSlab at *
+  split <;> simp_all
+
+/-- Strict transport uses the complete canonical property set. -/
+theorem strict_emit (h : String) (r : Bool) (m : Message) :
+    publishPacket .strict h r m = mqtt h r m := by
+  unfold publishPacket
+  cases mqtt h r m <;> rfl
+
+/-- Unaccompanied seconds never trigger reconstruction in strict mode. -/
+theorem strict_ttl (s : Nat) : ttlReceipt .strict [] (some s) = none := by
+  simp [ttlReceipt, guard]
+
+/-- Text rejected by MQTT cannot be used as an admitted string. -/
+theorem text_domain (s : String) (ok : mqttText s) : mqttStringOk s = true := by
+  simp [mqttText] at ok
+  exact ok.1
+
+/-- No decoding after physical packet or backing refusal. -/
+theorem envelope_first (parser : TextParser) (d : Dialect) (h receiver : String) (r : Bool)
+    (p : Packet) (q : Nat) (i f : Option Nat) (cap n t : Nat)
+    (bad : packetExtent p q i f cap n = none) :
+    receivePacket parser d h receiver r p q i f cap n t = .error .outOfRange := by
+  simp [receivePacket, bad]
+  rfl
+
+/-- Stale ACKs cannot settle an unrelated attempt. -/
+theorem stale_ack (a : Attempt) (e p k r : Nat) (h : e ≠ a.epoch) :
+    acknowledgedStep a e p k r = none := by simp [acknowledgedStep, guard, h]
+
+/-- A negative SUBACK cannot install a listener. -/
+theorem insufficient (s : Session) (f : String) (i n g : Nat) (a b c d e u : Bool)
+    (h : g < n) : grantFilter s f i n g a b c d e u = none := by
+  simp [grantFilter, guard, Nat.not_le.mpr h]
+
+/-- Shutdown cancels reconnect even when retries remain. -/
+theorem closed_retry (a b c d e : Nat) (r : Bool) : retryAt a b c d e true r = none := by
+  simp [retryAt]
+
+private def key := "up/device1/3BA/1/3/9876/{}/{}/{}/{}/{}"
+private def put : Resource := ⟨key,[1,8],"DATA_LOW",[]⟩
+private def packet : Packet :=
+  ⟨topic "" publication,properties publication,none,none,none,[]⟩
+#guard putKey "" publication == some key
+#guard admitPut "" true 1 1 1000 put (fun _ => some publication) == some publication
+#guard admitPut "" false 1 1 1000 put (fun _ => some publication) == none
+#guard admitPut "" true 1 1 1000 { put with key := "bad" } (fun _ => some publication) == none
+#guard admitPut "" true 1 1 1000 { put with attachment := [1] } (fun _ => some publication) == none
+#guard compiledMatch (key.splitOn "/") (key.splitOn "/") 0 1
+#guard !compiledMatch ["up","**"] (key.splitOn "/") 0 1
+#guard !zenohHostOk "a/*"
+#guard congestion .cs6 0 1 false false == .queued 1
+#guard congestion .unspecified 0 1 false false == .queued 6
+#guard congestion .cs0 1 1 true false == .blocked && congestion .cs0 1 1 false false == .dropped
+#guard ttlReceipt .strict ["1001"] (some 0) == some (1001,false)
+#guard ttlReceipt .legacy [] (some 4294968) == none
+#guard ttlReceipt .legacy [] (some 1) == some (1000,true)
+#guard ttlReceipt .strict ["1000","1000"] (some 1) == none
+#guard packetExtent packet 1 none none 1024 1024 == none
+#guard packetExtent packet 0 none none 1024 1024 == some (mqttPacketSize "" false publication)
+#guard acknowledgedStep ⟨1,1,.puback⟩ 1 1 4 0x95 == none
+#guard acknowledgedStep ⟨1,1,.puback⟩ 1 1 4 0x96 == none
+#guard acknowledgedStep ⟨1,1,.puback⟩ 1 1 4 0x87 == some ⟨1,1,.refused 0x87⟩
+#guard acknowledgedStep ⟨1,1,.pubrec⟩ 1 1 5 0 == some ⟨1,1,.pubcomp false⟩
+#guard retryAt 0 10 10 1 0x87 false false == none && retryAt 0 10 10 1 0x8E false true == none
+
+/-- MQTT QoS cannot exceed two even under unlimited negotiated packet sizes. -/
+theorem unsupported_qos (p : Packet) (q : Nat) (id f : Option Nat) (n b : Nat) (bad : 2 < q) :
+    packetExtent p q id f n b = none := by
+  simp [packetExtent, guard, Nat.not_le.mpr bad]
+
+private def receiveTest (p : Packet) (now : Nat) :=
+  receivePacket fixtureParser .strict "" "" false p 0 none none 1024 1024 now
+
+#guard match receivePacket fixtureParser .strict "" "" false { packet with target := "foreign" }
+    0 none none 1024 1024 1000 with
+  | .error .invalidArgument => true
+  | _ => false
+#guard match receivePacket fixtureParser .strict "" "" false
+    { packet with properties := packet.properties ++ [("6","1")], expiry := some 1 }
+    0 none none 1024 1024 1002 with
+  | .error .deadlineExceeded => true
+  | _ => false
+#guard match receiveTest packet 1000 with
+  | .ok x => x == publication
+  | .error .invalidArgument => false
+  | _ => false
+
+/-- A lost link cannot expose a new publish. -/
+theorem offline_send (c : Connection) (q i now n : Nat) (off : c.session.connected = false) :
+    startPublish c q i now n = none := by simp [startPublish, off, guard]
+
+/-- A refusal for a stale attempt cannot discharge a live request. -/
+theorem stale_settlement (c : Connection) (e p k r n d : Nat) (old : c.epoch ≠ e) :
+    settlePublish c e p k r n d = none := by simp [settlePublish, old, guard]
+
+/-- Lost ACKs do not imply terminal failure or success. -/
+theorem ping_uncertain (c : Connection) (now : Nat) :
+    (pingTick c now).pending = c.pending := by unfold pingTick; split <;> rfl
+
+/-- No reconnect after close, even before the last callback returns. -/
+theorem no_reconnect (c : Connection) (p w s : Bool) :
+    ∀ t n, recoverSession (closeLink c).1 p w s t n = none := by
+  simp [recoverSession, closeLink, guard]
+
+/-- A connected session never advances its epoch by replay. -/
+theorem connected_refusal (c : Connection) (p w s : Bool) (t n : Nat)
+    (live : c.session.connected) : recoverSession c p w s t n = none := by
+  simp [recoverSession, live, guard]
+
+/-- Successful PUBCOMP transfers the exact PUBREC observation, including after an epoch bump. -/
+theorem pubcomp_success (e p : Nat) (zero : Bool) (lo : 0 < p) (hi : p < 65536) :
+    acknowledgedStep ⟨e,p,.pubcomp zero⟩ e p 7 0 = some ⟨e,p,.done zero⟩ := by
+  simp [acknowledgedStep,guard,lo,hi]
+
+/-- Resumption changes only the epoch of each replayed attempt. -/
+theorem replay_phases (c d : Connection) (w s : Bool) (t n : Nat) (xs ys : List Attempt)
+    (acts : SubscriptionActions) (ok : recoverSession c true w s t n = some (d,xs,ys,acts)) :
+    xs = c.pending.map (fun a => {a with epoch := c.epoch + 1}) ∧ d.pending = xs := by
+  simp [recoverSession, guard] at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  simp at ok
+  obtain ⟨rfl,rfl,_,_⟩ := ok
+  exact ⟨rfl,rfl⟩
+
+/-- A duplicate delivery cannot reserve a second callback. -/
+theorem duplicate_suppressed (c : Connection) (p n : Nat) (dup : Bool)
+    (old : (c.received.lookup p).isSome) :
+    incomingOnce c p n dup = (false,c) := by simp [incomingOnce, old]
+
+private def connection : Connection :=
+  ⟨{ cleanStart := false, sessionExpiry := 20, connected := true },1,[],[],[],some 10,false,0⟩
+private def q1 := { connection with pending := [⟨1,1,.puback⟩,⟨1,2,.pubrec⟩] }
+#guard (pingTick q1 11).pending == q1.pending && !(pingTick q1 11).session.connected
+#guard (recoverSession (pingTick q1 11) true true true 11 12).map
+  (fun x => x.2.1.map Attempt.packet) ==
+  some [1,2]
+#guard (recoverSession (pingTick q1 11) false true true 11 12).map
+  (fun x => x.2.2.1) == some q1.pending
+#guard (settlePublish q1 1 1 4 0 2 3).bind (fun x => startPublish x.2 1 1 5 4) == none
+#guard (startPublish connection 0 0 0 0) == some connection
+#guard !(closeLink { q1 with callbacks := 1 }).2
+#guard !(incomingOnce (incomingOnce connection 1 4 false).2 1 4 true).1
+
+/-- Admission cannot erase pending inbound work. -/
+theorem independent_rx (s : Scheduler) (h : String) (g n : Nat) (b c : Bool) (m : Message) :
+    (enqueuePut s h g n b c m).2.inbound = s.inbound := by
+  unfold enqueuePut
+  dsimp only
+  split <;> rfl
+
+/-- Unregister fences both input and output. -/
+theorem fenced_pump (s : Scheduler) (g : Nat) (h : s.closed) :
+    dispatchInbound s g = none ∧ flushOne s = none := by
+  simp [dispatchInbound,flushOne,guard,h]
+
+/-- A lesser grant forbids emission or an implicit QoS downgrade. -/
+theorem no_downgrade (c : Connection) (d : Dialect) (h : String) (r : Bool) (m : Message)
+    (q g i t k n b : Nat) (f : Option Nat) (small : g < q) :
+    prepareWrite c d h r m q g i t k n b f = .error .unimplemented := by
+  simp [prepareWrite,small]
+  rfl
+
+/-- A broker reporting a session at or after expiry cannot authorize replay. -/
+theorem session_expired (c : Connection) (w s : Bool) (t n : Nat)
+    (finite : c.session.sessionExpiry.toNat < 0xFFFFFFFF)
+    (h : t + 1000 * c.session.sessionExpiry.toNat ≤ n) :
+    recoverSession c true w s t n = none := by
+  simp [recoverSession,guard,Nat.ne_of_lt finite,Nat.not_lt.mpr h]
+
+private def completeReplay (recCode compCode : Nat) : Option Phase := do
+  let (_,sent) ← settlePublish q1 1 2 5 recCode 2 0
+  let (link,_,_,_) ← recoverSession (pingTick sent 11) true true true 11 12
+  let (outcome,_) ← settlePublish link 2 2 7 compCode 13 0
+  return outcome
+#guard completeReplay 0 0 == some (.done false)
+#guard completeReplay 0x10 0 == some (.done true)
+#guard completeReplay 0x10 0x92 == some (.refused 0x92)
+#guard (recoverSession q1 true true true 0 1).isNone
+private def timedReplay (expiry : UInt32) (now : Nat) :=
+  recoverSession {pingTick q1 11 with session.sessionExpiry := expiry} true true true 11 now
+#guard (timedReplay 0 11).isNone
+#guard (timedReplay 0xFFFFFFFE (10+1000*0xFFFFFFFE)).isSome &&
+  (timedReplay 0xFFFFFFFE (11+1000*0xFFFFFFFE)).isNone
+#guard (timedReplay 0xFFFFFFFF (12+1000*0xFFFFFFFF)).isSome
+private def jobs : Scheduler := ⟨1,false,[(6,publication)],0,[publication]⟩
+#guard (enqueuePut jobs "" 1 1 true false publication).1 == .blocked
+#guard (enqueuePut jobs "" 1 1 false false publication).2.dropped == 1
+#guard (dispatchInbound (enqueuePut jobs "" 1 1 true false publication).2 1).map Prod.fst ==
+  some publication
+#guard (flushOne jobs).map (·.2.jobs) == some []
+#guard (enqueuePut jobs "" 1 1 true true publication).2 == jobs
+#guard ([.cs0,.cs1,.cs2,.cs3,.cs4,.cs5,.cs6] : List UPriority).map
+  (fun p => congestion p 0 1 false false) ==
+    [7,6,5,4,3,2,1].map Offer.queued
+#guard packetExtent {packet with body := [0xC0,0x80]} 0 none (some 1) 200 200 == none
+#guard packetExtent packet 2 (some 1) (some 0) 1024 1024 ==
+  some (mqttPacketSize "" false publication + 4)
+#guard match prepareWrite connection .strict "" false publication 1 1 1 1000 2 1024 1 none with
+  | .error .outOfRange => true
+  | _ => false
+#guard match prepareWrite connection .strict "" false publication 1 1 1 1000 0 1024 1024 none with
+  | .error .resourceExhausted => true
+  | _ => false
+#guard match prepareWrite connection .strict "" false {publication with ttl := some 1}
+    1 1 1 1002 2 1024 1024 none with
+  | .error .deadlineExceeded => true
+  | _ => false
+#guard (recoverSession (pingTick q1 11) true true true 11 20010).isSome
+#guard (recoverSession (pingTick q1 11) true true true 11 20011).isNone
+#guard (recoverSession (pingTick q1 11) false true true 11 20011).map
+  (fun x => x.2.2.1) == some q1.pending
+
+/-- A successful packet measurement respects both the broker and the writable buffer. -/
+theorem measured_bounds (p : Packet) (q : Nat) (id pfi : Option Nat) (limit backing n : Nat)
+    (h : packetExtent p q id pfi limit backing = some n) : n ≤ limit ∧ n ≤ backing := by
+  have bounds (ok : Bool) (remaining size : Nat)
+      (okRun : (do
+        guard ok
+        guard (remaining ≤ 268435455 && size ≤ limit && size ≤ backing)
+        return size : Option Nat) = some n) : n ≤ limit ∧ n ≤ backing := by
+    by_cases a : ok
+    · simp [guard, a] at okRun
+      split at okRun
+      · rename_i good
+        cases okRun
+        exact ⟨good.1.2,good.2⟩
+      · contradiction
+    · simp [guard, a] at okRun
+      contradiction
+  unfold packetExtent at h
+  exact bounds _ _ _ h
+
+/-- A receiver may observe replacement only if all three loan requirements are present. -/
+theorem slab_requirements (a b : Bytes) (n k cap : Nat) (p t l : Bool)
+    (h : (replaceSlab a b n k cap p t l).1 = true) :
+    p = true ∧ t = true ∧ l = true ∧ n ≤ cap ∧ b.length = n := by
+  unfold replaceSlab at h
+  split at h
+  · rename_i ok
+    simp at ok
+    exact ⟨ok.1.1.1.1.1.1,ok.1.1.1.1.1.2,ok.1.1.1.1.2,ok.1.2,ok.2⟩
+  · contradiction
+
+#guard replaceSlab [7] [2,3] 2 8 2 true true true == (true,[2,3])
+#guard replaceSlab [7] [2,3] 2 8 2 true false true == (false,[7])
+#guard replaceSlab [7] [2,3] 2 8 2 true true false == (false,[7])
+#guard replaceSlab [7] [2,3] 2 8 2 false true true == (false,[7])
+#guard replaceSlab [7] [2,3] 3 8 2 true true true == (false,[7])
+
+/-- Stale link completions cannot affect a resumed or replacement session. -/
+theorem stale_inbound (c : Connection) (e p : Nat) (h : e ≠ c.epoch) (w : Bool) :
+    incomingRel c e p = c ∧ incomingComp c e p w = c := by
+  simp [incomingRel, incomingComp, Ne.symm h]
+
+/-- An incomplete PUBCOMP write leaves the inbound PID owned. -/
+theorem failed_comp (c : Connection) (e p : Nat) : incomingComp c e p false = c := by
+  simp [incomingComp]
+
+end UPProtocol.Transport.Classic.Broker

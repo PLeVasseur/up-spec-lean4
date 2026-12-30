@@ -996,6 +996,14 @@ private def deployError (c : Contract) (s : SomeIp.Service) (d : Declared) :
   == [.eventNotDelivered]
 #guard (ingest event pushService (runtime 1000) (eventWire.bytes.set 15 1)).cache.counts ==
   [.eventRefused]
+#guard (eventMessage event (runtime 1000) 0 eventWire none).any fun m =>
+  m.source == publication.source && m.kind == .publish && m.sink == none &&
+    m.ttl == some event.ttl
+#guard (eventMessage event (runtime 1000) 0 { eventWire with resource := 1 } none).isNone
+#guard (receiveEvent event pullService (runtime 1000) eventWire none).cache.next == 1 &&
+  (receiveEvent event pullService (runtime 1000) eventWire none).classic.fifo.length == 1
+#guard (receiveEvent event pullService (runtime 1000) { eventWire with resource := 1 }
+  none).cache.counts == [.eventRefused]
 
 -- The translator keeps an owed callback through removal. Resume the same outside call
 -- after dispatch, self-removal, re-registration and the end of the original callback.
@@ -1460,5 +1468,8 @@ private def sharedAuthorityCases : List (String × Bool) :=
 #guard sharedAuthorityCases.all fun (s, ok) =>
   host s == ok && (Uri.mk s 1 1 1 1).valid == ok &&
     host s == (UPProtocol.Basics.UUri.mk s 1 1 1 1).wellFormed
+
+#guard (makeId 0 (2^62)).isNone
+#guard !Classic.allPathWildcard ⟨"a", 65535, 65535, 1, 65535⟩
 
 end UPProtocol.Transport

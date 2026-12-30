@@ -3827,3 +3827,599 @@ theorem release_delay (c : Contract) (s : Cache) (k : Key) (start delay now : Na
   simp [blocked, row6Blocked, hit]
 
 end UPProtocol.Transport.SomeIp
+
+namespace UPProtocol.Transport.SomeIp.Direct
+
+/-- Emitting a frame neither loses nor invents stream bytes. -/
+theorem split_conservation (link : Link) (cap : Nat) (bs u tail : Bytes)
+    (h : splitUnit link cap bs = .emit u tail) :
+    u ++ tail = bs ∧ 16 ≤ u.length ∧ u.length ≤ cap := by
+  unfold splitUnit at h
+  dsimp only at h
+  split at h
+  · split at h <;> contradiction
+  · split at h
+    · contradiction
+    · rename_i ok
+      simp at ok
+      split at h
+      · split at h <;> contradiction
+      · rename_i enough
+        split at h
+        · contradiction
+        · cases h
+          simp only [List.take_append_drop, List.length_take]
+          constructor
+          · trivial
+          · omega
+
+/-- A gap cannot be skipped even when the next range is final. -/
+theorem gap_withheld (n : Nat) (p : Part) (ps : List Part) (h : p.start ≠ n) :
+    contiguous n (p :: ps) = none := by simp [contiguous, guard, h]
+
+/-- Completion consumes the retained flow. -/
+theorem tp_closed (e : Bool) (c : Limits) (n t : Nat) (ctx : Context)
+    (w out : Wire) (f : Option Flow) (g : Flow) :
+    reassemble e c n t ctx w f ≠ (.dispatch out, some g) := by
+  unfold reassemble
+  dsimp only
+  split <;> try simp
+  split <;> try simp
+  split <;> try simp
+  split <;> simp
+
+/-- The receiver and sender agree on detail, presence and status. -/
+theorem failure_inverse (p : SomeIpFailureBodyPolicy) (q w : Wire) (code : UInt8)
+    (d : Option Bytes) (h : failureWire p q code d = some w) :
+    replyBody p {} w = some (code, d) := by
+  simp [failureWire, guard, bind, Option.bind] at h
+  split at h <;> simp_all
+  split at h <;> simp_all
+
+/-- The reverse instance is fixed by admitted external evidence. -/
+theorem instance_unique (t : InstanceTable) (s : Endpoint) (i : Image) (x y : Nat)
+    (a : instancePair t s i x) (b : instancePair t s i y) : x = y := by
+  simp [instancePair] at a b
+  exact Option.some.inj (a.2.symm.trans b.2)
+
+/-- An event cannot be a request or a no-return request. -/
+theorem event_only (p : SomeIpEventIdPolicy) (b : Bool) (w : Wire)
+    (h : eventEligible p b w) : w.kind = 2 := by
+  simp only [eventEligible, Bool.and_eq_true, beq_iff_eq] at h
+  exact h.1.1.1.1.1.1
+
+private def req : Wire := ⟨1, 2, 8, 3, 4, 1, 1, 0, 0, []⟩
+private def ep : Endpoint := ⟨"server", 10⟩
+private def context : Context := ⟨ep, ep, none, false⟩
+private def caps : Limits := ⟨2, 3, 36, 5⟩
+private def first := { req with kind := 32, length := 28, body := [0,0,0,1] ++ List.replicate 16 7 }
+private def last (off : UInt8) :=
+  { req with kind := 32, length := 16, body := [0,0,0,off,1,2,3,4] }
+private def part (w : Wire) := reassemble true caps 0 0 context w none
+
+#guard (reassemble true caps 0 1 context (last 32) (part first).2).1 == .withheld
+#guard reassemble true caps 0 1 context first (part first).2 == (.reassemblyFailed, none)
+#guard reassemble true caps 0 5 context first (part (last 16)).2 == (.reassemblyFailed, none)
+#guard reassemble true caps 0 1 context first (part (last 16)).2 ==
+  (.dispatch { req with length := 28, body := List.replicate 16 7 ++ [1,2,3,4] }, none)
+#guard (part (last 18)).1 == .reassemblyFailed && (part (last 48)).1 == .reassemblyFailed
+#guard (reassemble true caps 0 1 context (last 16) (part (last 32)).2).1 == .reassemblyFailed
+#guard (reassemble true caps 0 1 context { first with session := 5 } (part first).2).1 ==
+  .reassemblyFailed
+#guard (generated req 8).bytes.length == 16 && (generated req 8).length == 8
+
+/-- No stock client attempt can enter preparation or transfer. -/
+theorem stock_refusal (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTable)
+    (s : Ready) (n : Nat) :
+    supports_client_rpc .libvsomeip3 = false ∧
+    beginRpc .libvsomeip3 d r m t s n = .error .unimplemented := by
+  exact ⟨rfl, rfl⟩
+
+/-- A group acknowledgment alone cannot make an unavailable service ready. -/
+theorem readiness (s : Ready) (target : SdTarget) :
+    UPProtocol.Transport.SomeIp.Direct.readyFor s target true = true ↔
+    s.registered = true ∧ (target.peer,target.service,target.instanceId,target.major) ∈
+      s.available ∧ target ∈ s.groups := by
+  simp [UPProtocol.Transport.SomeIp.Direct.readyFor, and_assoc]
+
+/-- A live selector collision refuses allocation without overwriting its owner. -/
+theorem selector_busy (s : History) (a : SdAttempt) (t now untilMs cap id : Nat)
+    (h : (a,t) ∈ s.rows) (valid : now ≤ t) :
+    subscribeAt s now untilMs cap id a.key = none := by
+  have x : ((s.rows.filter (fun r => now ≤ r.2)).any (·.1.key == a.key)) = true :=
+    List.any_eq_true.mpr ⟨(a,t), by simp [h, valid], by simp⟩
+  simp [subscribeAt, compactSelectors, x]
+
+/-- A duplicate cannot produce a second stop or a second activation. -/
+theorem ack_once (s : History) (now : Nat) (xs ys : List (Nat × SdTarget)) (k : SdKey) :
+    let a := (UPProtocol.Transport.SomeIp.Direct.acceptSdAck s now xs k).1
+    UPProtocol.Transport.SomeIp.Direct.acceptSdAck a now ys k = (a, none, none) := by
+  have same (z : History) (us : List (Nat × SdTarget)) :
+      sdAttribute k ⟨(z.rows.filter (fun a => now ≤ a.2)).map Prod.fst,us⟩ =
+        sdAttribute k ⟨(z.rows.filter (fun a => now ≤ a.2)).map Prod.fst,xs⟩ := rfl
+  generalize h : UPProtocol.Transport.SomeIp.Direct.acceptSdAck s now xs k = z
+  simp only [UPProtocol.Transport.SomeIp.Direct.acceptSdAck] at h
+  split at h
+  · subst z
+    simp_all [UPProtocol.Transport.SomeIp.Direct.acceptSdAck, same s ys]
+  · split at h
+    · subst z
+      simp_all [UPProtocol.Transport.SomeIp.Direct.acceptSdAck, same s ys]
+    · split at h <;> subst z <;>
+        simp_all [UPProtocol.Transport.SomeIp.Direct.acceptSdAck, same s ys]
+
+private def sd : SdTarget := ⟨method.server, 3, 1, 1, 42⟩
+private def key : SdKey := ⟨sd, 15⟩
+private def online : Ready := ⟨true, [(method.server,3,1,1)], []⟩
+private def table : InstanceTable := ⟨method.server,3,[(1,1)]⟩
+private def scope1 : Scope := ⟨17,method.server,none⟩
+private def quarantine : Cache := { releases := [(.outgoing scope1 1, 995, .bound 5)] }
+
+#guard match beginRpc .direct (rpc 4 quarantine) (runtime 1000) request table online 4 with
+  | .error .resourceExhausted => true
+  | _ => false
+private def fastReply : Sum UCode (UInt16 × UInt16 × Bool) :=
+  match beginRpc .direct (rpc 4 quarantine) (runtime 1001) request table online 4 with
+  | .ok (w,s) => .inr (w.session, w.client, (find s (.outgoing scope1 1)).any
+      (fun e => matchable e 1001 && e.draft.wire == w))
+  | .error why => .inl why
+
+#guard fastReply == .inr (1,17,true)
+
+/-- Short UDP and over-budget lengths cannot cause any dispatch. -/
+theorem framing_first (link : Link) (cap : Nat) (bs : Bytes) (ctx : Context) (sd : SdStack)
+    (tp : Bool) (lim : Limits) (n now : Nat) (f : Option Flow)
+    (h : splitUnit link cap bs = .reject) :
+    ingestOne link cap bs ctx sd tp lim n now f = (.bad, []) := by simp [ingestOne, h]
+
+/-- Duplicate exclusion runs before any UUID allocation. -/
+theorem duplicate_before_mint (c : Contract) (s : Cache) (r : Runtime) (w : Wire)
+    (out : Transfer) (x : Client) (body : Option Bytes) (k : Received)
+    (h : judge c s r.ctx w = .reserve x body k) (b : blocked c s (.incoming k) r.now) :
+    (serverStep c s r w out).next = s.next := by
+  simp [serverStep, h, b]
+  split <;> first | rfl | split <;> rfl
+
+/-- Unauthorized TP or an oversized plain body can never populate an empty pending
+cache, even when called directly. Activation at any tenure leaves the cache unchanged. -/
+theorem server_frame (c : Contract) (s : Cache) (r : Runtime) (w : Wire) (out : Transfer)
+    (seg : Bool) (id : Nat) (empty : s.pending = []) (bad : frameAllowed c w seg = false) :
+    let z := serverStep c s r w out seg
+    z.pending = [] ∧ z.next = s.next ∧ activate z id = z ∧ byTenure z id = byTenure s id := by
+  have same : let z := serverStep c s r w out seg
+              z.pending = [] ∧ z.next = s.next ∧ z.journal = s.journal := by
+    unfold serverStep
+    split
+    · exact ⟨empty,rfl,rfl⟩
+    split
+    · simp [bad, count, empty]
+    · unfold offerGenerated
+      split <;> exact ⟨empty,rfl,rfl⟩
+    · exact ⟨empty,rfl,rfl⟩
+  exact ⟨same.1,same.2.1,by simp [activate,same.1],by simp [byTenure,same.2.2]⟩
+
+/-- Mutation of the protocol version invalidates every role. -/
+theorem protocol_before_role (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
+    (p : SomeIpEventIdPolicy) (g : UInt16) (u : Option Uri) (w : Wire) (o : Transfer)
+    (seg : Bool) (h : w.protocol ≠ 1) : dispatchUnit d t r s p g u w seg o = none := by
+  simp [dispatchUnit, guard, h]
+
+/-- A candidate request cannot reserve a tenure under unauthorized framing. -/
+theorem request_frame (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
+    (p : SomeIpEventIdPolicy) (g : UInt16) (u : Option Uri) (w : Wire) (o : Transfer)
+    (seg : Bool) (req : w.kind = 0) (x : Client) (body : Option Bytes) (k : Received)
+    (eligible : judge d.contract d.service.cache r.ctx w = .reserve x body k)
+    (bad : frameAllowed d.contract w seg = false) :
+    dispatchUnit d t r s p g u w seg o = none := by
+  simp [dispatchUnit,guard,req,requestAllowed,eligible,bad]
+
+/-- Both positive cases preserve a reservation candidate, and earlier ordered
+refusals remain the server's responsibility. -/
+theorem request_framing_order (c : Contract) (b : Cache) (r : Runtime) (w : Wire) (tp : Bool)
+    (ok : frameAllowed c w tp ∨ ∀ x body k, judge c b r.ctx w ≠ .reserve x body k) :
+    requestAllowed c b r w tp = true := by
+  unfold requestAllowed
+  split
+  · next x body k h => exact ok.resolve_right fun refuse => refuse x body k h
+  · rfl
+
+/-- A response cannot claim its pending call under unauthorized framing. -/
+theorem answer_frame (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
+    (p : SomeIpEventIdPolicy) (g : UInt16) (u : Option Uri) (w : Wire) (o : Transfer)
+    (seg : Bool) (req : w.kind ≠ 0) (evt : w.kind ≠ 2)
+    (bad : frameAllowed d.contract w seg = false) :
+    dispatchUnit d t r s p g u w seg o = none := by
+  simp [dispatchUnit,guard,req,evt,bad]
+
+/-- Both RPC roles use the same exact TP and plain deployment limits. -/
+theorem framing_iff (c : Contract) (w : Wire) :
+    (frameAllowed c w true ↔ c.segment) ∧
+    (frameAllowed c w false ↔ w.body.length ≤ c.maxBody) := by simp [frameAllowed]
+
+/-- Retained payloads prevent reuse even after closure begins. -/
+theorem callback_barrier (s : Callbacks) (gen id n cap : Nat) (x : Option (Bytes × Nat))
+    (old : gen ≠ s.generation) (held : s.pinned ≠ []) :
+    callbackStep s gen id n cap x = none ∧ UPProtocol.Transport.SomeIp.Direct.recycle s = none := by
+  simp [callbackStep, guard, old, UPProtocol.Transport.SomeIp.Direct.recycle, held]
+
+private def testSD : SdStack := ⟨fun _ => false, fun _ => none⟩
+private def input (bs : Bytes) := ingestOne .tcp 32 bs context testSD false caps 0 0 none
+#guard (input []).1 == .need
+#guard (input (answerBytes 1 ++ req.bytes)).2 == req.bytes
+#guard (input [255,255,129,0]).1 == .need
+#guard (input { req with service := 65535, resource := 0x8100 }.bytes).1 == .bad
+#guard (input { req with protocol := 2 }.bytes).1 == .bad
+private def incoming : Wire := ⟨3,7,8,17,1,1,1,0,0,[]⟩
+private def seen : Cache := { releases := [(.incoming
+  ⟨(runtime 0).ctx.remote,method.server,17,1⟩,995,.bound 5)] }
+#guard (serverStep method seen (runtime 1000) incoming .accepted).next == seen.next
+#guard (serverStep method seen (runtime 1001) incoming .accepted).next == seen.next + 1
+#guard judge method {} (runtime 0).ctx { incoming with major := 2, resource := 8 } == .reply 8
+#guard judge method {} (runtime 0).ctx { incoming with resource := 8 } == .reply 3
+#guard judge method {} (runtime 0).ctx { incoming with kind := 1 } == .silent .unknownType
+#guard (dispatchUnit (rpc 1) table (runtime 1000) online .canonical 0 none incoming
+  false .accepted).map (·.cache.next) == some 1
+#guard callbackStep ⟨3,false,[]⟩ 3 1 4 2 (some ([1],2)) == none
+#guard recycle ⟨3,true,[(1,[1])]⟩ == none && recycle ⟨3,true,[]⟩ == some ⟨4,false,[]⟩
+
+/-- A full fragment ledger rejects even a valid final fragment before storage. -/
+theorem tp_limit (c : Limits) (xs : List Part) (w : Wire) (full : c.fragments ≤ xs.length) :
+    insertPart c xs w = none := by
+  simp [insertPart, guard, Nat.not_lt.mpr full]
+
+/-- Expiry does not immediately return a counter. -/
+theorem timeout_capacity (s : History) (n : Nat) :
+    (timeoutAttempt s n).rows.length = s.rows.length := by
+  unfold timeoutAttempt
+  split <;> simp
+
+/-- Resolution also fences delayed timers after a selector was reclaimed. -/
+theorem resolved_timeout (s : History) (n : Nat) (done : n ∈ s.resolved) :
+    timeoutAttempt s n = s := by simp [timeoutAttempt,done]
+
+/-- Wire order cannot cause the same late action twice. -/
+theorem duplicate_action (s : History) (t : Nat) (xs : List (Nat × SdTarget)) (k : SdKey) :
+    (handleAcks s t xs [.ack k,.ack k]).2 =
+      [(acceptSdAck s t (s.users ++ xs) k).2,(none,none)] := by
+  simp only [handleAcks, ack_once]
+
+/-- Missing reverse attribution cannot be substituted by a syntactically valid response. -/
+theorem no_request_no_failure (c : Contract) (s : Cache) (r : Runtime) (m : Message)
+    (u : UCode) (h : reversePreflight c s r m = .error u) :
+    UPProtocol.Transport.SomeIp.Direct.issueFailure c s r m = .error u := by
+  simp [issueFailure,h]; rfl
+
+/-- Every event output inherits exactly the transfer context and allocated SessionID. -/
+theorem issue_event_policy (c : Contract) (s : Cache) (r : Runtime) (m : Message)
+    (xs : List Uri) (t : InstanceTable) (p : SomeIpEventIdPolicy) (a : Ready) (g : UInt16)
+    (w : Wire) (d : DeliveryContext) (next : Cache)
+    (h : issueEvent c s r m xs t p a g = .ok (w,d,next)) :
+    eventEligible p (c.eventSessions || m.bytes.length > c.maxBody) w = true := by
+  unfold UPProtocol.Transport.SomeIp.Direct.issueEvent at h
+  simp only [bind, Except.bind, pure, Except.pure, throw] at h
+  repeat' first | contradiction | split at h
+  simp_all
+
+/-- Every internally active user comes from a complete original request. -/
+theorem user_complete (s : History) (id : Nat) (t : SdTarget) (mem : (id,t) ∈ s.users) :
+    ∀ a ∈ s.members, a.requestId = id → a.expired = false ∧ a.attemptId ∈ s.resolved := by
+  simp [History.users] at mem
+  obtain ⟨b,⟨_,done⟩,rfl,_⟩ := mem
+  intro a ha eq
+  unfold History.complete at done
+  have h := List.all_eq_true.mp done a ha
+  simpa [eq] using h
+
+/-- The actual batch head always consults the aggregate, regardless of compaction. -/
+theorem batch_users (s : History) (now : Nat) (active : List (Nat × SdTarget)) (k : SdKey)
+    (xs : List SdObservation) :
+    let users := s.users ++ active
+    (handleAcks s now active (.ack k :: xs)).2.head? = some (acceptSdAck s now users k).2 ∧
+    ∀ x ∈ users, x ∉ active → ∀ a ∈ s.members, a.requestId = x.1 →
+      a.expired = false ∧ a.attemptId ∈ s.resolved := by
+  refine ⟨rfl,?_⟩
+  rintro ⟨id,t⟩ h ext
+  exact user_complete s id t ((List.mem_append.mp h).resolve_right ext)
+
+/-- Reclaiming the short-lived selector cannot discard its recorded result while a
+sibling remains attributable, even if the selector is immediately reassigned. -/
+theorem subscribe_retains (s z : History) (now deadline cap id : Nat) (k : SdKey)
+    (ok : subscribeAt s now deadline cap id k = some z) (a b : SdAttempt) (ta tb : Nat)
+    (ha : (a,ta) ∈ s.rows) (hb : (b,tb) ∈ s.rows) (same : b.requestId = a.requestId)
+    (early : ta < now) (live : now ≤ tb) :
+    a ∈ z.retired ∧ (a.attemptId ∈ z.resolved ↔ a.attemptId ∈ s.resolved) := by
+  simp only [subscribeAt] at ok
+  split at ok
+  · contradiction
+  obtain rfl := Option.some.inj ok
+  have kept : a ∈ (compactSelectors s now).retired := by
+    apply List.mem_filter.mpr
+    refine ⟨List.mem_append_left _ (List.mem_map.mpr ⟨(a,ta),?_,rfl⟩),
+      List.any_eq_true.mpr ⟨(b,tb),?_,?_⟩⟩ <;> simp [ha,hb,early,live,same]
+  refine ⟨kept,?_⟩
+  change a.attemptId ∈ (compactSelectors s now).resolved ↔ _
+  refine ⟨fun h => (List.mem_filter.mp h).1,fun h => List.mem_filter.mpr ⟨h,?_⟩⟩
+  exact List.contains_iff_mem.mpr (List.mem_append_right _ (List.mem_map.mpr ⟨a,kept,rfl⟩))
+
+/-- Membership includes the early selector even after a second compaction. -/
+theorem retained_member (s : History) (a : SdAttempt) (h : a ∈ s.retired) :
+    a ∈ s.members := List.mem_append_right _ h
+
+/-- A failed or unresolved member blocks every target in its request, including
+when a delayed positive ACK has already paid out a cleanup stop. -/
+theorem incomplete_request (s : History) (a : SdAttempt) (t : SdTarget)
+    (h : a ∈ s.members) (failed : a.expired ∨ a.attemptId ∉ s.resolved) :
+    (a.requestId,t) ∉ s.users := by
+  intro user
+  obtain ⟨good,done⟩ := user_complete _ _ _ user a h rfl
+  simp [good,done] at failed
+
+/-- Splitting an ordered batch cannot change attribution, stops or activation. -/
+theorem batch_append (s : History) (t : Nat) (active : List (Nat × SdTarget))
+    (xs ys : List SdObservation) :
+    handleAcks s t active (xs ++ ys) =
+      let first := handleAcks s t active xs
+      let rest := handleAcks first.1 t active ys
+      (rest.1,first.2 ++ rest.2) := by
+  induction xs generalizing s with
+  | nil => simp [handleAcks]
+  | cons x xs ih =>
+    cases x <;> simp only [List.cons_append,handleAcks]
+    · simp [ih]
+    · split <;> simp [ih]
+    · exact ih s
+
+private def sibling : SdKey := ⟨{sd with groupId := 43},0⟩
+private def staggered : History :=
+  ⟨[(⟨1,0,sibling,false⟩,5),(⟨1,1,key,false⟩,10),(⟨2,2,⟨sd,1⟩,true⟩,10)],[],3,[]⟩
+#guard
+  let done := (handleAcks staggered 5 [] [.ack sibling,.ack key]).1
+  let cut := compactSelectors done 6
+  timeoutAttempt cut 0 == cut && timeoutAttempt cut 1 == cut
+#guard
+  let c := {method with input := ⟨some 4,8⟩, maxBody := 3, segment := false}
+  let w := {incoming with body := [1,2,3,4], length := 12}
+  [false,true].all fun tp => (serverStep c {} (runtime 1000) w .accepted tp).pending.isEmpty
+
+private def mixedAcks (es : List SdObservation) (compact : Bool) := do
+  let s := (handleAcks staggered 5 [] es).1
+  let z ← if compact then subscribeAt s 6 12 3 3 sibling else some s
+  return (handleAcks z 6 [] [.ack key,.ack ⟨sd,1⟩]).2
+#guard [true,false].all fun b => mixedAcks [] b == some [(some sd,none),(none,some sd)]
+#guard [true,false].all fun b =>
+  mixedAcks [.nack sibling] b == some [(some sd,none),(none,some sd)]
+#guard [true,false].all fun b =>
+  mixedAcks [.ack sibling] b == some [(some sd,none),(none,none)]
+#guard (handleAcks (timeoutAttempt staggered 0) 6 [] [.ack key,.ack ⟨sd,1⟩]).2 ==
+  [(some sd,none),(none,some sd)]
+
+private def allSelectors : History :=
+  ⟨(List.finRange 16).map (fun x => (⟨1,x.val,⟨sd,x⟩,false⟩,20)),[],16,[]⟩
+#guard (List.finRange 16).all fun x => (subscribeAt allSelectors 20 25 17 2 ⟨sd,x⟩).isNone
+#guard (subscribeAt allSelectors 21 25 16 2 key).isSome
+#guard (handleAcks allSelectors 20 [] [.nack key,.ack key,.ack key]).2 ==
+  [(none,some sd),(none,none)]
+#guard (handleAcks allSelectors 20 [] [.ack key,.ack key]).2 == [(some sd,none),(none,none)]
+private def actualReply (session : UInt16) (now : Nat) : Option (List (Option Message)) := do
+  let (.ok (_,cache)) := beginRpc .direct (rpc 4) (runtime 1000) request table online 4 | none
+  let w := { incoming with kind := 128, session }
+  let service ←
+    dispatchUnit (rpc 4 cache) table (runtime now) online .canonical 0 none w false .accepted
+  return service.classic.fifo
+#guard (actualReply 1 1000).any fun xs => xs.length == 1 &&
+  xs.head?.join.any (fun m => m.requestId == some request.id)
+#guard actualReply 2 1000 == some [] && actualReply 1 1501 == some []
+private def frameTest (reply tp allowed : Bool) (limit : Nat) : Option Nat := do
+  let c := {method with
+    input := ⟨some 4,2⟩,success := ⟨some 4,2⟩,segment := allowed,maxBody := limit}
+  let d ← (deploy c (rpc 4).service (declaredFor c)).toOption
+  let (.ok (_,cache)) := beginRpc .direct d (runtime 1000)
+    {request with encoding := some 4,payload := some [1]} table online 4 | none
+  let target ← (deploy c (rpc 4 (if reply then cache else {})).service (declaredFor c)).toOption
+  let w := {incoming with kind := if reply then 128 else 0, body := [1,2], length := 10}
+  let z ← dispatchUnit target table (runtime 1000) online .canonical 0 none w tp .accepted
+  return z.classic.fifo.length
+#guard [true,false].all fun reply => frameTest reply false false 2 == some 1
+#guard [true,false].all fun reply => frameTest reply true true 1 == some 1
+#guard [true,false].all fun reply => frameTest reply true false 2 == none
+#guard [true,false].all fun reply => frameTest reply false true 1 == none
+
+private def eventReady := {online with groups := [sd]}
+private def observeEvent (c : Contract) (m : Message) (s : Ready) :
+    Sum UCode (UInt8 × UInt16 × UInt16 × DeliveryContext) :=
+  match issueEvent c {} (runtime 1000) m [request.source] table (.legacy true) s 42 with
+  | .ok (w,route,_) => .inr (w.kind,w.session,w.resource,route)
+  | .error why => .inl why
+
+#guard observeEvent pubCfg (pubMsg none) eventReady == .inr (2,0,0x8001,.fanout)
+#guard observeEvent notify notice eventReady == .inr (2,1,0x8001,.single request.source)
+#guard match issueEvent pubCfg {} (runtime 1000) (pubMsg none) [] table .canonical
+    eventReady 42 with
+  | .error .outOfRange => true
+  | _ => false
+#guard match issueEvent notify {} (runtime 1000) notice [request.source] table (.legacy true)
+    online 42 with
+  | .error .unavailable => true
+  | _ => false
+#guard match issueFailure method udpActive (runtime 1100) udpResp with
+  | .error .outOfRange => true
+  | _ => false
+private def failReq := reply udpReq udpResp.id .notFound
+private def failOutput : Sum UCode Wire :=
+  match issueFailure method udpActive (runtime 1100) failReq with
+  | .ok (w,_) => .inr w
+  | .error why => .inl why
+#guard failOutput == .inr {udpStock with kind := 129,code := 2}
+
+/-- A delivered body consists of every fragment in order with one final segment.
+Every recursive step consumes exactly the preceding range, so overlaps and holes fail. -/
+theorem contiguous_exact (ps : List Part) (pos : Nat) (body : Bytes)
+    (h : contiguous pos ps = some body) :
+    body = ps.flatMap Part.data ∧ ps.getLast?.map Part.more = some false ∧
+      ∀ j (p : Part), ps[j]? = some p →
+        p.start = pos + ((ps.take j).flatMap Part.data).length := by
+  induction ps generalizing pos body with
+  | nil => simp [contiguous] at h
+  | cons p ps ih =>
+    by_cases start : p.start = pos
+    · cases more : p.more with
+      | false =>
+        cases ps <;> simp [contiguous, guard, start, more, failure, Option.bind] at h
+        subst body
+        refine ⟨by simp, by simp [more], ?_⟩
+        intro j q
+        cases j <;> simp
+        rintro rfl
+        exact start
+      | true =>
+        cases e : contiguous (pos + p.data.length) ps with
+        | none => simp [contiguous, guard, start, more, e] at h
+        | some b =>
+          simp [contiguous, guard, start, more, e] at h
+          have ⟨bytes,last,offsets⟩ := ih _ b e
+          refine ⟨by rw [← h,bytes,List.flatMap_cons], ?_, ?_⟩
+          · cases ps
+            · simp at last
+            · exact last
+          intro j q mem
+          cases j with
+          | zero =>
+            simp at mem
+            subst q
+            simpa using start
+          | succ j =>
+            have eq := offsets j q (by simpa using mem)
+            rw [eq, List.take_succ_cons, List.flatMap_cons, List.length_append, Nat.add_assoc]
+    · simp [contiguous, guard, start, failure, Option.bind] at h
+
+/-- Nonzero RESPONSE is a status only, even for a negotiated failure-detail slot. -/
+theorem status_only (p : SomeIpFailureBodyPolicy) (s : Slot) (w : Wire)
+    (k : w.kind = 128) (bad : w.code ≠ 0) (v : w.protocol = 1) (sid : w.session ≠ 0)
+    (n : w.length.toNat = 8 + w.body.length) :
+    replyBody p s w = some (w.code,none) := by simp [replyBody, guard, k, bad, v, sid, n]
+
+/-- A successful client handoff already owns the strictly next, live wire key. -/
+theorem direct_reserved (d : Deployment) (r : Runtime) (m : Message)
+    (t : InstanceTable) (s : Ready) (n : Nat) (w : Wire) (active : Cache)
+    (h : beginRpc .direct d r m t s n = .ok (w,active)) :
+    let sc := scope d.contract r.ctx w.client
+    let key := Key.outgoing sc w.session
+    w.session = candidate d.service.cache sc ∧ w.session ≠ 0 ∧
+      blocked d.contract d.service.cache key r.now = false ∧
+      ∃ e, find active key = some e ∧ e.draft.wire = w ∧ matchable e r.now = true := by
+  unfold beginRpc at h
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+
+  rename_i ok
+  cases h
+  simp at ok
+  obtain ⟨⟨⟨_,strict⟩,available⟩,live⟩ := ok
+  refine ⟨strict, ?_, available, ?_⟩
+  · rw [strict]
+    exact successor_nonzero _
+  · have witness {x : Option Entry} {f : Entry → Bool} (yes : x.any f) :
+        ∃ v, x = some v ∧ f v = true := by
+      cases x with
+      | none => contradiction
+      | some v => exact ⟨v,rfl,yes⟩
+    obtain ⟨e,found,evidence⟩ := witness live
+    simp at evidence
+    exact ⟨e,found,congrArg Draft.wire evidence.1,evidence.2⟩
+
+/-- Compaction preserves active exclusions while reclaiming elapsed bounds and outgoing
+association releases whose connection is already fenced in `s.lost`. -/
+theorem retained_release (s : Cache) (k : Key) (t now : Nat) (b : Boundary) :
+    (k,t,b) ∈ (compactReleases s now).releases ↔
+    (k,t,b) ∈ s.releases ∧ releaseActive s now k t b = true := by
+  simp [compactReleases]
+
+/-- An outgoing `.association` release whose connection is fenced in `s.lost` is reclaimed. -/
+theorem compactReleases_reclaims_lost_association (s : Cache) (sc : Scope) (sid : UInt16)
+    (t now n : Nat) (conn : sc.connection = some n) (fenced : n ∈ s.lost) :
+    (Key.outgoing sc sid, t, Boundary.association) ∉ (compactReleases s now).releases := by
+  simp [compactReleases, releaseActive, conn, fenced]
+
+/-- Compaction preserves `row6Blocked` for every key outside fenced outgoing associations. -/
+theorem compactReleases_preserves_row6 (c : Contract) (s : Cache) (k : Key) (now : Nat)
+    (unlost : match k with
+      | .outgoing sc _ => sc.connection.all (!s.lost.contains ·) = true
+      | .incoming _ => True) :
+    row6Blocked c (compactReleases s now) k now = row6Blocked c s k now := by
+  have hrel :
+      (compactReleases s now).releases.any (fun (key, t, b) => key == k && excluded b now t) =
+      s.releases.any (fun (key, t, b) => key == k && excluded b now t) := by
+    apply Bool.eq_iff_iff.mpr
+    simp only [List.any_eq_true, Prod.exists, compactReleases, List.mem_filter]
+    constructor
+    · rintro ⟨key, t, b, ⟨hm, _⟩, hh⟩
+      exact ⟨key, t, b, hm, hh⟩
+    · rintro ⟨key, t, b, hm, hh⟩
+      obtain ⟨rfl, hex⟩ := by simpa using hh
+      refine ⟨key, t, b, ⟨hm, ?_⟩, hh⟩
+      cases key with
+      | incoming _ => simp [releaseActive, hex]
+      | outgoing sc _ =>
+        cases hconn : sc.connection with
+        | none => simp [releaseActive, hex, hconn]
+        | some n =>
+          have hnf : n ∉ s.lost := by simpa [hconn] using unlost
+          simp [releaseActive, hex, hconn, hnf]
+  rw [row6Blocked, row6Blocked, hrel]
+  cases k <;> rfl
+
+-- Closed association releases are reclaimed on reconnect and restart while active ones stay held.
+#guard
+  let aff : Contract :=
+    { method with connections := true, affinity := true, boundary := .association }
+  let runAt := fun (n now : Nat) => { runtime now with ctx.association := some n }
+  let setup := fun s => (deploy aff (rpc 1 s).service (declaredFor aff)).toOption
+  let check : Option Bool := do
+    let d ← setup { capacity := 1 }
+    let (.ok (w, b)) := beginRpc .direct d (runAt 5 1000) request table online 1 | none
+    let (.ok, opened) := settle aff b 0 1000 .accepted .accepted | none
+    let replyWire ← parse (answerBytes 1)
+    let a ← setup opened
+    let z ← dispatchUnit a table (runAt 5 1001) online .canonical 0 none replyWire false .accepted
+    let lost := lose z.cache 5
+    let next ← setup (connect lost 6)
+    let m := { request with id := ⟨0x3EA7000, 0x8000000000000012⟩ }
+    let (.ok (w6, _)) := beginRpc .direct next (runAt 6 1002) m table online 1 | none
+    let afterRestart ← setup (connect (restart aff lost 1002 true) 7)
+    let (.ok (w7, _)) := beginRpc .direct afterRestart (runAt 7 1003) m table online 1 | none
+    let (.error .unavailable) := beginRpc .direct next (runAt 5 1002) m table online 1 | none
+    return (compactReleases z.cache 1002).releases.length == 1 &&
+      (compactReleases lost 1002).releases.isEmpty &&
+      w.session == 1 && w6.session == 1 && w7.session == 1
+  check == some true
+
+/-- The reserved default source requires the designated negotiated image. -/
+theorem canonical_default (id : UInt16) : eventImage .canonical true id ↔ id = 0x8002 := by
+  constructor
+  · intro h
+    simp [eventImage] at h
+    exact h.2
+  · rintro rfl
+    rfl
+
+/-- Direct mapping or readiness cannot mask a malformed request or event. -/
+theorem direct_invalid (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTable)
+    (s : Ready) (n : Nat) (p : SomeIpEventIdPolicy) (g : UInt16) (xs : List Uri)
+    (h : ¬m.valid) :
+    prepareDirect d r m t s n = .error .invalidArgument ∧
+      issueEvent d.contract d.service.cache r m xs t p s g = .error .invalidArgument := by
+  simp [prepareDirect, issueEvent, h]
+  exact ⟨rfl,rfl⟩
+
+/-- A determinable authorization violation also precedes any mapping failure. -/
+theorem direct_denied (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTable)
+    (s : Ready) (n : Nat) (p : SomeIpEventIdPolicy) (g : UInt16) (xs : List Uri)
+    (h : m.valid) (k : m.kind = .request) (bad : forbidden r m) :
+    prepareDirect d r m t s n = .error .permissionDenied ∧
+      issueEvent d.contract d.service.cache r m xs t p s g = .error .permissionDenied := by
+  simp [prepareDirect, issueEvent, h, k, bad]
+  exact ⟨rfl,rfl⟩
+
+end UPProtocol.Transport.SomeIp.Direct

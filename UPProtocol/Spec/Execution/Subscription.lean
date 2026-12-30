@@ -1153,3 +1153,465 @@ def sends (s : State) : List (Kind × Nat) :=
     | _ => none
 
 end UPProtocol.Execution.Subscription
+
+namespace UPProtocol.Execution.Subscription.Causal
+
+/-- Attribution contract for v3. Ordered operation requires transport evidence. -/
+inductive Peer where
+  /-- Echoed topic required. -/
+  | unordered
+  /-- Explicit transport order. -/
+  | ordered (verified : Bool)
+  deriving DecidableEq
+
+/-- One exposed relay survives supersession until its own inclusive deadline. -/
+structure Attempt where
+  /-- Never reused. -/
+  id : Nat
+  /-- Shared by retransmissions. -/
+  command : Nat
+  /-- Reset fence. -/
+  boot : Nat
+  /-- Echo for unordered peers. -/
+  topic : Uri
+  /-- Start or stop. -/
+  kind : Kind
+  /-- Requested coverage. -/
+  grant : Options
+  /-- Inclusive transport deadline. -/
+  due : Nat
+  deriving DecidableEq
+
+/-- Upper bound on any uncancelled remote peer lease on the monotonic Unix-millisecond clock. -/
+inductive LeaseBound where
+  /-- No uncancelled remote peer lease can exist. -/
+  | none
+  /-- Any uncancelled remote peer lease expires by `expiry` inclusive on the monotonic
+  Unix-millisecond clock. -/
+  | finite (expiry : Nat)
+  /-- An uncancelled remote peer lease may have no finite expiry or an unconfirmed start may
+  have installed one. -/
+  | indefinite
+  deriving DecidableEq
+
+/-- Lattice join of lease upper bounds (`none` is bottom, `indefinite` is top). -/
+def LeaseBound.join : LeaseBound → LeaseBound → LeaseBound
+  | .none, b => b
+  | a, .none => a
+  | .indefinite, _ => .indefinite
+  | _, .indefinite => .indefinite
+  | .finite a, .finite b => .finite (max a b)
+
+/-- Convert a confirmed grant's expiry into a lease upper bound. -/
+def LeaseBound.ofOptions (o : Options) : LeaseBound :=
+  match o.expiry with
+  | Option.some e => .finite e
+  | Option.none => .indefinite
+
+/-- Whether the bound still permits an active remote peer lease at inclusive time `now`. -/
+def LeaseBound.activeAt (now : Nat) : LeaseBound → Bool
+  | .none => false
+  | .finite e => now ≤ e
+  | .indefinite => true
+
+/-- Retire a proven finite lease bound strictly past its inclusive end. -/
+def LeaseBound.retire (now : Nat) : LeaseBound → LeaseBound
+  | .finite e => if e < now then .none else .finite e
+  | b => b
+
+/-- One topic's durable command journal. An empty demand differs from an indefinite lease. -/
+structure Journal where
+  /-- Boot identity. -/
+  boot : Nat
+  /-- Next transmission number. -/
+  next : Nat
+  /-- Latest intent. -/
+  command : Nat
+  /-- Effective peer-dependent demand. -/
+  demand : Option Options
+  /-- Unsettled attempts, including superseded ones. -/
+  pending : List Attempt
+  /-- Logical command receipts. -/
+  settled : List Nat
+  /-- Required compensation under current intent. -/
+  debt : Option Kind
+  /-- Durable effects awaiting handoff. -/
+  outbox : List Attempt
+  /-- A surviving direct client still protects v4 against stale peer-start repairs. -/
+  tracked : Bool := false
+  /-- Inclusive deadline on the monotonic Unix-millisecond clock until pre-reboot starts are
+  quiescent. -/
+  quiesceUntil : Option Nat := none
+  /-- Inclusive deadline on the monotonic Unix-millisecond clock until pre-reboot or sibling stops
+  are quiescent. -/
+  quiesceStopUntil : Option Nat := none
+  /-- Upper bound on any uncancelled remote peer lease on the monotonic Unix-millisecond clock. -/
+  leaseBound : LeaseBound := .none
+  /-- Durable monotonic Unix-millisecond clock floor. -/
+  clock : Nat := 0
+  /-- A surviving tracked holder carries an indefinite lease (survives unknown downtime). -/
+  trackedIndefinite : Bool := false
+  /-- Untrusted reboot requires dropping unvalidated pre-boot finite holders before demand reuse. -/
+  untrustedFinite : Bool := false
+  deriving DecidableEq
+
+/-- Latest inclusive deadline among in-flight attempts of kind `k` and any prior barrier of that
+kind. -/
+def maxDue (s : Journal) (k : Kind) : Option Nat :=
+  let init := match k with
+    | .start => s.quiesceUntil
+    | .stop => s.quiesceStopUntil
+  ((s.pending ++ s.outbox).filter (·.kind == k)).foldl
+    (fun acc a => some (acc.elim a.due (max · a.due))) init
+
+/-- Decide on the canonical departing member, including tracked direct survivors.
+Use the same validation and pending-v3 exception as the service transition. -/
+def peerDeparture (p : Policy) (st : State) (key : Option Uri) : Bool :=
+  if !validTopic p.version p.topic || (p.remote && !p.endpointsValid) then false
+  else match key with
+  | none => false
+  | some k =>
+    let member := st.holders.find? (·.uri == k)
+    let last := (st.holders.filter (·.uri != k)).isEmpty
+    p.usesPeer k && stopDue p ((member.map Holder.status).getD .off) member.isSome last
+
+/-- A direct survivor or possible remote lease can outlive peer demand and the last attributable
+RPC. Retain recovery ownership until a conclusive stop confirms or no remote lease can remain.
+Already-settled stop retry siblings do not create logical stop ownership. -/
+def Journal.needsOwner (s : Journal) : Bool :=
+  s.debt.isSome || s.demand.isSome ||
+    s.pending.any (fun a => a.kind == .start || !s.settled.contains a.command) ||
+    s.outbox.any (fun a => a.kind == .start || !s.settled.contains a.command) ||
+    s.quiesceUntil.isSome || s.leaseBound != .none ||
+    (s.tracked && s.next != 0 && !s.settled.contains s.command)
+
+/-- If a start was already pruned or outlived peer demand behind a direct holder or reset, the
+empty-holder state can still leave live remote coverage on either ordered or unordered peers.
+Reconcile the remaining lease when no holders survive and no start remains pending. -/
+def residualRelease (p : Policy) (s : Journal) (before after : State) (now : Nat) : Bool :=
+  p.remote && s.next != 0 && !s.pending.any (·.kind == .start) &&
+    (!before.holders.isEmpty || s.demand.isSome || s.tracked) && after.holders.isEmpty &&
+    (s.leaseBound.activeAt now || s.demand.any (alive now) ||
+      before.leases.any (alive now ·.options))
+
+/-- Reconcile a recovered directory against `s`: carry the durable transmission counter floor
+`s.next` onto both `st.next` and `st.seq`, and after an untrusted clock restart drop unvalidated
+pre-boot finite holders before evaluating service or relay transitions and invalidate reusable
+coverage when no holder remains or the prior grant was finite. -/
+def reconcileState (p : Policy) (s : Journal) (st : State) : State :=
+  let st := { st with next := max st.next s.next, seq := max st.seq s.next }
+  if s.untrustedFinite then
+    let t := retire p (persist p st (st.holders.filter (·.options.expiry.isNone)))
+    let est := if t.holders.isEmpty then none else t.established.filter (·.expiry.isNone)
+    { t with established := est, remoteStatus := if est.isNone then .off else t.remoteStatus }
+  else st
+
+/-- Recompute peer demand separately. A pending v3 cancellation can require a stop
+even when demand survives. Loss of peer demand alone never authorizes one. Whenever a
+stop is owed or triggered, invalidate reusable upstream coverage on the reconciled state. -/
+def updateIntent (p : Policy) (s : Journal) (before : State) (id : Option Nat)
+    (now : Nat) : Journal × State :=
+  if now < before.now then (s, before) else
+  let leaseBound :=
+    if !s.pending.any (·.kind == .start) && s.quiesceUntil.isNone then
+      s.leaseBound.retire now
+    else s.leaseBound
+  let base := reconcileState p s before
+  let (st, due) := match id with
+    | some i => (leave p base i, peerDeparture p base (base.resolveHandleUri p i))
+    | none => (advance p base now, expiryStopDue p base now)
+  let due := due || residualRelease p { s with leaseBound } before st now
+  let wanted := (st.demand p).filter (·.status != .off)
+  let demand := if wanted.isEmpty then none else some (aggregate p wanted)
+  let tracked := !st.holders.isEmpty
+  let trackedIndefinite := st.holders.any (·.options.expiry.isNone)
+  let clock := max s.clock now
+  let out := if s.debt == some .stop || due then
+      { st with established := none, remoteStatus := .off } else st
+  -- Keep the stop's identity and reservations. Its success will use the latest demand.
+  (if s.debt == some .stop || (!due && demand == s.demand) then
+     { s with demand, tracked, trackedIndefinite, untrustedFinite := false, leaseBound, clock }
+   else
+     { s with command := s.command + 1, demand, tracked, trackedIndefinite,
+              untrustedFinite := false, outbox := [], leaseBound, clock,
+              debt := if due then some .stop else demand.map (fun _ => .start) }, out)
+
+/-- Thread the actual service transition and its versioned cancellation decision together. -/
+def leaveIntent (p : Policy) (s : Journal) (st : State) (id : Nat) : Journal × State :=
+  updateIntent p s st (some id) st.now
+
+/-- Reserve independent journal, effect and control capacity before exposing an attempt. -/
+def reserveRelay (p : Policy) (s : Journal) (now j h : Nat) (k : Kind) : Option Journal := do
+  guard (p.endpointsValid && validTTL p.rpcDeadline && s.pending.length < j &&
+    s.outbox.length + (if k == .start then 1 else 0) < h &&
+    s.debt == some k && (k == .stop || (!s.untrustedFinite && s.demand.any (alive now))) &&
+    !s.settled.contains s.command)
+  let grant := if k == .stop then {} else s.demand.getD {}
+  let a : Attempt := ⟨s.next, s.command, s.boot, p.topic, k, grant, now + p.rpcDeadline⟩
+  let _ ← relay p.version p.host p.localInstance p.peerInstance p.topic k a.grant p.rpcDeadline
+  return { s with next := s.next + 1, pending := a :: s.pending, outbox := s.outbox ++ [a],
+                  clock := max s.clock now }
+
+/-- Required repair depends on actual demand after the effect, including weaker starts. -/
+def repairFor (demand : Option Options) (effect : Kind) (granted : Options) : Option Kind :=
+  match demand, effect with
+  | none, .start => some .stop
+  | some _, .stop => some .start
+  | some need, .start => if covers granted need then none else some .start
+  | none, .stop => none
+
+/-- Settle once per command, repair once per attributable effect. A stale attempt cannot
+clear another command's debt. Only a causal, current success may discharge it. -/
+def confirmEffect (s : Journal) (peer : Peer) (now id : Nat) (echo : Option Uri)
+    (granted : Options) : Journal :=
+  match s.pending.filter (·.id == id) with
+  | [a] =>
+    let attributed := match peer with
+      | .unordered => echo == some a.topic
+      | .ordered v => v && echo.all (· == a.topic)
+    if !attributed || a.boot != s.boot || now > a.due then s else
+    let current := a.command == s.command
+    let rest := s.pending.filter (·.id != id)
+    let clock := max s.clock now
+    let stopSettled := if a.kind == .stop && !s.settled.contains a.command then
+                         a.command :: s.settled
+                       else s.settled
+    let stopBarrier :=
+      if peer == .unordered && a.kind == .stop then
+        maxDue { s with pending := rest, outbox := [] } .stop
+      else s.quiesceStopUntil
+    let startBound :=
+      if a.kind == .start then s.leaseBound.join (LeaseBound.ofOptions granted)
+      else s.leaseBound
+    -- On an unordered link either reply can arrive first. A stop is conclusive
+    -- only after all competing starts and any pre-reboot start barrier have cleared.
+    let raced := peer == .unordered && current && a.kind == .stop &&
+      (rest.any (·.kind == .start) || s.quiesceUntil.isSome)
+    if s.debt == some .stop && (!current || a.kind != .stop || raced) then
+      if raced || (peer == .unordered && a.kind == .start) then
+        { s with pending := rest, settled := stopSettled, command := s.command + 1, outbox := [],
+                 quiesceStopUntil := stopBarrier, leaseBound := startBound, clock }
+      else
+        { s with pending := rest, settled := stopSettled,
+                 quiesceStopUntil := stopBarrier, leaseBound := startBound, clock }
+    else if a.kind == .stop && s.settled.contains a.command then
+      { s with pending := rest, outbox := s.outbox.filter (·.id != id),
+               quiesceStopUntil := stopBarrier, clock }
+    else
+    let repair := (repairFor s.demand a.kind granted).filter fun k => k != .stop || !s.tracked
+    let debt := if current then repair else repair.orElse (fun _ => s.debt)
+    let finished := if (current || a.kind == .stop) && !s.settled.contains a.command then
+                      a.command :: s.settled
+                    else s.settled
+    let leaseBound :=
+      if a.kind == .start then startBound
+      else if current && s.debt == some .stop && !rest.any (·.kind == .start) &&
+          s.quiesceUntil.isNone then .none
+      else s.leaseBound
+    -- An observed conflicting effect invalidates every previously issued repair.
+    -- Retain exposed attempts for attribution, but never transmit the old outbox.
+    { s with pending := rest, settled := finished, debt,
+             command := if repair.isSome then s.command + 1 else s.command,
+             outbox := if repair.isSome then [] else
+               s.outbox.filter fun o => o.id != id && !(a.kind == .stop && o.command == a.command),
+             quiesceStopUntil := stopBarrier, leaseBound, clock }
+  | _ => s
+
+/-- Retry scheduling respects the immutable request deadline. -/
+def backoff (now deadline delay attempts maxAttempts : Nat) : Option Nat :=
+  if 0 < delay ∧ attempts < maxAttempts ∧ now + delay ≤ deadline then some (now + delay) else none
+
+/-- Advance a pre-reboot barrier deadline onto monotonic Unix-millisecond time `now ≥ lastClock`.
+When `clockTrusted = true`, physical deadlines `d` are unchanged and drop once `d < now`.
+When elapsed downtime is unknown (`clockTrusted = false`), retain remaining pre-crash lifetime
+`d - lastClock` conservatively past `now` (`≥ d`), bounded by `now + D`. -/
+def quiesceAt (lastClock now : Nat) (clockTrusted : Bool) (barrier : Option Nat) : Option Nat := do
+  let d ← barrier
+  if clockTrusted then
+    guard (now ≤ d)
+    some d
+  else
+    guard (lastClock ≤ d)
+    some (now + (d - lastClock))
+
+/-- Restore counters and reconcile uncertain effects on the shared monotonic Unix-millisecond clock.
+Never erases unsettled stop debt or a live remote lease bound, preserves exact Unix-ms wire
+expiries when `clockTrusted = true`, fails closed on finite demand when `clockTrusted = false`,
+and never revives already-expired demand (`e < now`).
+Callers must run `ageIntent` before `reserveRelay .start` after recovery. -/
+def restoreBoot (s : Journal) (authenticated clockTrusted : Bool) (boot now floor : Nat) :
+    Option Journal := do
+  guard (authenticated && boot > s.boot && s.clock ≤ now && s.next ≥ floor &&
+    s.pending.all (fun a => a.id < s.next && a.command ≤ s.command))
+  let untrustedFinite := s.untrustedFinite || !clockTrusted
+  let demand := s.demand.filter fun o =>
+    if !untrustedFinite then alive now o else o.expiry.isNone
+  let quiesceUntil := quiesceAt s.clock now clockTrusted (maxDue s .start)
+  let quiesceStopUntil := quiesceAt s.clock now clockTrusted (maxDue s .stop)
+  let hasUncertainStart := s.pending.any (·.kind == .start) ||
+    s.outbox.any (·.kind == .start) || s.quiesceUntil.isSome
+  let leaseBound : LeaseBound :=
+    if hasUncertainStart then .indefinite
+    else match s.leaseBound with
+      | .finite e => (quiesceAt s.clock now clockTrusted (some e)).elim .none .finite
+      | b => b
+  let tracked := (if !untrustedFinite then s.tracked else s.tracked && s.trackedIndefinite) &&
+    (demand.isSome || quiesceUntil.isSome || leaseBound != .none)
+  let trackedIndefinite := s.trackedIndefinite && tracked
+  let stop := s.debt == some .stop ||
+    s.pending.any (fun a => a.kind == .stop && !s.settled.contains a.command) ||
+    s.outbox.any (fun a => a.kind == .stop && !s.settled.contains a.command)
+  let debt := if stop then some Kind.stop
+              else if demand.isSome then some Kind.start
+              else if !tracked && (quiesceUntil.isSome || leaseBound != .none) then some Kind.stop
+              else none
+  return ⟨boot, s.next, s.command + 1, demand, [], [], debt, [], tracked,
+          quiesceUntil, quiesceStopUntil, leaseBound, now, trackedIndefinite, untrustedFinite⟩
+
+/-- A comparable directory snapshot is always bound to origin, boot and observer. -/
+structure Snapshot where
+  /-- Authenticated origin. -/
+  origin : Uri
+  /-- Boot generation. -/
+  epoch : Nat
+  /-- Last installed revision. -/
+  revision : Nat
+  /-- Authenticated observer. -/
+  observer : Uri
+  /-- Canonical active topics. -/
+  topics : List Uri
+  deriving DecidableEq
+
+/-- Replace only after a complete, current paginated read. Reject a stale empty page. -/
+def replaceSnapshot (s next : Snapshot) (startRevision : Nat) (negotiated complete : Bool)
+    (quota : Nat) : Option Snapshot := do
+  guard (negotiated && complete && s.origin == next.origin && s.observer == next.observer &&
+    s.epoch == next.epoch && s.revision == startRevision && next.revision > s.revision &&
+    next.topics.length ≤ quota && decide next.topics.Nodup && next.topics.all (validTopic .v4))
+  return next
+
+/-- Validate each dynamic notification independently, retaining good siblings. -/
+def noticesFor (s : Snapshot) (observer : Uri) (boot : Nat) (authorized live : Bool)
+    (topics : List Uri) : List Uri :=
+  if authorized && live && observer == s.observer && boot == s.epoch then
+    (topics.filter fun u => validTopic .v4 u && s.topics.contains u).eraseDups
+  else []
+
+/-- Reject absent instances, unassigned methods and unauthenticated reset. -/
+def methodGate (p : Policy) (id : Nat) (authenticated : Bool) (stamp : Option (Int × Int)) :
+    Bool :=
+  let permitted := match p.version with
+    | .v3 => [1,2,3,6,7,8,9].contains id && (id != 9 || authenticated)
+    | .v4 => [1,2,3,4,5,6].contains id && (id != 6 || authenticated)
+  p.localInstance != 0 && p.localInstance != 65535 && permitted &&
+    (id == 1 || stamp.isNone) && stamp.all (fun t => (decodeTimestamp t.1 t.2).isSome)
+
+/-- Age the actual service, including leases and outstanding stops. Even if peer
+demand vanished earlier, final direct expiry can release residual peer interest. -/
+def ageIntent (p : Policy) (s : Journal) (st : State) (now : Nat) : Journal × State :=
+  updateIntent p s st none now
+
+/-- The journal keeps stop command identity through the last attributable attempt. -/
+def stopRecords (s : Journal) : List StopRecord :=
+  s.pending.filterMap fun a => if a.kind == .stop then
+    some ⟨a.id,a.command,a.due,a.command != s.command,false⟩ else none
+
+/-- Fence exposed attempts across supersession and reboot. Clear expired outbox work. -/
+def expireCommands (s : Journal) (now : Nat) : Journal :=
+  let current := fun (a : Attempt) => a.boot == s.boot && now ≤ a.due
+  let pending := s.pending.filter current
+  let expired := s.pending.any fun a => a.command == s.command && !current a &&
+    !s.settled.contains a.command
+  let expiredBarrier := s.quiesceUntil.any (· < now)
+  let quiesceUntil := if expiredBarrier then none else s.quiesceUntil
+  let expiredStopBarrier := s.quiesceStopUntil.any (· < now)
+  let quiesceStopUntil := if expiredStopBarrier then none else s.quiesceStopUntil
+  let expiredStart := expiredBarrier || s.pending.any fun a => a.kind == .start && !current a
+  let expiredStop := expiredStopBarrier ||
+    s.pending.any fun a => a.kind == .stop && !current a && !s.settled.contains a.command
+  let expiredWeakerStart := s.pending.any fun a =>
+    a.kind == .start && !current a && s.demand.any (fun d => !covers a.grant d)
+  let leaseBound :=
+    if expiredStart then .indefinite
+    else if !pending.any (·.kind == .start) && quiesceUntil.isNone then s.leaseBound.retire now
+    else s.leaseBound
+  -- A lost start or expired pre-reboot start barrier may have run after every stop
+  -- already issued and leaves lease state indefinite until a post-quiescence stop confirms.
+  let orphan := s.demand.isNone && !s.tracked &&
+    (!s.settled.contains s.command || leaseBound.activeAt now)
+  let fence := expiredStart && (s.debt == some .stop || orphan)
+  let refresh := (expiredBarrier || expiredStop || expiredWeakerStart) &&
+    s.demand.isSome && s.debt != some .stop
+  { s with pending, quiesceUntil, quiesceStopUntil, leaseBound
+           clock := max s.clock now
+           command := if fence || refresh then s.command + 1 else s.command
+           outbox := if fence || refresh then [] else
+             s.outbox.filter (fun a => current a && a.command == s.command)
+           debt := if fence then some .stop else if refresh then some .start
+             else if expired && s.debt.isNone then
+               if s.demand.isSome then some .start
+               else if !s.tracked &&
+                   s.pending.any (fun a => a.command == s.command && a.kind == .stop)
+                 then some .stop else none
+             else s.debt }
+
+/-- Bind the decoded method to its actual payload and authenticated caller before dispatch.
+Version four removed FetchSubscribers and renumbered both observer methods and Reset. -/
+def handleMethod (p : Policy) (s : State) (authenticated : Bool) (who : Uri)
+    (method holders observers effects : Nat) (event : Event) : Option State := do
+  let stamp := match event with
+    | .joinWire _ _ expiry _ => expiry
+    | _ => none
+  guard (authenticated && methodGate p method authenticated stamp)
+  let caller ← p.canonicalCallerUri who
+  let v3 := p.version == .v3
+  let shape : Bool := match event with
+    | .joinWire _ (some uri) expiry period =>
+      method == 1 && p.normalizeUri uri == caller && (decodeOptions expiry period).isSome
+    | .leaveUri u => method == 2 && p.normalizeUri u == caller
+    | .query q => method == 3 && (q.predicate p s).isSome
+    | .watchUri u => method == (if v3 then 6 else 4) && p.normalizeUri u == caller
+    | .unwatchUri u => method == (if v3 then 7 else 5) && p.normalizeUri u == caller
+    | .fetchSubscribers u => method == 8 && v3 && validTopic .v3 u
+    | .reset id => method == (if v3 then 9 else 6) && id == 0 && caller.service == 0
+    | _ => false
+  guard (shape == true)
+  let next := step {p with orderedPeer := false} s event
+  guard (next.holders.length ≤ holders && next.observerUris.length ≤ observers &&
+    next.log.length ≤ s.log.length + effects)
+  return next
+
+/-- Recover the full call and encode its concrete relay from the durable attempt. -/
+def pendingCall (p : Policy) (s : Journal) (a : Attempt) : Option (Call × Relay) := do
+  guard (a.boot == s.boot && a.topic == p.topic && s.pending.contains a &&
+    a.id < s.next && a.due ≥ p.rpcDeadline)
+  let c : Call := ⟨a.id,a.command,a.kind,a.due-p.rpcDeadline+p.timeout,a.grant,
+    if s.command == a.command then .live else .superseded,a.id,a.due⟩
+  return (c,← encodeCall p c)
+
+/-- A listener may close locally while a durable recovery owner continues remote cleanup. -/
+def finishShutdown (s : Journal) (listeners callbacks : Nat) (recovery : Option Nat) :
+    Option (Option Nat) := do
+  guard (listeners == 0 && callbacks == 0)
+  if s.needsOwner then
+    return some (← recovery)
+  return none
+
+/-- A restart never silently reopens the duplicate window of an accepted command. -/
+def recoverDedup (boot floor now : Nat) (downtime : Option Nat) (cap : Nat)
+    (stored : List (Nat × Nat)) : Option (List (Nat × Nat)) := do
+  guard (boot > floor && stored.length ≤ cap && decide (stored.map Prod.fst).Nodup)
+  let elapsed ← downtime
+  return stored.filterMap (fun (id,left) =>
+    if elapsed ≤ left then some (id,now + (left-elapsed)) else none)
+
+/-- Install one complete revision and emit only notices bound to that same authenticated cut.
+The extension must supply the old and new revisions. Unknown ordering is not guessed. -/
+def installRevision (s next : Snapshot) (startRevision noticeRevision quota : Nat)
+    (extension complete authorized live : Bool) (topics : List Uri) :
+    Option (Snapshot × List Uri) := do
+  guard (authorized && live && noticeRevision == next.revision && topics.length ≤ quota)
+  let installed ← replaceSnapshot s next startRevision extension complete quota
+  return (installed, noticesFor installed s.observer s.epoch authorized live topics)
+
+end UPProtocol.Execution.Subscription.Causal

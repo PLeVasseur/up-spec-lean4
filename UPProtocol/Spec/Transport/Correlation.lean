@@ -718,3 +718,132 @@ def endOffer (c : Contract) (s : Cache) (n now : Nat) (result generated : Transf
   (if late then .deadlineExceeded else result.code,next)
 
 end UPProtocol.Transport.SomeIp
+
+namespace UPProtocol.Transport.SomeIp.Direct
+
+/-- The stock stack assigns SessionID too late for pre-send correlation. -/
+inductive Backend where
+  /-- External cursor. -/
+  | libvsomeip3
+  /-- Exclusive socket and cursor ownership. -/
+  | direct
+  deriving DecidableEq
+
+/-- RPC capability is independent of the availability of server and event paths. -/
+def supports_client_rpc (stack : Backend) : Bool := stack == .direct
+
+/-- Local evidence for service and event dispatch. Group identity includes the peer. -/
+structure Ready where
+  /-- Runtime has registered. -/
+  registered : Bool
+  /-- Offered service versions. -/
+  available : List (Endpoint × UInt16 × UInt16 × UInt8)
+  /-- Acknowledged event groups. -/
+  groups : List SdTarget
+  deriving DecidableEq
+
+/-- An event requires its exact subscription in addition to the service offer. -/
+def readyFor (s : Ready) (target : SdTarget) (event : Bool) : Bool :=
+  s.registered && s.available.contains
+    (target.peer, target.service, target.instanceId, target.major) &&
+    (!event || s.groups.contains target)
+
+/-- Preserve every attributable attempt until the inclusive duplicate bound elapses. -/
+structure History where
+  /-- Attempts and inclusive retention deadlines. -/
+  rows : List (SdAttempt × Nat)
+  /-- Attempt IDs already handled. -/
+  resolved : List Nat
+  /-- Monotone identity, independent of the four-bit counter. -/
+  next : Nat
+  /-- Original members no longer reserving a selector while siblings remain attributable. -/
+  retired : List SdAttempt := []
+  deriving DecidableEq
+
+/-- Reclaim a selector independently of its request. An unresolved retired member
+cannot be acknowledged later. Keep its identity, expiration and outcome until the last
+sibling leaves the duplicate window. A new occurrence uses a fresh attempt ID. -/
+def compactSelectors (s : History) (now : Nat) : History :=
+  let rows := s.rows.filter (fun a => now ≤ a.2)
+  let needed := fun (a : SdAttempt) => rows.any (·.1.requestId == a.requestId)
+  let old := (s.rows.filter (fun a => a.2 < now)).map Prod.fst ++ s.retired
+  let retired := old.filter needed
+  let ids := (rows.map (·.1.attemptId)) ++ retired.map SdAttempt.attemptId
+  {s with rows, retired, resolved := s.resolved.filter ids.contains}
+
+/-- Return failure rather than recycle an attributable selector. Once a request
+starts settling, membership is closed even if a selector has already aged out. -/
+def subscribeAt (s : History) (now untilMs cap requestId : Nat) (k : SdKey) : Option History :=
+  let cut := compactSelectors s now
+  if now > untilMs || cut.rows.length ≥ cap || cut.rows.any (·.1.key == k) ||
+      cut.retired.any (·.requestId == requestId) ||
+      cut.rows.any (fun (a,_) => a.requestId == requestId &&
+        (a.expired || cut.resolved.contains a.attemptId)) then none
+  else some {cut with rows := (⟨requestId,s.next,k,false⟩,untilMs) :: cut.rows, next := s.next + 1}
+
+/-- Late acknowledgments never activate a group. A cleanup names a TTL-zero stop target. -/
+def acceptSdAck (s : History) (now : Nat) (active : List (Nat × SdTarget)) (k : SdKey) :
+    History × Option SdTarget × Option SdTarget :=
+  let sel : SdSelector := ⟨(s.rows.filter (fun a => now ≤ a.2)).map Prod.fst, active⟩
+  match sdAttribute k sel with
+  | none => (s, none, none)
+  | some a =>
+    if s.resolved.contains a.attemptId then (s, none, none)
+    else
+      let next := { s with resolved := a.attemptId :: s.resolved }
+      if a.expired then
+        (next, none, if (sdLateAckDecision k sel).any (·.stopsEmitted == 1)
+                     then some k.target else none)
+      else (next, some k.target, none)
+
+/-- Whether a release record remains active after pruning elapsed exclusions and outgoing
+association releases whose connection is already fenced in `s.lost`. -/
+def releaseActive (s : Cache) (now : Nat) (k : Key) (released : Nat) (b : Boundary) : Bool :=
+  excluded b now released &&
+    !(b == .association && match k with
+      | .outgoing sc _ => sc.connection.any s.lost.contains
+      | .incoming _ => false)
+
+/-- Compact records whose stored exclusion has elapsed or whose outgoing association is already
+fenced in `s.lost`. Active-association, incoming, missing, and inclusive bound-D exclusions stay
+blocked. Pending transfers and restart holds are separate. -/
+def compactReleases (s : Cache) (now : Nat) : Cache :=
+  {s with releases := s.releases.filter fun (k,t,b) => releaseActive s now k t b}
+
+/-- Validate direct mapping and the bounded history in caller row order. The
+assignment step retains its separate serialization check after peer availability. -/
+def prepareDirect (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTable)
+    (s : Ready) (historyCap : Nat) : Except UCode (Draft × Cache) := do
+  let c := d.contract
+  if !m.valid || m.kind != .request then throw .invalidArgument
+  if forbidden r m then throw .permissionDenied
+  let some client := c.clients.find? (·.uri == m.source) | throw .outOfRange
+  let some i := image c | throw .outOfRange
+  if c.kind != .request || c.server != r.ctx.server || m.sink != some c.address ||
+      !c.input.accepts m || (!c.segment && m.bytes.length > c.maxBody) ||
+      m.bytes.length + 8 ≥ 2^32 || !instancePair t r.ctx.server i c.address.instanceId ||
+      (!c.lossDeclared && (m.trace.isSome || m.token.isSome || m.permission.isSome)) ||
+      !(slotEncodings c).all (fun n => n == 4 || n == 5) then throw .outOfRange
+  if !m.fresh r.now then throw .deadlineExceeded
+  let cache := compactReleases d.service.cache r.now
+  if cache.releases.length + cache.pending.length + (live cache.journal).length ≥ historyCap then
+    throw .resourceExhausted
+  let ready := readyFor s ⟨t.server,i.service,i.instanceId,i.major,0⟩ false
+  assign c cache {r with offered := r.offered && ready} m client i
+
+/-- Prepared transfer emits only from the activated entry and under its original scope. -/
+def beginRpc (b : Backend) (d : Deployment) (r : Runtime) (m : Message)
+    (t : InstanceTable) (s : Ready) (historyCap : Nat) : Except UCode (Wire × Cache) := do
+  if !supports_client_rpc b then throw .unimplemented
+  let c := d.contract
+  let cache := d.service.cache
+  let (a, privateCache) ← prepareDirect d r m t s historyCap
+  let active := activate privateCache a.tenure true
+  let sc := scope c r.ctx a.wire.client
+  let key := Key.outgoing sc a.wire.session
+  if a.key != key || a.wire.session != candidate cache sc || blocked c cache key r.now ||
+      !(find active key).any (fun e => e.draft == a && matchable e r.now) then
+    throw .unavailable
+  return (a.wire, active)
+
+end UPProtocol.Transport.SomeIp.Direct

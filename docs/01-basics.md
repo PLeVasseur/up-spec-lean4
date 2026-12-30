@@ -11,8 +11,9 @@ Start with the [definitions](../UPProtocol/Spec/Basics.lean), the
 [proofs](../UPProtocol/Thm/Basics.lean) or the [walkthrough](../UPProtocol/Examples/Basics.lean).
 Run `lake build UPProtocol.Examples.Basics UPProtocol.Spec.Basics UPProtocol.Thm.Basics` from the
 project root to check these modules. The walkthrough uses concrete inputs. The linked general
-theorems state their assumptions. Use `./scripts/verify.sh` for the full integration check. These
-checks give no SDK credit.
+theorems state their assumptions. Use `up verify --stage lean` (which runs
+`lake --no-cache --wfail build`, `up-lean-check spec-audit` and `nanoda_bin`) for the full check.
+These checks give no SDK credit.
 
 ## Addresses and identifiers
 
@@ -706,4 +707,4 @@ registry recognizes assignments 1 through 7. A supported subset may narrow that 
 Resolve both endpoints before authorization, and compare claimed permission and token
 with authenticated values. `observeIngress` removes both from a non-owner observation.
 `Registry.permits` treats a missing threshold as the ceiling and preserves explicit zero.
-The historical Discovery comparison is a separate service rule pending erratum HF-001.
+Discovery topic lookup applies the same CAP ordering (see [Execution](04-execution.md)).

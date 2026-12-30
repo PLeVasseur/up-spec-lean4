@@ -2797,3 +2797,248 @@ theorem Uri.valid_eq_basics (u : Uri) : u.valid = u.toBasics.wellFormed := by
 
 
 end UPProtocol.Execution
+
+namespace UPProtocol.Execution.Streamer.Fenced
+
+/-- Every matching child must be terminal and free of forward, active and reverse
+custody before the physical ledger can drop the pair. -/
+theorem child_release_evidence (gs : Grouped) (r : Route) (s : State) (i : Nat)
+    (mem : (r,s) ∈ gs.states) (free : freeChild gs (r.id,i)) :
+    (s.journal i).isSome ∧ i ∉ s.occupied ∧ s.activeSlot i = none ∧ s.busy ≠ some i := by
+  simp only [freeChild, Bool.and_eq_true, List.all_eq_true] at free
+  have h := free.2 (r,s) mem
+  simpa [and_assoc] using h
+
+/-- A terminal journal cannot release a still-owned child. -/
+theorem held_keeps (gs : Grouped) (r : Reservation) (p : Nat × Nat)
+    (mem : r ∈ gs.reservations) (hp : p ∈ r.pending) (held : freeChild gs p = false) :
+    ∃ r' ∈ (reconcilePhysical gs).reservations, r'.ordinal = r.ordinal ∧ p ∈ r'.pending := by
+  exact release_keeps gs (fun _ q => freeChild gs q) r mem p hp (by simp [held])
+
+/-- Time regression cannot clear a latched stall by restarting. -/
+theorem restart_order (p : PassMonitor) (n i t : Nat) (bad : t < n) :
+    supervised p n (.restart i t) = (p,n) := by simp [supervised, bad]
+
+/-- The worker's completed pass cannot mask a missed watchdog interval. -/
+theorem pump_late (r : Route) (s : State) (b : Nat) (xs : List Input)
+    (p : PassMonitor) (last now : Nat) (order : last ≤ now) (late : p.anchor + p.threshold < now) :
+    (pumpPass r s b xs p last now).2.1.stalled = true := by
+  simp [pumpPass, supervised, Nat.not_lt.mpr order, PassMonitor.step, late]
+  split <;> rfl
+
+/-- A cycle prevents even the provisional reservation. -/
+theorem cyclic (xs : List Edge) (cap n : Nat) (e : Edge)
+    (h : reaches xs e.input xs.length e.output) : reserveRoute xs cap n e = none := by
+  simp [reserveRoute, h]
+
+/-- Cancellation does not leave a reverse reservation. -/
+theorem install_cancelled (xs : List Edge) (c n : Nat) (e : Edge) (b : Bool) :
+    installRoute xs c n e b true = xs := by
+  unfold installRoute
+  split <;> simp
+
+/-- Two authorized responders for the same owner must be the same node. -/
+theorem sole_responder (o e c a b t s i n : Nat) (v : Bool) (x : Transit)
+    (seen : List (Nat × Nat)) (ha : responder o e c a t s i n v x seen)
+    (hb : responder o e c b t s i n v x seen) : a = b := by
+  simp [responder] at ha hb
+  grind
+
+/-- Native loans do not enter a serialized conversion callback. -/
+theorem no_handle (a b : UInt16) (pairs : List (UInt16 × UInt16)) (id n init k : Nat)
+    (f : Bytes → Option (Bytes × Bytes)) :
+    translateBody a b pairs (.native id n init k) f = none := rfl
+
+/-- Every explicit cause preserves its original diagnostic. -/
+theorem cause_preserved (why : Cause) :
+    disposition (some why) false = .mapped why (code why) := rfl
+
+/-- A physical owner blocks completion even when the parent already closed. -/
+theorem drain_debt (s : Drain) (n : Nat) (debt : s.physical ≠ []) (live : s.final = none) :
+    (removeRoute s s.generation n true).final = none := by simp [removeRoute, debt, live]
+
+private def clock : PassMonitor := ⟨1,0,10,none,0,false⟩
+private def path : Transit := ⟨3,4,10,5,[1]⟩
+private def edge : Edge := ⟨1,2,0,3⟩
+private def waiting : Drain := ⟨[edge],3,false,false,[1],[2],0,none⟩
+#guard (supervised clock 0 (.passCompleted 1 11)).1.stalled
+#guard !(supervised clock 0 (.passCompleted 1 10)).1.stalled
+#guard reserveRoute [] 1 0 edge == none && reserveRoute [] 1 1 edge == some [edge]
+#guard reserveRoute [edge] 2 2 ⟨2,1,1,4⟩ == none
+#guard responder 2 1 1 2 15 0 0 1 true path []
+#guard !responder 2 1 1 3 15 0 0 1 true path []
+#guard !responder 2 1 1 2 16 0 0 1 true path []
+#guard !responder 2 1 1 2 15 0 0 1 true path [(3,4)]
+#guard (removeRoute waiting 3 7 true).wake && (removeRoute waiting 3 7 true).final == none
+#guard removeRoute waiting 2 7 true == waiting
+#guard disposition (some (.failed .dataLoss)) true == .unknownConfirmation
+#guard translateBody 8 2 [(8,2)] (.serialized 8 [1]) (fun b => some (b,[1])) == none
+
+/-- A split horizon prevents a port from becoming its own next hop. -/
+theorem loopback_path (xs : List Edge) (p k : Nat) : reaches xs p k p = true := by
+  cases k <;> simp [reaches]
+
+/-- Neither public physical ingress path may advance a group or touch a child
+unless the frame is a Publish from the configured source. -/
+theorem physical_admission (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (w : Option Nat)
+    (owner : CounterOwner) (rev : Reverse) (bad : f.source ≠ gs.group.source ∨ f.kind ≠ .publish) :
+    let a := stagePhysical gs f cap w owner rev
+    let b := ingestPhysical gs f cap w owner rev
+    a = b ∧ a.states = gs.states ∧ a.reservations = gs.reservations ∧ a.next = gs.next := by
+  by_cases src : f.source = gs.group.source
+  · have kind := bad.resolve_left (fun h => h src)
+    have hk : (f.kind != .publish) = true := by
+      revert kind
+      cases f.kind <;> decide
+    simp [stagePhysical, ingestPhysical, src, hk]
+  · simp [stagePhysical, ingestPhysical, src]
+
+/-- The physical and journal projections apply the same route transitions. -/
+theorem physical_children (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (w : Option Nat)
+    (owner : CounterOwner) (rev : Reverse) :
+    (ingestPhysical gs f cap w owner rev).states = (ingestGrouped gs f cap w owner rev).states ∧
+    (ingestPhysical gs f cap w owner rev).next = (ingestGrouped gs f cap w owner rev).next := by
+  unfold ingestPhysical ingestGrouped
+  split
+  · exact ⟨rfl,rfl⟩
+  split
+  · exact ⟨rfl,rfl⟩
+  simp_all [reconcilePhysical, Grouped.reconcile, Grouped.release, stagePhysical, List.map_map,
+    Function.comp_def]
+
+/-- An actual advance reserves that child's old ordinal, even if already journaled. -/
+theorem actual_take (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (w : Option Nat)
+    (owner : CounterOwner) (rev : Reverse) (src : f.source = gs.group.source)
+    (kind : f.kind = .publish) (r : Route) (s : State) (child : (r,s) ∈ gs.states)
+    (took : (receiveFrame r s (.message f) (cap r.id) w owner rev).next = s.next + 1)
+    (held : freeChild (stagePhysical gs f cap w owner rev) (r.id,s.next) = false) :
+    ∃ a ∈ (ingestPhysical gs f cap w owner rev).reservations,
+      a.ordinal = gs.next ∧ (r.id,s.next) ∈ a.pending := by
+  simp only [ingestPhysical,src,kind,bne_self_eq_false,Bool.false_eq_true,↓reduceIte]
+  let moved := stagePhysical gs f cap w owner rev
+  obtain ⟨a,mem,ord,hp⟩ : ∃ a ∈ moved.reservations, a.ordinal = gs.next ∧
+      (r.id,s.next) ∈ a.pending := by
+    have hs : ¬(f.source != gs.group.source) = true := by simp [src]
+    have hk : ¬(f.kind != .publish) = true := by rw [kind]; decide
+    simp only [moved,stagePhysical,ite_eq_right hs,ite_eq_right hk,
+      List.mem_append,List.mem_singleton]
+    refine ⟨_,Or.inr rfl,rfl,?_⟩
+    refine List.mem_map.mpr ⟨((r,s),receiveFrame r s (.message f) (cap r.id) w owner rev),?_,rfl⟩
+    exact List.mem_filter.mpr ⟨List.mem_map.mpr ⟨(r,s),child,rfl⟩,by simp [took]⟩
+  obtain ⟨b,hb,eq,mem'⟩ := held_keeps moved a _ mem hp held
+  exact ⟨b,hb,eq.trans ord,mem'⟩
+
+/-- Previously charged children use the same post-ingress release criterion. -/
+theorem previous_take (gs : Grouped) (f : Frame) (cap : Nat → Capacity) (w : Option Nat)
+    (owner : CounterOwner) (rev : Reverse) (a : Reservation) (p : Nat × Nat)
+    (mem : a ∈ gs.reservations) (hp : p ∈ a.pending)
+    (held : freeChild (ingestPhysical gs f cap w owner rev) p = false) :
+    ∃ b ∈ (ingestPhysical gs f cap w owner rev).reservations,
+      b.ordinal = a.ordinal ∧ p ∈ b.pending := by
+  unfold ingestPhysical at held ⊢
+  split <;> rename_i h <;> simp only [h,↓reduceIte] at held
+  · exact ⟨a,mem,rfl,hp⟩
+  split <;> rename_i h <;> simp only [h,↓reduceIte] at held
+  · exact ⟨a,mem,rfl,hp⟩
+  refine held_keeps (stagePhysical gs f cap w owner rev) a p ?_ hp held
+  rename_i src
+  simp only [stagePhysical,ite_eq_right src,ite_eq_right h]
+  exact List.mem_append_left _ mem
+
+/-- Physical worker steps retain each unreleased child under its original ordinal. -/
+theorem worker_keeps (gs : Grouped) (child : Nat) (i : Input) (a : Reservation) (p : Nat × Nat)
+    (mem : a ∈ gs.reservations) (hp : p ∈ a.pending)
+    (held : freeChild (workerPhysical gs child i) p = false) :
+    ∃ b ∈ (workerPhysical gs child i).reservations, b.ordinal = a.ordinal ∧ p ∈ b.pending :=
+  held_keeps {childStep gs child i with reservations := gs.reservations} a p mem hp held
+
+/-- A child's worker does not fabricate a new group admission. -/
+theorem child_worker (gs : Grouped) (child : Nat) (i : Input) :
+    (workerPhysical gs child i).next = gs.next := by
+  simp [workerPhysical, reconcilePhysical, Grouped.release, childStep, Grouped.reconcile]
+  split <;> rfl
+
+/-- When reverse space is exhausted the ingress cannot be forwarded. -/
+theorem reverse_full (a : Mandate) (xs : List ReverseRow) (x : Transit) (p n k h t s : Nat) :
+    openReverse a xs x p n k 0 h t s = none := by simp [openReverse,guard]
+
+/-- Retained outcomes never extend a busy or retry deadline. -/
+theorem result_deadline (xs : List ReverseRow) (x : Transit) (g p id t : Nat) (u : UCode) :
+    (rememberResult xs x g p id t u).map ReverseRow.deadline = xs.map ReverseRow.deadline := by
+  simp only [rememberResult,List.map_map]
+  apply List.map_congr_left
+  intro r _
+  simp only [Function.comp_apply]
+  split <;> rfl
+
+/-- No directory handover can strand reverse debt. -/
+theorem directory_debt (xs ys : List Edge) (auth : Bool) (o c e n k m : Nat) (s : Drain)
+    (h : s.reverse ≠ []) : refreshRoutes xs ys auth o c e n k m s = xs := by
+  simp [refreshRoutes,h]
+
+/-- An older final report cannot retire the current generation. -/
+theorem directory_stale (xs ys : List Edge) (auth : Bool) (o c e n k m : Nat) (s : Drain)
+    (old : s.generation < e) : refreshRoutes xs ys auth o c e n k m s = xs := by
+  simp [refreshRoutes, Nat.ne_of_lt old]
+
+/-- Every successful replacement has the exact fenced, quiescent predecessor. -/
+theorem directory_fence (xs ys : List Edge) (auth : Bool) (o c e n k m : Nat) (s : Drain)
+    (changed : refreshRoutes xs ys auth o c e n k m s ≠ xs) :
+    s.generation = e ∧ s.directory = xs ∧ (∀ a ∈ xs, a.generation = e) ∧
+    s.closing ∧ s.wake = false ∧ s.final.isSome ∧ s.reverse = [] ∧ s.physical = [] ∧
+    s.callbacks = 0 := by
+  unfold refreshRoutes at changed
+  split at changed
+  · contradiction
+  next h =>
+    simp at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_,gen⟩,dir⟩,edges⟩,closed⟩,asleep⟩,fin⟩,rev⟩,phys⟩,cb⟩,_⟩
+    exact ⟨gen,dir,edges,closed,asleep,Option.isSome_iff_ne_none.mpr fin,rev,phys,cb⟩
+
+private def sampleRoute : Route := {id := 1, source := ⟨"a",1,1,1,32768⟩}
+#guard
+  let g : Grouped := {group := ⟨sampleRoute.source,[sampleRoute]⟩,states := [(sampleRoute,{})]}
+  let f : Frame := {id := ⟨28672,9223372036854775808⟩,kind := .notification,
+                    source := sampleRoute.source}
+  let t := stagePhysical g f (fun _ => .available) none .worker {}
+  t.refused == 1 && t.reservations.isEmpty && t.states.all (fun x => x.2.next == 0)
+
+private def discardedAtIngress : Grouped :=
+  let g : Grouped := {group := ⟨sampleRoute.source,[sampleRoute]⟩,states := [(sampleRoute,{})]}
+  let expired : Frame := {id := ⟨28672,9223372036854775808⟩,kind := .publish,
+                          source := sampleRoute.source,ttl := 2}
+  ingestPhysical g expired (fun _ => .available) (some 3) .worker {}
+#guard discardedAtIngress.reservations == [⟨0,[(1,0)]⟩] &&
+  discardedAtIngress.states.any (fun x => counter x.2 .expired == 1 && x.2.occupied == [0])
+#guard (workerPhysical discardedAtIngress 1 {event := .release 0}).reservations.isEmpty
+private def holding (owners : List Nat) : Grouped :=
+  let lost : Final := .discarded ⟨1,.routeUnauthorized,.worker,none,none⟩
+  { group := ⟨sampleRoute.source,[sampleRoute]⟩, next := 1, reservations := [⟨0,[(1,0)]⟩],
+    states := [(sampleRoute,{occupied := owners, journal := fun _ => some lost})] }
+#guard (holding [0]).reconcile.reservations == []
+#guard (reconcilePhysical (holding [0])).reservations == [⟨0,[(1,0)]⟩]
+#guard (reconcilePhysical (holding [])).reservations == []
+private def auth : Mandate := ⟨2,3,3,true,0,2⟩
+#guard openReverse auth [] path 2 0 1 1 2 9 1 == some [⟨path,3,2,0,15,none⟩]
+#guard openReverse auth [] path 2 0 1 1 2 9 0 == none
+#guard openReverse auth [⟨path,3,2,0,15,some .unavailable⟩] path 2 1 2 2 2 15 0 == none
+#guard openReverse auth [] path 3 0 1 1 2 9 1 == none
+private def drained := removeRoute {waiting with reverse := [], physical := []} 3 7 true
+#guard refreshRoutes [edge] [] true 1 1 3 4 2 2 drained == []
+#guard refreshRoutes [edge] [] true 1 1 3 4 2 2 {drained with generation := 2} == [edge]
+#guard refreshRoutes [edge] [] true 1 1 3 4 2 2 {drained with directory := []} == [edge]
+#guard refreshRoutes [edge] [] true 1 1 2 3 2 2 waiting == [edge]
+#guard refreshRoutes [edge] [edge,⟨2,1,1,3⟩] true 1 1 2 3 2 2
+  {waiting with reverse := [],physical := []} == [edge]
+
+/-- Both settled and unsettled reservations occupy their slot through the deadline. -/
+theorem retirement_exact (s : List ReverseRow) (r : ReverseRow) (t : Nat) :
+    r ∈ retireReverse s t ↔ r ∈ s ∧ t ≤ r.deadline := by simp [retireReverse]
+
+/-- Even the same port and wire ID cannot complete an unrelated reservation. -/
+theorem stale_result (r : ReverseRow) (x : Transit) (g port id t : Nat) (u : UCode)
+    (h : r.call ≠ x ∨ r.generation ≠ g) :
+    rememberResult [r] x g port id t u = [r] := by
+  rcases h with h | h <;> simp [rememberResult, h]
+
+end UPProtocol.Execution.Streamer.Fenced

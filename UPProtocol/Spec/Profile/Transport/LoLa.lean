@@ -319,4 +319,102 @@ def mayFree {cfg : ProfileSetup} (_s : Receiver cfg) (reached : List Nat) (elaps
   | none => false
   | some p => reached.contains p && c.minimumElapsed elapsed
 
+/-- Check every mapping, including the first payload address when there are no octets. -/
+def strideOK (r : Limits) (h : Fields) (base stride : Nat) (peers : List Nat) : Bool :=
+  widths h && setupMaps r base peers && stride % r.alignment == 0 &&
+  (base :: peers).all fun b => fitsChecked h r b stride && b + h.offset ≤ r.addressMax
+
+/-- Decode and admit the actual metadata before retaining a sample. -/
+def screenedSample (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
+    (stride : Nat) (bs : Bytes) : Except Cause Message := do
+  let some h := inspectChecked cfg.limits cfg.base bs | throw .envelope
+  if bs.length != stride || !strideOK cfg.limits h cfg.base stride cfg.others then throw .envelope
+  deliver cfg parse bs h
+
+/-- Dequeue a single sample. Refused dequeues also keep their return owner. -/
+def screenedPull (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
+    (matchesNow : Message → Bool) (stride backing depth : Nat) (s : Receiver cfg) :
+    Option (Receiver cfg) := do
+  guard (cfg.handle.receiveStatus .zeroCopy .pull == .ok &&
+    cfg.budget.ownerLimit ≤ min backing depth && depth ≤ 255 && cfg.budget.workLimit ≤ 255 &&
+    chargedOwners s < cfg.budget.ownerLimit)
+  let bs :: tail := s.queue | none
+  let a : Receiver cfg := { s with queue := tail, next := s.next + 1 }
+  let route := cfg.core.handle.route.number
+  match screenedSample cfg parse stride bs with
+  | .error reason =>
+    return { a with pending := (s.next,bs) :: s.pending, counts := (route,reason) :: s.counts }
+  | .ok m =>
+    if matchesNow m then return { a with held := (s.next,bs) :: s.held }
+    return { a with retained := (s.next,route,bs) :: s.retained }
+
+/-- Newest first. Charge each displaced sample even when one batch exceeds depth. -/
+def newestBatch (depth : Nat) (older arrivals : List Bytes) : List Bytes × Nat :=
+  let xs := arrivals.reverse ++ older
+  (xs.take depth, xs.length - depth)
+
+/-- Closing still waits for forgotten owners and pending physical returns. -/
+def canDestroy (cfg : ProfileSetup) (s : Receiver cfg) (closed allocating : Bool) : Bool :=
+  closed && !allocating && s.queue.isEmpty && chargedOwners s == 0
+
+/-- A handle may be reused, but each allocation has its own completion token. -/
+structure SlotToken where
+  /-- Channel lifetime. -/
+  generation : Nat
+  /-- Handle claiming the permit. -/
+  owner : Nat
+  /-- Successful reservation sequence within the channel. -/
+  ordinal : Nat
+  deriving DecidableEq, Repr
+
+/-- One route object shared by all handles. Closing leaves return ownership intact. -/
+structure Channel where
+  /-- Handle fence. -/
+  generation : Nat
+  /-- Unregistered. -/
+  closing : Bool
+  /-- Subscription acknowledged. -/
+  live : Bool
+  /-- Single outstanding allocatee. -/
+  permit : Option SlotToken
+  /-- Never recycled during this channel generation. -/
+  next : Nat
+  /-- Irrevocable physical debts. -/
+  awaiting : List SlotToken
+  /-- Entire stride including tail. -/
+  contents : Bytes
+  /-- Work permitted during shutdown. -/
+  wake : Bool
+  deriving DecidableEq
+
+/-- The nonblocking reserve and the parked waiter share the same owner check. -/
+def trySlot (s : Channel) (generation owner size stride : Nat) (wait : Bool) :
+    Channel × Bool :=
+  if s.closing || !s.live || generation != s.generation || size > stride ||
+      s.awaiting.any (·.owner == owner) then (s,false)
+  else if s.permit.isSome then ({s with wake := s.wake || wait},false)
+  else ({s with permit := some ⟨generation,owner,s.next⟩, next := s.next + 1,
+                contents := List.replicate stride 0},true)
+
+/-- Busy leaves the permit with the caller. A failed fill or close wipes and queues return.
+Publication becomes uncertain after exposure. -/
+def finishSlot (s : Channel) (token : SlotToken) (busy : Bool) (fill : Option Bytes)
+    (exposed : Bool) : Channel × Option Bool :=
+  if token.generation != s.generation || s.permit != some token || busy then (s,none)
+  else
+    let write := fill.filter (fun bs => !s.closing && bs.length == s.contents.length)
+    let bytes := write.getD (List.replicate s.contents.length 0)
+    let done := {s with permit := none, awaiting := token :: s.awaiting, contents := bytes,
+                         wake := true}
+    (done,if exposed && write.isSome then none else some write.isSome)
+
+/-- The return worker checks the complete acquisition token. Failed completions remain queued. -/
+def returnedSlot (s : Channel) (token : SlotToken) (completed : Bool) : Channel :=
+  if token.generation == s.generation && completed then {s with awaiting := s.awaiting.erase token}
+  else s
+
+/-- Shared endpoints remain allocated through pending callbacks and RX returns. -/
+def deleteChannel (s : Channel) (rx callbacks : Nat) : Bool :=
+  s.closing && !s.live && s.permit.isNone && s.awaiting.isEmpty && rx == 0 && callbacks == 0
+
 end UPProtocol.Profile.Transport.LoLa

@@ -728,7 +728,7 @@ private def upParentCache :=
   Discovery.fromParent 0 0 5000 (.topic (upRec 1)) .parentCached 0 0 (some 5000) 99
 private def upQ : Discovery.Query :=
   { site := upSite, policy := fun _ => .visible, method := .topics, pattern := some upTopic
-    recursive := false, permitted := true, level := 3, ttl := 1000 }
+    recursive := false, permitted := true, level := 1, ttl := 1000 }
 
 #guard Discovery.upwardWinner upSite 100 upTopic [upParentCache, upChild, upG2, upG1] == some upG1
 #guard Discovery.upwardWinner upSite 100 upTopic [upParentCache, upChild, upG2] == some upG2

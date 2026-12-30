@@ -46,8 +46,8 @@ import UPProtocol.Examples.Platform.Contract
 # Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite
 
 The two Preludes and the Spec, Thm and Examples umbrellas for each domain bring the entire
-project into scope. `scripts/verify.sh` checks that this import closure covers every source
-module and compares each direct edge with Lean's module headers. The executable model,
-proofs and walkthroughs target the sealed Eclipse uProtocol specification
+project into scope. `up verify --stage lean` (`up-lean-check spec-audit` and `nanoda_bin`)
+audits the compiled import graph, layering, wire neutrality, kernel axioms and source hygiene.
+The executable model, proofs and walkthroughs target the sealed Eclipse uProtocol specification
 (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 -/

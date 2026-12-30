@@ -326,3 +326,152 @@ def receive (t : Table) (a : Arrival) : Receipt :=
   | .ok id => transact t id (stamp a.payload)
 
 end UPProtocol.Wires.Replay
+
+namespace UPProtocol.Wires.Replay.Checked
+
+open E2E
+
+/-- Installed protection facts. CRC provides no writer authentication. -/
+structure AdmissionPolicy where
+  /-- Only profile one is defined. -/
+  profile : Nat
+  /-- Deployment evidence of exclusive writers. -/
+  isolated : Bool
+  /-- Local binding domain. -/
+  bus : Nat
+  /-- Agreed enclosing encoding. -/
+  encoding : Nat
+  /-- Fixed sender capacity. -/
+  slots : Nat
+  /-- Physical ceiling including the header. -/
+  maxFrame : Nat
+  /-- Largest admitted increase. -/
+  maxJump : Nat
+  /-- Strict resynchronization threshold. -/
+  confirmations : Nat
+  deriving DecidableEq
+
+/-- Exact-width guard for direct callers as well as byte-driven callers. -/
+def stampWF (s : Stamp) : Bool := s.counter < 2^48 && s.incarnation < 2^80
+
+/-- The topic header must fit the physical ceiling. -/
+def extentOK (p : AdmissionPolicy) (n : Nat) : Bool :=
+  32 ≤ n && n ≤ p.maxFrame
+
+/-- Impossible deployments are setup errors independent of the packet length. -/
+def policyOK (p : AdmissionPolicy) : Bool :=
+  32 ≤ p.maxFrame && p.maxFrame < 2^32 && 0 < p.slots &&
+    2 ≤ p.confirmations && p.confirmations ≤ 255 && 0 < p.maxJump && p.maxJump < 2^48
+
+/-- Check the complete accepted window, including below-floor mask sentinels. -/
+def historyOK (p : Policy) (r : Reference) : Bool :=
+  let w := r.window
+  w.floor ≤ w.high && w.high < 2^48 && bit w 0 &&
+    (List.range 64).all (fun i => w.floor + i ≤ w.high || bit w i) &&
+    r.incarnation < 2^80 && r.newest < 2^80 &&
+    (!p.increasing || r.incarnation ≤ r.newest) && (!p.strict || r.incarnation == r.newest) &&
+    r.retired.all (fun i => i < r.newest && i != r.incarnation && p.increasing)
+
+/-- Direct callers must provide a reachable-width run and admissible reference history. -/
+def stateOK (p : Policy) : State → Bool
+  | .init => true
+  | .synced r => historyOK p r
+  | .resyncing r u =>
+    historyOK p r && classify p r u.candidate == .candidate && u.count < p.limit.value &&
+    u.count ≤ u.last && u.last < 2^48 && u.candidate < 2^80
+
+/-- Validate the installed route before considering encoding or enclosed data. -/
+def topicInstalled (p : AdmissionPolicy) (t : Table) : Bool :=
+  policyOK p && t.plan.senders.length ≤ p.slots && incoming t.plan.key == .topic &&
+    (configureRoute t.plan).any fun ids => ids.all fun id =>
+      let rules := t.policy id
+      eligible rules && onRoute t.plan.key rules.route && rules.limit.value == p.confirmations &&
+        stateOK rules (t.cells id).state
+
+/-- The first applicable outer refusal precedes all inner wire judgments. -/
+def screenTopic (p : AdmissionPolicy) (bus encoding : Nat) (t : Table) (a : Arrival) :
+    Option Stage :=
+  if !member t.plan a.sender then some .membership
+  else if !a.onTime then some .ttl
+  else if !p.isolated || p.profile != 1 || bus != p.bus || encoding != p.encoding then
+    some .unprotected
+  else if !topicInstalled p t then some .setup
+  else if !a.formatOK || a.payload.length > p.maxFrame then some .encoding
+  else none
+
+/-- No refusal before replay changes the table. Candidates are judged only after integrity. -/
+def topicEntry (p : AdmissionPolicy) (bus encoding : Nat) (t : Table) (a : Arrival) : Receipt :=
+  if let some why := screenTopic p bus encoding t a then ⟨t,why⟩
+  else if !extentOK p a.payload.length then ⟨t, .integrity .corrupt⟩
+  else match preflight t a with
+    | .error why => ⟨t,why⟩
+    | .ok id =>
+      let s := stamp a.payload
+      let prior := reference (t.cells id).state
+      if !stampWF s || !((configureRoute t.plan).any (·.contains id)) then ⟨t,.setup⟩
+      else if prior.any (fun x => x.incarnation == s.incarnation &&
+          x.window.high + p.maxJump < s.counter) then ⟨t,.integrity .corrupt⟩
+      else transact t id s
+
+/-- The receiver's durable floor is advanced atomically with verification. -/
+structure Ledger where
+  /-- Durable epoch. -/
+  floor : Nat
+  /-- Maximum counter on this lane. -/
+  high : Option Nat
+  /-- Exclusive uncommitted join. -/
+  held : Option Stamp
+  /-- Finite audit history. -/
+  retired : List Nat
+  deriving DecidableEq
+
+/-- Commit requires the actual held stamp. Abort never consumes replay space. -/
+def finishJoin (s : Ledger) (x : Stamp) (commitOK : Bool) (keep : Nat) : Ledger :=
+  if s.held != some x then s
+  else if !commitOK || !stampWF x || keep > 64 || x.incarnation < s.floor ||
+      (x.incarnation == s.floor && s.high.any (x.counter ≤ ·)) then { s with held := none }
+  else
+    let hist := if x.incarnation == s.floor then s.retired else s.floor :: s.retired
+    ⟨x.incarnation, some x.counter, none, hist.take keep⟩
+
+/-- Independent local-time silence and bounded rolling invalidity alarms. -/
+structure Watch where
+  /-- Last conservative tick. -/
+  recorded : Nat
+  /-- Last accepted sample. -/
+  lastGood : Nat
+  /-- Most recent bounded history. -/
+  errors : List Bool
+  /-- Latched before processing a late sample. -/
+  stalled : Bool
+  /-- Hysteretic invalidity alarm. -/
+  alarm : Bool
+  deriving DecidableEq
+
+/-- A missing tick input cannot suppress a timeout. Invalid and absent are distinct. -/
+def observeSample (s : Watch) (actual tick timeout width raiseAt clearAt : Nat)
+    (sample : Option Bool) : Option Watch := do
+  guard (s.recorded ≤ tick && actual ≤ tick && s.lastGood ≤ s.recorded &&
+    0 < timeout && clearAt < raiseAt && raiseAt ≤ width && width ≤ 255)
+  let errors := (match sample with
+    | none => s.errors
+    | some valid => (!valid) :: s.errors).take width
+  let count := errors.count true
+  return ⟨tick,if sample == some true then tick else s.lastGood,errors,
+    s.stalled || tick > s.lastGood + timeout, count ≥ raiseAt || (s.alarm && count > clearAt)⟩
+
+-- Reply inspection lives in Wires.Lease, downstream of both RPC and native acquisition.
+
+/-- The durable floor must be consulted before granting exclusive ownership. -/
+def beginJoin (s : Ledger) (x : Stamp) : Option Ledger := do
+  guard (s.held.isNone && stampWF x && s.floor ≤ x.incarnation &&
+    (s.floor < x.incarnation || s.high.all (· < x.counter)))
+  return {s with held := some x}
+
+/-- The transaction ends either in commit or in a release of the same claim. -/
+def recordJoin (s : Ledger) (x : Stamp) (verified : Bool) (cap : Nat) : Ledger :=
+  match beginJoin s x with
+  | none => s
+  | some a => finishJoin a x verified cap
+
+end UPProtocol.Wires.Replay.Checked

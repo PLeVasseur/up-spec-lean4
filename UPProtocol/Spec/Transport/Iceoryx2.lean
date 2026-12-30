@@ -236,3 +236,149 @@ def checkedWrite (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)
   if r.coherent then write r headerBase base metadata payload tail else none
 
 end UPProtocol.Transport.Iceoryx2
+
+namespace UPProtocol.Transport.Iceoryx2.Shared
+
+/-- Distinct user-header and byte-region mappings at one participant. -/
+structure Mapping where
+  /-- Address of the 40-byte native header. -/
+  user : Nat
+  /-- Address of byte zero. -/
+  region : Nat
+  deriving DecidableEq
+
+/-- Address arithmetic stays wide. Even an empty payload needs a representable start. -/
+def mappedAt (r : Limits) (h : Layout) (size : Nat) (m : Mapping) : Bool :=
+  let top := r.addressMax
+  let a := h.alignment.toNat
+  let pos := m.region + h.offset.toNat
+  0 < m.user && m.user % 8 == 0 && m.user + 39 ≤ top && 0 < m.region &&
+    (m.user + 40 ≤ m.region || m.region + size ≤ m.user) &&
+    pos ≤ top && pos % a == 0 && m.region + size ≤ top &&
+    h.offset.toNat + h.payload.toNat ≤ size
+
+/-- All participants see the same released, native-order user header and payload extent.
+The inclusive limit applies to occupied bytes. The object limit is independent. -/
+def sharedLayout (r : Limits) (f : Frame) (peers : List (Mapping × Endian)) : Bool :=
+  let h := layout r.order f.headerBytes
+  let n := f.region.length
+  let a := h.alignment.toNat
+  r.coherent && f.headerBytes == header r.order h && alignmentOk a && r.alignment ≤ a &&
+    a ≤ r.alignmentMax && h.metadata ≤ h.offset && h.metadata.toNat ≤ r.metadata &&
+    (!r.metadataRequired || h.metadata > 0) && h.payload.toNat ≤ r.payload &&
+    n ≤ r.objectMax && n < 2^64 && r.enclosingMax.all (n ≤ ·) &&
+    mappedAt r h n ⟨f.headerBase,f.base⟩ &&
+    peers.all fun p => p.2 == r.order && p.1.region % a == f.base % a && mappedAt r h n p.1
+
+/-- Distinguish queue, borrow, history, TX and asynchronous return charges. -/
+inductive Charge where
+  /-- Subscriber queue. -/
+  | queued
+  /-- Held by a consumer. -/
+  | borrowed
+  /-- Replay history. -/
+  | history
+  /-- Transmit loan. -/
+  | tx
+  /-- Physical release pending. -/
+  | returning
+  deriving DecidableEq
+
+/-- A token is meaningful only within the pool and subscriber that issued it. -/
+structure Token where
+  /-- Pool generation. -/
+  pool : Nat
+  /-- Per-subscriber accounting. -/
+  peer : Nat
+  /-- Unique issuance. -/
+  ordinal : Nat
+  deriving DecidableEq
+
+/-- Each live sample also reserves one distinct eventual return credit. -/
+structure Bank where
+  /-- Pool generation. -/
+  pool : Nat
+  /-- Next token ordinal. -/
+  next : Nat
+  /-- One row per outstanding physical credit. -/
+  rows : List (Token × Charge)
+  /-- Observable missed recipients. -/
+  lost : Nat
+  deriving DecidableEq
+
+/-- Fanout admits only actual recipients for which both capacities remain. -/
+def offerCredit (s : Bank) (peer total perPeer : Nat) (q : Charge) : Bank :=
+  if s.rows.length ≥ total ||
+      (s.rows.filter (fun x => x.1.peer == peer && x.2 == q)).length ≥ perPeer then
+    if q == .queued then { s with lost := s.lost + 1 } else s
+  else { s with next := s.next + 1, rows := (⟨s.pool,peer,s.next⟩,q) :: s.rows }
+
+/-- A crash changes custody without returning a single physical credit. -/
+def peerDied (s : Bank) (peer : Nat) : Bank :=
+  { s with rows := s.rows.map fun (k,q) => (k,if k.peer == peer then .returning else q) }
+
+/-- Only a matching completion can discharge a return debt. -/
+def physicalReturn (s : Bank) (k : Token) : Bank :=
+  if k.pool == s.pool && s.rows.lookup k == some .returning then
+    { s with rows := s.rows.erase (k,.returning) }
+  else s
+
+/-- A publisher owns one bank. Per-subscriber queue and borrow limits are independent. -/
+structure Pool where
+  /-- Publisher identity. -/
+  producer : Nat
+  /-- Pool-scoped physical ownership. -/
+  bank : Bank
+  /-- Distinct eventual returns. -/
+  capacity : Nat
+  /-- Per-subscriber depth. -/
+  queue : Nat
+  /-- Per-subscriber outstanding samples. -/
+  borrow : Nat
+  /-- Per-publisher history slots. -/
+  history : Nat
+  /-- No further publications. -/
+  frozen : Bool
+  deriving DecidableEq
+
+/-- Reserve a fresh history credit before rotating the oldest retained sample.
+A full bank preserves the old history. Eviction still owes a physical return. -/
+def rotateHistory (s : Bank) (producer capacity depth : Nat) : Bank :=
+  if depth == 0 || s.rows.length ≥ capacity then s else
+  let history := s.rows.filter (fun x => x.1.peer == producer && x.2 == .history)
+  let rows := if history.length < depth then s.rows else
+    match history.getLast? with
+    | none => s.rows
+    | some row => s.rows.replace row (row.1,.returning)
+  offerCredit {s with rows} producer capacity depth .history
+
+/-- Admission occurs at the real mapped frame. Recipients are charged once per connection. -/
+def broadcast (pool : Pool) (producer : Nat) (r : Limits) (f : Frame)
+    (peers : List (Nat × Mapping × Endian)) : Option Pool := do
+  guard (!pool.frozen && producer == pool.producer && decide (peers.map Prod.fst).Nodup &&
+    sharedLayout r f (peers.map Prod.snd) && (checkedCheck r f).isNone &&
+    peers.all fun (_,m,_) =>
+      (checkedCheck r {f with headerBase := m.user, base := m.region}).isNone)
+  let s := peers.foldl (fun b x => offerCredit b x.1 pool.capacity pool.queue .queued) pool.bank
+  let b := rotateHistory s pool.producer pool.capacity pool.history
+  return {pool with bank := b}
+
+/-- Borrow and asynchronous release change state without returning a physical credit. -/
+def transferCredit (pool : Pool) (owner : Nat) (k : Token) (release : Bool) : Option Pool := do
+  let b := pool.bank
+  let q ← b.rows.lookup k
+  guard (k.pool == b.pool && owner == k.peer && q != .returning)
+  if !release then
+    guard (!pool.frozen && q == .queued &&
+      (b.rows.filter (fun x => x.1.peer == owner && x.2 == .borrowed)).length < pool.borrow)
+  let next := if release then Charge.returning else Charge.borrowed
+  return {pool with bank := {b with rows := b.rows.replace (k,q) (k,next)}}
+
+/-- A blocked waiter wakes only on actual progress or unregister. -/
+def reserveStatus (pool : Pool) (size align grant : Nat) (waiting : Bool) :
+    Option (Bool × Bool) :=
+  if pool.frozen || size > grant || !alignmentOk align then none
+  else if pool.bank.rows.length < pool.capacity then some (true,false)
+  else some (false,waiting)
+
+end UPProtocol.Transport.Iceoryx2.Shared

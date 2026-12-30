@@ -274,7 +274,7 @@ private def tokenRegion (token : String) : Option Bytes := do
 #guard (tokenRegion "abc").any fun a =>
   a == List.replicate 55 0 && tokenRegion "xyz" == some a
 
--- R02 and PA5 permit two protected native response sizes. The 48-byte header-only
+-- Protected native response routes permit two sizes. The 48-byte header-only
 -- answer and the 64-byte Value are valid. Sizes 16 and 56 are refused,
 -- and the branch is selected by extent (or, when `H = E`, only by an explicit header selector).
 private def pa5Resp (n : Nat) : Message :=
@@ -627,12 +627,15 @@ private def imageStore : Native.LeaseStore :=
   (match (inspectImage ctx .plain copyAgr x (copySource 4096).writer).outcome with
     | .ok .plainValue => true
     | _ => false) &&
+  (match (inspectImage ctx .plain copyAgr x none).outcome with
+    | .error .writer => true
+    | _ => false) &&
   ((validateImage imageStore ctx .plain copyAgr x (copySource 4096).writer).any fun v =>
     (readImageIn imageStore v [] 0).isSome &&
       (readImageIn (Native.releaseInStore imageStore v.acquired.key true) v [] 0).isNone &&
       (readImageIn (Native.releaseInStore imageStore v.acquired.key false) v [] 0).isNone)
 
--- NC2. Incomplete alignment evidence leaves the client open with no published view.
+-- Incomplete alignment evidence leaves the client open with no published view.
 private def incompleteValueRep : ProfileReport :=
   { outcome := .ok .responseValue,
     evidence := { accessChecked := true, extentChecked := true, writerChecked := true,
@@ -1043,7 +1046,7 @@ namespace ProfileChecks
 private def zcVarRoute : Route := { zcRoute with fixed := false }
 private def zcVarHandle : Handle := ⟨zcVarRoute, zcCap, by decide⟩
 private def zcFixHandle : Handle := ⟨zcRoute, zcCap, by decide⟩
-/-- Admitted send-only R02 profile handles over the fixed and variable routes. -/
+/-- Admitted send-only profile handles over the fixed and variable routes. -/
 private def zcFixProfile : ProfileHandle :=
   { direction := .sendOnly, declared := zcRoute, core := zcFixHandle, routeEq := rfl,
     admitted := by decide }

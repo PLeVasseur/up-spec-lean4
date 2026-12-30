@@ -9,11 +9,9 @@ Stage 5 `up-spec` snapshot (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`
 
 - [Spec](UPProtocol/Spec/) defines computable data types, validators and transitions.
   There are no standalone proofs, tutorial commands or `noncomputable` declarations in Spec.
-  Seven `by` terms discharge evidence obligations in five definitions. The
-  [source checker](scripts/check_layering.py) binds each site to a unique qualified definition
-  and the relevant field or subterm. The verifier follows the expected success branches
-  in Lean's parsed syntax and elaborated definitions. It checks each returned constructor,
-  evidence field and proof goal. Changes to these paths require review of the allowance.
+  Seven `by` terms discharge evidence obligations in five definitions; changes to those
+  proof-carrying definitions require review. Layering, wire neutrality, kernel axioms and
+  source hygiene are verified by `up-lean-check spec-audit` via `up verify --stage lean`.
 - [Thm](UPProtocol/Thm/) proves invariants and refusal precedence and pairs counterexamples
   with the assumptions needed for conditional guarantees.
 - [Examples](UPProtocol/Examples/) exercises successful and rejected operations using
@@ -28,6 +26,33 @@ The engineering guides connect the model to source clauses and explain the scope
 5. [Safety and composition](docs/05-safety.md) follows a protected Publish route from setup
    through replay checks, timing and cleanup.
 6. [Platform](docs/06-platform.md) maps installation checks to proofs and deployment evidence.
+
+## Model updates in v0.11.3
+
+- **Discovery CAP permission ordering:** [Discovery](UPProtocol/Spec/Execution/Discovery.lean)
+  enforces CAP ordering (`caller <= threshold <= Query.maxLevel`) on topic lookup after freshness
+  selection, defaults absent declarations to `Query.maxLevel`, preserves explicit zero, and rejects
+  out-of-range declarations fail-closed ([Execution guide](docs/04-execution.md)).
+- **Direct SOME/IP and stock `libvsomeip3` refusal:**
+  [Correlation](UPProtocol/Spec/Transport/Correlation.lean),
+  [SomeIp](UPProtocol/Spec/Transport/SomeIp.lean) and
+  [Translator](UPProtocol/Spec/Transport/Translator.lean) add `UPProtocol.Transport.SomeIp.Direct`
+  while keeping client-RPC unsupported on stock `libvsomeip3`, covering header/length splitting,
+  SOME/IP-TP reassembly, failure-body and event-ID policies, injective instance tables, bounded
+  `SessionID` recycling, and SD selector history.
+- **Causal subscription fencing:** [Subscription](UPProtocol/Spec/Execution/Subscription.lean)
+  (`UPProtocol.Execution.Subscription.Causal`) fences unordered start/stop races, preserves stop
+  debt and relay reservations across intent supersession, command expiry, and authenticated reboot,
+  and models v3/v4 method renumbering and snapshot revisions.
+- **Additional transport, execution, and wire specs:** fenced
+  [Streamer](UPProtocol/Spec/Execution/Streamer.lean) route retirement and Publish admission before
+  fan-out, [LoLa](UPProtocol/Spec/Profile/Transport/LoLa.lean) stride and screened-pull bounds,
+  [iceoryx2](UPProtocol/Spec/Transport/Iceoryx2.lean) checked shared-mapping extent before charging
+  credits, [Classic.Broker](UPProtocol/Spec/Transport/Bindings.lean) MQTT 5 and Zenoh QoS 2 receipt
+  and session rules, checked [Native](UPProtocol/Spec/Wires/Lease.lean) and
+  [Replay](UPProtocol/Spec/Wires/Slots.lean) admission and floor models
+  ([Wires guide](docs/03-wires.md)), and descriptor-directed
+  [Protobuf.External](UPProtocol/Spec/Wires/Protobuf.lean) framing and return-route bounds.
 
 ## Shared semantics in v0.11.2
 
@@ -54,7 +79,7 @@ and truthful completion evidence. These models make no hardware qualification cl
 
 The [checked transport transitions](docs/02-transport.md) describe delivery, drain
 and the physical return barrier. Use the checked entries for new implementations.
-The historical compatibility predicates remain available for the existing held controls.
+The historical compatibility predicates remain available for compatibility callers.
 [Native details](docs/03-wires.md) include recursive layout validation and error clearing.
 The [policy witness](UPProtocol/Spec/Safety/Startup.lean) checks a declared deployment
 profile. These executable models and their examples are specifications. They do not
@@ -72,8 +97,7 @@ across five target families. Hardware, timers, device completion and actual sche
 remain external obligations. See the [traceability matrix](docs/06-platform.md).
 
 Version 0.11.0 retained 5,565 source theorems and added 143 theorems and 125 controls.
-That version contained 5,708 source theorems and 4,780 executable guards,
-including 226 in the separate [CI library](UPProtocolCI.lean).
+That version contained 5,708 source theorems and 4,554 executable `#guard` checks in `UPProtocol`.
 
 ## Route diagnostics and scheduled returns in v0.10.0
 
@@ -98,75 +122,49 @@ the [historical holdout results](#holdout-results).
 
 ## Verification
 
-Use Python 3.11 or newer for the TOML configuration check. For the full check, point `UP_SPEC_TREE` at an unpacked copy of the sealed snapshot and run
-the [verifier](scripts/verify.sh) from the project root.
+Verification is driven by the `up` CLI and `up-lean-check` from `up-verify-harness` (`v2.0.x`),
+with zero Python scripts in this repository.
 
 ```bash
-UP_SPEC_TREE=/path/to/sealed/up-spec ./scripts/verify.sh
+# Full pipeline (workspace boundary check + Lean build, audit and external kernel replay)
+up verify
+
+# Lean stage only (build UPProtocol + AeneasBridge, spec-audit, nanoda_bin)
+up verify --stage lean
+
+# Scoped single-module iteration
+up verify --stage lean -- --root UPProtocol.Thm.Execution.Discovery
+
+# Workspace layout boundary check
+up boundary
 ```
 
-The verifier recomputes the snapshot's Git tree OID. It checks the exact spelling and revision
-of each `oft-sid` citation in the Lean sources, this README and the Markdown guides against the
-complete quoted declarations in the snapshot. The citation and safety provenance checks
-resolve emphasis across paragraph lines and keep code spans literal. Reviewers must still
-check that a cited path and line range support the claim.
+[Lake](lakefile.toml) builds `UPProtocol` (including `UPProtocol.Proof.Platform.AeneasBridge`) as
+the default target, disables `autoImplicit` and `relaxedAutoImplicit`, and enables
+`linter.unusedVariables` and `linter.missingDocs`. `up verify --stage lean` runs
+`lake --no-cache --wfail build`, audits all compiled `UPProtocol` modules with
+`up-lean-check spec-audit`, and replays every exported root declaration through the external
+`nanoda_bin` Lean 4 kernel.
 
-The unpinned CI command, `./scripts/verify.sh`, reports `SID_CHECK=SKIPPED` without
-`UP_SPEC_TREE`. Documentary pins are checked in either mode. The checker compares standalone
-40-digit hexadecimal OIDs case-insensitively. A label for a historical reference or an external
-commit applies only to the immediately following OID.
+`up-lean-check spec-audit` checks:
 
-[Lake](lakefile.toml) disables `autoImplicit` and `relaxedAutoImplicit` and enables
-`linter.unusedVariables` and `linter.missingDocs`. The verifier rejects warnings and errors.
-It checks Lean lines against a 100-column limit and scans for forbidden constructs, including
-proof placeholders, native decision tactics, custom axioms, opaque declarations and kernel overrides.
-The shared lexer treats comments as whitespace and shields literal text and quoted identifiers.
-It keeps interpolated expressions visible across whitespace and nested comments.
+- **Kernel axioms & trust:** every declaration in project modules depends only on standard axioms
+  (`propext`, `Classical.choice`, `Quot.sound`), with zero `sorry`, `admit`, `axiom`, `unsafe`,
+  `partial`, `native_decide`, unapproved `set_option`, or non-core `opaque` declarations.
+- **Role and layer DAG monotonicity:** `Spec`, `Thm`, `Examples`, and
+  `UPProtocol.Proof.Platform.AeneasBridge` obey strict layer ordering and acyclicity.
+- **Wire neutrality:** protocol-neutral `UPProtocol.Spec` roots (`Prelude`, `Basics`, `Transport`,
+  `Execution`, `Safety`, `Platform`) never transitively import concrete serialized wire codecs
+  (`Protobuf`, `Xcdr`).
+- **Source hygiene:** rejects forbidden tokens, `#eval` outside `Examples/`, and unapproved
+  external imports (`UPProtocol/Examples/Safety.lean` has zero `import Lean` or `#eval` audits).
 
-The source checker parses split and comment-separated imports, checks the layer and role
-dependency graph and rejects late imports. Direct external imports may use `Std` or its
-submodules anywhere. Only the [Safety example](UPProtocol/Examples/Safety.lean) may also import
-`Lean` itself. The verifier compares the project and external edges with Lean's module headers,
-excluding implicit `Init`. The public root and the isolated arithmetic bridge together reach
-every source module. No public module imports the bridge.
-
-Lake builds both roots by default. The verifier runs `lake env leanchecker --fresh` separately
-on `UPProtocol` and `UPProtocol.Proof.Platform.AeneasBridge`. The `Lean.collectAxioms` audit covers every declaration
-defined in the project modules. Its only permitted dependencies on axioms are `propext`,
-`Classical.choice` and `Quot.sound`.
-
-Both libraries reject `#eval`, `#reduce` and module initializers, including initializer
-attributes. The sole exception is the final `#eval` dependency audit in
-[the Safety example](UPProtocol/Examples/Safety.lean). The source scan requires that file
-and checks the audit byte for byte through the end of the file. The companion gate checks
-both libraries before starting Lake. It validates the parsed package configuration,
-rejects a competing Lean configuration and strips Git repository overrides from child commands. The verifier supplies its own audits on standard input.
-
-For the companion library, run these checks in a clean checkout.
+To invoke `up-lean-check` directly after a fresh build:
 
 ```bash
-python3 -B scripts/ci_gate.py --baseline-ref HEAD --check-all
-python3 -B scripts/ci_gate.py --baseline-ref HEAD --proof-quality
-python3 -B scripts/ci_gate.py --baseline-ref HEAD --self-test
+lake --no-cache --wfail build
+up-lean-check spec-audit --project .
 ```
-
-The [registry](scripts/ci_gate_data.json) identifies repair scopes and holds by subject.
-Use its `defect_repairs` and `scoped_repairs` keys with `--repair`. `--allow-ci-meta`
-selects CI maintenance only. The registry records the previous release's commit,
-data blob and digest so readers can reconstruct the original provenance. The historical
-proof-quality floor and the theorem and guard baselines remain separate.
-
-## Verified counts for v0.11.0
-
-| Pinned check | Result |
-| --- | --- |
-| Source and elaborated graph | 180 modules, 488 project edges, acyclic, exact parity |
-| Source | 5,708 theorems and 4,554 `#guard` commands, excluding `#guard_msgs` |
-| Snapshot | 9,878 distinct SIDs, 4,505 citations, 0 stale, 0 missing |
-| Kernel declarations | 56,546 total, including compiler-generated declarations |
-| Theorem constants and definitions | 25,557 theorems and 26,754 definitions |
-| Other kernel declarations | 923 inductives, 2,388 constructors and 924 recursors |
-| Trust audit | 0 project axioms, 0 opaque declarations, 0 disallowed dependencies |
 
 ## Holdout results
 
