@@ -17,10 +17,10 @@ permissions:
 
 jobs:
   verify:
-    # Pinned to published v2.0.1 SHA; bump to published v2.0.2 SHA once v2.0.2 ships.
+    # Pinned to published v2.0.2 SHA.
     # Switch uses:/harness-repo: to eclipse-uprotocol/up-verify-harness for upstream PRs.
-    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@d2b494647c41afb35ecd33c35a3d6b398b6ae1ea # v2.0.1
+    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@45709413e8ddb6e131b64d80794d24c775280d67 # v2.0.2
     with:
       harness-repo: "PLeVasseur/up-verify-harness"
-      harness-ref: "d2b494647c41afb35ecd33c35a3d6b398b6ae1ea" # v2.0.1
-      release-tag: "v2.0.1"
+      harness-ref: "45709413e8ddb6e131b64d80794d24c775280d67" # v2.0.2
+      release-tag: "v2.0.2"

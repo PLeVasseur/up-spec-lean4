@@ -931,7 +931,8 @@ def reconcilePhysical (gs : Grouped) : Grouped :=
 def supervised (p : PassMonitor) (recorded : Nat) (e : MonitorEvent) : PassMonitor × Nat :=
   match e with
   | .passCompleted i t =>
-    if i != p.incarnation || t < recorded then (p,recorded)
+    if i != p.incarnation then (p,recorded)
+    else if t < recorded then (p.step (.observe none),recorded)
     else ((p.step (.observe (some t))).step e,t)
   | .restart i t =>
     if t < recorded || i ≤ p.incarnation then (p,recorded) else (p.step e,t)

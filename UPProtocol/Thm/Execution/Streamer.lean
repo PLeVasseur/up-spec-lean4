@@ -3041,4 +3041,31 @@ theorem stale_result (r : ReverseRow) (x : Transit) (g port id t : Nat) (u : UCo
     rememberResult [r] x g port id t u = [r] := by
   rcases h with h | h <;> simp [rememberResult, h]
 
+/-- A backward observation clock on an active incarnation's completed pass fails closed
+just like `.observe` and `pumpPass`, preserving `recorded`. -/
+theorem passCompleted_backward_clock_stalls (p : PassMonitor) (recorded t : Nat)
+    (bad : t < recorded) :
+    supervised p recorded (.passCompleted p.incarnation t) =
+      (p.step (.observe none), recorded) ∧
+    (supervised p recorded (.passCompleted p.incarnation t)).1.stalled = true := by
+  simp [supervised, bad, PassMonitor.step]
+
+/-- A stale incarnation's completed pass leaves both monitor and recorded clock unchanged,
+even when its timestamp precedes `recorded`. -/
+theorem passCompleted_stale_incarnation_ignored (p : PassMonitor) (recorded i t : Nat)
+    (stale : i ≠ p.incarnation) :
+    supervised p recorded (.passCompleted i t) = (p, recorded) := by
+  simp [supervised, stale]
+
+#guard
+  let advanced := supervised clock 0 (.passCompleted 1 5)
+  !advanced.1.stalled && advanced.2 == 5 &&
+  (supervised advanced.1 advanced.2 (.passCompleted 1 0)).1.stalled &&
+  (supervised advanced.1 advanced.2 (.passCompleted 1 0)).2 == 5 &&
+  supervised advanced.1 advanced.2 (.passCompleted 1 0) ==
+    supervised advanced.1 advanced.2 (.observe (some 0)) &&
+  (supervised advanced.1 advanced.2 (.passCompleted 1 0)).1.stalled ==
+    (pumpPass sampleRoute {} 1 [] advanced.1 advanced.2 0).2.1.stalled &&
+  supervised advanced.1 advanced.2 (.passCompleted 0 0) == advanced
+
 end UPProtocol.Execution.Streamer.Fenced

@@ -2,6 +2,7 @@ import UPProtocol.Spec.Wires.Lease
 import UPProtocol.Spec.Wires.Native
 import UPProtocol.Spec.Wires.Serialized
 import UPProtocol.Thm.Wires.Protobuf
+import UPProtocol.Examples.Wires.XcdrInterop
 
 /-!
 # Wire examples and frozen vector checks

@@ -17,10 +17,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Pinned to published v2.0.1 SHA; bump to published v2.0.2 SHA once v2.0.2 ships.
+  # Pinned to published v2.0.2 SHA.
   UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
-  UP_HARNESS_REF: "d2b494647c41afb35ecd33c35a3d6b398b6ae1ea"
-  UP_RELEASE_TAG: "v2.0.1"
+  UP_HARNESS_REF: "45709413e8ddb6e131b64d80794d24c775280d67"
+  UP_RELEASE_TAG: "v2.0.2"
   UP_DISCLOSURES: >-
     PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
     QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
@@ -28,11 +28,11 @@ env:
 jobs:
   verify:
     # Reusable workflow `uses:`/`with:` cannot read workflow `env:`; keep literals in sync.
-    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@d2b494647c41afb35ecd33c35a3d6b398b6ae1ea # v2.0.1
+    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@45709413e8ddb6e131b64d80794d24c775280d67 # v2.0.2
     with:
       harness-repo: "PLeVasseur/up-verify-harness"
-      harness-ref: "d2b494647c41afb35ecd33c35a3d6b398b6ae1ea"
-      release-tag: "v2.0.1"
+      harness-ref: "45709413e8ddb6e131b64d80794d24c775280d67"
+      release-tag: "v2.0.2"
 
   release:
     needs: verify
@@ -47,12 +47,14 @@ jobs:
         with:
           path: repo
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ env.UP_HARNESS_REPO }}"
           ref: "${{ env.UP_HARNESS_REF }}"
           path: harness
+          persist-credentials: false
 
       - name: Resolve release metadata
         id: meta

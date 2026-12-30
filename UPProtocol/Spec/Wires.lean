@@ -9,6 +9,7 @@ import UPProtocol.Spec.Wires.Serialized
 import UPProtocol.Spec.Wires.Slots
 import UPProtocol.Spec.Wires.Window
 import UPProtocol.Spec.Wires.Xcdr
+import UPProtocol.Spec.Wires.XcdrInterop
 
 /-!
 # Executable wire contracts

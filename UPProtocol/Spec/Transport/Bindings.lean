@@ -503,8 +503,8 @@ def diffFilters (active acknowledged : List String) : SubscriptionActions :=
 
 /-- Durable MQTT 5 settings, desired subscriptions, last confirmed state and unresolved
 requests. Each issued pair identifies a filter and the batch that last targeted it.
-The model assumes ordered broker processing per connection and successful ACK events
-(`req~up-transport-mqtt5-resubscribe~2`). -/
+The model assumes ordered broker processing per connection with explicit positive and
+rejected SUBACK settlement (`req~up-transport-mqtt5-resubscribe~2`). -/
 structure Session where
   /-- Configurable Clean Start bit. -/
   cleanStart : Bool
@@ -514,6 +514,10 @@ structure Session where
   active : List String := []
   /-- Topic Filters last acknowledged by the broker in the current session. -/
   acknowledged : List String := []
+  /-- Topic Filters installed at unacceptable QoS/capabilities or retaining unresolved broker
+  membership across `Session Present = true` or superseded `UNSUBSCRIBE` requests, requiring
+  retry while wanted or broker `UNSUBSCRIBE` cleanup once removed. -/
+  downgraded : List String := []
   /-- Latest unresolved SUBSCRIBE per filter, retained through disconnection. -/
   issuedSubscribe : List (String × Nat) := []
   /-- Latest unresolved UNSUBSCRIBE per filter, retained through disconnection. -/
@@ -524,9 +528,10 @@ structure Session where
   connected : Bool := false
   deriving DecidableEq
 
-/-- Filters whose broker membership is unknown because a reply may have been lost. -/
+/-- Filters whose broker membership is unknown or locally unacceptable (unresolved requests or
+filters recorded in `downgraded`). -/
 def Session.uncertain (s : Session) : List String :=
-  (s.issuedSubscribe ++ s.issuedUnsubscribe).map Prod.fst
+  (s.issuedSubscribe ++ s.issuedUnsubscribe).map Prod.fst ++ s.downgraded
 
 /-- Final desired work, including offline edits that have never been issued. -/
 def Session.required (s : Session) : SubscriptionActions :=
@@ -542,13 +547,19 @@ def Session.pendingUnsubscribe (s : Session) : List String := s.required.unsubsc
 def Session.disconnect (s : Session) : Session := { s with connected := false }
 
 /-- Record a nonempty batch under the resulting session's `lastIssue`. A later request
-for the same filter supersedes its earlier ticket, including across direction changes. -/
+for the same filter supersedes its earlier ticket, including across direction changes.
+When a new `SUBSCRIBE` supersedes an in-flight `UNSUBSCRIBE`, retain uncertainty in
+`downgraded` until a subsequent positive `SUBACK` or `UNSUBACK` settles the broker state. -/
 private def issue (s : Session) (a : SubscriptionActions) : Session × SubscriptionActions :=
   let touched := a.subscribe ++ a.unsubscribe
   let id := s.lastIssue + 1
+  let superseded :=
+    (s.issuedUnsubscribe.filter fun x => a.subscribe.contains x.1).map Prod.fst
   let update := fun (old : List (String × Nat)) (new : List String) =>
     (old.filter fun x => !touched.contains x.1) ++ new.map (·, id)
-  ({ s with issuedSubscribe := update s.issuedSubscribe a.subscribe
+  ({ s with downgraded := if superseded.isEmpty then s.downgraded
+                          else (s.downgraded ++ superseded).eraseDups
+            issuedSubscribe := update s.issuedSubscribe a.subscribe
             issuedUnsubscribe := update s.issuedUnsubscribe a.unsubscribe
             lastIssue := if touched.isEmpty then s.lastIssue else id }, a)
 
@@ -570,23 +581,44 @@ def Session.syncFromService (s : Session) (svc : Service) :
 def Session.ackSubscribe (s : Session) (f : String) (id : Nat) : Session :=
   if s.connected && s.issuedSubscribe.lookup f == some id then
     { s with acknowledged := (s.acknowledged ++ [f]).eraseDups
+             downgraded := s.downgraded.filter (· != f)
              issuedSubscribe := s.issuedSubscribe.filter (·.1 != f) }
+  else s
+
+/-- Clear an outstanding SUBSCRIBE after a broker-rejected or unusable SUBACK on this
+connection. When `brokerInstalled` is true (positive SUBACK `0x00..0x02` failing local QoS
+or capability checks), remove `f` from `acknowledged` and record it in `downgraded` so retry
+and broker `UNSUBSCRIBE` cleanup remain pending. When `brokerInstalled` is false (negative
+SUBACK `0x80..0xFF`), preserve `acknowledged` and `downgraded` unchanged because MQTT 5.0
+§3.8.4 leaves any existing broker subscription intact. -/
+def Session.rejectSubscribe (s : Session) (f : String) (id : Nat)
+    (brokerInstalled : Bool := false) : Session :=
+  if s.connected && s.issuedSubscribe.lookup f == some id then
+    if brokerInstalled then
+      { s with acknowledged := s.acknowledged.filter (· != f)
+               downgraded := (s.downgraded ++ [f]).eraseDups
+               issuedSubscribe := s.issuedSubscribe.filter (·.1 != f) }
+    else
+      { s with issuedSubscribe := s.issuedSubscribe.filter (·.1 != f) }
   else s
 
 /-- Confirm an UNSUBACK only for the outstanding filter and issue number on this connection. -/
 def Session.ackUnsubscribe (s : Session) (f : String) (id : Nat) : Session :=
   if s.connected && s.issuedUnsubscribe.lookup f == some id then
     { s with acknowledged := s.acknowledged.filter (· != f)
+             downgraded := s.downgraded.filter (· != f)
              issuedUnsubscribe := s.issuedUnsubscribe.filter (·.1 != f) }
   else s
 
-/-- On resume, force every uncertain filter toward its final desired state. A new broker
-session instead starts empty. Retire all old tickets before issuing the new batch
+/-- On resume, force every uncertain filter toward its final desired state and preserve prior
+uncertainty in `downgraded` until the resumed ticket settles positively. A new broker session
+instead starts empty. Retire all old tickets before issuing the new batch
 (`req~up-transport-mqtt5-resubscribe~2`). -/
 def reconnect (s : Session) (present : Bool) : Session × SubscriptionActions :=
   let actions := if present then s.required else diffFilters s.active []
   issue { s with active := s.active.eraseDups, connected := true
                  acknowledged := if present then s.acknowledged.eraseDups else []
+                 downgraded := if present then s.uncertain.eraseDups else []
                  issuedSubscribe := [], issuedUnsubscribe := [] } actions
 
 end UPProtocol.Transport.Classic
@@ -770,7 +802,9 @@ def acknowledgedStep (a : Attempt) (epoch packet kind reason : Nat) : Option Att
     | _ => none
   return { a with phase }
 
-/-- Reject stale, negative or insufficient SUBACKs before installing a filter. -/
+/-- Reject stale, negative or insufficient SUBACKs before installing a filter.
+Callers that also need to release the outstanding ticket on a broker-rejected SUBACK use
+`settleSubscribe`. -/
 def grantFilter (s : Session) (f : String) (issueId minimum grant : Nat)
     (hasShared noLocal wildAvailable sharedAvailable idAvailable useId : Bool) :
     Option Session := do
@@ -778,6 +812,25 @@ def grantFilter (s : Session) (f : String) (issueId minimum grant : Nat)
     grant ≤ 2 && (!hasShared || (sharedAvailable && !noLocal)) && (!useId || idAvailable) &&
     (wildAvailable || (!f.contains '+' && !f.contains '#')))
   return s.ackSubscribe f issueId
+
+/-- OASIS MQTT 5.0 §3.9.3 Table 3-8 SUBACK failure reason codes. -/
+def subackRefusals : List Nat :=
+  [0x80, 0x83, 0x87, 0x8F, 0x91, 0x97, 0x9E, 0xA1, 0xA2]
+
+/-- Settle an in-flight SUBACK for the active ticket `(f, issueId)` on this connection.
+Returns `none` when offline, stale, or given a reason code outside OASIS MQTT 5.0 §3.9.3
+SUBACK codes (`0x00..0x02` and `subackRefusals`); `some (true, s.ackSubscribe f issueId)` on
+an accepted grant; and `some (false, s.rejectSubscribe f issueId (grant ≤ 2))` when a live
+valid SUBACK is negative, insufficient, or fails negotiated broker capability checks. -/
+def settleSubscribe (s : Session) (f : String) (issueId minimum grant : Nat)
+    (hasShared noLocal wildAvailable sharedAvailable idAvailable useId : Bool) :
+    Option (Bool × Session) := do
+  guard (s.connected && s.issuedSubscribe.lookup f == some issueId &&
+    (grant ≤ 2 || subackRefusals.contains grant))
+  match grantFilter s f issueId minimum grant hasShared noLocal wildAvailable
+      sharedAvailable idAvailable useId with
+  | some granted => return (true, granted)
+  | none => return (false, s.rejectSubscribe f issueId (grant ≤ 2))
 
 /-- Yield on takeover and require a credential change after authorization failure. -/
 def retryAt (now delay deadline remaining reason : Nat) (closed refreshed : Bool) : Option Nat :=
@@ -904,20 +957,30 @@ def prepareWrite (c : Connection) (d : Dialect) (host : String) (remote : Bool) 
   return (p,size,reserved)
 
 /-- The only replay entry checks disconnect and negotiated Session Present. MQTT 5
-§3.1.2.11.2 reserves the all-ones interval for sessions that never expire. Without
-Session Present the old attempts are returned as uncertain and never replayed. -/
-def recoverSession (c : Connection) (present wild shared : Bool) (lostAt now : Nat) :
+§3.1.2.11.2 reserves the all-ones interval for sessions that never expire. Broker wildcard
+and shared capabilities apply across both active filters and emitted subscription actions.
+Without Session Present, old attempts are returned as uncertain, never replayed, and
+quarantined through `now + delay` inclusive alongside still-active prior quarantines. -/
+def recoverSession (c : Connection) (present wild shared : Bool) (lostAt now : Nat)
+    (delay : Nat := 0) :
     Option (Connection × List Attempt × List Attempt × SubscriptionActions) := do
   guard (!c.session.connected && lostAt ≤ now &&
     (!present || c.session.sessionExpiry.toNat == 0xFFFFFFFF ||
       now < lostAt + 1000 * c.session.sessionExpiry.toNat))
   guard (!c.closing && (!present || (!c.session.cleanStart && c.session.sessionExpiry > 0)))
-  guard (c.session.active.all fun f => (wild || (!f.contains '#' && !f.contains '+')) &&
-    (shared || !f.startsWith "$share/"))
   let (session,actions) := reconnect c.session present
+  let filterAllowed (f : String) : Bool :=
+    (wild || (!f.contains '#' && !f.contains '+')) &&
+    (shared || !f.startsWith "$share/")
+  guard (c.session.active.all filterAllowed &&
+    (actions.subscribe ++ actions.unsubscribe).all filterAllowed)
   let replay := if present then c.pending.map (fun a => { a with epoch := c.epoch+1 }) else []
-  let next := { c with session, epoch := c.epoch+1, pending := replay, pingDue := none,
-                       received := if present then c.received else [] }
+  let held := c.quarantine.filter (fun x => now ≤ x.2)
+  let quarantine :=
+    if present then held
+    else (c.pending.map fun a => (a.packet, now + delay)) ++ held
+  let next := { c with session, epoch := c.epoch+1, pending := replay, quarantine,
+                       pingDue := none, received := if present then c.received else [] }
   return (next,replay,if present then [] else c.pending,actions)
 
 end UPProtocol.Transport.Classic.Broker

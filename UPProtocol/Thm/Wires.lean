@@ -9,6 +9,7 @@ import UPProtocol.Thm.Wires.Serialized
 import UPProtocol.Thm.Wires.Slots
 import UPProtocol.Thm.Wires.Window
 import UPProtocol.Thm.Wires.Xcdr
+import UPProtocol.Thm.Wires.XcdrInterop
 
 /-!
 # Wire invariants and counterexamples

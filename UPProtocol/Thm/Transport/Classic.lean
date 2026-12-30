@@ -3107,4 +3107,497 @@ theorem stale_inbound (c : Connection) (e p : Nat) (h : e ≠ c.epoch) (w : Bool
 theorem failed_comp (c : Connection) (e p : Nat) : incomingComp c e p false = c := by
   simp [incomingComp]
 
+private theorem lookup_filter_ne_none (xs : List (String × Nat)) (f : String) :
+    (xs.filter (·.1 != f)).lookup f = none := by
+  induction xs with
+  | nil => rfl
+  | cons p xs ih =>
+    rcases p with ⟨k, v⟩
+    by_cases hx : k = f
+    · subst hx; simp [ih]
+    · have hne : (f == k) = false := beq_false_of_ne (Ne.symm hx)
+      simp [List.lookup, hx, hne, ih]
+
+private theorem lookup_eq_none_of_forall_ne (xs : List (String × Nat)) (f : String)
+    (h : ∀ p ∈ xs, p.1 ≠ f) : xs.lookup f = none := by
+  induction xs with
+  | nil => rfl
+  | cons p xs ih =>
+    rcases p with ⟨k, v⟩
+    have hne : (f == k) = false := beq_false_of_ne (Ne.symm (h (k, v) List.mem_cons_self))
+    simp [List.lookup, hne, ih (fun q hq => h q (List.mem_cons_of_mem _ hq))]
+
+private theorem syncFilters_connected_actions (s : Session) (filters : List String)
+    (live : s.connected = true) :
+    let t : Session := { s with active := filters.eraseDups }
+    (s.syncFilters filters).2 =
+      { subscribe := t.pendingSubscribe.filter fun x => (t.issuedSubscribe.lookup x).isNone
+        unsubscribe :=
+          t.pendingUnsubscribe.filter fun x => (t.issuedUnsubscribe.lookup x).isNone } := by
+  unfold Session.syncFilters
+  simp [live]
+  rfl
+
+/-- Positive settlement via `ackSubscribe` or `ackUnsubscribe` clears `f` from `downgraded`
+alongside its outstanding ticket. -/
+theorem ack_clears_downgraded (s : Session) (f : String) (id : Nat)
+    (live : s.connected = true) :
+    (s.issuedSubscribe.lookup f = some id →
+      f ∈ (s.ackSubscribe f id).acknowledged ∧
+      f ∉ (s.ackSubscribe f id).downgraded ∧
+      (s.ackSubscribe f id).issuedSubscribe.lookup f = none) ∧
+    (s.issuedUnsubscribe.lookup f = some id →
+      f ∉ (s.ackUnsubscribe f id).acknowledged ∧
+      f ∉ (s.ackUnsubscribe f id).downgraded ∧
+      (s.ackUnsubscribe f id).issuedUnsubscribe.lookup f = none) := by
+  constructor
+  · intro hit
+    simp [Session.ackSubscribe, live, hit, lookup_filter_ne_none, List.mem_eraseDups]
+  · intro hit
+    simp [Session.ackUnsubscribe, live, hit, lookup_filter_ne_none]
+
+/-- Rejecting an active in-flight SUBSCRIBE always clears `issuedSubscribe` and preserves
+`issuedUnsubscribe`. A broker-installed rejection (`brokerInstalled = true`) removes `f`
+from `acknowledged` and records it in `downgraded` (hence `uncertain`); a negative rejection
+(`brokerInstalled = false`) leaves `acknowledged` and `downgraded` unchanged. -/
+theorem rejectSubscribe_clears_issued (s : Session) (f : String) (id : Nat)
+    (brokerInstalled : Bool) (live : s.connected = true)
+    (hit : s.issuedSubscribe.lookup f = some id) :
+    let s' := s.rejectSubscribe f id brokerInstalled
+    s'.issuedSubscribe.lookup f = none ∧
+    s'.issuedUnsubscribe = s.issuedUnsubscribe ∧
+    (brokerInstalled = true →
+      f ∉ s'.acknowledged ∧ f ∈ s'.downgraded ∧ f ∈ s'.uncertain) ∧
+    (brokerInstalled = false →
+      s'.acknowledged = s.acknowledged ∧ s'.downgraded = s.downgraded) := by
+  cases brokerInstalled <;>
+    simp [Session.rejectSubscribe, Session.uncertain, live, hit, lookup_filter_ne_none,
+      List.mem_eraseDups]
+
+/-- An offline or stale rejected SUBACK leaves the session state unchanged. -/
+theorem rejectSubscribe_stale_noop (s : Session) (f : String) (id : Nat)
+    (brokerInstalled : Bool)
+    (stale : s.connected = false ∨ s.issuedSubscribe.lookup f ≠ some id) :
+    s.rejectSubscribe f id brokerInstalled = s := by
+  rcases stale with h | h <;> simp [Session.rejectSubscribe, h]
+
+/-- Stale or offline SUBACKs are ignored by `settleSubscribe`. -/
+theorem settleSubscribe_stale_none (s : Session) (f : String) (id minQos grant : Nat)
+    (hs nl wa sa ia ui : Bool)
+    (stale : s.connected = false ∨ s.issuedSubscribe.lookup f ≠ some id) :
+    settleSubscribe s f id minQos grant hs nl wa sa ia ui = none := by
+  rcases stale with h | h <;> simp [settleSubscribe, guard, h]
+
+/-- Reason codes outside OASIS MQTT 5.0 §3.9.3 Table 3-8 (`0x00..0x02` and
+`subackRefusals`) are rejected by `settleSubscribe`. -/
+theorem settleSubscribe_invalid_reason_none (s : Session) (f : String) (id minQos grant : Nat)
+    (hs nl wa sa ia ui : Bool)
+    (bad : !(grant ≤ 2 || subackRefusals.contains grant)) :
+    settleSubscribe s f id minQos grant hs nl wa sa ia ui = none := by
+  simp at bad
+  simp [settleSubscribe, guard, Nat.not_le.mpr bad.1, bad.2]
+
+/-- Settling a positive-but-unusable SUBACK (`grant ≤ 2`, failing local QoS or capability
+checks) clears `issuedSubscribe`, removes `f` from `acknowledged`, records `f` in `downgraded`
+(`⊆ uncertain`), preserves the Ghost Broker `known` invariant after the broker installs `f`,
+retries `SUBSCRIBE(f)` while wanted, and emits `UNSUBSCRIBE(f)` both online (when no
+simultaneous UNSUBSCRIBE ticket exists for `f`) and on `Session Present = true` reconnect
+once removed. -/
+theorem settleSubscribe_downgraded_preserves_known (s : Session) (broker : List String)
+    (f : String) (id minQos grant : Nat) (hs nl wa sa ia ui : Bool)
+    (live : s.connected = true) (hit : s.issuedSubscribe.lookup f = some id)
+    (pos : grant ≤ 2)
+    (fail : grantFilter s f id minQos grant hs nl wa sa ia ui = none)
+    (known : ∀ x ∉ s.uncertain, x ∈ broker ↔ x ∈ s.acknowledged) :
+    let s' := s.rejectSubscribe f id true
+    settleSubscribe s f id minQos grant hs nl wa sa ia ui = some (false, s') ∧
+    f ∉ s'.acknowledged ∧ f ∈ s'.downgraded ∧ f ∈ s'.uncertain ∧
+    s'.issuedSubscribe.lookup f = none ∧
+    (∀ x ∉ s'.uncertain, x ∈ (broker ++ [f]).eraseDups ↔ x ∈ s'.acknowledged) ∧
+    (∀ filters, f ∈ filters → f ∈ (s'.syncFilters filters).2.subscribe) ∧
+    (∀ filters, (∀ p ∈ s.issuedUnsubscribe, p.1 ≠ f) → f ∉ filters →
+      f ∈ (s'.syncFilters filters).2.unsubscribe) ∧
+    (∀ filters, f ∉ filters →
+      f ∈ (reconnect (s'.disconnect.syncFilters filters).1 true).2.unsubscribe) := by
+  let s' := s.rejectSubscribe f id true
+  have ⟨hnone, hunsub, hpos, _⟩ := rejectSubscribe_clears_issued s f id true live hit
+  obtain ⟨hnotAck, hdown, hunc⟩ := hpos rfl
+  have hnone' : s'.issuedSubscribe.lookup f = none := hnone
+  have hnotAck' : f ∉ s'.acknowledged := hnotAck
+  have hunc' : f ∈ s'.uncertain := hunc
+  have hlive' : s'.connected = true := by
+    simp [s', Session.rejectSubscribe, live, hit]
+  refine ⟨by simp [settleSubscribe, guard, live, hit, pos, fail], hnotAck, hdown, hunc, hnone,
+    ?_, ?_, ?_, ?_⟩
+  · intro x hx
+    have hne : x ≠ f := by intro h; subst h; exact hx hunc'
+    have hxOld : x ∉ s.uncertain := by
+      intro hmem
+      apply hx
+      simp only [Session.uncertain, Session.rejectSubscribe, live, hit, beq_self_eq_true,
+        Bool.and_self, ↓reduceIte, List.map_append, List.mem_append, List.mem_map,
+        List.mem_filter, bne_iff_ne, Prod.exists, List.mem_eraseDups, List.mem_singleton] at hmem ⊢
+      rcases hmem with (⟨a, b, hab, rfl⟩ | ⟨a, b, hab, rfl⟩) | hdm
+      · exact Or.inl (Or.inl ⟨a, b, ⟨hab, hne⟩, rfl⟩)
+      · exact Or.inl (Or.inr ⟨a, b, hab, rfl⟩)
+      · exact Or.inr (Or.inl hdm)
+    have hknown := known x hxOld
+    simp [Session.rejectSubscribe, live, hit, List.mem_eraseDups, hne, hknown]
+  · intro filters hmem
+    rw [syncFilters_connected_actions s' filters hlive']
+    simp [Session.pendingSubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+      hmem, hnotAck', hnone']
+  · intro filters noUnsub hnotMem
+    rw [syncFilters_connected_actions s' filters hlive']
+    have hunsubNone : s'.issuedUnsubscribe.lookup f = none := by
+      rw [show s'.issuedUnsubscribe = s.issuedUnsubscribe from hunsub]
+      exact lookup_eq_none_of_forall_ne s.issuedUnsubscribe f noUnsub
+    have htUnc : f ∈ ({ s' with active := filters.eraseDups } : Session).uncertain := hunc'
+    simp [Session.pendingUnsubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+      hnotMem, htUnc, hunsubNone]
+  · intro filters hnotMem
+    have hrec := (reconnect_session_present_mem (s'.disconnect.syncFilters filters).1 f).2
+    rw [hrec]
+    have hact : (s'.disconnect.syncFilters filters).1.active = filters.eraseDups := rfl
+    have huncOff : (s'.disconnect.syncFilters filters).1.uncertain = s'.uncertain := rfl
+    simp [hact, huncOff, List.mem_eraseDups, hnotMem, hunc']
+
+/-- Settling a negative OASIS MQTT 5.0 §3.9.3 SUBACK (`subackRefusals`) clears
+`issuedSubscribe`, preserves `acknowledged` and `downgraded` unchanged (per OASIS MQTT 5.0
+§3.8.4), and preserves the Ghost Broker `known` invariant without modifying the broker set.
+Fresh filters retry while wanted and emit no spurious `UNSUBSCRIBE(f)` on removal; previously
+`acknowledged` or `downgraded` filters retain `UNSUBSCRIBE(f)` cleanup both online and on
+`Session Present = true` reconnect (and `downgraded` filters also retry `SUBSCRIBE(f)` while
+wanted). -/
+theorem settleSubscribe_negative_preserves_known (s : Session) (broker : List String)
+    (f : String) (id minQos grant : Nat) (hs nl wa sa ia ui : Bool)
+    (live : s.connected = true) (hit : s.issuedSubscribe.lookup f = some id)
+    (refused : subackRefusals.contains grant = true)
+    (known : ∀ x ∉ s.uncertain, x ∈ broker ↔ x ∈ s.acknowledged)
+    (hF : f ∈ s.downgraded ∨ (f ∈ broker ↔ f ∈ s.acknowledged)) :
+    let s' := s.rejectSubscribe f id false
+    settleSubscribe s f id minQos grant hs nl wa sa ia ui = some (false, s') ∧
+    s'.issuedSubscribe.lookup f = none ∧
+    s'.acknowledged = s.acknowledged ∧ s'.downgraded = s.downgraded ∧
+    (∀ x ∉ s'.uncertain, x ∈ broker ↔ x ∈ s'.acknowledged) ∧
+    (∀ filters, (f ∉ s.acknowledged ∨ f ∈ s.downgraded) → f ∈ filters →
+      f ∈ (s'.syncFilters filters).2.subscribe) ∧
+    (∀ filters, f ∉ s.acknowledged → f ∉ s.downgraded →
+      (∀ p ∈ s.issuedUnsubscribe, p.1 ≠ f) → f ∉ filters →
+      f ∉ (s'.syncFilters filters).2.unsubscribe) ∧
+    (∀ filters, (f ∈ s.acknowledged ∨ f ∈ s.downgraded) →
+      (∀ p ∈ s.issuedUnsubscribe, p.1 ≠ f) → f ∉ filters →
+      f ∈ (s'.syncFilters filters).2.unsubscribe) ∧
+    (∀ filters, (f ∈ s.acknowledged ∨ f ∈ s.downgraded) → f ∉ filters →
+      f ∈ (reconnect (s'.disconnect.syncFilters filters).1 true).2.unsubscribe) := by
+  have hmem : grant ∈ subackRefusals := by
+    simpa using refused
+  have hgt2 : ¬ grant ≤ 2 := by
+    simp only [subackRefusals, List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  have hfail : grantFilter s f id minQos grant hs nl wa sa ia ui = none := by
+    simp [grantFilter, guard, hgt2]
+  let s' := s.rejectSubscribe f id false
+  have ⟨hnone, hunsub, _, hneg⟩ := rejectSubscribe_clears_issued s f id false live hit
+  obtain ⟨hack, hdown⟩ := hneg rfl
+  have hnone' : s'.issuedSubscribe.lookup f = none := hnone
+  have hack' : s'.acknowledged = s.acknowledged := hack
+  have hdown' : s'.downgraded = s.downgraded := hdown
+  have hlive' : s'.connected = true := by
+    simp [s', Session.rejectSubscribe, live, hit]
+  refine ⟨by simp [settleSubscribe, guard, live, hit, hmem, hgt2, hfail],
+    hnone, hack, hdown, ?_, ?_, ?_, ?_, ?_⟩
+  · intro x hx
+    rw [hack']
+    by_cases hxf : x = f
+    · subst hxf
+      rcases hF with hfd | hbk
+      · exfalso
+        apply hx
+        exact List.mem_append_right _ (hdown'.symm ▸ hfd)
+      · exact hbk
+    · have hxOld : x ∉ s.uncertain := by
+        intro hmem
+        apply hx
+        simp only [Session.uncertain, Session.rejectSubscribe, live, hit, beq_self_eq_true,
+          Bool.and_self, ↓reduceIte, Bool.false_eq_true, List.map_append, List.mem_append,
+          List.mem_map, List.mem_filter, bne_iff_ne, Prod.exists] at hmem ⊢
+        rcases hmem with (⟨a, b, hab, rfl⟩ | ⟨a, b, hab, rfl⟩) | hdm
+        · exact Or.inl (Or.inl ⟨a, b, ⟨hab, hxf⟩, rfl⟩)
+        · exact Or.inl (Or.inr ⟨a, b, hab, rfl⟩)
+        · exact Or.inr hdm
+      exact known x hxOld
+  · intro filters hwant hmem
+    rw [syncFilters_connected_actions s' filters hlive']
+    rcases hwant with hna | hd
+    · have hna' : f ∉ s'.acknowledged := hack'.symm ▸ hna
+      simp [Session.pendingSubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+        hmem, hna', hnone']
+    · have hd' : f ∈ s'.downgraded := hdown'.symm ▸ hd
+      have hunc' : f ∈ ({ s' with active := filters.eraseDups } : Session).uncertain :=
+        List.mem_append_right _ hd'
+      simp [Session.pendingSubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+        hmem, hunc', hnone']
+  · intro filters hna hnd noUnsub hnotMem
+    rw [syncFilters_connected_actions s' filters hlive']
+    have hna' : f ∉ s'.acknowledged := hack'.symm ▸ hna
+    have hnotUnc : f ∉ ({ s' with active := filters.eraseDups } : Session).uncertain := by
+      simp only [Session.uncertain, s', Session.rejectSubscribe, live, hit, beq_self_eq_true,
+        Bool.and_self, ↓reduceIte, Bool.false_eq_true, List.map_append, List.mem_append,
+        List.mem_map, List.mem_filter, bne_iff_ne, Prod.exists, not_or]
+      refine ⟨⟨?_, ?_⟩, hnd⟩
+      · rintro ⟨a, b, ⟨_, hne⟩, rfl⟩; exact hne rfl
+      · rintro ⟨a, b, hmem, rfl⟩; exact noUnsub (a, b) hmem rfl
+    simp [Session.pendingUnsubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+      hnotMem, hna', hnotUnc]
+  · intro filters hkeep noUnsub hnotMem
+    rw [syncFilters_connected_actions s' filters hlive']
+    have hunsubNone : s'.issuedUnsubscribe.lookup f = none := by
+      rw [show s'.issuedUnsubscribe = s.issuedUnsubscribe from hunsub]
+      exact lookup_eq_none_of_forall_ne s.issuedUnsubscribe f noUnsub
+    rcases hkeep with ha | hd
+    · have ha' : f ∈ s'.acknowledged := hack'.symm ▸ ha
+      simp [Session.pendingUnsubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+        hnotMem, ha', hunsubNone]
+    · have hd' : f ∈ s'.downgraded := hdown'.symm ▸ hd
+      have hunc' : f ∈ ({ s' with active := filters.eraseDups } : Session).uncertain :=
+        List.mem_append_right _ hd'
+      simp [Session.pendingUnsubscribe, Session.required, reconcileFilters, List.mem_eraseDups,
+        hnotMem, hunc', hunsubNone]
+  · intro filters hkeep hnotMem
+    have hrec := (reconnect_session_present_mem (s'.disconnect.syncFilters filters).1 f).2
+    rw [hrec]
+    have hact : (s'.disconnect.syncFilters filters).1.active = filters.eraseDups := rfl
+    have hackOff : (s'.disconnect.syncFilters filters).1.acknowledged = s'.acknowledged := rfl
+    have huncOff : (s'.disconnect.syncFilters filters).1.uncertain = s'.uncertain := rfl
+    rcases hkeep with ha | hd
+    · have ha' : f ∈ s'.acknowledged := hack'.symm ▸ ha
+      simp [hact, hackOff, List.mem_eraseDups, hnotMem, ha']
+    · have hd' : f ∈ s'.downgraded := hdown'.symm ▸ hd
+      have hunc' : f ∈ s'.uncertain := List.mem_append_right _ hd'
+      simp [hact, huncOff, List.mem_eraseDups, hnotMem, hunc']
+
+/-- Without Session Present, `recoverSession` returns all prior pending attempts as uncertain,
+replays none, quarantines every dropped attempt through `now + delay` inclusive (blocking
+non-zero QoS `startPublish` reuse), and retains still-active prior quarantines. -/
+theorem recoverSession_absent_quarantines_uncertain (c d : Connection) (w s : Bool)
+    (lostAt now delay : Nat) (replay uncertain : List Attempt) (acts : SubscriptionActions)
+    (ok : recoverSession c false w s lostAt now delay = some (d, replay, uncertain, acts)) :
+    replay = [] ∧ uncertain = c.pending ∧
+    (∀ a ∈ uncertain, ∀ qos t cap, qos ≠ 0 → t ≤ now + delay →
+      startPublish d qos a.packet t cap = none) ∧
+    (∀ q ∈ c.quarantine, now ≤ q.2 → q ∈ d.quarantine) := by
+  simp [recoverSession, guard] at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  simp at ok
+  obtain ⟨rfl, rfl, rfl, _⟩ := ok
+  refine ⟨rfl, rfl, ?_, ?_⟩
+  · intro a ha qos t cap hqos ht
+    have hqmem : (a.packet, now + delay) ∈
+        (c.pending.map fun a => (a.packet, now + delay)) ++
+          c.quarantine.filter (fun x => decide (now ≤ x.2)) :=
+      List.mem_append_left _ (List.mem_map.mpr ⟨a, ha, rfl⟩)
+    have hany :
+        ((c.pending.map fun a => (a.packet, now + delay)) ++
+          c.quarantine.filter (fun x => decide (now ≤ x.2))).any
+          (fun x => x.1 == a.packet && decide (t ≤ x.2)) = true :=
+      List.any_eq_true.mpr ⟨(a.packet, now + delay), hqmem, by simp [ht]⟩
+    simp [startPublish, guard, hqos, hany]
+  · intro q hq hle
+    exact List.mem_append_right _ (List.mem_filter.mpr ⟨hq, by simpa using hle⟩)
+
+/-- Every active filter and every emitted `SUBSCRIBE`/`UNSUBSCRIBE` filter from
+`recoverSession` satisfies the broker's negotiated wildcard and shared capabilities. -/
+theorem recoverSession_capability_bounds (c d : Connection) (present wild shared : Bool)
+    (lostAt now delay : Nat) (replay uncertain : List Attempt) (acts : SubscriptionActions)
+    (ok : recoverSession c present wild shared lostAt now delay =
+      some (d, replay, uncertain, acts))
+    (f : String) (hf : f ∈ c.session.active ∨ f ∈ acts.subscribe ∨ f ∈ acts.unsubscribe) :
+    (wild = true ∨ (f.contains '#' = false ∧ f.contains '+' = false)) ∧
+    (shared = true ∨ f.startsWith "$share/" = false) := by
+  simp [recoverSession, guard] at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok
+  · rename_i hcap
+    simp at ok
+    obtain ⟨_, _, _, rfl⟩ := ok
+    rcases hf with ha | hs | hu
+    · simpa using hcap.1 f ha
+    · simpa using hcap.2.1 f hs
+    · simpa using hcap.2.2 f hu
+  · contradiction
+
+-- Regression guards for positive-downgraded vs negative SUBACK settlement, invalid SUBACK
+-- reason codes, absent-session quarantine symmetry, and recoverSession wildcard/shared
+-- unsubscribe capability enforcement (for both acknowledged and downgraded filters).
+#guard Id.run do
+  let base : Service := { config := { mapping := .mqttLocal, hostName := some "device1" } }
+  let live : Session := { cleanStart := false, sessionExpiry := 60, connected := true }
+  let (.ok, svc) := register base registration | return false
+  let some (s, add) := live.syncFromService svc | return false
+  let [f] := add.subscribe | return false
+  let (.done .ok, gone) := startUnregister svc registration none | return false
+  let checkDowngrade (minQos grant : Nat) : Bool := Id.run do
+    let some (false, low) :=
+        settleSubscribe s f s.lastIssue minQos grant false false true true false false
+      | return false
+    let (retryS, retryA) := low.syncFilters [f]
+    let some (true, healed) :=
+        settleSubscribe retryS f retryS.lastIssue minQos minQos false false true true false false
+      | return false
+    let some (offOnline, dropOnline) := low.syncFromService gone | return false
+    let unsubDone := offOnline.ackUnsubscribe f offOnline.lastIssue
+    let some (offOnly, offActs) := low.disconnect.syncFromService gone | return false
+    let (resumed, dropResume) := reconnect offOnly true
+    return low.acknowledged.isEmpty && low.issuedSubscribe.isEmpty &&
+      low.downgraded == [f] && low.uncertain == [f] &&
+      retryA == { subscribe := [f], unsubscribe := [] } &&
+      healed.acknowledged == [f] && healed.downgraded.isEmpty && healed.uncertain.isEmpty &&
+      offOnline.active.isEmpty && dropOnline == { subscribe := [], unsubscribe := [f] } &&
+      unsubDone.acknowledged.isEmpty && unsubDone.downgraded.isEmpty &&
+      unsubDone.uncertain.isEmpty && offActs == {} &&
+      resumed.active.isEmpty && dropResume == { subscribe := [], unsubscribe := [f] }
+  let some (_, dropPending) := s.syncFromService gone | return false
+  let some (offPending, _) := s.disconnect.syncFromService gone | return false
+  return f == "device1/3BA/1/3/9876" && checkDowngrade 1 0 && checkDowngrade 2 1 &&
+    (settleSubscribe s f s.lastIssue 1 0x81 false false true true false false).isNone &&
+    (settleSubscribe s f s.lastIssue 1 0x92 false false true true false false).isNone &&
+    (settleSubscribe s f s.lastIssue 1 0xFF false false true true false false).isNone &&
+    dropPending.unsubscribe == [f] && (reconnect offPending true).2.unsubscribe == [f]
+
+#guard Id.run do
+  let s0 : Session := (reconnect { cleanStart := false, sessionExpiry := 20 } false).1
+  let (s1, _) := s0.syncFilters ["up/a"]
+  let expected : List Nat :=
+    [0, 1, 2, 0x80, 0x83, 0x87, 0x8F, 0x91, 0x97, 0x9E, 0xA1, 0xA2]
+  let accepted := (List.range 256).filter fun code =>
+    (settleSubscribe s1 "up/a" 1 1 code false false true true false false).isSome
+  let rejected := (List.range 256).filter fun code =>
+    (settleSubscribe s1 "up/a" 1 1 code false false true true false false).isNone
+  return accepted == expected && accepted.length == 12 && rejected.length == 244
+
+#guard Id.run do
+  let s0 : Session := (reconnect { cleanStart := false, sessionExpiry := 20 } false).1
+  let (s1, sub1) := s0.syncFilters ["up/a"]
+  -- Fresh negative SUBACK (0x80): retries while wanted, zero spurious UNSUBSCRIBE on removal.
+  let some (false, sNeg) := settleSubscribe s1 "up/a" 1 1 0x80 false false true true false false
+    | return false
+  -- Invalid MQTT 5.0 SUBACK reason codes outside 0x00..0x02 and subackRefusals return none.
+  let invalidRejected :=
+    (settleSubscribe s1 "up/a" 1 1 3 false false true true false false).isNone &&
+    (settleSubscribe s1 "up/a" 1 1 0x7F false false true true false false).isNone &&
+    (settleSubscribe s1 "up/a" 1 1 0x81 false false true true false false).isNone &&
+    (settleSubscribe s1 "up/a" 1 1 0x92 false false true true false false).isNone &&
+    (settleSubscribe s1 "up/a" 1 1 0xFF false false true true false false).isNone &&
+    (settleSubscribe s1 "up/a" 1 1 0x100 false false true true false false).isNone
+  -- Downgraded filter + failed 0x87 retry (online and after Session Present = true reconnect).
+  let some (false, sLow) := settleSubscribe s1 "up/a" 1 1 0 false false true true false false
+    | return false
+  let (sLowRetry, _) := sLow.syncFilters ["up/a"]
+  let some (false, sLowNeg) :=
+      settleSubscribe sLowRetry "up/a" sLowRetry.lastIssue 1 0x87 false false true true false false
+    | return false
+  let (sLowRec, _) := reconnect sLow.disconnect true
+  let some (false, sLowRecNeg) :=
+      settleSubscribe sLowRec "up/a" sLowRec.lastIssue 1 0x87 false false true true false false
+    | return false
+  -- Previously acknowledged filter + lost UNSUBSCRIBE + Session Present = true + 0x87 refusal.
+  let sAck := s1.ackSubscribe "up/a" 1
+  let (sUn, _) := sAck.syncFilters []
+  let (sOff, _) := sUn.disconnect.syncFilters ["up/a"]
+  let (sRec, recActs) := reconnect sOff true
+  let some (false, sRej) :=
+      settleSubscribe sRec "up/a" sRec.lastIssue 1 0x87 false false true true false false
+    | return false
+  -- Online reversal (acknowledged -> UNSUBSCRIBE -> superseded SUBSCRIBE -> 0x87 refusal).
+  let (sRev, _) := sUn.syncFilters ["up/a"]
+  let some (false, sRevNeg) :=
+      settleSubscribe sRev "up/a" sRev.lastIssue 1 0x87 false false true true false false
+    | return false
+  -- Lost SUBACK + Session Present = true reconnect + 0x87 refusal preserves cleanup obligation.
+  let (sLostRec, _) := reconnect s1.disconnect true
+  let some (false, sLostNeg) :=
+      settleSubscribe sLostRec "up/a" sLostRec.lastIssue 1 0x87 false false true true false false
+    | return false
+  return sub1.subscribe == ["up/a"] && invalidRejected &&
+    sNeg.issuedSubscribe.isEmpty && sNeg.acknowledged.isEmpty &&
+    sNeg.downgraded.isEmpty && sNeg.uncertain.isEmpty &&
+    (sNeg.syncFilters ["up/a"]).2 == { subscribe := ["up/a"], unsubscribe := [] } &&
+    (sNeg.syncFilters []).2 == { subscribe := [], unsubscribe := [] } &&
+    (settleSubscribe sNeg "up/a" 1 1 1 false false true true false false).isNone &&
+    sLowNeg.downgraded == ["up/a"] && sLowNeg.acknowledged.isEmpty &&
+    (sLowNeg.syncFilters ["up/a"]).2 == { subscribe := ["up/a"], unsubscribe := [] } &&
+    (sLowNeg.syncFilters []).2 == { subscribe := [], unsubscribe := ["up/a"] } &&
+    sLowRecNeg.downgraded == ["up/a"] &&
+    (sLowRecNeg.syncFilters []).2 == { subscribe := [], unsubscribe := ["up/a"] } &&
+    recActs == { subscribe := ["up/a"], unsubscribe := [] } &&
+    sRej.acknowledged == ["up/a"] && sRej.downgraded == ["up/a"] &&
+    sRej.issuedSubscribe.isEmpty &&
+    (sRej.syncFilters ["up/a"]).2 == { subscribe := ["up/a"], unsubscribe := [] } &&
+    (sRej.syncFilters []).2 == { subscribe := [], unsubscribe := ["up/a"] } &&
+    (reconnect (sRej.disconnect.syncFilters []).1 true).2 ==
+      { subscribe := [], unsubscribe := ["up/a"] } &&
+    sRevNeg.downgraded == ["up/a"] &&
+    (sRevNeg.syncFilters ["up/a"]).2 == { subscribe := ["up/a"], unsubscribe := [] } &&
+    (sRevNeg.syncFilters []).2 == { subscribe := [], unsubscribe := ["up/a"] } &&
+    sLostNeg.downgraded == ["up/a"] &&
+    (sLostNeg.syncFilters ["up/a"]).2 == { subscribe := ["up/a"], unsubscribe := [] } &&
+    (sLostNeg.syncFilters []).2 == { subscribe := [], unsubscribe := ["up/a"] }
+
+#guard
+  let c0 : Connection :=
+    { session := { cleanStart := false, sessionExpiry := 20, connected := true },
+      epoch := 1, pending := [], quarantine := [], received := [],
+      pingDue := some 5, closing := false, callbacks := 0 }
+  match startPublish c0 1 1 0 2 with
+  | some c1 =>
+    match startPublish c1 1 2 0 2 with
+    | some c2 =>
+      match settlePublish c2 1 1 4 0 0 10 with
+      | some (_, c3) =>
+        let cOff := { c3 with session := c3.session.disconnect }
+        match recoverSession cOff false true true 0 0 10 with
+        | some (cRec, replay, uncertain, _) =>
+          replay == [] && uncertain == [⟨1, 2, .puback⟩] &&
+          (startPublish cRec 1 1 0 2).isNone &&
+          (startPublish cRec 1 2 0 2).isNone &&
+          (startPublish cRec 1 2 10 2).isNone &&
+          (startPublish cRec 1 2 11 2).isSome
+        | none => false
+      | none => false
+    | none => false
+  | none => false
+
+#guard Id.run do
+  let s0 : Session := { cleanStart := false, sessionExpiry := 20, connected := true }
+  let (sw1, _) := s0.syncFilters ["up/+"]
+  let sw2 := (sw1.ackSubscribe "up/+" 1).disconnect
+  let (sw3, _) := sw2.syncFilters []
+  let (ss1, _) := s0.syncFilters ["$share/g/up/a"]
+  let ss2 := (ss1.ackSubscribe "$share/g/up/a" 1).disconnect
+  let (ss3, _) := ss2.syncFilters []
+  let some (false, swLow) :=
+      settleSubscribe sw1 "up/+" 1 1 0 false false true true false false
+    | return false
+  let some (false, ssLow) :=
+      settleSubscribe ss1 "$share/g/up/a" 1 1 0 true false true true false false
+    | return false
+  let (swLowOff, _) := swLow.disconnect.syncFilters []
+  let (ssLowOff, _) := ssLow.disconnect.syncFilters []
+  let cW : Connection := { connection with session := sw3 }
+  let cS : Connection := { connection with session := ss3 }
+  let cWLow : Connection := { connection with session := swLowOff }
+  let cSLow : Connection := { connection with session := ssLowOff }
+  return (recoverSession cW true false true 0 0).isNone &&
+    (recoverSession cS true true false 0 0).isNone &&
+    (recoverSession cW true true true 0 0).isSome &&
+    (recoverSession cS true true true 0 0).isSome &&
+    (recoverSession cWLow true false true 0 0).isNone &&
+    (recoverSession cSLow true true false 0 0).isNone &&
+    ((recoverSession cWLow true true true 0 0).map (·.2.2.2.unsubscribe) == some ["up/+"]) &&
+    ((recoverSession cSLow true true true 0 0).map (·.2.2.2.unsubscribe) == some ["$share/g/up/a"])
+
 end UPProtocol.Transport.Classic.Broker
