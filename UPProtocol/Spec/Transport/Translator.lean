@@ -339,13 +339,13 @@ def Entry.remoteEndpoint (e : Entry) : Option Endpoint :=
   | .outgoing .. => none
 
 /-- Row 7 peer-absence check for a reverse entry: true iff the entry's stored client association
-is known closed (`r.closedClients`), its stored affinity-bound association is fenced in `s.lost`,
+is known closed (`r.closedClients`), its stored client connection is fenced in `s.lost`,
 OR its stored remote client endpoint (including for a connectionless entry with `connection = none`)
 is known unreachable (`unreachableEndpoints`). -/
 def reverseClientAbsent (s : Cache) (r : Runtime) (e : Entry)
     (unreachableEndpoints : List Endpoint := []) : Bool :=
   e.draft.connection.any r.closedClients.contains ||
-    (e.draft.contract.reuse == .association && e.draft.connection.any s.lost.contains) ||
+    e.draft.connection.any s.lost.contains ||
     e.remoteEndpoint.any unreachableEndpoints.contains
 
 /-- Caller rows 1–7 for a response. Uses the contract captured on the reverse entry so an

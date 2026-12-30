@@ -4817,6 +4817,20 @@ theorem issueFailure_ok_status_before_row5_row7 (c : Contract) (s : Cache) (r : 
       w.session == 1 && w6.session == 1 && w7.session == 1
   check == some true
 
+-- Lost TCP reverse connections refuse `reverseClaim` (`.responseRefused` once, journal intact)
+-- and `Direct.issueFailure` with `.unavailable` across `.cycle`, `.bound 100`, and `.association`.
+#guard [tcp, timed, aff].all fun c =>
+  let active := activate (reserve c {} (connected c 7 1000) udpStock .accepted) 0
+  let lost := lose active 7
+  let r := connected c 8 1100
+  let rc := reverseClaim c lost r udpResp
+  ((byTenure active 0).bind (·.draft.connection)) == some 7 &&
+    errOf rc.1 == some .unavailable && rc.2.counts == [.responseRefused] &&
+    rc.2.journal == lost.journal && errOf (issueFailure c lost r failReq) == some .unavailable &&
+    errOf (reverseClaim c lost (connected c 8 1450) udpRespExpired).1 == some .deadlineExceeded &&
+    (reverseClaim c (lose active 8) r udpResp).1.isOk &&
+    (issueFailure c (lose active 8) r failReq).isOk
+
 /-- The reserved default source requires the designated negotiated image. -/
 theorem canonical_default (id : UInt16) : eventImage .canonical true id ↔ id = 0x8002 := by
   constructor
