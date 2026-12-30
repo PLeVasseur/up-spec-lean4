@@ -38,8 +38,9 @@ The engineering guides connect the model to source clauses and explain the scope
   to their transport connection (reclaiming lost incoming entries on disconnect and compaction),
   enforce optional `historyCap` bounds in `serverStep`, reject 0-byte SOME/IP-TP segments, align
   `replyBody`/`answerSlot` on `.emptyOnly` errors and bodyless failure slots, enforce caller Rows
-  1–4 ahead of Row 5 (`DeadlineExceeded`) and Row 7 (`Unavailable`) in `issueFailure`, suppress
-  late SD ACKs after NACK, and parameterize allowed direct encodings.
+  1–4 ahead of Row 5 (`DeadlineExceeded`) and Row 7 (`Unavailable`) in `issueFailure`, admit the
+  first late SD ACK after NACK for cleanup stop while suppressing duplicates, and parameterize
+  allowed direct encodings.
 - **SHM LoLa & iceoryx2 errata:**
   [LoLa](UPProtocol/Spec/Transport/LoLa.lean) and
   [Profile.LoLa](UPProtocol/Spec/Profile/Transport/LoLa.lean) preserve exposed contents and

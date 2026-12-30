@@ -4111,50 +4111,59 @@ private theorem updateIntent_keeps_clear_mono (p : Policy) (s : Journal) (st : S
   · obtain ⟨huf', hclk'⟩ := updateIntent_clock_uf p s st now (Nat.le_of_not_lt hlt)
     exact ⟨huf', hclk' ▸ Nat.le_max_left _ _⟩
 
-/-- `joinMethod` rejects timestamps below `max st.now s.clock` and always clears
-`untrustedFinite` before admitting a new method call. -/
+/-- `joinMethod` rejects timestamps below `max st.now s.clock`, clears `untrustedFinite`,
+preserves clock monotonicity, and enforces the end-to-end `effects` budget against `st.log`. -/
 theorem joinMethod_clock_and_reconcile (p : Policy) (s : Journal) (st : State) (now : Nat)
     (auth : Bool) (who : Uri) (method holders observers effects : Nat) (event : Event) :
     (now < max st.now s.clock →
       joinMethod p s st now auth who method holders observers effects event = none) ∧
     (∀ j' st',
       joinMethod p s st now auth who method holders observers effects event = some (j', st') →
-      j'.untrustedFinite = false ∧ s.clock ≤ j'.clock) := by
+      j'.untrustedFinite = false ∧ s.clock ≤ j'.clock ∧
+        st'.log.length ≤ st.log.length + effects) := by
   constructor
-  · intro hlt
-    simp [joinMethod, guard, Nat.not_le.mpr hlt]
+  · intro hlt; simp [joinMethod, guard, Nat.not_le.mpr hlt]
   · intro j' st' hok
     unfold joinMethod at hok
     by_cases hle : max st.now s.clock ≤ now
     · simp only [guard, hle, ↓reduceIte, bind, Option.bind, pure] at hok
-      cases hm : handleMethod p (updateIntent p s st none now).2 auth who method holders observers
-          effects event with
+      have ⟨huf0, hclk0⟩ := updateIntent_clock_uf p s st now hle
+      generalize updateIntent p s st none now = p0 at hok huf0 hclk0
+      rcases p0 with ⟨j0, s0⟩
+      cases hm : handleMethod p s0 auth who method holders observers effects event with
       | none => simp [hm] at hok
       | some s1 =>
         simp only [hm] at hok
-        have hj : j' = (updateIntent p (updateIntent p s st none now).1 s1 none now).1 :=
-          (congrArg Prod.fst (Option.some.inj hok)).symm
-        rw [hj]
-        obtain ⟨huf0, hclk0⟩ := updateIntent_clock_uf p s st now hle
-        obtain ⟨huf1, hclk1⟩ := updateIntent_keeps_clear_mono p _ s1 now huf0
-        exact ⟨huf1, Nat.le_trans (hclk0 ▸ Nat.le_max_left _ _) hclk1⟩
-    · simp [guard, hle, failure, bind, Option.bind] at hok
+        have ⟨huf1, hclk1⟩ := updateIntent_keeps_clear_mono p j0 s1 now huf0
+        generalize updateIntent p j0 s1 none now = p1 at hok huf1 hclk1
+        rcases p1 with ⟨j1, s2⟩
+        have hclk := Nat.le_trans (hclk0 ▸ Nat.le_max_left _ _) hclk1
+        by_cases hbud : s2.log.length ≤ st.log.length + effects
+        · simp only [hbud, ↓reduceIte] at hok
+          split at hok <;> split at hok <;>
+            (rcases Prod.mk.inj (Option.some.inj hok) with ⟨rfl, rfl⟩; exact ⟨huf1, hclk, hbud⟩)
+        · simp [hbud, failure, Alternative.failure] at hok
+    · simp [guard, hle, failure, Alternative.failure, bind, Option.bind] at hok
 
--- Concrete regression guards for direct-holder stops, reboot clock floor, and reconciliation:
+-- Concrete regression guards for direct-holder stops, reboot clock floor, reconciliation,
+-- `joinMethod` `.leaveUri` stop debt (v3/v4 live/post-reboot), and end-to-end `effects` budget:
 #guard
   let t0 := 1800000000000
+  let init : Journal := ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
   let pOrd : Policy := { version := .v4, orderedPeer := true, indefinite := false }
   let pUnord : Policy := { version := .v4, orderedPeer := false, indefinite := true }
+  let pV3 : Policy := { version := .v3, orderedPeer := true, indefinite := false }
   let direct7 : Uri := ⟨"b", 7, 1, 1, 0⟩
-  -- Direct survivor blocks no-client withdrawal in handleSupersededStart.
-  let s1 := run pUnord [.joinUri 7 direct7 {}, .join 1 {}, .leave 1, .join 2 {}, .leave 2,
-    .reply 2 .confirmed, .reply 0 (Reply.ok pUnord .active)]
+  let u1 : Uri := ⟨"a", 1, 1, 1, 0⟩
+  let u2 : Uri := ⟨"a", 2, 1, 1, 0⟩
+  -- Direct survivor blocks no-client withdrawal in handleSupersededStart even with lastStopConfirmed.
+  let s1 := run pUnord [.join 1 {}, .leave 1, .reply 1 .confirmed, .joinUri 7 direct7 {},
+    .reply 0 (Reply.ok pUnord .active)]
   -- Direct survivor leaving last releases live confirmed peer lease.
   let s2 := run pOrd [.tick t0, .joinUri 7 direct7 {}, .join 1 {}, .peer 0,
     .reply 0 (Reply.ok pOrd .active), .leave 1, .leave 7]
   -- leaveIntent after trusted reboot at t0+5001 ages expired peer holder instead of resurrecting.
   let sub3Ok :=
-    let init : Journal := ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
     let st1 := run pOrd [.tick t0, .joinUri 7 direct7 {}, .join 1 { expiry := some (t0 + 5000) }]
     let (j1, st2) := ageIntent pOrd init st1 t0
     (reserveRelay pOrd j1 t0 6 6 .start).any fun j2 =>
@@ -4165,19 +4174,51 @@ theorem joinMethod_clock_and_reconcile (p : Policy) (s : Journal) (st : State) (
         jAfter.demand.isNone && jAfter.debt != some .start && stAfter.holders.isEmpty
   -- joinMethod reconciles untrusted reboot before admitting new finite subscriber.
   let sub4Ok :=
-    let init : Journal := ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
     let st1 := run pOrd [.tick t0, .join 1 { expiry := some (t0 + 5000) }]
     let (j1, st2) := ageIntent pOrd init st1 t0
     (reserveRelay pOrd j1 t0 6 6 .start).any fun j2 =>
       (restoreBoot j2 true false 2 (t0 + 2000) 1).any fun jBoot =>
-        let who : Uri := ⟨"a", 2, 1, 1, 0⟩
-        let ev := Event.joinWire 2 (some who) (some (1800000006, 0)) none
-        (joinMethod pOrd jBoot (step pOrd st2 .restart) (t0 + 2000) true who 1 8 8 8 ev).any
+        let ev := Event.joinWire 2 (some u2) (some (1800000006, 0)) none
+        (joinMethod pOrd jBoot (step pOrd st2 .restart) (t0 + 2000) true u2 1 8 8 8 ev).any
           fun (jAfter, stAfter) =>
             !jAfter.untrustedFinite && stAfter.read 2 == .pending &&
               (ageIntent pOrd jAfter stAfter (t0 + 2000)).2.read 2 == .pending
-  s1.read 7 == .active && !s1.calls.any (·.kind == .stop) &&
+  -- A1: v4 live & post-reboot (.indefinite lease) unsubscribe while .start is pending.
+  let v4LeaveOk :=
+    let (j1, st1) := ageIntent pOrd init (run pOrd [.tick t0, .joinUri 1 u1 {}]) t0
+    (reserveRelay pOrd j1 t0 6 6 .start).any fun j2 =>
+      (joinMethod pOrd j2 st1 t0 true u1 2 8 8 8 (.leaveUri u1)).any (fun (jo, so) =>
+        so.holders.isEmpty && so.calls.map Call.kind == [.stop] &&
+          jo.debt == some .stop && (reserveRelay pOrd jo t0 6 6 .stop).isSome) &&
+      (restoreBoot j2 true false 2 (t0 + 2000) 1).any fun jb =>
+        let (ja, sa) := ageIntent pOrd jb (step pOrd st1 .restart) (t0 + 2000)
+        (reserveRelay pOrd ja (t0 + 2000) 6 6 .start).any fun jp =>
+          jp.leaseBound == .indefinite &&
+            (joinMethod pOrd jp sa (t0 + 2000) true u1 2 8 8 8 (.leaveUri u1)).any fun (jo, so) =>
+              so.holders.isEmpty && jo.debt == some .stop &&
+                (reserveRelay pOrd jo (t0 + 2000) 6 6 .stop).isSome
+  -- A1: v3 pending-cancel with surviving holder preserves stop debt.
+  let v3LeaveOk :=
+    let (j1, st1) := ageIntent pV3 init (run pV3 [.tick t0, .joinUri 1 u1 {}, .joinUri 2 u2 {}]) t0
+    (reserveRelay pV3 j1 t0 6 6 .start).any fun j2 =>
+      (joinMethod pV3 j2 st1 t0 true u2 2 8 8 8 (.leaveUri u2)).any fun (jo, so) =>
+        so.holders.length == 1 && so.calls.map Call.kind == [.stop] &&
+          jo.demand == some {} && jo.debt == some .stop && (reserveRelay pV3 jo t0 6 6 .stop).isSome
+  -- A2: aging expiry (4 effects) + join (5 effects) = 9 total rejected at effects=5 and 8, ok at 9.
+  let budgetOk :=
+    let p4i : Policy := { pOrd with indefinite := true }
+    let (j1, st1) := ageIntent p4i init
+      (run p4i [.tick t0, .joinUri 1 u1 { expiry := some (t0 + 5000) }]) t0
+    (reserveRelay p4i j1 t0 6 6 .start).any fun j2 =>
+      let st2 := step p4i (step p4i st1 (.peer 0)) (.reply 0 (Reply.ok p4i .active))
+      let j3 := confirmEffect j2 (.ordered true) t0 0 (some p4i.topic) {}
+      let ev := Event.joinWire 2 (some u2) none none
+      (joinMethod p4i j3 st2 (t0 + 5001) true u2 1 8 8 5 ev).isNone &&
+        (joinMethod p4i j3 st2 (t0 + 5001) true u2 1 8 8 8 ev).isNone &&
+        (joinMethod p4i j3 st2 (t0 + 5001) true u2 1 8 8 9 ev).any fun (_, so) =>
+          so.log.length == st2.log.length + 9
+  s1.lastStopConfirmed && s1.read 7 == .active && s1.next == 2 && !s1.calls.any (·.kind == .stop) &&
     s2.holders.isEmpty && s2.calls.map Call.kind == [.stop] &&
-    sub3Ok && sub4Ok
+    sub3Ok && sub4Ok && v4LeaveOk && v3LeaveOk && budgetOk
 
 end UPProtocol.Execution.Subscription.Causal

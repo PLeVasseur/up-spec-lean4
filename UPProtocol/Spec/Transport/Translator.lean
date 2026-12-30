@@ -286,6 +286,7 @@ def judge (c : Contract) (s : Cache) (ctx : Context) (w : Wire) : Decision :=
       if c.server != ctx.server || ids.service != w.service then .silent .service
       else if ids.major != w.major then .reply 8
       else if c.kind != .request || ids.resource != w.resource then .reply 3
+      else if c.reuse == .association && ctx.association.isNone then .silent .identity
       else match client, c.input.decode w.body with
         | none, _ => .silent .identity
         | _, none => .silent .body
@@ -338,11 +339,13 @@ def Entry.remoteEndpoint (e : Entry) : Option Endpoint :=
   | .outgoing .. => none
 
 /-- Row 7 peer-absence check for a reverse entry: true iff the entry's stored client association
-is known closed (`r.closedClients`) OR its stored remote client endpoint (including for a
-connectionless entry with `connection = none`) is known unreachable (`unreachableEndpoints`). -/
-def reverseClientAbsent (r : Runtime) (e : Entry)
+is known closed (`r.closedClients`), its stored affinity-bound association is fenced in `s.lost`,
+OR its stored remote client endpoint (including for a connectionless entry with `connection = none`)
+is known unreachable (`unreachableEndpoints`). -/
+def reverseClientAbsent (s : Cache) (r : Runtime) (e : Entry)
     (unreachableEndpoints : List Endpoint := []) : Bool :=
   e.draft.connection.any r.closedClients.contains ||
+    (e.draft.contract.reuse == .association && e.draft.connection.any s.lost.contains) ||
     e.remoteEndpoint.any unreachableEndpoints.contains
 
 /-- Caller rows 1–7 for a response. Uses the contract captured on the reverse entry so an
@@ -363,7 +366,7 @@ def reversePreflight (c : Contract) (s : Cache) (r : Runtime) (m : Message)
       (!orig.lossDeclared && m.trace.isSome) then throw .outOfRange
   let some w := reverseWire orig e.draft.wire m | throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
-  if reverseClientAbsent r e unreachableEndpoints then throw .unavailable
+  if reverseClientAbsent s r e unreachableEndpoints then throw .unavailable
   return (e,w)
 
 /-- Single RV6/RV11 count on refusal. A successful claim retains the original endpoint key. -/
@@ -785,7 +788,7 @@ def issueFailure (c : Contract) (s : Cache) (r : Runtime) (m : Message)
           m.payload allowedEncodings
     | throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
-  if reverseClientAbsent r e unreachableEndpoints then throw .unavailable
+  if reverseClientAbsent s r e unreachableEndpoints then throw .unavailable
   return (w,store s { e with phase := .reverseOffer w })
 
 /-- Admit the actual event once, before any copies or segments can escape. -/

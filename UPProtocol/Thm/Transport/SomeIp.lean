@@ -1263,7 +1263,7 @@ theorem reverse_connectionless_unreachable_refused (c : Contract) (s : Cache) (r
     (hWire : reverseWire c e.draft.wire m = some w) (hFresh : m.fresh r.now = true)
     (hUnreach : rk.remote ∈ unreachable) :
     reverseClaim c s r m unreachable = (.error .unavailable, count s .responseRefused) := by
-  have hAbsent : reverseClientAbsent r e unreachable = true := by
+  have hAbsent : reverseClientAbsent s r e unreachable = true := by
     simp [reverseClientAbsent, Entry.remoteEndpoint, hKey, hConn, hUnreach]
   have hKindBne : (m.kind != .response) = false := by rw [hKind]; rfl
   have hTraceOk : (!c.lossDeclared && m.trace.isSome) = false := by
@@ -4082,28 +4082,32 @@ theorem duplicate_before_mint (c : Contract) (s : Cache) (r : Runtime) (w : Wire
                   | true => simp [h7] at h
                   | false =>
                     simp only [h7, Bool.false_eq_true, ↓reduceIte] at h
-                    cases hcl : c.clients.find? (fun x => x.id == w.client && x.remote == r.ctx.remote) with
-                    | none => simp [hcl] at h
-                    | some cx =>
-                      cases hbd : c.input.decode w.body with
-                      | none => simp [hcl, hbd] at h
-                      | some bd =>
-                        simp only [hcl, hbd] at h
-                        cases hrep : (kv.connection.any s.lost.contains ||
-                            s.pending.any (·.key == .incoming kv) || (find s (.incoming kv)).isSome)
-                        case true => simp [hrep] at h
-                        case false =>
-                          simp only [hrep, Bool.false_eq_true, ↓reduceIte] at h
-                          cases hfull : full s
-                          case true => simp [hfull] at h
+                    cases hassoc : (c.reuse == .association && r.ctx.association.isNone) with
+                    | true => simp [hassoc] at h
+                    | false =>
+                      simp only [hassoc, Bool.false_eq_true, ↓reduceIte] at h
+                      cases hcl : c.clients.find? (fun x => x.id == w.client && x.remote == r.ctx.remote) with
+                      | none => simp [hcl] at h
+                      | some cx =>
+                        cases hbd : c.input.decode w.body with
+                        | none => simp [hcl, hbd] at h
+                        | some bd =>
+                          simp only [hcl, hbd] at h
+                          cases hrep : (kv.connection.any s.lost.contains ||
+                              s.pending.any (·.key == .incoming kv) || (find s (.incoming kv)).isSome)
+                          case true => simp [hrep] at h
                           case false =>
-                            simp only [hfull, Bool.false_eq_true, ↓reduceIte] at h
-                            cases h
-                            cases hc : k.connection with
-                            | none => rfl
-                            | some n =>
-                              simp only [hc, Option.any_some, Bool.or_eq_false_iff] at hrep
-                              simp only [Option.all_some, hrep.1.1, Bool.not_false]
+                            simp only [hrep, Bool.false_eq_true, ↓reduceIte] at h
+                            cases hfull : full s
+                            case true => simp [hfull] at h
+                            case false =>
+                              simp only [hfull, Bool.false_eq_true, ↓reduceIte] at h
+                              cases h
+                              cases hc : k.connection with
+                              | none => rfl
+                              | some n =>
+                                simp only [hc, Option.any_some, Bool.or_eq_false_iff] at hrep
+                                simp only [Option.all_some, hrep.1.1, Bool.not_false]
   have hblk : blocked c (compactReleases s r.now) (.incoming k) r.now = true := by
     have hrel :
         (compactReleases s r.now).releases.any
@@ -4314,7 +4318,7 @@ theorem no_request_no_failure (c : Contract) (s : Cache) (r : Runtime) (m : Mess
                   | true => simp [hf] at h; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
                   | false =>
                     simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
-                    cases ha : reverseClientAbsent r e with
+                    cases ha : reverseClientAbsent s r e with
                     | true => simp [ha] at h; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
                     | false => simp [ha] at h
                 | some st =>
@@ -4325,7 +4329,7 @@ theorem no_request_no_failure (c : Contract) (s : Cache) (r : Runtime) (m : Mess
                     | true => simp [hf] at h; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
                     | false =>
                       simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
-                      cases ha : reverseClientAbsent r e with
+                      cases ha : reverseClientAbsent s r e with
                       | true => simp [ha] at h; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
                       | false => simp [ha] at h
                   | false =>
@@ -4335,7 +4339,7 @@ theorem no_request_no_failure (c : Contract) (s : Cache) (r : Runtime) (m : Mess
                       | true => simp [hf] at h; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
                       | false =>
                         simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
-                        cases ha : reverseClientAbsent r e with
+                        cases ha : reverseClientAbsent s r e with
                         | true => simp [ha] at h; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
                         | false => simp [ha] at h
                     · cases hf : (!m.fresh r.now) with
@@ -4343,7 +4347,7 @@ theorem no_request_no_failure (c : Contract) (s : Cache) (r : Runtime) (m : Mess
                         simp [hf] at h ⊢; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
                       | false =>
                         simp only [hf, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                        cases ha : reverseClientAbsent r e with
+                        cases ha : reverseClientAbsent s r e with
                         | true =>
                           simp [ha] at h ⊢; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
                         | false => simp [ha] at h
@@ -4759,7 +4763,30 @@ theorem issueFailure_ok_status_before_row5_row7 (c : Contract) (s : Cache) (r : 
     let pbAllowed :=
       (prepareDirect dPb (runtime 1000) pbReq table online 4).isOk == false &&
       (prepareDirect dPb (runtime 1000) pbReq table online 4 [1, 4, 5]).isOk == true
-    return row4Before7 && row4Before5 && bodylessOk && traceSym &&
+    -- A3: lost affinity-bound conn 1 + reconnect conn 2 (same Client/Session ID): timely bodyless
+    -- failure and reversePreflight for req 1 refuse `.unavailable`, stale reports timeout, conn 2 ok.
+    let dSrvReconn ← setup (connect (lose srv1.cache 1) 2)
+    let srvReconn ← dispatchUnit dSrvReconn table (runAt 2 1000) online .canonical 0 none w1 false .accepted
+    let e2 ← byTenure srvReconn.cache 1
+    let staleBodyless := { bodylessErr with id := staleOk.id, ttl := some 50 }
+    let bodylessErr2 := { bodylessErr with requestId := some e2.draft.request.id }
+    let lostRow7 :=
+      (match issueFailure aff srvReconn.cache (runAt 2 1000) bodylessErr with
+        | .error .unavailable => true | _ => false) &&
+      (match reversePreflight aff srvReconn.cache (runAt 2 1000) okResp with
+        | .error .unavailable => true | _ => false) &&
+      (match issueFailure aff srvReconn.cache (runAt 2 1006) staleBodyless with
+        | .error .deadlineExceeded => true | _ => false) &&
+      (match issueFailure aff srvReconn.cache (runAt 2 1000) bodylessErr2 with
+        | .ok (w, _) => w.kind == 0x80 && w.body.isEmpty | _ => false)
+    -- A4: missing `ctx.association` under `.association` reuse refused; endpoint-only still admitted.
+    let noAssoc := runtime 1000
+    let missingAssocRefused :=
+      judge aff srv1.cache noAssoc.ctx w1 == .silent .identity &&
+      (serverStep aff srv1.cache noAssoc w1 .accepted).next == srv1.cache.next &&
+      (serverStep aff {} noAssoc w1 .accepted).pending.isEmpty &&
+      (serverStep method {} noAssoc incoming .accepted).next == 1
+    return row4Before7 && row4Before5 && bodylessOk && traceSym && lostRow7 && missingAssocRefused &&
       scLost.releases.isEmpty && w1.session == 1 && w2.session == 1 &&
       srv2.cache.counts.isEmpty && compacted.releases.isEmpty &&
       errParity && tpZeroRefused && pbAllowed

@@ -17,7 +17,8 @@ codec round-trip, full `L`-byte region retention, lossless atomic pool writer su
 
 ## Main definitions
 
-`MetadataDecoder`, `profileLimits`, `checkLimitsForHandle`, `BoundChannel`, `physical`,
+`MetadataDecoder`, `profileLimits`, `minLayoutEnd`, `checkLimitsForHandle`, `BoundChannel`,
+`physical`,
 `library`, `Refusal`, `CheckedPull`, `receive`, `selfAdmission`, `TransmitPhase`,
 `Tenure`, `MappedPool`, `authorized`, `TransmitState`, `PhysicalObservation`, `shortenTransmit`,
 `linked`, `wipeUnsent`, `MappedPool.step`, `MappedPool.advance`,
@@ -124,6 +125,13 @@ def mapped (r : Limits) (headerBase base len : Nat) : Bool :=
     0 < base && len > 0 && len ≤ r.objectMax && base + (len - 1) ≤ r.addressMax &&
     (headerBase + 39 < base || base + (len - 1) < headerBase)
 
+/-- Minimum inclusive top address admitting both a non-null 8-byte-aligned 40-byte user header
+and a non-null disjoint `len`-byte region in either order: header at `8` followed by region at
+`48` (`47 + len`), or region at `1` followed by header at the next multiple of `8` strictly
+above `len` (`(len / 8 + 1) * 8 + 39`). -/
+def minLayoutEnd (len : Nat) : Nat :=
+  min (47 + len) ((len / 8 + 1) * 8 + 39)
+
 /-- Shared setup pairing check tying iceoryx2 physical limits to an admitted route handle:
 alignment must match `h.route.alignment` (and be a valid power of two `< 2^64`), payload
 bound must match `h.route.maxBytes`, and metadata limit must be positive. Limits whose object
@@ -138,8 +146,7 @@ def checkLimitsForHandle (r : Limits) (h : Handle) :
     some .extent
   else if h.route.storage != .zeroCopy then some .extent
   else if !r.coherent || !representable r then some .width
-  -- Placing the header at zero and the region at 40 minimizes the final address.
-  else if 39 + (r.metadata + r.payload + r.alignment - 1) > r.addressMax then some .extent
+  else if minLayoutEnd (r.metadata + r.payload + r.alignment - 1) > r.addressMax then some .extent
   else none
 
 /-- Physical admission exports only metadata and a length under mandatory profile limits. -/

@@ -1499,8 +1499,8 @@ theorem geometry_controls :
     setupOk { wide with addressMax := 2^65 - 1, metadata := 2^64 - 40 } = false ∧
     setupOk { wide with addressMax := 2^65 - 1, metadata := 2^64 - 41 } = true ∧
     setupOk { wide with metadata := 2^64 - 41 } = false ∧
-    setupOk { wide with metadata := 2^64 - 78 } = false ∧
-    setupOk { wide with metadata := 2^64 - 79 } = true ∧
+    setupOk { wide with metadata := 2^64 - 79 } = false ∧
+    setupOk { wide with metadata := 2^64 - 80 } = true ∧
     setupOk { e03Limits with alignmentMax := 4 } = false ∧
     setupOk { e03Limits with objectMax := 54 } = false ∧
     grantOk { unsignedAt 182 with objectMax := 55 } 64 128 = true ∧
@@ -1934,15 +1934,29 @@ theorem grant_skips_interest (ph : ProfileHandle) (decode : MetadataDecoder)
   rw [eq, shared] at free
   cases congrArg ZeroCopy.Cell.owner (Option.some.inj free)
 
-/-- A channel's address space can contain the header and a maximum-length region
-simultaneously. The last address, rather than the byte count, must fit. -/
+/-- A channel's address space admits at least one valid non-null, 8-byte-aligned disjoint
+placement of the 40-byte user header and a maximum-length byte region (`minLayoutEnd`). -/
 theorem channel_fits_both (ch : BoundChannel) :
-    39 + (ch.limits.metadata + ch.limits.payload + ch.limits.alignment - 1) ≤
-      ch.limits.addressMax := by
+    let len := ch.limits.metadata + ch.limits.payload + ch.limits.alignment - 1
+    minLayoutEnd len ≤ ch.limits.addressMax ∧
+      ∃ hb base, mapped ch.limits hb base len = true := by
   have ok := ch.limitsMatched
   unfold checkLimitsForHandle at ok
   repeat' first | contradiction | split at ok
-  exact Nat.le_of_not_lt (by assumption)
+  rename_i h1 h2 _ h4 h5
+  have hEnd := Nat.le_of_not_lt h5
+  refine ⟨hEnd, ((ch.limits.metadata + ch.limits.payload + ch.limits.alignment - 1) / 8 + 1) * 8,
+    1, ?_⟩
+  simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false, bne_iff_ne, beq_iff_eq,
+    decide_eq_true_eq, not_or] at h1 h2 h4
+  have hAlign : 0 < ch.limits.alignment := by have := h1.1.2; simp [alignmentOk] at this; omega
+  have hObj : ch.limits.metadata + ch.limits.payload + ch.limits.alignment - 1 ≤
+      ch.limits.objectMax := by
+    simp only [representable, Bool.and_eq_true, decide_eq_true_eq] at h4
+    exact h4.2.1.1.2
+  simp only [minLayoutEnd] at hEnd
+  simp only [mapped, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq]
+  omega
 
 /-- Inclusive endpoint checks enforce non-null bases and exclude every shared byte in either
 placement order. -/
@@ -2284,12 +2298,24 @@ orders still round-trip. -/
 theorem disjoint_controls :
     setupOk (unsignedAt 63) = false ∧
     setupOk (unsignedAt 93) = false ∧
+    setupOk (unsignedAt 94) = false ∧
+    setupOk (unsignedAt 95) = true ∧
     grantOk (unsignedAt 94) 0 40 = false ∧
+    grantOk (unsignedAt 95) 56 1 ∧
     grantOk (unsignedAt 102) 8 48 ∧
-    setupOk { e03Limits with addressMax := 94 } = false ∧
+    setupOk { e03Limits with addressMax := 95 } = false ∧
     aliasDenied 128 128 ∧ aliasDenied 128 167 ∧ aliasDenied 128 74 ∧
     adjacentRoundTrip 128 168 ∧ adjacentRoundTrip 128 73 := by
   decide +kernel
+
+-- A5: `unsignedAt 94` refused at `bind` (`.extent`); `unsignedAt 95` binds and grants at `(56, 1)`.
+#guard
+  (match BoundChannel.bind e03SendHandle (unsignedAt 94) e03PrefixedDecoder with
+    | .error .extent => true | _ => false) &&
+  (match BoundChannel.bind e03SendHandle (unsignedAt 95) e03PrefixedDecoder with
+    | .ok ch => (ZeroCopy.initial ch.handle).any fun p =>
+        (ch.grantTransmit p 56 1 16 32 e03RequestMsg).isOk
+    | .error _ => false)
 
 private def checkPlacement (p : MappedPool) : Bool :=
   let tryAt := fun hb base =>
@@ -2674,7 +2700,7 @@ theorem channel_binding_iff (h : ProfileHandle) (r : Limits) (decode : MetadataD
       r.alignment = h.core.route.alignment ∧ alignmentOk r.alignment = true ∧
       r.alignment < 2^64 ∧ r.payload = h.core.route.maxBytes ∧ 0 < r.metadata ∧
       h.core.route.storage = .zeroCopy ∧ r.coherent = true ∧ representable r = true ∧
-      39 + (r.metadata + r.payload + r.alignment - 1) ≤ r.addressMax := by
+      minLayoutEnd (r.metadata + r.payload + r.alignment - 1) ≤ r.addressMax := by
   have iff : (∃ ch, BoundChannel.bind h r decode = .ok ch) ↔
       checkLimitsForHandle r h.core = none := by
     unfold BoundChannel.bind

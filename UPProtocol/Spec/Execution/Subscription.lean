@@ -1603,15 +1603,23 @@ def handleMethod (p : Policy) (s : State) (authenticated : Bool) (who : Uri)
   return next
 
 /-- Coupled method dispatch that reconciles durable journal state (`updateIntent` at
-`now ≥ max st.now s.clock`) before running `handleMethod` and re-updating intent afterward,
-preventing post-reboot finite-subscriber erasure, stale pre-boot grant reuse, and `seq` lag. -/
+`now ≥ max st.now s.clock`) before running `handleMethod`, carries any pre-departure
+`peerDeparture` stop decision on `.leaveUri` into the post-method journal update once, and
+enforces the end-to-end `effects` budget against `st.log.length`. -/
 def joinMethod (p : Policy) (s : Journal) (st : State) (now : Nat) (authenticated : Bool)
     (who : Uri) (method holders observers effects : Nat) (event : Event) :
     Option (Journal × State) := do
   guard (max st.now s.clock ≤ now)
   let (j0, s0) := updateIntent p s st none now
   let s1 ← handleMethod p s0 authenticated who method holders observers effects event
-  return updateIntent p j0 s1 none now
+  let (j1, s2) := updateIntent p j0 s1 none now
+  guard (s2.log.length ≤ st.log.length + effects)
+  if (match event with | .leaveUri u => peerDeparture p s0 (p.canonicalCallerUri u) | _ => false) &&
+      j0.debt != some .stop && j1.debt != some .stop then
+    return ({ j1 with command := j0.command + 1, outbox := [], debt := some .stop },
+      { s2 with established := none, remoteStatus := .off })
+  else
+    return (j1, s2)
 
 /-- Recover the full call and encode its concrete relay from the durable attempt. -/
 def pendingCall (p : Policy) (s : Journal) (a : Attempt) : Option (Call × Relay) := do
