@@ -1379,14 +1379,16 @@ private def oneByte := agreement 1 1 [⟨0,1⟩]
 -- The exact common bytes can be emitted on native Value, Failed and Control paths.
 private def response (result : Nat) (status : UCode) (kind : Nat) : Reply :=
   ⟨0xd3bf92a1,0x7bf89893,sent,result,status,kind⟩
-#guard (Native.emitReply padded (response 0 .ok 0) (some (wv04.drop 48))).toOption == some wv04
+#guard (Native.emitReply padded (response 0 .ok 0) (some (wv04.drop 48))).toOption ==
+  some (wv04.take 48 ++ Native.emitNative padded.expected (some (wv04.drop 48)))
 #guard (Native.emitReply padded (response 1 .invalidArgument 0) none).toOption == some wv05
 #guard (Native.emitReply padded (response 2 .aborted 1) none).toOption == some wv07
 #guard (Native.emitReply padded (response 3 .aborted 2) none).toOption == some wv08
 #guard (Native.emitReply padded (response 0 .ok 0) none).toOption.isNone
 #guard (Native.emitReply padded (response 1 .ok 0) none).toOption.isNone
 #guard (Native.emitValue padded ⟨0x75b13ae9,0x010203040506,0x0708090a,
-  0x000102030406,true⟩ false (wv01.drop 32)).2.toOption == some wv01
+  0x000102030406,true⟩ false (wv01.drop 32)).2.toOption ==
+  some (wv01.take 32 ++ Native.emitNative padded.expected (some (wv01.drop 32)))
 
 -- Counters are checked before narrowing and reservations are consumed once.
 private def sender : Sender := ⟨0x7bf89893,0,8,0,false⟩

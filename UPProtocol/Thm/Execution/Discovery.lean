@@ -1588,25 +1588,60 @@ so it implies agreement after filtering either side at any subsequent time. -/
 def Link.Aligned (l : Link) : Prop :=
   ∀ k : Uri, k.host ≠ "" → l.sender.advertised k = slice l.writer k l.parent
 
-/-- Suppression and failures preserve history. Effective sends update only the transmitted key. -/
+private theorem propagate_remove_error_parent {p p' : Registry} {w : Writer} {t recv : Nat}
+    {bound : Option Nat} {u : Uri} {c : UCode}
+    (h : propagateDelayed w t bound recv p (.remove u) = (.error c, p')) : p' = p := by
+  unfold propagateDelayed at h
+  cases hw : w.directChild with
+  | false =>
+    simp only [hw, Bool.not_false, ↓reduceIte, Prod.mk.injEq] at h
+    exact h.2.symm
+  | true =>
+    simp only [hw, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    have hf : (replicate true w recv (some 0) [⟨u, none⟩] p).1 = .error c := congrArg Prod.fst h
+    have hs : (replicate true w recv (some 0) [⟨u, none⟩] p).2 = p' := congrArg Prod.snd h
+    rw [← hs]
+    unfold replicate at hf ⊢
+    dsimp only at hf ⊢
+    split at hf <;> simp_all only [Bool.true_or, ↓reduceIte]
+    split at hf <;> simp_all
+
+/-- Suppression and failures preserve history. Effective sends (including idempotent `.remove`
+convergence on `.notFound`) update only the transmitted key. -/
 theorem transmit_aligned (l : Link) (h : l.Aligned) (t recv : Nat) (bound : Option Nat)
     (u : Uri) : (l.transmit t bound recv u).Aligned := by
   unfold Link.transmit
   dsimp only
   split
   · exact h
-  split
-  · exact h
-  next d hd =>
-    split
-    · exact h
-    next p hp =>
-      intro k qual
-      by_cases same : k = d.key
-      · simp [applyAdvertisedDelta, same]
-      · simp only [applyAdvertisedDelta, beq_eq_false_iff_ne.mpr same, Bool.false_eq_true,
-          ↓reduceIte]
-        exact (h k qual).trans (propagate_other_key qual same hp).symm
+  cases hc : l.sender.change l.sender t (exportKey l.sender.site.host u) with
+  | none => exact h
+  | some d =>
+    cases hpr : propagateDelayed l.writer t bound recv l.parent d with
+    | mk res p =>
+      simp only [hpr]
+      cases res with
+      | ok _ =>
+        intro k qual
+        by_cases same : k = d.key
+        · simp [applyAdvertisedDelta, same]
+        · simp only [applyAdvertisedDelta, beq_eq_false_iff_ne.mpr same, Bool.false_eq_true,
+            ↓reduceIte]
+          exact (h k qual).trans (propagate_other_key qual same hpr).symm
+      | error code =>
+        cases d with
+        | put r => exact h
+        | remove rk =>
+          cases code with
+          | notFound =>
+            intro k qual
+            by_cases same : k = rk
+            · simp [applyAdvertisedDelta, Delta.key, same]
+            · simp only [applyAdvertisedDelta, Delta.key, beq_eq_false_iff_ne.mpr same,
+                Bool.false_eq_true, ↓reduceIte]
+              rw [propagate_remove_error_parent hpr]
+              exact h k qual
+          | _ => exact h
 
 /-- The invariant survives any finite sequence of calculation times, bounds and receipt times,
 including repeated keys, rejected writes, subsecond suppression, and later removals. -/
@@ -2165,13 +2200,19 @@ theorem replicate_advertised_local (s : Registry) (w : Writer) (atomic : Bool) (
   simp only [replicate]
   (repeat' split) <;> first | exact ⟨rfl, rfl⟩ | exact commit_advertised s _ _ _ _ parent
 
-/-- A failed propagation, including withholding a subsecond delta, leaves both peers intact. -/
+/-- A failed propagation (other than idempotent `.remove` convergence on `.notFound`),
+including withholding a subsecond delta, leaves both peers intact. -/
 theorem failed_transmission (l : Link) (t recv : Nat) (bound : Option Nat) (k : Uri)
     (d : Delta) (c : UCode) (p : Registry)
     (work : l.sender.change l.sender t (exportKey l.sender.site.host k) = some d)
-    (fail : propagateDelayed l.writer t bound recv l.parent d = (.error c, p)) :
+    (fail : propagateDelayed l.writer t bound recv l.parent d = (.error c, p))
+    (hNotConv : ∀ k', d = .remove k' → c ≠ .notFound) :
     l.transmit t bound recv k = l := by
-  simp [Link.transmit, work, fail]
+  cases d with
+  | put _ => simp [Link.transmit, work, fail]
+  | remove rk =>
+    have hne : c ≠ .notFound := hNotConv rk rfl
+    cases c <;> first | exact absurd rfl hne | simp [Link.transmit, work, fail]
 
 /-- Interleaving pushes between transmissions preserves exact parent-slice correspondence. -/
 theorem push_preserves_alignment (l : Link) (h : l.Aligned) (w : Writer) (t : Nat)
@@ -3369,15 +3410,17 @@ theorem pull_withdrawal (l : Link) (q : Sync) (n : Nat) (r : Refresh) (k : Uri) 
         k ∈ l.sender.restored l.writer n (l.pull q n r).parent := by
   simp [Link.pull, Link.observed, List.mem_eraseDups]
 
-/-- A release witness is either a paired read showing absence or a successful send of
-this key. A mere attempt, another key's delivery and any local commit are insufficient. -/
+/-- A release witness is either a paired read showing absence, a successful send of this key,
+or idempotent `.remove` convergence when the parent already reports `.notFound`. A mere attempt,
+another key's delivery and any local commit are insufficient. -/
 def Link.Confirmation (l : Link) (k : Uri) : Link.Event → Prop
   | .write .. | .read .. => False
   | .pull q n r => slice l.writer k (l.pull q n r).parent = []
   | .send t b recv u =>
     ∃ d p, d.key = k ∧
       l.sender.change l.sender t (exportKey l.sender.site.host u) = some d ∧
-      propagateDelayed l.writer t b recv l.parent d = (.ok (), p) ∧
+      (propagateDelayed l.writer t b recv l.parent d = (.ok (), p) ∨
+        (d = .remove k ∧ propagateDelayed l.writer t b recv l.parent d = (.error .notFound, p))) ∧
       l.transmit t b recv u =
         { l with parent := p, sender := applyAdvertisedDelta l.sender l.writer d p }
 
@@ -3407,18 +3450,64 @@ theorem withdrawal_step (l : Link) (k : Uri) (e : Link.Event)
       · exact Or.inr empty
       · exact Or.inl ((pull_withdrawal l q n r k).mpr (.inl ⟨due, empty⟩))
     | send t b recv u =>
-      simp only [Link.Confirmation, Link.transmit]
-      split
-      · exact Or.inl due
-      split
-      · exact Or.inl due
-      next d hd =>
-        split
-        · exact Or.inl due
-        next p ok =>
-          by_cases same : k = d.key
-          · exact Or.inr ⟨d, p, same.symm, hd, ok, rfl⟩
-          · exact Or.inl ((confirmed_discharge _ _ _ _ _).mpr ⟨due, same⟩)
+      dsimp only
+      cases hskip : (l.sender.site.parent != some l.parent.site.host ||
+          !((l.sender.upward.any (·.key == exportKey l.sender.site.host u) ||
+            l.sender.withdrawals.contains (exportKey l.sender.site.host u)) ||
+            ((l.sender.sent (exportKey l.sender.site.host u)).any
+              (fun r => r.invoked ≤ t && !current t r) ||
+            (l.sender.advertised (exportKey l.sender.site.host u)).any
+              (fun r => r.invoked ≤ t && !current t r)))) with
+      | true =>
+        left
+        have heq : l.transmit t b recv u = l := by simp only [Link.transmit, hskip, ↓reduceIte]
+        simpa [heq] using due
+      | false =>
+        cases hd : l.sender.change l.sender t (exportKey l.sender.site.host u) with
+        | none =>
+          left
+          have heq : (l.transmit t b recv u).sender.withdrawals = l.sender.withdrawals := by
+            simp only [Link.transmit, hskip, Bool.false_eq_true, ↓reduceIte, hd]
+          simpa [heq] using due
+        | some d =>
+          cases hpr : propagateDelayed l.writer t b recv l.parent d with
+          | mk res p =>
+            cases res with
+            | ok _ =>
+              have heq : l.transmit t b recv u =
+                  { l with parent := p, sender := applyAdvertisedDelta l.sender l.writer d p } := by
+                simp only [Link.transmit, hskip, Bool.false_eq_true, ↓reduceIte, hd, hpr]
+              by_cases same : k = d.key
+              · exact Or.inr ⟨d, p, same.symm, hd, Or.inl hpr, heq⟩
+              · left
+                rw [heq]
+                exact (confirmed_discharge _ _ _ _ _).mpr ⟨due, same⟩
+            | error code =>
+              cases d with
+              | put _ =>
+                left
+                have heq : l.transmit t b recv u = l := by
+                  simp only [Link.transmit, hskip, Bool.false_eq_true, ↓reduceIte, hd, hpr]
+                simpa [heq] using due
+              | remove rk =>
+                cases code with
+                | notFound =>
+                  have heq : l.transmit t b recv u =
+                      { l with
+                        parent := p
+                        sender := applyAdvertisedDelta l.sender l.writer (.remove rk) p } := by
+                    simp only [Link.transmit, hskip, Bool.false_eq_true, ↓reduceIte, hd, hpr]
+                  by_cases same : k = rk
+                  · subst same
+                    exact Or.inr ⟨.remove k, p, rfl, hd, Or.inr ⟨rfl, hpr⟩, heq⟩
+                  · left
+                    rw [heq]
+                    exact (confirmed_discharge _ _ _ _ _).mpr ⟨due, same⟩
+                | _ =>
+                  left
+                  have heq : l.transmit t b recv u = l := by
+                    simp only [Link.transmit, hskip, Bool.false_eq_true, ↓reduceIte, hd, hpr]
+                  simpa [heq] using due
 
 /-- If a pending withdrawal disappears during any interleaving, exhibit a confirming event
 at its actual pre-state. No assumption about eventual delivery or fair scheduling is needed. -/
@@ -4344,21 +4433,27 @@ theorem expiry_finite_retry :
     (ok.transmit 6010 (some 0) 6010 bare).parent.revisions = ok.parent.revisions := by
   decide +kernel
 
-/-- An outer cap on an otherwise unlimited winner controls the first handoff. A shorter
-wire lease does not cause an early retry. At the next boundary a third writer takes over. -/
+/-- An outer cap on an otherwise unlimited winner controls the first handoff. Before the narrowed
+parent wire lease expires (`t = 999`), transmit is inert; at `t = 1000` when the parent wire lease
+expires while `owner` still has 2s remaining, transmit refreshes `owner` on the parent
+until `t = 3000`; then `lower` and a third writer take over at `3000` and `5010`. -/
 theorem consecutive_expiries :
     let limited := base.step (.write owner 0 (some 3) [.put t])
     let first := limited.step (.send 0 (some 2000) 0 bare)
     let next := first.step (.write lower 10 none [.put { v with ttl := 5 }])
     let all := next.step (.write { lower with id := 4 } 20 none [.put oldAnswer])
-    let early := all.transmit 1000 (some 0) 1000 t.uri
-    let second := early.step due
+    let before := all.transmit 999 (some 0) 999 t.uri
+    let refreshed := before.transmit 1000 (some 0) 1000 t.uri
+    let second := refreshed.step due
     let third := second.transmit 5010 none 5010 bare
     (slice sender t.uri first.parent).map Row.expires = [some 1000] ∧
-    early.parent.revisions = [(7, t.uri)] ∧ second.sender.upward = [] ∧
+    before.parent.revisions = [(7, t.uri)] ∧
+    result refreshed 1000 = .data [.topic { t with ttl := 2 }] ∧
+    (slice sender t.uri refreshed.parent).map Row.expires = [some 3000] ∧
+    second.sender.upward = [] ∧
     result second 3000 = .data [.topic { v with ttl := 2 }] ∧
     result third 5010 = .data [.topic oldAnswer] ∧
-    third.parent.revisions = [(7, t.uri), (7, t.uri), (7, t.uri)] := by decide +kernel
+    third.parent.revisions = [(7, t.uri), (7, t.uri), (7, t.uri), (7, t.uri)] := by decide +kernel
 
 end Boundaries
 
@@ -4395,13 +4490,14 @@ theorem expired_winner_retry (l : Link) (n recv : Nat) (b : Option Nat) (alias k
     simp [Link.transmit, key, peer, sent, started, expired, work, ok]
   simp [effective, installed, applyAdvertisedDelta, Delta.key, uri]
 
-/-- No queued work and no expired source at this key still make a send inert.
-In particular, a shorter wire lease cannot trigger a new push of a live source. -/
+/-- No queued work and live source plus live parent wire lease at this key make a send inert. -/
 theorem idle_before_expiry (l : Link) (n recv : Nat) (b : Option Nat) (k : Uri)
     (clear : l.sender.upward = []) (quiet : l.sender.withdrawals = [])
     (live : ∀ r, l.sender.sent (exportKey l.sender.site.host k) = some r →
+      r.invoked ≤ n → current n r = true)
+    (advLive : ∀ r ∈ l.sender.advertised (exportKey l.sender.site.host k),
       r.invoked ≤ n → current n r = true) : l.transmit n b recv k = l := by
-  have early : ((l.sender.sent (exportKey l.sender.site.host k)).any fun r =>
+  have earlySent : ((l.sender.sent (exportKey l.sender.site.host k)).any fun r =>
       r.invoked ≤ n && !current n r) = false := by
     cases h : l.sender.sent (exportKey l.sender.site.host k) with
     | none => rfl
@@ -4409,7 +4505,101 @@ theorem idle_before_expiry (l : Link) (n recv : Nat) (b : Option Nat) (k : Uri)
       by_cases started : r.invoked ≤ n
       · simp [started, live r h started]
       · simp [started]
-  simp [Link.transmit, clear, quiet, early]
+  have earlyAdv : ((l.sender.advertised (exportKey l.sender.site.host k)).any fun r =>
+      r.invoked ≤ n && !current n r) = false := by
+    cases h : ((l.sender.advertised (exportKey l.sender.site.host k)).any fun r =>
+        r.invoked ≤ n && !current n r) with
+    | false => rfl
+    | true =>
+      obtain ⟨r, hm, hcond⟩ := List.any_eq_true.mp h
+      simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hcond
+      have := advLive r hm hcond.1
+      rw [hcond.2] at this
+      cases this
+  simp [Link.transmit, clear, quiet, earlySent, earlyAdv]
+
+/-- When the narrowed parent wire lease (`advertised`) expires while the sender still
+holds a live branch winner, `Link.transmit` refreshes the parent even with no queued edit. -/
+theorem transmit_refreshes_expired_advertised (l : Link) (n recv : Nat) (b : Option Nat)
+    (alias k : Uri) (adv winner : Row) (u : Topic)
+    (key : exportKey l.sender.site.host alias = k)
+    (host : k.host ≠ "") (peer : l.sender.site.parent = some l.parent.site.host)
+    (child : l.writer.directChild = true) (auth : l.writer.authorities.contains k.host = true)
+    (hadv : adv ∈ l.sender.advertised k) (started : adv.invoked ≤ n)
+    (expired : current n adv = false)
+    (allExp : ∀ r ∈ l.sender.advertised k, current n r = false)
+    (selected : l.sender.branchWinner n k = some winner)
+    (wire : delayedPayload n b recv winner = some u) (valid : u.valid = true) :
+    let out := l.transmit n b recv alias
+    slice l.writer k out.parent =
+      [install l.writer recv (if u.ttl == 0 then none else some u.ttl) u] ∧
+    out.sender.sent k = some winner ∧ out.sender.advertised k = slice l.writer k out.parent := by
+  have canon : exportKey l.sender.site.host k = k := by simp [exportKey, host]
+  have uri := (branch_key _ _ _ _ selected).trans canon
+  have target := (payload_key wire).trans uri
+  have prior : l.sender.priorAdvertised n k = none := by
+    have hnone : (l.sender.advertised k).any (current n) = false := by
+      cases h : (l.sender.advertised k).any (current n) with
+      | false => rfl
+      | true =>
+        obtain ⟨r, hm, hc⟩ := List.any_eq_true.mp h
+        rw [allExp r hm] at hc; cases hc
+    simp [Registry.priorAdvertised, canon, hnone]
+  have work : l.sender.change l.sender n k = some (.put winner) := by
+    simp [Registry.change, selected, prior]
+  have hexp : ((l.sender.advertised k).any fun r => r.invoked ≤ n && !current n r) = true :=
+    List.any_eq_true.mpr ⟨adv, hadv, by simp [started, expired]⟩
+  obtain ⟨p, ok, installed⟩ := propagate_delta_updates_parent_slice l.parent l.writer n recv
+    b winner u child wire valid (by rwa [target]) (by rwa [target])
+  rw [target] at installed
+  have effective : l.transmit n b recv alias =
+      { l with parent := p, sender := applyAdvertisedDelta l.sender l.writer (.put winner) p } := by
+    simp [Link.transmit, key, peer, hexp, work, ok]
+  simp [effective, installed, applyAdvertisedDelta, Delta.key, uri]
+
+/-- When an upward `.remove k` reaches a parent whose copy has already expired
+(`.error .notFound`), `Link.transmit` converges idempotently, clearing `upward`, `withdrawals`,
+and `sent` for `k`. -/
+theorem transmit_remove_notFound_converges (l : Link) (n recv : Nat) (b : Option Nat)
+    (alias k : Uri) (p : Registry)
+    (key : exportKey l.sender.site.host alias = k)
+    (peer : l.sender.site.parent = some l.parent.site.host)
+    (pend : l.sender.upward.any (·.key == k) = true ∨ l.sender.withdrawals.contains k = true)
+    (work : l.sender.change l.sender n k = some (.remove k))
+    (nf : propagateDelayed l.writer n b recv l.parent (.remove k) = (.error .notFound, p)) :
+    let out := l.transmit n b recv alias
+    k ∉ out.sender.withdrawals ∧ out.sender.upward.all (·.key != k) = true ∧
+      out.sender.sent k = none := by
+  have hpend : (l.sender.upward.any (·.key == k) || l.sender.withdrawals.contains k) = true := by
+    rcases pend with h | h <;> rw [h] <;> simp
+  have heff : l.transmit n b recv alias =
+      { l with parent := p, sender := applyAdvertisedDelta l.sender l.writer (.remove k) p } := by
+    simp only [Link.transmit, key, peer, hpend, work, nf, bne_self_eq_false, Bool.true_or,
+      Bool.not_true, Bool.false_or, Bool.false_eq_true, ↓reduceIte]
+  rw [heff]
+  refine ⟨by simp [applyAdvertisedDelta, Delta.key], ?_, by simp [applyAdvertisedDelta, Delta.key]⟩
+  simp only [applyAdvertisedDelta, Delta.key, List.all_eq_true, List.mem_filter]
+  intro d hd
+  exact hd.2
+
+-- Expired advertised-lease refresh & `.remove` + `.notFound` convergence regression guards:
+#guard
+  let hP : Host := ⟨"p", by decide⟩
+  let hC : Host := ⟨"c", by decide⟩
+  let k1 : Uri := ⟨"c", 1, 1, 1, 0x8001⟩
+  let t5 : Topic := ⟨k1, 0x8001, "t", "M", [], none, 5⟩
+  let wG : Writer := ⟨1, ["c"], false, true⟩
+  let wC : Writer := ⟨2, ["c"], true, false⟩
+  let l0 : Link := ⟨{ site := { host := hC, parent := some hP } },
+                    { site := { host := hP, parent := none } }, wC⟩
+  let l1 := l0.step (.write wG 0 none [.put t5])
+  let l2 := l1.step (.send 0 (some 4000) 0 k1)   -- parent expires at 1000, sender at 5000
+  let l3 := l2.step (.send 4000 (some 0) 4000 k1) -- refreshes remaining 1s at parent
+  let l4 := l2.step (.write wG 4000 (some 0) [⟨k1, none⟩])
+  let l5 := l4.step (.send 4000 (some 0) 4000 k1) -- .remove + .notFound converges
+  !(slice wC k1 l2.parent).any (current 4000) &&
+    (slice wC k1 l3.parent).any (current 4000) &&
+    l5.sender.upward.isEmpty && l5.sender.withdrawals.isEmpty && (l5.sender.sent k1).isNone
 
 /-- Without an explicit loss to retry or a successor to put, expiry alone cannot
 change either peer, even when the last confirmed source has reached its deadline. -/

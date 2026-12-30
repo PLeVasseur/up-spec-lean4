@@ -419,14 +419,18 @@ structure Pattern where
   sink : Option Uri := none
   deriving DecidableEq
 
-/-- All seven valid push resource combinations. -/
+/-- Valid push resource combinations, including authority-targeted Publish filters
+(`source.resource >= 0x8000` with an authority-only sink `//B/FFFF/FFFF/FF/FFFF` or
+`//*/FFFF/FFFF/FF/FFFF`). -/
 def Pattern.valid (p : Pattern) : Bool :=
   let s := p.source.resource
   p.source.valid && p.sink.all Uri.valid &&
     match p.sink.map Uri.resource with
     | none => 32768 ≤ s
     | some 0 => s != 0
-    | some 65535 => s == 65535
+    | some 65535 =>
+      s == 65535 ||
+        (32768 ≤ s && p.sink.any fun u => !u.authority.isEmpty && u == authorityOnly u.authority)
     | some k => s == 0 && k ≤ 32767
 
 /-- Apply omitted-sink semantics consistently on both delivery methods. -/

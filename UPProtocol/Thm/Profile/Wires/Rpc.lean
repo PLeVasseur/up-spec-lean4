@@ -289,6 +289,7 @@ private theorem accumulated_bound (x y : Count) :
 private theorem absent_bound (e : Evidence) (s : Stamp) :
     ExactBound (absent rustCeiling e s) := by
   unfold absent
+  dsimp only
   split
   · simp [ExactBound]
   split

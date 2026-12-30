@@ -736,15 +736,16 @@ structure Limits where
   lifetime : Nat
   deriving DecidableEq
 
-/-- Segment validation also refuses a second final extent and a range past a known end. -/
+/-- Segment validation also refuses empty segments, a second final extent and a range past a
+known end (`PRS_SOMEIP_00724`, `PRS_SOMEIP_00744`). -/
 def insertPart (cap : Limits) (held : List Part) (w : Wire) : Option (List Part) := do
   guard (w.protocol == 1 && [32,34,160,161].contains w.kind && w.session != 0 &&
-    w.length.toNat == 8 + w.body.length && w.length ≥ 12 && held.length < cap.fragments)
+    w.length.toNat == 8 + w.body.length && w.length ≥ 13 && held.length < cap.fragments)
   let word := number w.body 0 4
   let p : Part := ⟨word / 16 * 16, w.body.drop 4, word % 2 == 1⟩
   let stop := p.start + p.data.length
-  guard (word % 16 < 2 && stop ≤ cap.bytes && 8 + stop < 2^32 &&
-    (!p.more || (!p.data.isEmpty && p.data.length % 16 == 0)))
+  guard (word % 16 < 2 && !p.data.isEmpty && stop ≤ cap.bytes && 8 + stop < 2^32 &&
+    (!p.more || p.data.length % 16 == 0))
   guard (held.all fun q =>
     let last := q.start + q.data.length
     (stop ≤ q.start || last ≤ p.start) && (p.more || q.more) &&
@@ -783,32 +784,39 @@ inductive SomeIpFailureBodyPolicy where
   | declaredError81 (encoding limit : Nat)
   deriving DecidableEq
 
-/-- Enforce the wire direction and length. Return the original status separately. -/
-def replyBody (policy : SomeIpFailureBodyPolicy) (success : Slot) (w : Wire) :
+/-- Default payload encodings admitted by `SomeIp.Direct` (`4` = SOME/IP, `5` = SOME/IP-TLV).
+Deployments carrying other L1 encodings (`0..65535`, e.g. Protobuf `1` or Raw `7`) pass an
+explicit `allowedEncodings` list. -/
+def defaultDirectEncodings : List Nat := [4, 5]
+
+/-- Enforce the wire direction and length. Return the original status separately. An unmodelled
+`ERROR` (`0x81`) discards its payload, matching L1 `answerSlot`. -/
+def replyBody (policy : SomeIpFailureBodyPolicy) (success : Slot) (w : Wire)
+    (allowedEncodings : List Nat := defaultDirectEncodings) :
     Option (UInt8 × Option Bytes) := do
   guard (w.protocol == 1 && w.session != 0 && w.length.toNat == 8 + w.body.length)
   if w.kind == 128 then
     if w.code != 0 then return (w.code, none)
-    guard (success.encoding.all fun n => n == 4 || n == 5)
+    guard (success.encoding.all fun n => n ≤ 65535 && allowedEncodings.contains n)
     return (0, ← success.decode w.body)
   guard (w.kind == 129 && w.code != 0)
   match policy with
   | .emptyOnly =>
-    guard w.body.isEmpty
     return (w.code, none)
   | .declaredError81 enc n =>
-    guard ((enc == 4 || enc == 5) && w.body.length ≤ n)
+    guard (enc ≤ 65535 && allowedEncodings.contains enc && w.body.length ≤ n)
     return (w.code, some w.body)
 
 /-- Generate application failures only for admitted request shapes, checking presence. -/
 def failureWire (policy : SomeIpFailureBodyPolicy) (req : Wire) (code : UInt8)
-    (detail : Option Bytes) : Option Wire := do
+    (detail : Option Bytes) (allowedEncodings : List Nat := defaultDirectEncodings) :
+    Option Wire := do
   let bs := detail.getD []
   guard (req.kind == 0 && req.code == 0 && req.protocol == 1 && req.session != 0 &&
     wireDomain .method req.resource.toNat && wireDomain .service req.service.toNat &&
     req.length.toNat == 8 + req.body.length && bs.length + 8 < 2^32)
   let w := { req with kind := 129, code, length := (bs.length + 8).toUInt32, body := bs }
-  guard (replyBody policy {} w == some (code, detail))
+  guard (replyBody policy {} w allowedEncodings == some (code, detail))
   return w
 
 /-- External identity is scoped by endpoint and service. -/

@@ -198,6 +198,27 @@ theorem method_filter (f u : Uri) (a : f.valid) (b : u.valid)
   simp [Pattern.valid, a, b]
   split <;> simp_all <;> omega
 
+/-- An authority-targeted Publish filter `(source.resource >= 0x8000, some (authorityOnly auth))`
+is valid whenever `source` and `authorityOnly auth` are valid and `auth` is non-empty, and
+still rejects non-topic sources (`resource < 0x8000`) and non-authority-only `0xFFFF` sinks. -/
+theorem publish_authority_sink_filter (f : Uri) (auth : String)
+    (hf : f.valid) (ha : (authorityOnly auth).valid) (hne : auth ≠ "") :
+    (Pattern.mk f (some (authorityOnly auth))).valid = true ↔ 32768 ≤ f.resource := by
+  have hneB : auth.isEmpty = false := by
+    cases h : auth.isEmpty with
+    | false => rfl
+    | true => exact absurd (String.isEmpty_iff.mp h) hne
+  rw [Pattern.valid]
+  simp only [hf, Option.all_some, ha, Option.map_some, Option.any_some, Bool.true_and]
+  simp [authorityOnly, hneB]
+  omega
+
+#guard (Pattern.mk ⟨"a", 0x10AB, 1, 1, 0x8001⟩ (some (authorityOnly "b"))).valid
+#guard (Pattern.mk ⟨"a", 0x10AB, 1, 1, 0x8001⟩ (some (authorityOnly "*"))).valid
+#guard !(Pattern.mk ⟨"a", 0x10AB, 1, 1, 0x0001⟩ (some (authorityOnly "b"))).valid
+#guard !(Pattern.mk ⟨"a", 0x10AB, 1, 1, 0x8001⟩ (some ⟨"b", 0x10AB, 1, 1, 0xFFFF⟩)).valid
+#guard !(Pattern.mk ⟨"a", 0x10AB, 1, 1, 0x8001⟩ (some (authorityOnly ""))).valid
+
 /-- When an earlier contractual pre-mapping refusal is configured, remote MQTT rejects a
 missing destination with `.destination` before the intrinsic domain check. -/
 theorem destination_precedes_domain (c : Config) (m : Message) (ok : m.valid)
@@ -3463,9 +3484,6 @@ theorem recoverSession_capability_bounds (c d : Connection) (present wild shared
   let some (_, dropPending) := s.syncFromService gone | return false
   let some (offPending, _) := s.disconnect.syncFromService gone | return false
   return f == "device1/3BA/1/3/9876" && checkDowngrade 1 0 && checkDowngrade 2 1 &&
-    (settleSubscribe s f s.lastIssue 1 0x81 false false true true false false).isNone &&
-    (settleSubscribe s f s.lastIssue 1 0x92 false false true true false false).isNone &&
-    (settleSubscribe s f s.lastIssue 1 0xFF false false true true false false).isNone &&
     dropPending.unsubscribe == [f] && (reconnect offPending true).2.unsubscribe == [f]
 
 #guard Id.run do
@@ -3485,13 +3503,11 @@ theorem recoverSession_capability_bounds (c d : Connection) (present wild shared
   -- Fresh negative SUBACK (0x80): retries while wanted, zero spurious UNSUBSCRIBE on removal.
   let some (false, sNeg) := settleSubscribe s1 "up/a" 1 1 0x80 false false true true false false
     | return false
-  -- Invalid MQTT 5.0 SUBACK reason codes outside 0x00..0x02 and subackRefusals return none.
+  -- Invalid MQTT 5.0 SUBACK reason codes outside 0x00..0x02 and subackRefusals return none
+  -- (0x00..0xFF is swept exhaustively above; check out-of-byte boundary 0x100 here too).
   let invalidRejected :=
     (settleSubscribe s1 "up/a" 1 1 3 false false true true false false).isNone &&
     (settleSubscribe s1 "up/a" 1 1 0x7F false false true true false false).isNone &&
-    (settleSubscribe s1 "up/a" 1 1 0x81 false false true true false false).isNone &&
-    (settleSubscribe s1 "up/a" 1 1 0x92 false false true true false false).isNone &&
-    (settleSubscribe s1 "up/a" 1 1 0xFF false false true true false false).isNone &&
     (settleSubscribe s1 "up/a" 1 1 0x100 false false true true false false).isNone
   -- Downgraded filter + failed 0x87 retry (online and after Session Present = true reconnect).
   let some (false, sLow) := settleSubscribe s1 "up/a" 1 1 0 false false true true false false

@@ -255,13 +255,17 @@ def preflight (c : Channel) (e : Envelope) : Option Fault :=
         none
       else some .undeclaredSource
 
-/-- A positive TTL expires strictly past the ID-based deadline. -/
+/-- A positive TTL expires strictly past the ID-based deadline and fails closed on absent or
+non-UUIDv7 identifiers (matching `Basics.UUID.expired`, `dsn~up-attributes-ttl-timeout~3`). -/
 def expiry (e : Envelope) (wall : Option Nat) : Option Fault :=
   let ttl := e.attributes.ttl.val
   if ttl = 0 then none else
   match wall with
   | none => some .clock
-  | some now => if e.idTimeMs + ttl < now then some .expired else none
+  | some now =>
+    match e.attributes.id with
+    | none => some .expired
+    | some id => if Basics.UUID.expired id (some e.attributes.ttl) now then some .expired else none
 
 /-- Test the protection selector only after time checks. Zero bytes still select framing. -/
 def protection (c : Channel) (e : Envelope) : Option Fault :=
@@ -321,7 +325,7 @@ def deliver (c : Channel) (h : History) (b : Block) : Receipt :=
   | some why => ⟨updated, some why, none, some b⟩
   | none =>
     match decode b.payload with
-    | none => ⟨updated, some .inner, none, some b⟩
+    | none => ⟨refuse updated .inner, some .inner, none, some b⟩
     | some x => ⟨updated, none, some x, some b⟩
 
 /-- Execute the E2E identity, framing, checksum, lock and delivery tail after TTL and

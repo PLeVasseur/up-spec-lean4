@@ -587,8 +587,10 @@ def Lease.destination (l : Lease) : Option (Nat × Nat) :=
 /-- A held or deferred lease still owns its storage; only a returned one has released it. -/
 def Lease.live (l : Lease) : Bool := l.owner != .returned
 
-/-- Two half-open intervals `[start, start + size)` share at least one address. -/
-def rangesOverlap (x y : Nat × Nat) : Bool := decide (x.1 < y.1 + y.2 ∧ y.1 < x.1 + x.2)
+/-- Two intervals share at least one address, treating a zero-capacity destination `(d, 0)` as
+occupying its single point address `d` so zero-size copy leases cannot alias. -/
+def rangesOverlap (x y : Nat × Nat) : Bool :=
+  decide (x.1 < y.1 + max y.2 1 ∧ y.1 < x.1 + max x.2 1)
 
 /-- Writable destination intervals of every live copy lease, keyed by the lease identity. -/
 abbrev DestinationLedger := List (Key × (Nat × Nat))

@@ -349,8 +349,13 @@ theorem timed_reply_clock_failure_uncharged (c : Rpc.Client) (t : Rpc.Tenure)
     r.charge = none ∧ r.outcome = .error .clock ∧
       r.client = some ⟨{c with claimed := false, openCall := false},
         some (Rpc.timeoutName {c with claimed := false})⟩ := by
+  have hopen : c.openCall = true := by
+    unfold Rpc.correlate at tie
+    split at tie
+    · rename_i h; exact h.2.2.2.1
+    · cases tie
   simp [timedReply, tie, screened_expired, known, Rpc.timeVerdict, lateRefusal, reject,
-    callCause, Rpc.Failure.chargesFrame, Rpc.step]
+    callCause, Rpc.stepDueFirst, Rpc.step, hopen]
 
 /-- A readable clock past the deadline instead posts exactly one deadline debit. -/
 theorem timed_reply_ttl_charged (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
@@ -377,7 +382,13 @@ theorem reply_membership_first (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement)
     let r := timedReply c t a f now op
     r.gates = [.membership] ∧ r.charge = some (Rpc.debit c.plan.key .membership) ∧
       r.client = some {call := Rpc.refuse token .membership} := by
-  simp [timedReply,ok,screened_missing,missing,reject,callCause,Rpc.step,timely]
+  cases now with
+  | none => simp at timely
+  | some n =>
+    simp only [Option.any_some, decide_eq_true_eq] at timely
+    have hnotGt : ¬ c.deadline < n := by omega
+    simp [timedReply, ok, screened_missing, missing, reject, callCause, Rpc.stepDueFirst,
+      Rpc.step, hnotGt, timely]
 
 /-- The call's own wall deadline is necessary regardless of any other supplied bound. -/
 theorem late_no_result (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
@@ -395,19 +406,10 @@ theorem late_no_result (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Fr
 theorem tied_releases (c : Rpc.Client) (t : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Nat) (token : Rpc.Claim c) (ok : Rpc.correlate c t = some token) :
     ((receiveReply c t a f now).client.map (·.call.claimed)) = some false := by
-  rw [receiveReply,timedReply,ok]
+  rw [receiveReply, timedReply, ok]
   dsimp only
-  split
-  · rename_i why _
-    cases why <;> simp only [callCause, Rpc.step] <;> (try split) <;> rfl
-  · split
-    · rename_i _ image _
-      simp only [Rpc.step]
-      split
-      · cases Rpc.outcome {f.packet with bytes := image} _ none <;> rfl
-      · (try split) <;> rfl
-    · simp only [Rpc.step]
-      (try split) <;> rfl
+  rw [← Rpc.commitHeldDueFirst_eq_stepDueFirst]
+  exact congrArg some (Rpc.commitHeldDueFirst_arrival_releases _ _ _)
 
 /-- The CRC input length is the sum of in-bounds released span lengths. -/
 theorem coverage_length (a : Agreement) (h : Nat) (bs : Bytes) (r : Release)
@@ -1009,7 +1011,7 @@ theorem emitValue_error_closed (a : Agreement) (s : Sender) (rpc : Bool) (body :
         exact Or.inr rfl
 
 /-- A reserved encode of an exact-size body on a valid route succeeds with the origin header,
-the CRC over header and released spans, the alignment padding and the body. -/
+the CRC over header and released spans, the alignment padding, and the padding-zeroed body. -/
 theorem emitValue_emits (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes) (o : Origin)
     (h : reserved s = some o) (valid : setup a (if rpc then 48 else 32) = none)
     (len : body.length = a.expected.size) :
@@ -1018,7 +1020,8 @@ theorem emitValue_emits (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes)
           (List.replicate (if rpc then 48 else 32) 0 ++ inner))).toNat ++ inner) ∧
       front = originHeader o (.ofNat 32 (extent a (if rpc then 48 else 32))) rpc ∧
       inner = List.replicate
-        (offset a (if rpc then 48 else 32) - (if rpc then 48 else 32)) 0 ++ body := by
+        (offset a (if rpc then 48 else 32) - (if rpc then 48 else 32)) 0 ++
+        emitNative a.expected (some body) := by
   refine ⟨_, _, ?_, rfl, rfl⟩
   simp [emitValue, h, valid, len]
   rfl
@@ -1362,7 +1365,8 @@ theorem timedReply_untied (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f
     timedReply c tie a f now op created ttl = {reject .tie with client := some {call := c}} := by
   simp [timedReply, h]
 
-/-- A tied arrival keeps the screen's own verdict, gates and charge unchanged. -/
+/-- A tied arrival keeps the screen's own verdict, gates, admission, and (when the wall clock
+succeeded) its charge; on wall-clock failure (`now = none`) no refusal charge is posted. -/
 theorem timedReply_screen_verdict (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token) :
@@ -1371,12 +1375,12 @@ theorem timedReply_screen_verdict (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agree
       (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))
     (timedReply c tie a f now op created ttl).outcome = r.outcome ∧
       (timedReply c tie a f now op created ttl).gates = r.gates ∧
-      (timedReply c tie a f now op created ttl).charge = r.charge ∧
+      (timedReply c tie a f now op created ttl).charge = (if now.isNone then none else r.charge) ∧
       (timedReply c tie a f now op created ttl).admission = r.admission := by
   simp [timedReply, tied]
 
-/-- A refused tied arrival completes nothing and steps the call with the refusal's own call
-cause. -/
+/-- A refused tied arrival completes nothing and steps the call due-first with the refusal's own
+call cause. -/
 theorem timedReply_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat) (token : Rpc.Claim c)
     (why : Refusal) (tied : Rpc.correlate c tie = some token)
@@ -1387,7 +1391,7 @@ theorem timedReply_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (
     (timedReply c tie a f now op created ttl).outcome = .error why ∧
       (timedReply c tie a f now op created ttl).completion = none ∧
       (timedReply c tie a f now op created ttl).client =
-        some (Rpc.step c now (.arrival token
+        some (Rpc.stepDueFirst c now (.arrival token
           (.error (callCause why) : Except Rpc.Failure (Rpc.Outcome Shape)))) := by
   simp [timedReply, tied, h, Except.toOption]
 
@@ -1401,7 +1405,7 @@ theorem timedReply_storage_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agre
       (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).outcome =
         .error .storage) :
     (timedReply c tie a f now op created ttl).client =
-      some (Rpc.step c now (.arrival token
+      some (Rpc.stepDueFirst c now (.arrival token
         (.error .storage : Except Rpc.Failure (Rpc.Outcome Shape)))) :=
   (timedReply_refused c tie a f now op created ttl token .storage tied h).2.2
 
@@ -1417,7 +1421,7 @@ theorem timedReply_completes (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
     (timedReply c tie a f now op created ttl).completion =
         some (Rpc.outcome f.packet shape none) ∧
       (timedReply c tie a f now op created ttl).client =
-        some (Rpc.step c now (.arrival token (.ok (Rpc.outcome f.packet shape none)))) := by
+        some (Rpc.stepDueFirst c now (.arrival token (.ok (Rpc.outcome f.packet shape none)))) := by
   have img := screened_ok_admission _ a f c.plan _ _ shape h
   cases hadm : (screened (.reply c tie) a f c.plan
       (fun _ => Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩ == .onTime)
@@ -1432,8 +1436,8 @@ theorem timedReply_completes (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
 /-! ## The claim-threaded timed reply -/
 
 /-- The claim-threaded timed reply is observationally the timed reply: acquiring the claim,
-judging under it and committing the held token on the claimed state yield exactly the report,
-client update and completion of `timedReply`. -/
+judging under it and committing the held token due-first on the claimed state yield exactly the
+report, client update and completion of `timedReply`. -/
 theorem timedReplyClaimed_eq (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat) :
     timedReplyClaimed c tie a f now op created ttl = timedReply c tie a f now op created ttl := by
@@ -1441,7 +1445,7 @@ theorem timedReplyClaimed_eq (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
   | none => simp [timedReplyClaimed, timedReply, Rpc.acquireClaim, h]
   | some token =>
     simp only [timedReplyClaimed, timedReply, Rpc.acquireClaim_eq h, h,
-      Rpc.commitHeld_refines_step]
+      Rpc.commitHeldDueFirst_eq_stepDueFirst]
     rfl
 
 /-- The claim-threaded reply returns a released claim on every tied arrival. -/
@@ -1451,10 +1455,10 @@ theorem timedReplyClaimed_releases (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agre
     ((timedReplyClaimed c tie a f now op created ttl).client.map (·.call.claimed)) =
       some false := by
   simp only [timedReplyClaimed, Rpc.acquireClaim_eq tied]
-  simp [Rpc.commitHeld_arrival_releases]
+  simp [Rpc.commitHeldDueFirst_arrival_releases]
 
-/-- A tied arrival refused at storage on the claim-threaded path commits `.storage` on the
-claimed state, exactly as the held timed reply steps it. -/
+/-- A tied arrival refused at storage on the claim-threaded path commits `.storage` due-first on
+the claimed state, exactly as the held timed reply steps it. -/
 theorem timedReplyClaimed_storage_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token)
@@ -1463,10 +1467,31 @@ theorem timedReplyClaimed_storage_refused (c : Rpc.Client) (tie : Rpc.Tenure) (a
       (fun _ => lateRefusal (Rpc.timeVerdict c.deadline ⟨now, created, ttl, op ()⟩))).outcome =
         .error .storage) :
     (timedReplyClaimed c tie a f now op created ttl).client =
-      some (Rpc.commitHeld (Rpc.claimed token) now (.arrival token.held
+      some (Rpc.commitHeldDueFirst (Rpc.claimed token) now (.arrival token.held
         (.error .storage : Except Rpc.Failure (Rpc.Outcome Shape)))) := by
-  rw [timedReplyClaimed_eq, Rpc.commitHeld_refines_step]
+  rw [timedReplyClaimed_eq, Rpc.commitHeldDueFirst_eq_stepDueFirst]
   exact timedReply_storage_refused c tie a f now op created ttl token tied h
+
+/-- On wall-clock failure (`now = none`), `timedReply` never posts a refusal charge (even for a
+non-member sender) and closes an open tied call without altering `last`. -/
+theorem timedReply_clock_fail_uncharged (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (op : Unit → Bool) (created ttl : Option Nat) :
+    (timedReply c tie a f none op created ttl).charge = none := by
+  unfold timedReply
+  cases Rpc.correlate c tie <;> simp [reject]
+
+/-- A late or clock-failed arrival on an open tied call commits due-first timeout/clock failure
+without clobbering `c.last`, even when the frame came from an undeclared non-member sender. -/
+theorem timedReply_due_preserves_last (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
+    (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
+    (token : Rpc.Claim c) (tied : Rpc.correlate c tie = some token)
+    (hopen : c.openCall = true) (hdue : now.all (fun t => c.deadline < t) = true) :
+    ((timedReply c tie a f now op created ttl).client.map (·.call.last)) = some c.last ∧
+      ((timedReply c tie a f now op created ttl).client.map (·.call.openCall)) = some false := by
+  simp only [timedReply, tied]
+  have hstep := fun (d : Except Rpc.Failure (Rpc.Outcome Shape)) =>
+    Rpc.stepDueFirst_due_preserves_last token now d hopen hdue
+  exact ⟨by simp [(hstep _).1], by simp [(hstep _).2]⟩
 
 theorem nested_padding_zero (i : Identity) (xs : Bytes) (fs : List Leaf) (k : Nat)
     (good : i.structured) (shape : flatten [] 0 i.size i.layout = some fs)
@@ -1498,5 +1523,96 @@ theorem recursive_layout (i : Identity) (ok : Identity.structured i) :
     (footprint i.size i.alignment i.layout).isSome := by
   simp only [Identity.structured, Bool.and_eq_true, decide_eq_true_eq] at ok
   exact ⟨ok.1.1.1, eq_of_beq ok.1.2, ok.2⟩
+
+/-- `emitReply` zeroes every non-meaningful padding byte in a structured native response body,
+so two caller buffers differing only in padding emit identical wire bytes. -/
+theorem emitReply_zeroes_padding (a : Agreement) (r : Reply) (body : Bytes) (bs : Bytes)
+    (fs : List Leaf) (k : Nat)
+    (ok : emitReply a r (some body) = .ok bs)
+    (hflat : flatten [] 0 a.expected.size a.expected.layout = some fs)
+    (inside : k < a.expected.size) (pad : k ∉ readable fs) :
+    bs[offset a 48 + k]? = some 0 := by
+  unfold emitReply at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  split at ok
+  · cases ok
+  · rename_i hset
+    have hstruct : a.expected.structured = true := by
+      cases hs : a.expected.structured with
+      | true => rfl
+      | false =>
+        exfalso
+        have h48 : supportedHeader 48 = true := rfl
+        simp only [setup, setupFor, h48, hs, Bool.not_false, Bool.not_true, ↓reduceIte] at hset
+        repeat' (split at hset; · simp at hset)
+        simp at hset
+    cases hcf : r.checkFields with
+    | error _ => simp [hcf] at ok
+    | ok _ =>
+      simp only [hcf] at ok
+      split at ok
+      · cases ok
+      · rename_i hlen
+        have hlenEq : body.length = a.expected.size :=
+          Classical.byContradiction fun h => hlen (Or.inr h)
+        cases hr : replyHeader r (48 + (List.replicate (offset a 48 - 48) 0 ++
+            emitNative a.expected (some body)).length) with
+        | error _ => simp only [hr] at ok; cases ok
+        | ok front =>
+          simp only [hr] at ok
+          injection ok with hbs
+          subst hbs
+          have hfrontLen : front.length = 40 := by
+            unfold replyHeader at hr
+            simp only [bind, Except.bind, pure, Except.pure, throw, throwThe,
+              MonadExceptOf.throw] at hr
+            repeat' split at hr
+            all_goals try simp at hr
+            all_goals (subst hr; simp)
+          have halign : 0 < a.expected.alignment := (recursive_layout a.expected hstruct).1
+          have hge : 48 ≤ offset a 48 := by
+            unfold offset
+            dsimp only
+            have hdm := Nat.div_add_mod (48 + a.expected.alignment - 1) a.expected.alignment
+            have hlt := Nat.mod_lt (48 + a.expected.alignment - 1) halign
+            have hmul : ((48 + a.expected.alignment - 1) / a.expected.alignment) *
+                a.expected.alignment =
+                a.expected.alignment * ((48 + a.expected.alignment - 1) / a.expected.alignment) :=
+              Nat.mul_comm _ _
+            omega
+          let pref := front ++
+            writeBE 8 (crc (front ++
+              meaningful a 48 (List.replicate 48 0 ++
+                (List.replicate (offset a 48 - 48) 0 ++ emitNative a.expected (some body))))).toNat ++
+            List.replicate (offset a 48 - 48) 0
+          have hprefLen : pref.length = offset a 48 := by
+            simp [pref, writeBE, hfrontLen, List.length_append]
+            omega
+          have hsplit : front ++
+              writeBE 8 (crc (front ++
+                meaningful a 48 (List.replicate 48 0 ++
+                  (List.replicate (offset a 48 - 48) 0 ++ emitNative a.expected (some body))))).toNat ++
+              (List.replicate (offset a 48 - 48) 0 ++ emitNative a.expected (some body)) =
+              pref ++ emitNative a.expected (some body) := by
+            simp [pref, List.append_assoc]
+          simp only [Option.isSome_some, ↓reduceIte]
+          rw [hsplit, List.getElem?_append_right (by omega),
+            show offset a 48 + k - pref.length = k by omega]
+          exact nested_padding_zero a.expected body fs k hstruct hflat hlenEq inside pad
+
+-- Padding zeroing control for `emitReply`: differing caller padding bytes emit identical wire bytes.
+#guard
+  let agr : Agreement :=
+    { route := "pad-reply", encoding := 0xf001, expected := padded, built := padded,
+      path := .direct ⟨some 2, 1, false, 1⟩,
+      peerGeneration := 1,
+      deployment := ⟨some 0xf001, []⟩,
+      release := some ⟨padded, 0xf001, [⟨0, 1⟩, ⟨4, 4⟩], NativeProfile.v1.name⟩,
+      copyService := none }
+  let r : Reply := ⟨0x12345678, 1, ⟨2, 3⟩, 0, .ok, 0⟩
+  match emitReply agr r (some [1, 0xAA, 0xBB, 0xCC, 2, 3, 4, 5]),
+        emitReply agr r (some [1, 0x00, 0x00, 0x00, 2, 3, 4, 5]) with
+  | .ok a, .ok b => a == b
+  | _, _ => false
 
 end UPProtocol.Wires.Native

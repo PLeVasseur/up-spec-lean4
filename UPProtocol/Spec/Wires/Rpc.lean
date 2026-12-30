@@ -574,6 +574,12 @@ def step {α : Type} (c : Client) (now : Option Nat) (event : Event c α) : Upda
     if now.any (fun t => t ≤ c.deadline) then {call := accept token result}
     else stop {c with claimed := false}
 
+/-- Due-first step: a call strictly past `D`, or with a failed wall read, expires by the timer
+alone before the arrival acts (matching `commitHeldDueFirst`). -/
+def stepDueFirst {α : Type} (c : Client) (now : Option Nat) (event : Event c α) : Update :=
+  if c.openCall && now.all (fun t => c.deadline < t) then step (α := Unit) c now .timer
+  else step c now event
+
 /-- Serialized idle event, signalled by the caller. Reusing the returned state prevents repeat
 timeout reports. Expiry strictly after `D` or on a failed read also revokes a provisional
 claim; at `t = D` the call stays pending. -/

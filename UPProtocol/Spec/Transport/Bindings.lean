@@ -589,8 +589,8 @@ def Session.ackSubscribe (s : Session) (f : String) (id : Nat) : Session :=
 connection. When `brokerInstalled` is true (positive SUBACK `0x00..0x02` failing local QoS
 or capability checks), remove `f` from `acknowledged` and record it in `downgraded` so retry
 and broker `UNSUBSCRIBE` cleanup remain pending. When `brokerInstalled` is false (negative
-SUBACK `0x80..0xFF`), preserve `acknowledged` and `downgraded` unchanged because MQTT 5.0
-§3.8.4 leaves any existing broker subscription intact. -/
+SUBACK in `subackRefusals`), preserve `acknowledged` and `downgraded` unchanged because
+MQTT 5.0 §3.8.4 leaves any existing broker subscription intact. -/
 def Session.rejectSubscribe (s : Session) (f : String) (id : Nat)
     (brokerInstalled : Bool := false) : Session :=
   if s.connected && s.issuedSubscribe.lookup f == some id then
@@ -819,8 +819,10 @@ def subackRefusals : List Nat :=
 
 /-- Settle an in-flight SUBACK for the active ticket `(f, issueId)` on this connection.
 Returns `none` when offline, stale, or given a reason code outside OASIS MQTT 5.0 §3.9.3
-SUBACK codes (`0x00..0x02` and `subackRefusals`); `some (true, s.ackSubscribe f issueId)` on
-an accepted grant; and `some (false, s.rejectSubscribe f issueId (grant ≤ 2))` when a live
+SUBACK codes (`0x00..0x02` and `subackRefusals`); a `none` result indicates a malformed or
+out-of-table broker packet rather than a valid refusal and leaves the in-flight ticket
+unchanged for protocol-error disconnect handling. Returns `some (true, s.ackSubscribe f issueId)`
+on an accepted grant, and `some (false, s.rejectSubscribe f issueId (grant ≤ 2))` when a live
 valid SUBACK is negative, insufficient, or fails negotiated broker capability checks. -/
 def settleSubscribe (s : Session) (f : String) (issueId minimum grant : Nat)
     (hasShared noLocal wildAvailable sharedAvailable idAvailable useId : Bool) :

@@ -588,7 +588,8 @@ theorem aged_reply_no_view_call_pending (c : Rpc.Client) (t : Rpc.Tenure) (a : A
         completion := none } := by
     simp [assessWithAge, hWall, timedReply, hCorr, hVerdict, screened_expired,
       hMem, reject, lateRefusal, callCause, Rpc.Failure.chargesFrame,
-      Rpc.step, Rpc.refuse, Rpc.claimed, token.pending, Except.toOption, hWithin]
+      Rpc.stepDueFirst, Rpc.step, Rpc.refuse, Rpc.claimed, token.pending, Except.toOption,
+      Nat.not_lt.mpr hWithin]
   refine ⟨?_, ?_, ?_, ?_⟩
   · apply borrow_loan_none_of_error
     simp [hRep, reject, Except.toOption]
@@ -1125,7 +1126,12 @@ theorem emit_reply_value (a : Agreement) (r : Reply) (body bs : Bytes)
   rename_i valid _ front hf _
   simp at valid
   constructor
-  · simp [reply_header_length _ _ _ hf, extent, valid.2]
+  · have hem : (emitNative a.expected (some body)).length = a.expected.size := by
+      unfold emitNative
+      split <;> try simp
+      split <;> try simp
+      split <;> simp
+    simp [reply_header_length _ _ _ hf, extent, hem]
     omega
   · rw [List.append_assoc]
     exact response_value_branch _ _ _ _ hf valid.1
@@ -1631,10 +1637,20 @@ end W0DPadding
 theorem rangesOverlap_comm (x y : Nat × Nat) : rangesOverlap x y = rangesOverlap y x := by
   simp [rangesOverlap, and_comm]
 
-/-- A nonempty interval overlaps itself. -/
-theorem rangesOverlap_self (x : Nat × Nat) (pos : 0 < x.2) : rangesOverlap x x = true := by
+/-- Every copy destination interval (including zero-sized allocations with `cap = 0`) overlaps
+itself, preventing concurrent ZST destination aliasing at the same address. -/
+theorem rangesOverlap_refl (x : Nat × Nat) : rangesOverlap x x = true := by
   simp [rangesOverlap]
   omega
+
+/-- A nonempty interval overlaps itself. -/
+theorem rangesOverlap_self (x : Nat × Nat) (_pos : 0 < x.2) : rangesOverlap x x = true :=
+  rangesOverlap_refl x
+
+#guard rangesOverlap (0x1000, 0) (0x1000, 0) &&
+  rangesOverlap (0x1000, 0) (0x1000, 8) &&
+  !rangesOverlap (0x1000, 0) (0x1001, 0) &&
+  !rangesOverlap (0x1000, 4) (0x1004, 0)
 
 /-- Once a live copy lease is recorded at a vacant key, no lease whose destination overlaps it
 is admitted. -/

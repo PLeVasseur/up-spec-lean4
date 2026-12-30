@@ -260,7 +260,7 @@ theorem decode_failure_commits (c : Channel) (h : History) (b : Block)
     (bad : decode b.payload = none) :
     (deliver c h b).error = some .inner ∧
     (deliver c h b).history.ref = (replay c.increasing c.limit h.ref (stampOf b)).next := by
-  simp [deliver, remember, ok, bad]
+  simp [deliver, refuse, remember, ok, bad]
 
 /-- Corrupt frames cannot acquire a slot or alter sender history. -/
 theorem corrupt_before_lock (c : Channel) (h : History) (e : Envelope) (b : Block)
@@ -704,5 +704,46 @@ theorem checkBlock_ok_iff (declared expected : UInt32) (size : Nat) (b : Block) 
           Classical.byContradiction h2
         have hEq : declared = expected := Classical.byContradiction h3
         simp [hSize, hCrc, hId, hEq]
+
+/-- Inner application decode failure after wire acceptance commits the replay state AND credits
+the `.inner` refusal counter. -/
+theorem deliver_inner_refused_increments (c : Channel) (h : History) (b : Block)
+    (ok : (replay c.increasing c.limit h.ref (stampOf b)).refusal = none)
+    (bad : decode b.payload = none) :
+    (deliver c h b).error = some .inner ∧
+    (deliver c h b).history.refused .inner =
+      ((remember h (stampOf b) (replay c.increasing c.limit h.ref (stampOf b))).refused .inner).add
+        (.exact 1) := by
+  simp [deliver, refuse, ok, bad]
+
+/-- A positive TTL with a non-UUIDv7 identifier or missing identifier fails closed as `.expired`
+whenever the wall clock succeeds (matching `Basics.UUID.expired`). -/
+theorem expiry_non_v7_refused (e : Envelope) (now : Nat) (id : Basics.UUID)
+    (pos : e.attributes.ttl.val ≠ 0) (hid : e.attributes.id = some id)
+    (nonV7 : id.isV7 = false) :
+    expiry e (some now) = some .expired := by
+  have hpos : 0 < e.attributes.ttl.val := Nat.pos_of_ne_zero pos
+  simp [expiry, pos, hid, Basics.UUID.expired, hpos, nonV7]
+
+/-- A positive TTL with a missing identifier fails closed as `.expired` on a valid wall clock. -/
+theorem expiry_missing_id_refused (e : Envelope) (now : Nat)
+    (pos : e.attributes.ttl.val ≠ 0) (hid : e.attributes.id = none) :
+    expiry e (some now) = some .expired := by
+  simp [expiry, pos, hid]
+
+-- ProtectedTopic `.inner` counter & non-UUIDv7 expiry controls:
+#guard
+  let badId : Basics.UUID := ⟨0x000000014000, 0x8000000000000001⟩ -- version 4, not v7
+  let env : Envelope :=
+    { attributes := { kind := .publish, id := some badId, ttl := ⟨1000, by decide⟩ },
+      metadataBytes := 0, payload := none }
+  let envNoId : Envelope :=
+    { attributes := { kind := .publish, id := none, ttl := ⟨1000, by decide⟩ },
+      metadataBytes := 0, payload := none }
+  !badId.isV7 && expiry env (some 0) == some .expired &&
+    expiry envNoId (some 0) == some .expired &&
+    let b : Block := { header := List.replicate 24 0, tag := 0, payload := [2, 9] }
+    let out := deliver lrc85Base {} b
+    out.error == some .inner && out.history.refused .inner == .exact 1
 
 end UPProtocol.Safety

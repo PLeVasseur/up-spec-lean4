@@ -950,6 +950,14 @@ theorem commitHeldDueFirst_refines {α : Type} {c : Client} (token : Claim c)
     simp only [hd', hd, Bool.false_eq_true, ↓reduceIte]
     exact commitHeld_refines_step token now d
 
+/-- Due-first commit of the held claim equals `stepDueFirst` on the free state. -/
+theorem commitHeldDueFirst_eq_stepDueFirst {α : Type} {c : Client} (token : Claim c)
+    (now : Option Nat) (d : Except Failure (Outcome α)) :
+    commitHeldDueFirst (claimed token) now (.arrival token.held d) =
+      stepDueFirst c now (.arrival token d) := by
+  rw [commitHeldDueFirst_refines]
+  rfl
+
 /-- Every arrival commit releases the reservation, on refusal, advisory, terminal and expiry. -/
 theorem commitHeld_arrival_releases {α : Type} {c : Client} (held : HeldClaim c)
     (now : Option Nat) (d : Except Failure (Outcome α)) :
@@ -962,6 +970,37 @@ theorem commitHeld_arrival_releases {α : Type} {c : Client} (held : HeldClaim c
     split
     · cases r <;> rfl
     · rfl
+
+/-- Due-first arrival commit also releases the reservation on every path (including due timer). -/
+theorem commitHeldDueFirst_arrival_releases {α : Type} {c : Client} (held : HeldClaim c)
+    (now : Option Nat) (d : Except Failure (Outcome α)) :
+    (commitHeldDueFirst c now (.arrival held d)).call.claimed = false := by
+  unfold commitHeldDueFirst
+  split
+  · next hd =>
+    cases now with
+    | none =>
+      simp only [Bool.and_eq_true] at hd
+      simp [commitHeld, hd.1]
+    | some t =>
+      simp only [Bool.and_eq_true, Option.all_some, decide_eq_true_eq] at hd
+      simp [commitHeld, hd.1, hd.2]
+  · exact commitHeld_arrival_releases held now d
+
+/-- When the open call is already past its deadline (`deadline < t`) or wall clock fails (`none`),
+`stepDueFirst` commits timeout/clock-failure via `.timer` before processing any arrival,
+leaving `last` untouched. -/
+theorem stepDueFirst_due_preserves_last {α : Type} {c : Client} (token : Claim c)
+    (now : Option Nat) (d : Except Failure (Outcome α))
+    (hopen : c.openCall = true) (hdue : now.all (fun t => c.deadline < t) = true) :
+    (stepDueFirst c now (.arrival token d)).call.last = c.last ∧
+      (stepDueFirst c now (.arrival token d)).call.openCall = false := by
+  simp only [stepDueFirst, hopen, hdue, Bool.and_self, ↓reduceIte]
+  cases now with
+  | none => simp [step, hopen]
+  | some t =>
+    simp only [Option.all_some, decide_eq_true_eq] at hdue
+    simp [step, hopen, hdue]
 
 /-- An expiring timer on the claimed state revokes the provisional claim and closes the call
 once. -/

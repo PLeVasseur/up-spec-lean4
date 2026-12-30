@@ -117,11 +117,11 @@ def representable (r : Limits) : Bool :=
     r.alignment ≤ r.alignmentMax && r.metadata ≤ r.objectMax && r.payload ≤ r.objectMax &&
     sum + r.alignment - 1 ≤ r.objectMax && 40 ≤ r.objectMax && fits 40
 
-/-- Check inclusive last bytes in the target address space. The header and the entire
-byte region, including gap and tail, may be adjacent in either order. -/
+/-- Check non-null bases and inclusive last bytes in the target address space. The header and the
+entire byte region, including gap and tail, may be adjacent in either order. -/
 def mapped (r : Limits) (headerBase base len : Nat) : Bool :=
-  headerBase % 8 == 0 && headerBase + 39 ≤ r.addressMax &&
-    len > 0 && len ≤ r.objectMax && base + (len - 1) ≤ r.addressMax &&
+  0 < headerBase && headerBase % 8 == 0 && headerBase + 39 ≤ r.addressMax &&
+    0 < base && len > 0 && len ≤ r.objectMax && base + (len - 1) ≤ r.addressMax &&
     (headerBase + 39 < base || base + (len - 1) < headerBase)
 
 /-- Shared setup pairing check tying iceoryx2 physical limits to an admitted route handle:

@@ -519,13 +519,20 @@ theorem fitsChecked_alignment (h : Fields) (r : Limits) (base size : Nat)
     (bad : alignmentOk r.alignment = false) : fitsChecked h r base size = false := by
   simp [fitsChecked, bad]
 
-/-- A checked fit has a non-null base, a power-of-two alignment, and an end within the inclusive
-address ceiling. -/
+/-- A checked fit has a non-null base, a power-of-two alignment, an end within the inclusive
+address ceiling, and a representable payload start address (`base + h.offset ≤ r.addressMax`). -/
 theorem fitsChecked_ceiling (h : Fields) (r : Limits) (base size : Nat)
     (ok : fitsChecked h r base size = true) :
     0 < base ∧ alignmentOk r.alignment = true ∧ base + size ≤ r.addressMax + 1 := by
   simp only [fitsChecked, fits, Bool.and_eq_true, decide_eq_true_eq] at ok
-  exact ⟨ok.1.1, ok.1.2, ok.2.2.2.2.2.2.2.1⟩
+  exact ⟨ok.1.1.1, ok.1.1.2, ok.1.2.2.2.2.2.2.2.1⟩
+
+/-- A checked fit always has a representable payload start address, even for zero-byte payloads. -/
+theorem fitsChecked_offset_le_addressMax (h : Fields) (r : Limits) (base size : Nat)
+    (ok : fitsChecked h r base size = true) :
+    base + h.offset ≤ r.addressMax := by
+  simp only [fitsChecked, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ok.2
 
 /-- Checked inspection refuses the null mapping base. -/
 theorem inspectChecked_null_base (r : Limits) (bs : Bytes) : inspectChecked r 0 bs = none := by
@@ -550,12 +557,15 @@ theorem inspectChecked_sound (r : Limits) (base : Nat) (bs : Bytes) (h : Fields)
     | none => simp [hi] at ok
     | some g =>
       simp only [hi] at ok
-      by_cases hs : ((hintUri ((bs.drop 24).take g.sourceHint)).any Uri.concrete) = true
-      · simp [hs] at ok
-        subst ok
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
-        exact ⟨hb.1, hb.2, rfl, hs⟩
-      · simp [hs, failure] at ok
+      by_cases hoff : base + g.offset ≤ r.addressMax
+      · simp [hoff] at ok
+        by_cases hs : ((hintUri ((bs.drop 24).take g.sourceHint)).any Uri.concrete) = true
+        · simp [hs] at ok
+          subst ok
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+          exact ⟨hb.1, hb.2, rfl, hs⟩
+        · simp [hs, failure] at ok
+      · simp [hoff, failure] at ok
   · simp [hb, guard, failure] at ok
 
 namespace HammerFixA1
@@ -619,9 +629,9 @@ theorem encode_checked_geometry {cfg : Setup} (a : Acquisition cfg) (bs : Bytes)
   split at others <;> try contradiction
   rename_i othersOk
   simp only [Bool.and_eq_true] at geomOk
-  simp only [List.all_eq_true, decide_eq_true_eq] at othersOk
+  simp only [List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at othersOk
   simp only [assembled_extent]
-  exact ⟨geomOk.2, fun b mem => by simpa only [Nat.add_assoc] using othersOk b mem⟩
+  exact ⟨geomOk.2, fun b mem => by simpa only [Nat.add_assoc] using (othersOk b mem).1⟩
 
 /-- The setup refuses a zero address at either end, despite congruent offsets. -/
 theorem setupMaps_zero_regression :
@@ -655,5 +665,15 @@ theorem setupMaps_zero_regression :
     run 64 8 top == some (assemble p f) && run 8 64 top == some (assemble p f) &&
       run 64 8 (top - 1) == none && run 8 64 (top - 1) == none &&
       checkEnvelopeChecked r 64 (assemble p f) == some p
+
+-- Zero-payload start address `base + offset = addressMax + 1` is refused consistently across
+-- `fitsChecked`, `inspectChecked`, and `encode` (matching `Profile.LoLa.strideOK`).
+#guard
+  let r : Limits := { metadata := 1, payload := 1, alignment := 1, addressMax := 255 }
+  let h : Fields := ⟨1, 0, 39, 14, 0⟩
+  let src : Uri := ⟨"a", 1, 1, 1, 0x8001⟩
+  let p := partsOf { id := ⟨1, 1⟩, source := src, kind := .publish } [1]
+  let f := header p 217 1
+  !fitsChecked h r 217 39 && (inspectChecked r 217 (assemble p f)).isNone
 
 end UPProtocol.Transport.LoLa

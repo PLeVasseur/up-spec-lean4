@@ -743,12 +743,13 @@ def emitReply (a : Agreement) (r : Reply) (body : Option Bytes) : Except SendErr
       pure []
     | some bs => do
       if r.result ≠ 0 ∨ bs.length ≠ a.expected.size then throw .response
-      pure (List.replicate (offset a 48 - 48) 0 ++ bs)
+      pure (List.replicate (offset a 48 - 48) 0 ++ emitNative a.expected (some bs))
   let front ← replyHeader r (48 + inner.length)
   let covered := if body.isSome then meaningful a 48 (List.replicate 48 0 ++ inner) else []
   return front ++ writeBE 8 (crc (front ++ covered)).toNat ++ inner
 
-/-- Finish a reserved native origin encode. Failures never roll back counters. -/
+/-- Finish a reserved native origin encode, zeroing alignment, internal, and tail padding bytes.
+Failures never roll back counters. -/
 def emitValue (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes) :
     Sender × Except SendError Bytes :=
   let h := if rpc then 48 else 32
@@ -756,7 +757,7 @@ def emitValue (a : Agreement) (s : Sender) (rpc : Bool) (body : Bytes) :
     let some o := reserved s | throw .idle
     if (setup a h).isSome || body.length != a.expected.size then throw .encoding
     let front := originHeader o (.ofNat 32 (extent a h)) rpc
-    let inner := List.replicate (offset a h - h) 0 ++ body
+    let inner := List.replicate (offset a h - h) 0 ++ emitNative a.expected (some body)
     let data := meaningful a h (List.replicate h 0 ++ inner)
     return front ++ writeBE 8 (crc (front ++ data)).toNat ++ inner)
 
@@ -827,15 +828,17 @@ def timedReply (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
         | some (_, image) => .ok (Rpc.outcome {f.packet with bytes := image} shape none)
         | none => .error .storage
     {r with
-      client := some (Rpc.step c now (.arrival token decision)),
+      charge := if now.isNone then none else r.charge,
+      client := some (Rpc.stepDueFirst c now (.arrival token decision)),
       completion := decision.toOption}
 
 /-- The timed reply transition with the arrival claim taken atomically and threaded through:
 `Rpc.acquireClaim` publishes the reservation (a concurrent arrival on the returned state is refused
-as a failed tie), the frame is screened and judged under that held claim, and `Rpc.commitHeld`
-consumes the held token on the claimed state, releasing the reservation on every exit. The
-screened mode names the observed call; the claimed state differs from it only in the published
-reservation bit. -/
+as a failed tie), the frame is screened and judged under that held claim, and `Rpc.commitHeldDueFirst`
+consumes the held token on the claimed state (expiring due or clock-failed calls by timer first
+without letting late/clock-failed non-member arrivals clobber prior refusals or charge a clock-fail
+debit), releasing the reservation on every exit. The screened mode names the observed call; the
+claimed state differs from it only in the published reservation bit. -/
 def timedReplyClaimed (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : Frame)
     (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none) : Report :=
   match Rpc.acquireClaim c tie with
@@ -850,7 +853,8 @@ def timedReplyClaimed (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement) (f : F
         | some (_, image) => .ok (Rpc.outcome {f.packet with bytes := image} shape none)
         | none => .error .storage
     {r with
-      client := some (Rpc.commitHeld held now (.arrival token decision)),
+      charge := if now.isNone then none else r.charge,
+      client := some (Rpc.commitHeldDueFirst held now (.arrival token decision)),
       completion := decision.toOption}
 
 /-- Receive with only the wall bound, when no separate operation bound is applicable. -/

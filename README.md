@@ -26,6 +26,55 @@ The engineering guides connect the model to source clauses and explain the scope
 5. [Safety and composition](docs/05-safety.md) follows a protected Publish route from setup
    through replay checks, timing and cleanup.
 6. [Platform](docs/06-platform.md) maps installation checks to proofs and deployment evidence.
+7. [XCDR2 interop](docs/07-xcdr2-interop.md) documents XCDR2 / CDR2 wire encapsulation, sizing,
+   and decoding status rules.
+
+## Model updates in v0.11.5
+
+- **SOME/IP correlation, translator & framing errata:**
+  [Correlation](UPProtocol/Spec/Transport/Correlation.lean),
+  [SomeIp](UPProtocol/Spec/Transport/SomeIp.lean) and
+  [Translator](UPProtocol/Spec/Transport/Translator.lean) tie incoming `.association` reservations
+  to their transport connection (reclaiming lost incoming entries on disconnect and compaction),
+  enforce optional `historyCap` bounds in `serverStep`, reject 0-byte SOME/IP-TP segments, align
+  `replyBody`/`answerSlot` on `.emptyOnly` errors and bodyless failure slots, enforce caller Rows
+  1–4 ahead of Row 5 (`DeadlineExceeded`) and Row 7 (`Unavailable`) in `issueFailure`, suppress
+  late SD ACKs after NACK, and parameterize allowed direct encodings.
+- **SHM LoLa & iceoryx2 errata:**
+  [LoLa](UPProtocol/Spec/Transport/LoLa.lean) and
+  [Profile.LoLa](UPProtocol/Spec/Profile/Transport/LoLa.lean) preserve exposed contents and
+  uncertainty on `finishSlot`, block `trySlot` while `awaiting` return debt is non-empty, pin
+  channel stride, and bound zero-length offsets against `addressMax`.
+  [Iceoryx2](UPProtocol/Spec/Transport/Iceoryx2.lean) and
+  [Profile.Iceoryx2](UPProtocol/Spec/Profile/Transport/Iceoryx2.lean) freeze pools on producer
+  death, prevent `history == capacity` wedges, keep queued borrows non-blocking on frozen pools,
+  reject self-peers, reject null base addresses, and unify inclusive top-of-address-space bounds.
+- **Subscription & Discovery errata:**
+  [Subscription](UPProtocol/Spec/Execution/Subscription.lean) guards `handleSupersededStart` on
+  empty direct holders, releases residual v4 peer leases on last-holder departure, enforces the
+  `j.clock` monotonicity floor in `updateIntent`/`leaveIntent`, and keeps peer ordering in
+  `handleMethod` / `Causal.joinMethod`.
+  [Discovery](UPProtocol/Spec/Execution/Discovery.lean) refreshes expired `advertised` records in
+  `Link.transmit` and treats `.remove` + `.notFound` as idempotent convergence.
+- **E2E, Native, Lease, ProtectedTopic, XCDR2 & Classic errata:**
+  [Slots](UPProtocol/Spec/Wires/Slots.lean) aligns overflow-path full-prefix `absent` parity with
+  `Safety.Replay`; [Lease](UPProtocol/Spec/Wires/Lease.lean) detects zero-sized alias overlap in
+  `rangesOverlap`; [Native](UPProtocol/Spec/Wires/Native.lean) and
+  [Rpc](UPProtocol/Spec/Wires/Rpc.lean) zero padding bytes on `emitReply`/`emitValue` and prevent
+  late non-member arrivals from clobbering `last` or charging on failed clocks;
+  [ProtectedTopic](UPProtocol/Spec/Safety/ProtectedTopic.lean) counts `.inner` decode refusals and
+  enforces `UUID.isV7` in `expiry`; [XcdrInterop](UPProtocol/Spec/Wires/XcdrInterop.lean) maps
+  `.stringTooLong` to `.resourceExhausted`; and
+  [Classic](UPProtocol/Spec/Transport/Classic.lean) admits `(>= 0x8000, some (authorityOnly B))`
+  Publish filters in `Pattern.valid`.
+
+## Model updates in v0.11.4
+
+- **XCDR2 interop & MQTT 5 SUBACK hardening:** Added
+  [XcdrInterop](UPProtocol/Spec/Wires/XcdrInterop.lean) and its
+  [interop guide](docs/07-xcdr2-interop.md), and restricted `Classic.Broker.settleSubscribe` in
+  [Bindings](UPProtocol/Spec/Transport/Bindings.lean) to OASIS MQTT 5.0 §3.9.3 Table 3-8 SUBACK
+  codes (`0x00..0x02` and `subackRefusals`).
 
 ## Model updates in v0.11.3
 

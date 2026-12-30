@@ -218,13 +218,21 @@ inductive Result where
   | frame (id : Nat) (value : Message)
   deriving DecidableEq
 
+/-- Check every mapping, including the first payload address when there are no octets. -/
+def strideOK (r : Limits) (h : Fields) (base stride : Nat) (peers : List Nat) : Bool :=
+  widths h && setupMaps r base peers && stride % r.alignment == 0 &&
+  (base :: peers).all fun b => fitsChecked h r b stride && b + h.offset ≤ r.addressMax
+
 /-- Each invocation carries proof of method selection and of the remaining allowance.
-Every recursive edge spends exactly one unit, even for retained or refused samples. -/
+Every recursive edge spends exactly one unit, even for retained or refused samples.
+When `stride = some n`, fixed-slot envelope length and peer-mapping bounds (`strideOK`) are
+enforced before hint matching or metadata delivery. -/
 def pullLoop (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
     (noCurrentMatch : Bool) (allowed : cfg.handle.receiveStatus .zeroCopy .pull = .ok)
-    (s : Receiver cfg) : (fuel : Nat) → fuel ≤ cfg.budget.workLimit → Result × Receiver cfg
-  | 0, _ => (.workLimit, s)
-  | n + 1, bound =>
+    (s : Receiver cfg) : (fuel : Nat) → fuel ≤ cfg.budget.workLimit →
+    (stride : Option Nat := none) → Result × Receiver cfg
+  | 0, _, _ => (.workLimit, s)
+  | n + 1, bound, stride =>
     match s.queue with
     | [] => (.empty, s)
     | bs :: tail =>
@@ -235,45 +243,55 @@ def pullLoop (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
           { a with retained := (s.next, cfg.core.handle.route.number, bs) :: s.retained }
         let verdict : Except Cause (Option Message) := do
           let some f := inspectChecked cfg.core.limits cfg.core.base bs | throw .envelope
+          if !stride.all (fun st =>
+              bs.length == st && strideOK cfg.limits f cfg.base st cfg.others) then
+            throw .envelope
           if noCurrentMatch && hintUri ((bs.drop 24).take f.sourceHint) !=
               some cfg.core.handle.route.source then return none
           return some (← deliver cfg parse bs f)
         match verdict with
         | .ok (some m) => (.frame s.next m, { a with held := (s.next, bs) :: s.held })
-        | .ok none => pullLoop cfg parse noCurrentMatch allowed keep n (Nat.le_of_succ_le bound)
+        | .ok none =>
+          pullLoop cfg parse noCurrentMatch allowed keep n (Nat.le_of_succ_le bound) stride
         | .error c =>
           let b : Receiver cfg :=
             { a with
               pending := (s.next, bs) :: s.pending
               counts := (cfg.core.handle.route.number, c) :: s.counts }
-          pullLoop cfg parse noCurrentMatch allowed b n (Nat.le_of_succ_le bound)
+          pullLoop cfg parse noCurrentMatch allowed b n (Nat.le_of_succ_le bound) stride
 
 /-- Pull using the setup-fixed owner and work budgets. Callers cannot override
-owner or work limits per call. -/
+owner or work limits per call. Pass `stride := some n` on fixed-slot Rust routes to enforce
+`strideOK` across `cfg.base :: cfg.others` (matching `screenedSample`). -/
 def pull (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
-    (noCurrentMatch : Bool) (s : Receiver cfg) : Result × Receiver cfg :=
+    (noCurrentMatch : Bool) (s : Receiver cfg) (stride : Option Nat := none) :
+    Result × Receiver cfg :=
   if ok : cfg.handle.receiveStatus .zeroCopy .pull = .ok then
-    pullLoop cfg parse noCurrentMatch ok s cfg.budget.workLimit (Nat.le_refl _)
+    pullLoop cfg parse noCurrentMatch ok s cfg.budget.workLimit (Nat.le_refl _) stride
   else (.denied (cfg.handle.receiveStatus .zeroCopy .pull), s)
 
 /-- Revisit the original sample first. A refusal keeps its charge pending and spends
 exactly one inspection, then the same decoder continues with the residual allowance. -/
 def revisit (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
-    (s : Receiver cfg) (id : Nat) : Option (Result × Receiver cfg) :=
+    (s : Receiver cfg) (id : Nat) (stride : Option Nat := none) : Option (Result × Receiver cfg) :=
   if ok : cfg.handle.receiveStatus .zeroCopy .pull = .ok then do
     let (route, bs) ← s.retained.lookup id
     guard (route == cfg.core.handle.route.number)
     let a : Receiver cfg := { s with retained := s.retained.filter (·.1 != id) }
     let verdict := match inspectChecked cfg.core.limits cfg.core.base bs with
       | none => Except.error Cause.envelope
-      | some f => deliver cfg parse bs f
+      | some f =>
+        if !stride.all (fun st =>
+            bs.length == st && strideOK cfg.limits f cfg.base st cfg.others) then
+          Except.error Cause.envelope
+        else deliver cfg parse bs f
     match verdict with
     | .ok m => return (.frame id m, { a with held := (id, bs) :: a.held })
     | .error why =>
       let pending := { a with
         pending := (id, bs) :: a.pending
         counts := (route, why) :: a.counts }
-      return pullLoop cfg parse false ok pending (cfg.budget.workLimit - 1) (Nat.sub_le _ _)
+      return pullLoop cfg parse false ok pending (cfg.budget.workLimit - 1) (Nat.sub_le _ _) stride
   else some (.denied (cfg.handle.receiveStatus .zeroCopy .pull), s)
 
 /-- A callable that the binding registered with LoLa, with the no-use point that LoLa's
@@ -319,11 +337,6 @@ def mayFree {cfg : ProfileSetup} (_s : Receiver cfg) (reached : List Nat) (elaps
   | none => false
   | some p => reached.contains p && c.minimumElapsed elapsed
 
-/-- Check every mapping, including the first payload address when there are no octets. -/
-def strideOK (r : Limits) (h : Fields) (base stride : Nat) (peers : List Nat) : Bool :=
-  widths h && setupMaps r base peers && stride % r.alignment == 0 &&
-  (base :: peers).all fun b => fitsChecked h r b stride && b + h.offset ≤ r.addressMax
-
 /-- Decode and admit the actual metadata before retaining a sample. -/
 def screenedSample (cfg : ProfileSetup) (parse : Bytes → Option Metadata.Decoded)
     (stride : Nat) (bs : Bytes) : Except Cause Message := do
@@ -367,7 +380,7 @@ structure SlotToken where
   ordinal : Nat
   deriving DecidableEq, Repr
 
-/-- One route object shared by all handles. Closing leaves return ownership intact. -/
+/-- One fixed-stride route object shared by all handles. Closing leaves return ownership intact. -/
 structure Channel where
   /-- Handle fence. -/
   generation : Nat
@@ -385,28 +398,38 @@ structure Channel where
   contents : Bytes
   /-- Work permitted during shutdown. -/
   wake : Bool
+  /-- Pinned positive fixed slot stride for this channel. -/
+  stride : Nat := 0
   deriving DecidableEq
 
-/-- The nonblocking reserve and the parked waiter share the same owner check. -/
+/-- The nonblocking reserve and the parked waiter enforce the pinned positive stride and wait for
+any physical slot debt in `awaiting` to return before overwriting `contents`. -/
 def trySlot (s : Channel) (generation owner size stride : Nat) (wait : Bool) :
     Channel × Bool :=
-  if s.closing || !s.live || generation != s.generation || size > stride ||
-      s.awaiting.any (·.owner == owner) then (s,false)
-  else if s.permit.isSome then ({s with wake := s.wake || wait},false)
-  else ({s with permit := some ⟨generation,owner,s.next⟩, next := s.next + 1,
-                contents := List.replicate stride 0},true)
+  if s.closing || !s.live || generation != s.generation || stride == 0 ||
+      stride != s.stride || size > stride || !s.awaiting.isEmpty then (s, false)
+  else if s.permit.isSome then ({ s with wake := s.wake || wait }, false)
+  else
+    ({ s with
+        permit := some ⟨generation, owner, s.next⟩
+        next := s.next + 1
+        contents := List.replicate stride 0 }, true)
 
-/-- Busy leaves the permit with the caller. A failed fill or close wipes and queues return.
-Publication becomes uncertain after exposure. -/
+/-- Busy leaves the permit with the caller. Once `exposed = true`, shared contents are never wiped
+and publication stays uncertain (`none`), even if `closing` or `!live`. Pre-exposure failed fills,
+closing, or non-live channels wipe and queue return with `some false`. -/
 def finishSlot (s : Channel) (token : SlotToken) (busy : Bool) (fill : Option Bytes)
     (exposed : Bool) : Channel × Option Bool :=
-  if token.generation != s.generation || s.permit != some token || busy then (s,none)
+  if token.generation != s.generation || s.permit != some token || busy then (s, none)
+  else if exposed then
+    let bytes := (fill.filter (·.length == s.contents.length)).getD s.contents
+    ({ s with permit := none, awaiting := token :: s.awaiting, contents := bytes, wake := true },
+     none)
   else
-    let write := fill.filter (fun bs => !s.closing && bs.length == s.contents.length)
+    let write := fill.filter (fun bs => !s.closing && s.live && bs.length == s.contents.length)
     let bytes := write.getD (List.replicate s.contents.length 0)
-    let done := {s with permit := none, awaiting := token :: s.awaiting, contents := bytes,
-                         wake := true}
-    (done,if exposed && write.isSome then none else some write.isSome)
+    ({ s with permit := none, awaiting := token :: s.awaiting, contents := bytes, wake := true },
+     some write.isSome)
 
 /-- The return worker checks the complete acquisition token. Failed completions remain queued. -/
 def returnedSlot (s : Channel) (token : SlotToken) (completed : Bool) : Channel :=

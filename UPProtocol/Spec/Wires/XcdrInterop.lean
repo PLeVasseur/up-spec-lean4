@@ -139,9 +139,10 @@ inductive DecodeError where
   | allocationFailed
   deriving DecidableEq, Repr
 
-/-- Status code mapping for `DecodeError` at the Language Library boundary. -/
+/-- Status code mapping for `DecodeError` at the Language Library boundary (`stringTooLong`
+maps to `ResourceExhausted`, matching `Basics.Envelope.textBudget`). -/
 def DecodeError.status : DecodeError → UCode
-  | .allocationFailed => .resourceExhausted
+  | .allocationFailed | .stringTooLong => .resourceExhausted
   | .exceedsMaxSize => .outOfRange
   | _ => .invalidArgument
 

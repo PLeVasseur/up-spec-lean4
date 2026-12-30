@@ -463,16 +463,52 @@ theorem account_ceiling (x : Slot) (s : Stamp) (j : Result) :
     (account x s j).figures.ceiling = x.figures.ceiling := by
   cases hj : j.event <;> simp [account,observe,charge,hj]
 
-/-- A lost sole observation in a nonempty prefix rules out an exact contribution. -/
-theorem lost_evidence (c : Option Nat) (e : Evidence) (x s : Stamp) (prior : before s x = true)
-    (missing : x ∉ e.seen) : absent c (missed e x) s = .unknown := by
-  have positive : s.counter ≠ 0 := by simp [before] at prior; omega
-  simp [absent, positive, missed, missing]
+/-- Full prefix coverage proves zero even after earlier marker overflow
+(exact parity with `Safety.full_prefix_zero`). -/
+theorem absent_full_prefix_zero (c : Option Nat) (e : Evidence) (s : Stamp)
+    (full : (e.seen.filter (before s)).length = s.counter) :
+    absent c e s = .exact 0 := by
+  simp only [absent, full, ↓reduceIte]
+
+/-- A lost sole observation in a distinct nonempty prefix rules out an exact contribution. -/
+theorem lost_evidence (c : Option Nat) (e : Evidence) (x s : Stamp) (distinct : e.seen.Nodup)
+    (prior : before s x = true) (missing : x ∉ e.seen) :
+    absent c (missed e x) s = .unknown := by
+  let kept := e.seen.filter (before s)
+  have clean : (x :: kept).Nodup := List.nodup_cons.mpr
+    ⟨fun hx => missing (List.mem_filter.mp hx).1, distinct.sublist List.filter_sublist⟩
+  have subset : x :: kept ⊆ (List.range s.counter).map (fun n => Stamp.mk n s.incarnation) := by
+    intro y hy
+    have inside : before s y = true := by
+      rcases List.mem_cons.mp hy with rfl | rest
+      · exact prior
+      · exact (List.mem_filter.mp rest).2
+    have hlt : y.incarnation = s.incarnation ∧ y.counter < s.counter := of_decide_eq_true inside
+    exact List.mem_map.mpr ⟨y.counter, List.mem_range.mpr hlt.2, by cases y; cases hlt.1; rfl⟩
+  have short : kept.length < s.counter := by
+    simpa only [List.length_cons, List.length_map, List.length_range, kept,
+      Nat.lt_iff_add_one_le] using clean.length_le_of_subset subset
+  have hseen : (e.seen.filter (before s)).length ≠ s.counter := Nat.ne_of_lt short
+  have hmSeen : (missed e x).seen = e.seen := by
+    unfold missed
+    split
+    · rfl
+    · split <;> rfl
+  unfold absent
+  rw [hmSeen, ite_eq_right hseen]
+  unfold missed
+  simp only [missing, false_or]
   split
-  · rename_i mem
-    intro _ all
-    exact absurd (all x mem) (by simp [prior])
-  split <;> simp [prior]
+  · rename_i hm
+    have hany : e.uncertain.any (before s) = true := List.any_eq_true.mpr ⟨x, hm, prior⟩
+    simp [hany]
+  · split
+    · simp [prior]
+    · simp
+
+-- Overflow parity control: when all `s.counter` prefix stamps are witnessed in `e.seen`,
+-- `absent` returns `.exact 0` even when `e.overflow = true`.
+#guard absent none { seen := [⟨0, 2⟩, ⟨1, 2⟩], overflow := true } ⟨2, 2⟩ == .exact 0
 
 private def diagnosticCase (joinCounter initial : Nat) : Slot :=
   let p : Policy := ⟨.request,false,false,⟨2,by decide,by decide⟩⟩

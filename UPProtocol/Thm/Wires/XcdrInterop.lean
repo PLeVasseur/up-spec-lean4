@@ -2702,4 +2702,11 @@ theorem interop_all_accepted_fit_composition (e : InteropEndpoint) (id : Nat) (w
   have hBsLe := (interop_max_input_sound e bs v hAcc).1
   omega
 
+/-- `DecodeError.stringTooLong` maps to `UCode.resourceExhausted`, matching
+`frameTooLarge` and `allocationFailed` for configured size-bound rejections. -/
+theorem stringTooLong_status_resourceExhausted :
+    DecodeError.stringTooLong.status = .resourceExhausted := rfl
+
+#guard DecodeError.stringTooLong.status == .resourceExhausted
+
 end UPProtocol.Wires.XcdrInterop

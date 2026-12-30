@@ -272,7 +272,9 @@ inductive Decision where
 
 /-- Request-only first-match classification for a single deployed service and method. -/
 def judge (c : Contract) (s : Cache) (ctx : Context) (w : Wire) : Decision :=
-  let k : Received := ⟨ctx.remote,ctx.server,w.client,w.session⟩
+  let k : Received :=
+    ⟨ctx.remote, ctx.server, w.client, w.session,
+     if c.reuse == .association then ctx.association else none⟩
   let client := c.clients.find? fun x => x.id == w.client && x.remote == ctx.remote
   if w.kind != 0 then .silent .unknownType
   else if w.code != 0 then .silent .returnCode
@@ -288,7 +290,8 @@ def judge (c : Contract) (s : Cache) (ctx : Context) (w : Wire) : Decision :=
         | none, _ => .silent .identity
         | _, none => .silent .body
         | some x, some body =>
-          if s.pending.any (·.key == .incoming k) || (find s (.incoming k)).isSome then
+          if k.connection.any s.lost.contains || s.pending.any (·.key == .incoming k) ||
+              (find s (.incoming k)).isSome then
             .silent .repeated
           else if full s then .silent .capacity
           else .reserve x body k
@@ -356,7 +359,8 @@ def reversePreflight (c : Contract) (s : Cache) (r : Runtime) (m : Message)
   if e.draft.request.sink != some m.source || m.sink != some e.draft.request.source then
     throw .notFound
   let orig := e.draft.contract
-  if orig != c || orig.address != m.source || orig.server != r.ctx.server then throw .outOfRange
+  if orig != c || orig.address != m.source || orig.server != r.ctx.server ||
+      (!orig.lossDeclared && m.trace.isSome) then throw .outOfRange
   let some w := reverseWire orig e.draft.wire m | throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
   if reverseClientAbsent r e unreachableEndpoints then throw .unavailable
@@ -486,9 +490,10 @@ def receiveEvent (c : Contract) (s : Service) (r : Runtime) (w : Wire)
     if result == .accepted || (s.mechanism == .push && noListener) then b
     else { b with cache := count b.cache .eventNotDelivered }
 
-/-- Apply a selector result only to its unique origin. A repeated observation of the same
-attempt cannot trigger a second stop. Active users are the policy's subscription records,
-since an individual Ack alone cannot establish an aggregate selector subscription. -/
+/-- Apply a selector result only to its unique origin. A repeated Ack cannot trigger a second
+stop, while a preceding Nack marks the attempt expired without suppressing a subsequent late-Ack
+cleanup stop (aligning with `Direct.handleAcks`). Active users are the policy's subscription
+records, since an individual Ack alone cannot establish an aggregate selector subscription. -/
 def applySdResult (s : Service) (key : SdKey) (ack : Bool) : Service :=
   match s.selector with
   | none => s
@@ -496,12 +501,20 @@ def applySdResult (s : Service) (key : SdKey) (ack : Bool) : Service :=
     match sdAttribute key policy with
     | none => s
     | some a =>
-      let applied := s.sdApplied.any fun (x,_) =>
-        x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == key
+      let applied := s.sdApplied.any fun (x, b) =>
+        x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == key && (b || !ack)
       if applied then s
       else
+        let policy' :=
+          if ack then policy
+          else
+            { policy with
+              attempts := policy.attempts.map fun x =>
+                if x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == key
+                then { x with expired := true } else x }
         let late := if ack then sdLateAckDecision key policy else none
-        { s with sdApplied := (a,ack) :: s.sdApplied
+        { s with selector := some policy'
+                 sdApplied := (a, ack) :: s.sdApplied
                  lateAcks := late.toList ++ s.lateAcks }
 
 /-- Counting is per admitted Nack, independently of whether selector attribution succeeds. -/
@@ -622,14 +635,20 @@ does not enlarge the deployed limit for a plain unit. -/
 def frameAllowed (c : Contract) (w : Wire) (segmented : Bool) : Bool :=
   if segmented then c.segment else decide (w.body.length ≤ c.maxBody)
 
-/-- A server checks all history before reconstruction, including a released incoming key. -/
+/-- A server compacts elapsed or fenced releases and checks all history before reconstruction,
+including a released incoming key and optional bounded history capacity. -/
 def serverStep (c : Contract) (s : Cache) (r : Runtime) (w : Wire) (result : Transfer)
-    (wasSegmented := false) : Cache :=
+    (wasSegmented := false) (historyCap : Option Nat := none) : Cache :=
+  let s := compactReleases s r.now
   if w.protocol != 1 || w.length.toNat != w.body.length + 8 then count s .framing
   else match judge c s r.ctx w with
     | .reserve _ _ k =>
       if !frameAllowed c w wasSegmented then count s .framing
-      else if blocked c s (.incoming k) r.now then count s .repeated else reserve c s r w result
+      else if blocked c s (.incoming k) r.now then count s .repeated
+      else if historyCap.any (fun cap =>
+          s.releases.length + s.pending.length + (live s.journal).length ≥ cap) then
+        count s .capacity
+      else reserve c s r w result
     | .reply code => offerGenerated s (generated w code) result
     | .silent reason => count s reason
 
@@ -649,16 +668,18 @@ def failurePolicy (c : Contract) : SomeIpFailureBodyPolicy :=
 /-- All roles use the same deployment and outer image checks. -/
 def dispatchUnit (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
     (eventId : SomeIpEventIdPolicy) (group : UInt16) (recipient : Option Uri)
-    (w : Wire) (wasSegmented : Bool) (result : Transfer) : Option Service := do
+    (w : Wire) (wasSegmented : Bool) (result : Transfer)
+    (allowedEncodings : List Nat := defaultDirectEncodings)
+    (historyCap : Option Nat := none) : Option Service := do
   let c := d.contract
   let i ← image c
   guard (c.server == r.ctx.server && instancePair t c.server i c.address.instanceId &&
-    (slotEncodings c).all (fun n => n == 4 || n == 5) && w.protocol == 1 &&
-    w.length.toNat == 8 + w.body.length)
+    (slotEncodings c).all (fun n => n ≤ 65535 && allowedEncodings.contains n) &&
+    w.protocol == 1 && w.length.toNat == 8 + w.body.length)
   if w.kind == 0 then
     guard (c.kind == .request && requestAllowed c d.service.cache r w wasSegmented)
     let id := d.service.cache.next
-    let cache := activate (serverStep c d.service.cache r w result wasSegmented) id
+    let cache := activate (serverStep c d.service.cache r w result wasSegmented historyCap) id
     let some e := byTenure cache id | return { d.service with cache }
     let (status,next) := deliverChecked { d.service with cache } e.draft.request r.now
     return { next with cache := (settle c next.cache id r.now status result).2 }
@@ -670,7 +691,7 @@ def dispatchUnit (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
       readyFor s ⟨c.server,i.service,i.instanceId,i.major,group⟩ true)
     return receiveEvent c d.service r w recipient
   guard (c.kind == .request && frameAllowed c w wasSegmented)
-  let (_, body) ← replyBody (failurePolicy c) c.success w
+  let (_, body) ← replyBody (failurePolicy c) c.success w allowedEncodings
   guard ((answerSlot c w).any (·.2 == body))
   return receiveAnswer c d.service r w
 
@@ -736,20 +757,41 @@ def handleAcks (s : History) (now : Nat) (active : List (Nat × SdTarget)) :
     | none => handleAcks s now active rest
   | .other :: rest => handleAcks s now active rest
 
-/-- Use the checked reverse entry and its stored request for every application failure. -/
-def issueFailure (c : Contract) (s : Cache) (r : Runtime) (m : Message) :
+/-- Use the checked reverse entry and its stored request for every application failure,
+preserving caller refusal row order (Rows 1–4 before Row 5 `DeadlineExceeded` and Row 7
+`Unavailable`). A bodyless error (`encoding = none`, `payload = none`) on a contract with an
+optional failure slot emits an empty nonzero `RESPONSE 0x80` matching `reverseWire`. -/
+def issueFailure (c : Contract) (s : Cache) (r : Runtime) (m : Message)
+    (unreachableEndpoints : List Endpoint := [])
+    (allowedEncodings : List Nat := defaultDirectEncodings) :
     Except UCode (Wire × Cache) := do
-  let (e,_) ← reversePreflight c s r m
+  if !m.valid || m.kind != .response then throw .invalidArgument
+  if forbidden r m then throw .permissionDenied
+  let some e := selected s m r.now | throw .notFound
+  if e.draft.request.sink != some m.source || m.sink != some e.draft.request.source then
+    throw .notFound
+  let orig := e.draft.contract
+  if orig != c || orig.address != m.source || orig.server != r.ctx.server then
+    throw .outOfRange
   let some status := m.effectiveStatus | throw .outOfRange
-  if status == .ok || (m.trace.isSome && !c.lossDeclared) then throw .outOfRange
-  if m.encoding != (c.failure.bind Slot.encoding) then throw .outOfRange
-  let some w := failureWire (failurePolicy c) e.draft.wire (encodeCode c status) m.payload
+  if status == .ok || (!orig.lossDeclared && m.trace.isSome) then throw .outOfRange
+  let some w :=
+    if m.encoding.isNone && m.payload.isNone && orig.failure.isSome then
+      reverseWire orig e.draft.wire m
+    else if m.encoding != (orig.failure.bind Slot.encoding) then none
+    else match reverseWire orig e.draft.wire m with
+      | none => none
+      | some _ => failureWire (failurePolicy orig) e.draft.wire (encodeCode orig status)
+          m.payload allowedEncodings
     | throw .outOfRange
+  if !m.fresh r.now then throw .deadlineExceeded
+  if reverseClientAbsent r e unreachableEndpoints then throw .unavailable
   return (w,store s { e with phase := .reverseOffer w })
 
 /-- Admit the actual event once, before any copies or segments can escape. -/
 def issueEvent (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subs : List Uri)
-    (table : InstanceTable) (p : SomeIpEventIdPolicy) (ready : Ready) (group : UInt16) :
+    (table : InstanceTable) (p : SomeIpEventIdPolicy) (ready : Ready) (group : UInt16)
+    (allowedEncodings : List Nat := defaultDirectEncodings) :
     Except UCode (Wire × DeliveryContext × Cache) := do
   if !m.valid then throw .invalidArgument
   if forbidden r m then throw .permissionDenied
@@ -757,7 +799,8 @@ def issueEvent (c : Contract) (s : Cache) (r : Runtime) (m : Message) (subs : Li
   if !instancePair table r.ctx.server i c.address.instanceId ||
       !eventImage p (c.address.resource == 0x8000) i.resource ||
       (!c.lossDeclared && (m.trace.isSome || m.token.isSome || m.permission.isSome)) ||
-      !(slotEncodings c).all (fun n => n == 4 || n == 5) then throw .outOfRange
+      !(slotEncodings c).all (fun n => n ≤ 65535 && allowedEncodings.contains n) then
+    throw .outOfRange
   let (w,d,next) ← sendEventCtx c s r m subs
   if !readyFor ready ⟨c.server,i.service,i.instanceId,i.major,group⟩
       (c.kind == .notification) then throw .unavailable

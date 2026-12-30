@@ -378,12 +378,11 @@ theorem tracked_survivor_no_send (p : Policy) (s : State) (k : Uri) (v4 : p.vers
     cases rows : s.holders.filter (·.uri != k) with
     | nil => rw [rows] at row; cases row
     | cons => rfl
-  simp only [leaveKey, kept, remaining_prevents_stop p _ _ v4, Bool.and_false]
+  simp only [leaveKey, kept, remaining_prevents_stop p _ _ v4]
   split
   · exact ⟨rfl, rfl⟩
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-    unfold retire
-    split <;> exact ⟨rfl, rfl⟩
+  · cases hp : p.usesPeer k <;> simp only [↓reduceIte, Bool.and_false, Bool.false_and,
+      Bool.false_eq_true] <;> (unfold retire; split <;> exact ⟨rfl, rfl⟩)
 
 private theorem distinct_clients (rows : List Holder) (x y : Holder)
     (unique : (rows.map Holder.client).Nodup) (hx : x ∈ rows) (hy : y ∈ rows)
@@ -1930,8 +1929,9 @@ theorem local_no_peer :
 /-- A local holder neither widens the relay options nor joins a pending attempt.
 Peer replies, failures, optional recovery and last remote removal leave it active. While it
 stays tracked that removal sends no stop
-(`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). Its own later removal uses no
-peer and sends none either. -/
+(`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`). When it later leaves as the
+last tracked holder while a residual v4 peer lease remains live, it releases that lease
+(matching `expiryStopDue`). -/
 theorem mixed_peer_rows :
     let a := run bounded4 [.joinUri 7 publisherKey {}, .join 1 faster]
     let b := run bounded4 [.join 1 faster, .joinUri 7 publisherKey {}]
@@ -1942,7 +1942,7 @@ theorem mixed_peer_rows :
     a.read 7 = .active ∧ b.read 7 = .active ∧ a.read 1 = .pending ∧ b.read 1 = .pending ∧
     a.calls.map Call.options = [faster] ∧ b.calls.map Call.options = [faster] ∧
     c.read 7 = .active ∧ c.read 1 = .off ∧ d.read 7 = .active ∧
-    sends d = [(.start, 0)] ∧ (step bounded4 d (.leave 7)).next = 1 ∧
+    sends d = [(.start, 0)] ∧ (step bounded4 d (.leave 7)).next = 2 ∧
     (step bounded4 e .recover).next = 1 ∧ f.read 1 = .pending ∧ f.next = 1 := by decide
 
 /-- A tracked direct client blocks the call-caused v4 stop of a pending and of a confirmed
@@ -2100,7 +2100,10 @@ theorem surviving_peer (p : Policy) (st : State) (who : Uri) (h : Holder)
     peerDeparture p st (some who) = false := by
   have nonempty : (st.holders.filter (·.uri != who)).isEmpty = false :=
     List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_mem (List.mem_filter.mpr ⟨mem,by simp [other]⟩))
-  simp [peerDeparture, nonempty, remaining_prevents_stop p _ _ v4]
+  simp only [peerDeparture, nonempty, remaining_prevents_stop p _ _ v4]
+  split
+  · rfl
+  · cases hp : p.usesPeer who <;> simp
 
 /-- Cancellation agrees with the actual send decision, including validation failures.
 The counter can advance only when encoding the authorized stop succeeds. -/
@@ -2117,10 +2120,20 @@ theorem departure_agrees (p : Policy) (st : State) (id : Nat) :
   | none => rfl
   | some k =>
     simp only [Option.any_some]
-    split
-    · simp_all
-    · simp_all [retire,persist]
-      split <;> rfl
+    by_cases hp : p.usesPeer k <;> simp only [hp, ↓reduceIte]
+    · cases hdue : stopDue p ((st.holders.find? (·.uri == k)).map Holder.status |>.getD .off)
+          (st.holders.find? (·.uri == k)).isSome (st.holders.filter (·.uri != k)).isEmpty with
+      | true => rfl
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        unfold retire persist; split <;> rfl
+    · cases hdue : (p.version == .v4 && p.remote && (st.holders.find? (·.uri == k)).isSome &&
+          (st.holders.filter (·.uri != k)).isEmpty && st.leases.any (alive st.now ·.options) &&
+          !st.calls.any (fun c => c.kind == .stop && c.phase != .superseded)) with
+      | true => rfl
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        unfold retire persist; split <;> rfl
 
 /-- No speculative handoff when the journal is full. -/
 theorem full_journal (p : Policy) (s : Journal) (now j h : Nat) (k : Kind)
@@ -2186,9 +2199,11 @@ private def retryPair := { journal with next := 3, pending := [later,{ later wit
 #guard !methodGate {version := .v3} 9 false none && !methodGate {version := .v3} 5 true none
 #guard validTopic .v4 { topic with major := 255 } && !validTopic .v3 { topic with major := 255 }
 
-/-- A regressive tick cannot age holders or create a second stop. -/
+/-- A regressive tick (below `st.now` or below `s.clock`) cannot age holders or create a stop. -/
 theorem age_order (p : Policy) (s : Journal) (st : State) (now : Nat)
-    (h : now < st.now) : ageIntent p s st now = (s,st) := by simp [ageIntent, updateIntent, h]
+    (h : now < st.now) : ageIntent p s st now = (s,st) := by
+  have hlt : now < max st.now s.clock := by omega
+  simp [ageIntent, updateIntent, hlt]
 
 private theorem leaseBound_retire_activeAt (b : LeaseBound) (now : Nat) :
     (b.retire now).activeAt now = b.activeAt now := by
@@ -2233,20 +2248,22 @@ private theorem advance_reconcile_empty (p : Policy) (s : Journal) (st : State) 
   · exact drained
 
 private theorem ageIntent_fields (p : Policy) (s : Journal) (st : State) (now : Nat)
-    (h : st.now ≤ now) :
+    (h : st.now ≤ now) (hclk : s.clock ≤ now) :
     let after := advance p (reconcileState p s st) now
     let wanted := (after.demand p).filter (·.status != .off)
     (ageIntent p s st now).1.untrustedFinite = false ∧
     (ageIntent p s st now).1.tracked = !after.holders.isEmpty ∧
     (ageIntent p s st now).1.demand =
       if wanted.isEmpty then none else some (aggregate p wanted) := by
+  have hle : max st.now s.clock ≤ now := Nat.max_le.mpr ⟨h, hclk⟩
   unfold ageIntent updateIntent
-  simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  simp only [Nat.not_lt.mpr hle, ↓reduceIte]
   split <;> split <;> split <;> simp
 
 /-- Aging carries prior debt, reconciles unvalidated pre-boot finite holders after an
 untrusted restart, and clears reusable coverage whenever a stop is owed. -/
-theorem age_agrees (p : Policy) (s : Journal) (st : State) (now : Nat) (h : st.now ≤ now) :
+theorem age_agrees (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (h : st.now ≤ now) (hclk : s.clock ≤ now) :
     let base := reconcileState p s st
     let adv := advance p base now
     (ageIntent p s st now).2 =
@@ -2254,8 +2271,9 @@ theorem age_agrees (p : Policy) (s : Journal) (st : State) (now : Nat) (h : st.n
        then { adv with established := none, remoteStatus := .off } else adv) ∧
     ((ageIntent p s st now).1.debt = some .stop ↔
       s.debt = some .stop ∨ (expiryStopDue p base now || residualRelease p s st adv now)) := by
+  have hle : max st.now s.clock ≤ now := Nat.max_le.mpr ⟨h, hclk⟩
   unfold ageIntent updateIntent
-  simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  simp only [Nat.not_lt.mpr hle, ↓reduceIte]
   rw [residualRelease_retire]
   refine ⟨rfl, ?_⟩
   by_cases owed : s.debt = some .stop
@@ -2271,7 +2289,8 @@ theorem age_agrees (p : Policy) (s : Journal) (st : State) (now : Nat) (h : st.n
 /-- Without active remote lease or residual evidence, aging agrees with `expiryStopDue`. -/
 theorem age_ordered_agrees (p : Policy) (s : Journal) (st : State) (now : Nat)
     (noLease : s.leaseBound.activeAt now = false) (noDemand : s.demand.any (alive now) = false)
-    (noResidual : st.leases.any (alive now ·.options) = false) (h : st.now ≤ now) :
+    (noResidual : st.leases.any (alive now ·.options) = false)
+    (h : st.now ≤ now) (hclk : s.clock ≤ now) :
     let base := reconcileState p s st
     let adv := advance p base now
     (ageIntent p s st now).2 =
@@ -2279,16 +2298,20 @@ theorem age_ordered_agrees (p : Policy) (s : Journal) (st : State) (now : Nat)
         { adv with established := none, remoteStatus := .off } else adv) ∧
     ((ageIntent p s st now).1.debt = some .stop ↔
       s.debt = some .stop ∨ expiryStopDue p base now) := by
-  simpa [residualRelease, noLease, noDemand, noResidual] using age_agrees p s st now h
+  simpa [residualRelease, noLease, noDemand, noResidual] using age_agrees p s st now h hclk
 
 /-- If the RPC expires first, an unexpired request still needs release at
 final holder expiry on either peer ordering, even if the service has no copy of its lease. -/
 theorem pruned_start_needs_stop (p : Policy) (s : Journal) (st : State) (t now : Nat)
     (remote : p.remote = true) (sent : s.next ≠ 0) (live : s.demand.any (alive now) = true)
     (pruned : (expireCommands s t).pending = []) (forward : st.now ≤ now)
+    (hclk : s.clock ≤ now) (ht : t ≤ now)
     (holders : st.holders.isEmpty = false) (last : (advance p st now).holders.isEmpty = true) :
     (ageIntent p (expireCommands s t) st now).1.debt = some .stop := by
-  apply (age_agrees p _ st now forward).2.mpr
+  have hclk' : (expireCommands s t).clock ≤ now := by
+    simp only [expireCommands]
+    exact Nat.max_le.mpr ⟨hclk, ht⟩
+  apply (age_agrees p _ st now forward hclk').2.mpr
   right
   have next : (expireCommands s t).next ≠ 0 := sent
   have active : (expireCommands s t).demand.any (alive now) = true := live
@@ -2298,9 +2321,18 @@ theorem pruned_start_needs_stop (p : Policy) (s : Journal) (st : State) (t now :
     rfl
   simp [residualRelease, remote, next, active, pruned, holders, hlast]
 
+private theorem reconcileState_now (p : Policy) (s : Journal) (st : State) :
+    (reconcileState p s st).now = st.now := by
+  unfold reconcileState
+  dsimp only
+  split
+  · unfold retire persist; split <;> rfl
+  · rfl
+
 /-- A departure retains a required stop even if no second stop is due, and clears
 reusable coverage whenever a stop is owed. -/
-theorem leave_agrees (p : Policy) (s : Journal) (st : State) (id : Nat) :
+theorem leave_agrees (p : Policy) (s : Journal) (st : State) (id : Nat)
+    (hclk : s.clock ≤ st.now) :
     let base := reconcileState p s st
     let lv := leave p base id
     (leaveIntent p s st id).2 =
@@ -2309,8 +2341,10 @@ theorem leave_agrees (p : Policy) (s : Journal) (st : State) (id : Nat) :
        then { lv with established := none, remoteStatus := .off } else lv) ∧
     ((leaveIntent p s st id).1.debt = some .stop ↔ s.debt = some .stop ∨
       (peerDeparture p base (base.resolveHandleUri p id) || residualRelease p s st lv st.now)) := by
+  have hmax : max st.now s.clock = st.now := Nat.max_eq_left hclk
+  have hnow : ¬ (reconcileState p s st).now < st.now := by rw [reconcileState_now]; exact Nat.lt_irrefl _
   unfold leaveIntent updateIntent
-  simp only [Nat.lt_irrefl, ↓reduceIte]
+  simp only [hmax, Nat.lt_irrefl, hnow, ↓reduceIte]
   rw [residualRelease_retire]
   refine ⟨rfl, ?_⟩
   by_cases owed : s.debt = some .stop
@@ -2327,6 +2361,7 @@ theorem leave_agrees (p : Policy) (s : Journal) (st : State) (id : Nat) :
 
 /-- Without active remote lease or residual evidence, departure agrees with `peerDeparture`. -/
 theorem leave_ordered_agrees (p : Policy) (s : Journal) (st : State) (id : Nat)
+    (hclk : s.clock ≤ st.now)
     (noLease : s.leaseBound.activeAt st.now = false) (noDemand : s.demand.any (alive st.now) = false)
     (noResidual : st.leases.any (alive st.now ·.options) = false) :
     let base := reconcileState p s st
@@ -2336,14 +2371,18 @@ theorem leave_ordered_agrees (p : Policy) (s : Journal) (st : State) (id : Nat)
         { lv with established := none, remoteStatus := .off } else lv) ∧
     ((leaveIntent p s st id).1.debt = some .stop ↔
       s.debt = some .stop ∨ peerDeparture p base (base.resolveHandleUri p id)) := by
-  simpa [residualRelease, noLease, noDemand, noResidual] using leave_agrees p s st id
+  simpa [residualRelease, noLease, noDemand, noResidual] using leave_agrees p s st id hclk
 
 /-- Both aging and departure keep the same unconfirmed command and all its handoffs. -/
 theorem intent_keeps_stop (p : Policy) (s : Journal) (st : State) (id : Option Nat) (now : Nat)
     (owed : s.debt = some .stop) :
     let t := (updateIntent p s st id now).1
     t.debt = some .stop ∧ t.command = s.command ∧ t.outbox = s.outbox ∧ t.pending = s.pending := by
-  cases id <;> by_cases h : now < st.now <;> simp [updateIntent, h, owed]
+  unfold updateIntent
+  by_cases h : now < max st.now s.clock
+  · simp [h, owed]
+  · simp only [h, ↓reduceIte, owed, beq_self_eq_true, Bool.true_or]
+    cases id <;> simp
 
 private theorem retire_next (p : Policy) (s : State) : (retire p s).next = s.next := by
   unfold retire; split <;> rfl
@@ -2358,15 +2397,44 @@ private theorem issue_counters_of (p : Policy) (s t : State) (k : Kind) (o : Opt
   rw [← hn, ← hs]
   cases h : encodeCall p (newCall p t k o) <;> simp [issue, h]
 
+private theorem advance_counters (p : Policy) (t : State) (now : Nat) :
+    t.next ≤ (advance p t now).next ∧ t.seq ≤ (advance p t now).seq ∧
+      (t.seq = t.next → (advance p t now).seq = (advance p t now).next) := by
+  unfold advance; split
+  · exact issue_counters_of p _ _ .stop {}
+      (by simp [ageAll, retire_next, persist]) (by simp [ageAll, retire_seq, persist])
+  · simp [ageAll, retire_next, retire_seq, persist]
+
+private theorem leave_branch_counters (p : Policy) (t : State) (rows : List Holder) (due : Bool) :
+    let u := if due then issue p (retire p (persist p t rows true)) .stop {}
+             else retire p (persist p t rows true)
+    t.next ≤ u.next ∧ t.seq ≤ u.seq ∧ (t.seq = t.next → u.seq = u.next) := by
+  cases due with
+  | true =>
+    exact issue_counters_of p t _ .stop {}
+      (by simp [retire_next, persist]) (by simp [retire_seq, persist])
+  | false =>
+    simp [retire_next, retire_seq, persist]
+
+private theorem leave_counters (p : Policy) (t : State) (i : Nat) :
+    t.next ≤ (leave p t i).next ∧ t.seq ≤ (leave p t i).seq ∧
+      (t.seq = t.next → (leave p t i).seq = (leave p t i).next) := by
+  unfold leave leaveKey; split
+  · simp [invalid]
+  · cases hk : t.resolveHandleUri p i with
+    | none => simp [invalid]
+    | some k => exact leave_branch_counters p t _ _
+
 /-- Reconciling a directory carries the durable counter floor `s.next` onto both `next` and `seq`
 without lowering a higher service counter, and preserves `seq = next` across `updateIntent`
 (covering both `ageIntent` and `leaveIntent`). -/
 theorem updateIntent_next_ge (p : Policy) (s : Journal) (st : State) (id : Option Nat)
-    (now : Nat) (h : st.now ≤ now) :
+    (now : Nat) (h : st.now ≤ now) (hclk : s.clock ≤ now) :
     let out := (updateIntent p s st id now).2
     s.next ≤ out.next ∧ st.next ≤ out.next ∧
       s.next ≤ out.seq ∧ st.seq ≤ out.seq ∧
       (st.seq = st.next → out.seq = out.next) := by
+  have hle : max st.now s.clock ≤ now := Nat.max_le.mpr ⟨h, hclk⟩
   have hrec : (reconcileState p s st).next = max st.next s.next ∧
       (reconcileState p s st).seq = max st.seq s.next := by
     unfold reconcileState; dsimp only; split <;> simp [retire_next, retire_seq, persist]
@@ -2382,33 +2450,27 @@ theorem updateIntent_next_ge (p : Policy) (s : Journal) (st : State) (id : Optio
       Nat.le_trans (Nat.le_max_right _ _) (hs ▸ hgs),
       Nat.le_trans (Nat.le_max_left _ _) (hs ▸ hgs), fun hst => heq ?_⟩
     rw [hs, hn, hst]
-  unfold updateIntent; simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  have hclr : ∀ (cond : Bool) (u : State),
+      (if cond = true then ({ u with established := none, remoteStatus := .off } : State) else u).next = u.next ∧
+      (if cond = true then ({ u with established := none, remoteStatus := .off } : State) else u).seq = u.seq := by
+    intro cond u; cases cond <;> exact ⟨rfl, rfl⟩
+  unfold updateIntent; simp only [Nat.not_lt.mpr hle, ↓reduceIte]
   cases id with
   | none =>
-    have ha : (reconcileState p s st).next ≤ (advance p (reconcileState p s st) now).next ∧
-        (reconcileState p s st).seq ≤ (advance p (reconcileState p s st) now).seq ∧
-        ((reconcileState p s st).seq = (reconcileState p s st).next →
-          (advance p (reconcileState p s st) now).seq =
-            (advance p (reconcileState p s st) now).next) := by
-      unfold advance; split
-      · exact issue_counters_of p _ _ .stop {}
-          (by simp [ageAll, retire_next, persist]) (by simp [ageAll, retire_seq, persist])
-      · simp [ageAll, retire_next, retire_seq, persist]
-    dsimp only; split <;> split <;> exact ha
+    dsimp only
+    rw [(hclr _ _).1, (hclr _ _).2]
+    exact advance_counters p (reconcileState p s st) now
   | some i =>
-    have hl : (reconcileState p s st).next ≤ (leave p (reconcileState p s st) i).next ∧
-        (reconcileState p s st).seq ≤ (leave p (reconcileState p s st) i).seq ∧
-        ((reconcileState p s st).seq = (reconcileState p s st).next →
-          (leave p (reconcileState p s st) i).seq = (leave p (reconcileState p s st) i).next) := by
-      unfold leave leaveKey; split
-      · simp [invalid]
-      · split
-        · simp [invalid]
-        · dsimp only; split
-          · exact issue_counters_of p _ _ .stop {}
-              (by simp [retire_next, persist]) (by simp [retire_seq, persist])
-          · simp [retire_next, retire_seq, persist]
-    dsimp only; split <;> split <;> exact hl
+    dsimp only
+    by_cases hlt : (reconcileState p s st).now < now
+    · simp only [hlt, ↓reduceIte]
+      rw [(hclr _ _).1, (hclr _ _).2]
+      have ha := advance_counters p (reconcileState p s st) now
+      have hl := leave_counters p (advance p (reconcileState p s st) now) i
+      exact ⟨Nat.le_trans ha.1 hl.1, Nat.le_trans ha.2.1 hl.2.1, fun hsq => hl.2.2 (ha.2.2 hsq)⟩
+    · simp only [hlt, ↓reduceIte]
+      rw [(hclr _ _).1, (hclr _ _).2]
+      exact leave_counters p (reconcileState p s st) i
 
 /-- Expiry preserves the stop. Only losing a competing start or clearing a pre-reboot start barrier
 changes its command. -/
@@ -3430,11 +3492,13 @@ theorem finite_lease_expires_cleanly (p : Policy) (s : Journal) (st : State) (no
     (noStop : s.debt ≠ some .stop) (consistent : s.demand = none → s.debt = none)
     (noDemand : s.demand.any (alive now) = false)
     (noResidual : st.leases.any (alive now ·.options) = false)
-    (forward : st.now ≤ now) (drained : (advance p st now).holders = [])
+    (forward : st.now ≤ now) (hclk : s.clock ≤ now)
+    (drained : (advance p st now).holders = [])
     (settledPend : ∀ a ∈ s.pending, a.kind = .stop ∧ a.command ∈ s.settled)
     (settledOut : ∀ a ∈ s.outbox, a.kind = .stop ∧ a.command ∈ s.settled) :
     let t := (ageIntent p s st now).1
     t.leaseBound = .none ∧ t.debt = none ∧ finishShutdown t 0 0 none = some none := by
+  have hle : max st.now s.clock ≤ now := Nat.max_le.mpr ⟨forward, hclk⟩
   have hret : s.leaseBound.retire now = .none := by simp [bound, LeaseBound.retire, past]
   have hdrain : (advance p (reconcileState p s st) now).holders = [] :=
     advance_reconcile_empty p s st now drained
@@ -3461,7 +3525,7 @@ theorem finite_lease_expires_cleanly (p : Policy) (s : Journal) (st : State) (no
                  trackedIndefinite := false, untrustedFinite := false, outbox := [],
                  leaseBound := .none, clock := max s.clock now, debt := none } := by
     unfold ageIntent updateIntent
-    simp only [Nat.not_lt.mpr forward, ↓reduceIte]
+    simp only [Nat.not_lt.mpr hle, ↓reduceIte]
     rw [residualRelease_retire]
     simp only [noStarts, Bool.not_false, noBar, Option.isNone_none, Bool.and_self, ↓reduceIte,
       hret, hexp, hres, Bool.or_self, hdem, List.isEmpty_nil, hdrain, Bool.not_true,
@@ -3658,7 +3722,7 @@ theorem restore_reset_age_owes_stop (p : Policy) (s : Journal) (st : State) (now
     (remote : p.remote = true) (sent : s.next ≠ 0)
     (held : s.leaseBound.activeAt now = true)
     (had : s.demand.isSome = true ∨ s.tracked = true) (noPend : s.pending = [])
-    (cleared : st.holders = []) (forward : st.now ≤ now) :
+    (cleared : st.holders = []) (forward : st.now ≤ now) (hclk : s.clock ≤ now) :
     let t := (ageIntent p s st now).1
     t.debt = some .stop ∧ finishShutdown t 0 0 none = none := by
   have hEmpty : (advance p (reconcileState p s st) now).holders.isEmpty = true := by
@@ -3667,7 +3731,7 @@ theorem restore_reset_age_owes_stop (p : Policy) (s : Journal) (st : State) (now
   have hRes : residualRelease p s st (advance p (reconcileState p s st) now) now = true := by
     rcases had with h | h <;> simp [residualRelease, remote, sent, noPend, h, hEmpty, held]
   have hDebt : (ageIntent p s st now).1.debt = some .stop :=
-    (age_agrees p s st now forward).2.mpr (Or.inr (by simp [hRes]))
+    (age_agrees p s st now forward hclk).2.mpr (Or.inr (by simp [hRes]))
   exact ⟨hDebt, stop_blocks_shutdown _ 0 0 hDebt⟩
 
 /-- Direct-only control: a journal that never issued a remote relay owes no residual stop and
@@ -3725,7 +3789,7 @@ theorem restore_tracked_no_spurious_stop (p : Policy) (s t : Journal) (auth cloc
 /-- Aging after a restart without prior stop debt never fabricates a `.stop` while any
 reconciled holder survives at `now`. -/
 theorem age_surviving_holder_no_stop (p : Policy) (s : Journal) (st : State) (now j cap : Nat)
-    (noStop : s.debt ≠ some .stop) (forward : st.now ≤ now)
+    (noStop : s.debt ≠ some .stop) (forward : st.now ≤ now) (hclk : s.clock ≤ now)
     (survives : ∃ h ∈ (reconcileState p s st).holders, alive now h.options = true) :
     let t := (ageIntent p s st now).1
     t.debt ≠ some .stop ∧ t.tracked = true ∧ reserveRelay p t now j cap .stop = none := by
@@ -3736,9 +3800,9 @@ theorem age_surviving_holder_no_stop (p : Policy) (s : Journal) (st : State) (no
     rw [advance_holders]
     exact hne
   have hnd : (ageIntent p s st now).1.debt ≠ some .stop := fun hd =>
-    (age_agrees p s st now forward).2.mp hd |>.elim noStop
+    (age_agrees p s st now forward hclk).2.mp hd |>.elim noStop
       (by simp [expiryStopDue, residualRelease, hne, hadv])
-  exact ⟨hnd, by simpa [hadv] using (ageIntent_fields p s st now forward).2.1,
+  exact ⟨hnd, by simpa [hadv] using (ageIntent_fields p s st now forward hclk).2.1,
     no_stop_without_debt p _ now j cap hnd⟩
 
 /-- An untrusted reboot marks `untrustedFinite = true` and refuses any `.start` relay until
@@ -3755,14 +3819,14 @@ theorem restore_untrusted_blocks_start (p : Policy) (s t : Journal) (auth : Bool
 clears `untrustedFinite`, and when only finite holders were stored drains the directory and
 invalidates reusable coverage and active starts. -/
 theorem age_untrusted_drops_finite (p : Policy) (s : Journal) (st : State) (now : Nat)
-    (untrusted : s.untrustedFinite = true) (forward : st.now ≤ now) :
+    (untrusted : s.untrustedFinite = true) (forward : st.now ≤ now) (hclk : s.clock ≤ now) :
     let r := ageIntent p s st now
     r.1.untrustedFinite = false ∧ (∀ h ∈ r.2.holders, h.options.expiry = none) ∧
       ((∀ h ∈ st.holders, h.options.expiry.isSome = true) →
         r.2.holders = [] ∧ r.2.established = none ∧ r.2.remoteStatus = .off ∧
           currentStart r.2 = none ∧ r.1.demand = none ∧ r.1.tracked = false) := by
-  have hf := ageIntent_fields p s st now forward
-  have hst := (age_agrees p s st now forward).1
+  have hf := ageIntent_fields p s st now forward hclk
+  have hst := (age_agrees p s st now forward hclk).1
   have hadvHold : (ageIntent p s st now).2.holders = (advance p (reconcileState p s st) now).holders := by
     rw [hst]; split <;> rfl
   have hhold : (ageIntent p s st now).2.holders =
@@ -3980,5 +4044,140 @@ private def v4UnordSix : Policy := { version := .v4, orderedPeer := false, rpcTi
       (currentStart u).map Call.id == some 2 && (currentStart u).map Call.seq == some 2 &&
       delivered.transit.isEmpty && delivered.peer.isSome && delivered.peerSeq == some 2
   ok == some true
+
+/-- `handleSupersededStart` never issues a no-client withdrawal `.stop` while any
+tracked holder (direct or peer) remains in `s.holders`. -/
+theorem handleSupersededStart_direct_holder_no_stop (p : Policy) (s : State) (c : Call)
+    (field : Nat) (h : Holder) (mem : h ∈ s.holders) (noPeer : s.demand p = []) :
+    (handleSupersededStart p s c (.success field (some p.topic))).next = s.next := by
+  have hne : s.holders.isEmpty = false := List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_mem mem)
+  unfold handleSupersededStart
+  split
+  · rfl
+  split
+  · rfl
+  simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  cases decode .v4 field with
+  | none => rfl
+  | some r =>
+    cases r with
+    | active => simp [hne, noPeer]
+    | pending | off =>
+      cases s.answeredSuperseded.contains c.id <;> simp
+
+/-- When the last tracked holder is a direct client (`!p.usesPeer k`) departing in v4
+while a residual live peer lease exists and no stop is outstanding, `leaveKey` issues a `.stop`
+matching `expiryStopDue`. -/
+theorem leaveKey_direct_last_releases_lease (p : Policy) (s : State) (k : Uri) (h : Holder)
+    (v4 : p.version = .v4) (rem : p.remote = true)
+    (validT : validTopic .v4 p.topic = true) (ep : p.endpointsValid = true)
+    (direct : p.usesPeer k = false) (only : s.holders = [h]) (hk : h.uri = k)
+    (leaseLive : s.leases.any (alive s.now ·.options) = true)
+    (noStop : s.calls.any (fun c => c.kind == .stop && c.phase != .superseded) = false) :
+    let t := retire p (persist p s [] true)
+    leaveKey p s (some k) = { issue p t .stop {} with log := (issue p t .stop {}).log ++ [.ok] } := by
+  simp [leaveKey, v4, rem, validT, ep, direct, only, hk, leaseLive, noStop]
+
+/-- `updateIntent` rejects any timestamp strictly below `s.clock` (preserving journal and
+service state untouched), and `leaveIntent` never evaluates below `s.clock`. -/
+theorem updateIntent_clock_floor (p : Policy) (s : Journal) (st : State) (id : Option Nat)
+    (now : Nat) (h : now < s.clock) :
+    updateIntent p s st id now = (s, st) := by
+  have hlt : now < max st.now s.clock := by omega
+  simp [updateIntent, hlt]
+
+private theorem ite_journal_uf_clock (c : Bool) (a b : Journal) (clk : Nat)
+    (ha : a.untrustedFinite = false ∧ a.clock = clk)
+    (hb : b.untrustedFinite = false ∧ b.clock = clk) :
+    (if c then a else b).untrustedFinite = false ∧ (if c then a else b).clock = clk := by
+  cases c <;> assumption
+
+private theorem updateIntent_clock_uf (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (h : max st.now s.clock ≤ now) :
+    (updateIntent p s st none now).1.untrustedFinite = false ∧
+      (updateIntent p s st none now).1.clock = max s.clock now := by
+  unfold updateIntent
+  simp only [Nat.not_lt.mpr h, ↓reduceIte]
+  exact ite_journal_uf_clock _ _ _ (max s.clock now) ⟨rfl, rfl⟩ ⟨rfl, rfl⟩
+
+private theorem updateIntent_keeps_clear_mono (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (huf : s.untrustedFinite = false) :
+    (updateIntent p s st none now).1.untrustedFinite = false ∧
+      s.clock ≤ (updateIntent p s st none now).1.clock := by
+  by_cases hlt : now < max st.now s.clock
+  · unfold updateIntent
+    simp only [hlt, ↓reduceIte]
+    exact ⟨huf, Nat.le_refl _⟩
+  · obtain ⟨huf', hclk'⟩ := updateIntent_clock_uf p s st now (Nat.le_of_not_lt hlt)
+    exact ⟨huf', hclk' ▸ Nat.le_max_left _ _⟩
+
+/-- `joinMethod` rejects timestamps below `max st.now s.clock` and always clears
+`untrustedFinite` before admitting a new method call. -/
+theorem joinMethod_clock_and_reconcile (p : Policy) (s : Journal) (st : State) (now : Nat)
+    (auth : Bool) (who : Uri) (method holders observers effects : Nat) (event : Event) :
+    (now < max st.now s.clock →
+      joinMethod p s st now auth who method holders observers effects event = none) ∧
+    (∀ j' st',
+      joinMethod p s st now auth who method holders observers effects event = some (j', st') →
+      j'.untrustedFinite = false ∧ s.clock ≤ j'.clock) := by
+  constructor
+  · intro hlt
+    simp [joinMethod, guard, Nat.not_le.mpr hlt]
+  · intro j' st' hok
+    unfold joinMethod at hok
+    by_cases hle : max st.now s.clock ≤ now
+    · simp only [guard, hle, ↓reduceIte, bind, Option.bind, pure] at hok
+      cases hm : handleMethod p (updateIntent p s st none now).2 auth who method holders observers
+          effects event with
+      | none => simp [hm] at hok
+      | some s1 =>
+        simp only [hm] at hok
+        have hj : j' = (updateIntent p (updateIntent p s st none now).1 s1 none now).1 :=
+          (congrArg Prod.fst (Option.some.inj hok)).symm
+        rw [hj]
+        obtain ⟨huf0, hclk0⟩ := updateIntent_clock_uf p s st now hle
+        obtain ⟨huf1, hclk1⟩ := updateIntent_keeps_clear_mono p _ s1 now huf0
+        exact ⟨huf1, Nat.le_trans (hclk0 ▸ Nat.le_max_left _ _) hclk1⟩
+    · simp [guard, hle, failure, bind, Option.bind] at hok
+
+-- Concrete regression guards for direct-holder stops, reboot clock floor, and reconciliation:
+#guard
+  let t0 := 1800000000000
+  let pOrd : Policy := { version := .v4, orderedPeer := true, indefinite := false }
+  let pUnord : Policy := { version := .v4, orderedPeer := false, indefinite := true }
+  let direct7 : Uri := ⟨"b", 7, 1, 1, 0⟩
+  -- Direct survivor blocks no-client withdrawal in handleSupersededStart.
+  let s1 := run pUnord [.joinUri 7 direct7 {}, .join 1 {}, .leave 1, .join 2 {}, .leave 2,
+    .reply 2 .confirmed, .reply 0 (Reply.ok pUnord .active)]
+  -- Direct survivor leaving last releases live confirmed peer lease.
+  let s2 := run pOrd [.tick t0, .joinUri 7 direct7 {}, .join 1 {}, .peer 0,
+    .reply 0 (Reply.ok pOrd .active), .leave 1, .leave 7]
+  -- leaveIntent after trusted reboot at t0+5001 ages expired peer holder instead of resurrecting.
+  let sub3Ok :=
+    let init : Journal := ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
+    let st1 := run pOrd [.tick t0, .joinUri 7 direct7 {}, .join 1 { expiry := some (t0 + 5000) }]
+    let (j1, st2) := ageIntent pOrd init st1 t0
+    (reserveRelay pOrd j1 t0 6 6 .start).any fun j2 =>
+      let st3 := step pOrd (step pOrd st2 (.peer 0)) (.reply 0 (Reply.ok pOrd .active))
+      let j3 := confirmEffect j2 (.ordered true) t0 0 (some pOrd.topic) { expiry := some (t0 + 5000) }
+      (restoreBoot j3 true true 2 (t0 + 5001) 1).any fun jBoot =>
+        let (jAfter, stAfter) := leaveIntent pOrd jBoot (step pOrd st3 .restart) 7
+        jAfter.demand.isNone && jAfter.debt != some .start && stAfter.holders.isEmpty
+  -- joinMethod reconciles untrusted reboot before admitting new finite subscriber.
+  let sub4Ok :=
+    let init : Journal := ⟨1, 0, 0, none, [], [], none, [], false, none, none, .none, t0, false, false⟩
+    let st1 := run pOrd [.tick t0, .join 1 { expiry := some (t0 + 5000) }]
+    let (j1, st2) := ageIntent pOrd init st1 t0
+    (reserveRelay pOrd j1 t0 6 6 .start).any fun j2 =>
+      (restoreBoot j2 true false 2 (t0 + 2000) 1).any fun jBoot =>
+        let who : Uri := ⟨"a", 2, 1, 1, 0⟩
+        let ev := Event.joinWire 2 (some who) (some (1800000006, 0)) none
+        (joinMethod pOrd jBoot (step pOrd st2 .restart) (t0 + 2000) true who 1 8 8 8 ev).any
+          fun (jAfter, stAfter) =>
+            !jAfter.untrustedFinite && stAfter.read 2 == .pending &&
+              (ageIntent pOrd jAfter stAfter (t0 + 2000)).2.read 2 == .pending
+  s1.read 7 == .active && !s1.calls.any (·.kind == .stop) &&
+    s2.holders.isEmpty && s2.calls.map Call.kind == [.stop] &&
+    sub3Ok && sub4Ok
 
 end UPProtocol.Execution.Subscription.Causal

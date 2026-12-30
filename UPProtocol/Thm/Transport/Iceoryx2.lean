@@ -114,7 +114,8 @@ theorem alignment_max_rejects (r : Limits) (base size : Nat) (h : Layout)
 /-- `extract` refuses with `.error .width` before slicing whenever a structurally valid header
 violates the single-object displacement ceiling or the implementation alignment ceiling. -/
 theorem extract_rejects_object_or_alignment_overflow (r : Limits) (f : Frame)
-    (hLen : f.headerBytes.length = 40) (hAlign : f.headerBase % 8 = 0)
+    (hLen : f.headerBytes.length = 40) (hNonNull : f.headerBase ≠ 0)
+    (hAlign : f.headerBase % 8 = 0)
     (hAddr : f.headerBase + 39 ≤ r.addressMax) (hVer : f.headerBytes.head? = some 0)
     (hRes : (f.headerBytes.drop 1 |>.take 7).any (· != 0) = false)
     (hOver : let h := layout r.order f.headerBytes
@@ -131,17 +132,25 @@ theorem extract_rejects_object_or_alignment_overflow (r : Limits) (f : Frame)
     · exact object_max_rejects_extent r _ _ _ hon
     · exact alignment_max_rejects r _ _ _ ha
   have hCheck : check r f = some .width := by
+    have h0 : (f.headerBase == 0) = false := beq_false_of_ne hNonNull
     unfold check
-    simp only [hLen, hAlign, hVer, hRes, hck, Nat.not_lt.mpr hAddr, bne_self_eq_false,
-      Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte]
+    simp only [hLen, h0, hAlign, hVer, hRes, hck, Nat.not_lt.mpr hAddr,
+      bne_self_eq_false, Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte]
   unfold extract checkedCheck
   cases r.coherent <;> simp [hCheck]
 
 /-- Check 1 wins over corrupt reserved bytes and invalid region geometry. -/
 theorem version_first (r : Limits) (f : Frame) (width : f.headerBytes.length = 40)
+    (nonNull : f.headerBase ≠ 0)
     (aligned : f.headerBase % 8 = 0) (fits : f.headerBase + 39 ≤ r.addressMax)
     (bad : f.headerBytes.head? ≠ some 0) : check r f = some .version := by
-  simp [check, width, aligned, Nat.not_lt.mpr fits, bad]
+  simp [check, width, nonNull, aligned, Nat.not_lt.mpr fits, bad]
+
+/-- Null `headerBase` is rejected by `check` as `.header`, and null `base` is rejected by
+`checkLayout` as `.mappedAddress` when earlier checks pass. -/
+theorem check_rejects_null_headerBase (r : Limits) (f : Frame) (h0 : f.headerBase = 0) :
+    check r f = some .header := by
+  simp [check, h0]
 
 /-- Ceilings left to their defaults are coherent for every address ceiling and either
 displacement declaration (`def~up-transport-iceoryx2-receive-envelope~2`). -/
@@ -442,5 +451,70 @@ theorem rotation_loss (s : Bank) (p c d : Nat) :
   split
   · rfl
   · exact noLoss _
+
+/-- Producer death freezes the pool, blocking all subsequent broadcasts and slot reservations
+while conserving every physical slot credit. -/
+theorem pool_peerDied_producer_freezes (pool : Pool) (n : Nat) (r : Limits) (f : Frame)
+    (ps : List (Nat × Mapping × Endian)) (sz al gr : Nat) (w : Bool) :
+    let dead := pool.peerDied pool.producer
+    dead.frozen = true ∧ dead.bank.rows.length = pool.bank.rows.length ∧
+      broadcast dead n r f ps = none ∧ reserveStatus dead sz al gr w = none := by
+  simp [Pool.peerDied, peerDied, broadcast, reserveStatus, guard]
+
+/-- A publisher cannot appear as its own subscriber peer in `broadcast`. -/
+theorem broadcast_rejects_self_peer (pool : Pool) (n : Nat) (r : Limits) (f : Frame)
+    (ps : List (Nat × Mapping × Endian)) (hself : pool.producer ∈ ps.map Prod.fst) :
+    broadcast pool n r f ps = none := by
+  have hany : ps.any (·.1 == pool.producer) = true := by
+    obtain ⟨x, hx, heq⟩ := List.mem_map.mp hself
+    exact List.any_eq_true.mpr ⟨x, hx, by simp [heq]⟩
+  simp [broadcast, guard, hany]
+
+/-- A positive history depth equal to or exceeding capacity is rejected by `broadcast`,
+preventing permanent history wedges. -/
+theorem broadcast_rejects_wedged_history (pool : Pool) (n : Nat) (r : Limits) (f : Frame)
+    (ps : List (Nat × Mapping × Endian)) (hpos : 0 < pool.history)
+    (hwedge : pool.capacity ≤ pool.history) :
+    broadcast pool n r f ps = none := by
+  have hne : (pool.history == 0) = false := beq_false_of_ne (Nat.ne_of_gt hpos)
+  have hlt : ¬(pool.history < pool.capacity) := Nat.not_lt.mpr hwedge
+  simp [broadcast, guard, hne, hlt]
+
+-- Shared pool regression guards: producer death freezes pool; history updates before fanout and
+-- rejects wedged `history == capacity`; frozen pool permits borrowing queued samples; self-peer
+-- rejected and `.tx` loan transitioned to `.returning` on broadcast.
+#guard
+  let p0 : Pool := ⟨1, ⟨3, 0, [], 0⟩, 2, 1, 1, 1, false⟩
+  let m2 : Mapping := ⟨8, 120⟩
+  let m3 : Mapping := ⟨8, 128⟩
+  -- Producer death freezes pool.
+  let i1Ok := match broadcast p0 1 lim frame [] with
+    | some p1 =>
+      let dead := p1.peerDied 1
+      dead.frozen && (broadcast dead 1 lim frame []).isNone
+    | none => false
+  -- History reserved before fanout on full bank; history == capacity rejected.
+  let i2Ok := match broadcast p0 1 lim frame [(2, m2, .littleEndian), (3, m3, .littleEndian)] with
+    | some p1 =>
+      p1.bank.rows.length == 2 && p1.bank.lost == 1 &&
+        !(p1.bank.rows.filter fun x => x.1.peer == 1 && x.2 == .history).isEmpty &&
+        (broadcast { p0 with capacity := 1, history := 1 } 1 lim frame []).isNone &&
+        (broadcast p1 1 lim frame []).isNone
+    | none => false
+  -- Frozen pool still permits subscriber borrow of already-queued credit.
+  let i3Ok := match broadcast { p0 with history := 0 } 1 lim frame [(2, m2, .littleEndian)] with
+    | some p1 =>
+      let pf := { p1 with frozen := true }
+      (transferCredit pf 2 ⟨3, 2, 0⟩ false).isSome
+    | none => false
+  -- Self-peer rejected; `.tx` loan retired to `.returning` on broadcast.
+  let pTx : Pool := { p0 with bank := offerCredit p0.bank 1 2 1 .tx }
+  let i4Ok := (broadcast p0 1 lim frame [(1, m2, .littleEndian)]).isNone &&
+    match broadcast pTx 1 lim frame [] with
+    | some p1 =>
+      p1.bank.rows.lookup ⟨3, 1, 0⟩ == some .returning &&
+        !(p1.bank.rows.any fun x => x.2 == .tx)
+    | none => false
+  i1Ok && i2Ok && i3Ok && i4Ok
 
 end UPProtocol.Transport.Iceoryx2.Shared

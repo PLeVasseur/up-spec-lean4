@@ -1172,21 +1172,25 @@ structure Link where
   /-- Parent's authentication of this sender. -/
   writer : Writer
 
-/-- Recheck the key when its last pushed source expires, even with no queued edit.
-The parent's wire lease can end earlier. A failed attempt leaves the expired source
-in place for retry. Only explicit loss can remove. -/
+/-- Recheck the key when either its last pushed source (`s.sent k`) or its narrowed parent wire
+lease (`s.advertised k`) has expired, even with no queued edit. A failed attempt leaves the
+expired source in place for retry, except that `.remove` returning `.notFound` confirms the
+parent already holds no live row for `k` and converges cleanly via `applyAdvertisedDelta`. -/
 def Link.transmit (l : Link) (calcNow : Nat) (bound : Option Nat) (recv : Nat) (k : Uri) : Link :=
   let s := l.sender
   let k := exportKey s.site.host k
   let pending := s.upward.any (·.key == k) || s.withdrawals.contains k
-  let expired := (s.sent k).any fun r => r.invoked ≤ calcNow && !current calcNow r
+  let expired := ((s.sent k).any fun r => r.invoked ≤ calcNow && !current calcNow r) ||
+    ((s.advertised k).any fun r => r.invoked ≤ calcNow && !current calcNow r)
   if s.site.parent != some l.parent.site.host || !(pending || expired) then l
   else match s.change s calcNow k with
   | none => { l with sender := { s with upward := s.upward.filter (·.key != k) } }
   | some d =>
-    match propagateDelayed l.writer calcNow bound recv l.parent d with
-    | (.error _, _) => l
-    | (.ok _, p) => { l with parent := p, sender := applyAdvertisedDelta s l.writer d p }
+    match d, propagateDelayed l.writer calcNow bound recv l.parent d with
+    | .remove _, (.error .notFound, p) =>
+      { l with parent := p, sender := applyAdvertisedDelta s l.writer d p }
+    | _, (.error _, _) => l
+    | _, (.ok _, p) => { l with parent := p, sender := applyAdvertisedDelta s l.writer d p }
 
 /-- Start a fetch at the current push revision. Concurrent queries on the same child and
 pattern use distinct caller-supplied request IDs. An unambiguous single read can use zero. -/

@@ -606,11 +606,11 @@ def stopDue (p : Policy) (r : Relation) (member last : Bool) : Bool :=
     | .pending => p.version == .v3 || last
 
 /-- Cancellation uses the departing holder's own status and a canonical membership test.
-Only a departing key that uses the peer can owe a stop. `last` is emptiness of every remaining
-tracked row, so a surviving direct client blocks the v4 stop exactly as a surviving peer
-client does (`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`,
-`req~usubscription-v4-unsubscribe-subscribe-pending~2`). Every row of a remote v3 topic uses
-the peer, so v3 decides as before. -/
+`last` is emptiness of every remaining tracked row, so a surviving direct client blocks the v4
+stop exactly as a surviving peer client does (`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`,
+`req~usubscription-v4-unsubscribe-subscribe-pending~2`). When the last tracked holder departs in v4
+(even if that last survivor was served directly), any live residual peer lease without an
+outstanding required stop is released, matching `expiryStopDue` and `Causal.residualRelease`. -/
 def leaveKey (p : Policy) (s : State) (key : Option Uri) : State :=
   if !validTopic p.version p.topic || (p.remote && !p.endpointsValid) then invalid s
   else match key with
@@ -619,7 +619,13 @@ def leaveKey (p : Policy) (s : State) (key : Option Uri) : State :=
     let member := s.holders.find? (·.uri == k)
     let rows := s.holders.filter (·.uri != k)
     let last := rows.isEmpty
-    let due := p.usesPeer k && stopDue p ((member.map Holder.status).getD .off) member.isSome last
+    let due :=
+      if p.usesPeer k then
+        stopDue p ((member.map Holder.status).getD .off) member.isSome last
+      else
+        p.version == .v4 && p.remote && member.isSome && last &&
+          s.leases.any (alive s.now ·.options) &&
+          !s.calls.any (fun c => c.kind == .stop && c.phase != .superseded)
     let t := retire p (persist p s rows true)
     let u := if due then issue p t .stop {} else t
     { u with log := u.log ++ [.ok] }
@@ -731,7 +737,8 @@ def fanout (p : Policy) (s : State) (r : Relation) (opts : Options := s.promised
 RPC deadline `D` inclusive. Repair 2 (`req~usubscription-v4-remote-stale-start-repair~3`) fires on
 any attributable matching-topic `SUBSCRIBED` reply (including duplicates)
 after positive confirmation
-of the latest logical stop with no peer-dependent clients; Repair 3
+of the latest logical stop only when no tracked client (peer or direct) remains
+(`req~usubscription-v4-unsubscribe-no-remote-while-tracked~1`); Repair 3
 (`req~usubscription-v4-remote-stale-weaker-start-repair~2`) fires only on the first qualifying reply
 (gated by `answeredSuperseded`). -/
 def handleSupersededStart (p : Policy) (s : State) (c : Call) (result : Reply) : State :=
@@ -746,7 +753,7 @@ def handleSupersededStart (p : Policy) (s : State) (c : Call) (result : Reply) :
           let t := { s with
             answeredSuperseded := s.answeredSuperseded.insert c.id
             leases := if first then s.noteAnswer p c.id (some .active) else s.leases }
-          if (s.demand p).isEmpty && s.lastStopConfirmed then
+          if s.holders.isEmpty && s.lastStopConfirmed then
             issue p t .stop {}
           else if first && !(s.demand p).isEmpty &&
               !covers c.options (aggregate p (s.demand p)) then
@@ -1273,7 +1280,12 @@ def peerDeparture (p : Policy) (st : State) (key : Option Uri) : Bool :=
   | some k =>
     let member := st.holders.find? (·.uri == k)
     let last := (st.holders.filter (·.uri != k)).isEmpty
-    p.usesPeer k && stopDue p ((member.map Holder.status).getD .off) member.isSome last
+    if p.usesPeer k then
+      stopDue p ((member.map Holder.status).getD .off) member.isSome last
+    else
+      p.version == .v4 && p.remote && member.isSome && last &&
+        st.leases.any (alive st.now ·.options) &&
+        !st.calls.any (fun c => c.kind == .stop && c.phase != .superseded)
 
 /-- A direct survivor or possible remote lease can outlive peer demand and the last attributable
 RPC. Retain recovery ownership until a conclusive stop confirms or no remote lease can remain.
@@ -1308,17 +1320,25 @@ def reconcileState (p : Policy) (s : Journal) (st : State) : State :=
 
 /-- Recompute peer demand separately. A pending v3 cancellation can require a stop
 even when demand survives. Loss of peer demand alone never authorizes one. Whenever a
-stop is owed or triggered, invalidate reusable upstream coverage on the reconciled state. -/
+stop is owed or triggered, invalidate reusable upstream coverage on the reconciled state.
+Rejects any timestamp below `max before.now s.clock`, and ages expired holders before a
+departure so stale pre-boot `before.now < s.clock` never resurrects expired demand. -/
 def updateIntent (p : Policy) (s : Journal) (before : State) (id : Option Nat)
     (now : Nat) : Journal × State :=
-  if now < before.now then (s, before) else
+  if now < max before.now s.clock then (s, before) else
   let leaseBound :=
     if !s.pending.any (·.kind == .start) && s.quiesceUntil.isNone then
       s.leaseBound.retire now
     else s.leaseBound
   let base := reconcileState p s before
   let (st, due) := match id with
-    | some i => (leave p base i, peerDeparture p base (base.resolveHandleUri p i))
+    | some i =>
+      if base.now < now then
+        let aged := advance p base now
+        (leave p aged i,
+         expiryStopDue p base now || peerDeparture p aged (aged.resolveHandleUri p i))
+      else
+        (leave p base i, peerDeparture p base (base.resolveHandleUri p i))
     | none => (advance p base now, expiryStopDue p base now)
   let due := due || residualRelease p { s with leaseBound } before st now
   let wanted := (st.demand p).filter (·.status != .off)
@@ -1336,9 +1356,10 @@ def updateIntent (p : Policy) (s : Journal) (before : State) (id : Option Nat)
               untrustedFinite := false, outbox := [], leaseBound, clock,
               debt := if due then some .stop else demand.map (fun _ => .start) }, out)
 
-/-- Thread the actual service transition and its versioned cancellation decision together. -/
+/-- Thread the actual service transition and its versioned cancellation decision together,
+advancing onto at least `s.clock` so post-reboot departures cannot resurrect expired demand. -/
 def leaveIntent (p : Policy) (s : Journal) (st : State) (id : Nat) : Journal × State :=
-  updateIntent p s st (some id) st.now
+  updateIntent p s st (some id) (max st.now s.clock)
 
 /-- Reserve independent journal, effect and control capacity before exposing an attempt. -/
 def reserveRelay (p : Policy) (s : Journal) (now j h : Nat) (k : Kind) : Option Journal := do
@@ -1576,10 +1597,21 @@ def handleMethod (p : Policy) (s : State) (authenticated : Bool) (who : Uri)
     | .reset id => method == (if v3 then 9 else 6) && id == 0 && caller.service == 0
     | _ => false
   guard (shape == true)
-  let next := step {p with orderedPeer := false} s event
+  let next := step p s event
   guard (next.holders.length ≤ holders && next.observerUris.length ≤ observers &&
     next.log.length ≤ s.log.length + effects)
   return next
+
+/-- Coupled method dispatch that reconciles durable journal state (`updateIntent` at
+`now ≥ max st.now s.clock`) before running `handleMethod` and re-updating intent afterward,
+preventing post-reboot finite-subscriber erasure, stale pre-boot grant reuse, and `seq` lag. -/
+def joinMethod (p : Policy) (s : Journal) (st : State) (now : Nat) (authenticated : Bool)
+    (who : Uri) (method holders observers effects : Nat) (event : Event) :
+    Option (Journal × State) := do
+  guard (max st.now s.clock ≤ now)
+  let (j0, s0) := updateIntent p s st none now
+  let s1 ← handleMethod p s0 authenticated who method holders observers effects event
+  return updateIntent p j0 s1 none now
 
 /-- Recover the full call and encode its concrete relay from the durable attempt. -/
 def pendingCall (p : Policy) (s : Journal) (a : Attempt) : Option (Call × Relay) := do

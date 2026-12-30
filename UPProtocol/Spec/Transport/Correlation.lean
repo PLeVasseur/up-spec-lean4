@@ -91,7 +91,8 @@ structure Scope where
   connection : Option Nat
   deriving DecidableEq
 
-/-- The received-key interval uses both endpoints and the complete wire RequestID. -/
+/-- The received-key interval uses both endpoints, the complete wire RequestID, and (under
+answer affinity) the server-side association identity. -/
 structure Received where
   /-- Remote client endpoint. -/
   remote : Endpoint
@@ -101,6 +102,8 @@ structure Received where
   client : UInt16
   /-- Received Session ID. -/
   session : UInt16
+  /-- Association only for affinity-bound scopes. -/
+  connection : Option Nat := none
   deriving DecidableEq
 
 /-- Forward and reverse keys are disjoint even when all IDs happen to agree. -/
@@ -655,7 +658,7 @@ def restart (_c : Contract) (s : Cache) (now : Nat) (keepSequence : Bool) : Cach
     s.releases.map Prod.fst ++ s.cursor.map (fun x => Key.outgoing x.1 x.2)
   let closed := keys.filterMap fun k => match k with
     | .outgoing sc _ => sc.connection
-    | _ => none
+    | .incoming rk => rk.connection
   let assignments := s.assignments.filter (·.contract.reuse != .association)
   let cursor := s.cursor.filter fun (sc,_) =>
     sc.connection.isNone && (keepSequence || assignedUnsettled s (.outgoing sc (candidate s sc)))
@@ -796,16 +799,16 @@ def acceptSdAck (s : History) (now : Nat) (active : List (Nat × SdTarget)) (k :
                      then some k.target else none)
       else (next, some k.target, none)
 
-/-- Whether a release record remains active after pruning elapsed exclusions and outgoing
-association releases whose connection is already fenced in `s.lost`. -/
+/-- Whether a release record remains active after pruning elapsed exclusions and association
+releases (outgoing or incoming) whose connection is already fenced in `s.lost`. -/
 def releaseActive (s : Cache) (now : Nat) (k : Key) (released : Nat) (b : Boundary) : Bool :=
   excluded b now released &&
     !(b == .association && match k with
       | .outgoing sc _ => sc.connection.any s.lost.contains
-      | .incoming _ => false)
+      | .incoming rk => rk.connection.any s.lost.contains)
 
-/-- Compact records whose stored exclusion has elapsed or whose outgoing association is already
-fenced in `s.lost`. Active-association, incoming, missing, and inclusive bound-D exclusions stay
+/-- Compact records whose stored exclusion has elapsed or whose outgoing or incoming association
+is already fenced in `s.lost`. Active-association, missing, and inclusive bound-D exclusions stay
 blocked. Pending transfers and restart holds are separate. -/
 def compactReleases (s : Cache) (now : Nat) : Cache :=
   {s with releases := s.releases.filter fun (k,t,b) => releaseActive s now k t b}
@@ -813,7 +816,8 @@ def compactReleases (s : Cache) (now : Nat) : Cache :=
 /-- Validate direct mapping and the bounded history in caller row order. The
 assignment step retains its separate serialization check after peer availability. -/
 def prepareDirect (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTable)
-    (s : Ready) (historyCap : Nat) : Except UCode (Draft × Cache) := do
+    (s : Ready) (historyCap : Nat) (allowedEncodings : List Nat := defaultDirectEncodings) :
+    Except UCode (Draft × Cache) := do
   let c := d.contract
   if !m.valid || m.kind != .request then throw .invalidArgument
   if forbidden r m then throw .permissionDenied
@@ -823,7 +827,8 @@ def prepareDirect (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTabl
       !c.input.accepts m || (!c.segment && m.bytes.length > c.maxBody) ||
       m.bytes.length + 8 ≥ 2^32 || !instancePair t r.ctx.server i c.address.instanceId ||
       (!c.lossDeclared && (m.trace.isSome || m.token.isSome || m.permission.isSome)) ||
-      !(slotEncodings c).all (fun n => n == 4 || n == 5) then throw .outOfRange
+      !(slotEncodings c).all (fun n => n ≤ 65535 && allowedEncodings.contains n) then
+    throw .outOfRange
   if !m.fresh r.now then throw .deadlineExceeded
   let cache := compactReleases d.service.cache r.now
   if cache.releases.length + cache.pending.length + (live cache.journal).length ≥ historyCap then
@@ -833,11 +838,12 @@ def prepareDirect (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTabl
 
 /-- Prepared transfer emits only from the activated entry and under its original scope. -/
 def beginRpc (b : Backend) (d : Deployment) (r : Runtime) (m : Message)
-    (t : InstanceTable) (s : Ready) (historyCap : Nat) : Except UCode (Wire × Cache) := do
+    (t : InstanceTable) (s : Ready) (historyCap : Nat)
+    (allowedEncodings : List Nat := defaultDirectEncodings) : Except UCode (Wire × Cache) := do
   if !supports_client_rpc b then throw .unimplemented
   let c := d.contract
   let cache := d.service.cache
-  let (a, privateCache) ← prepareDirect d r m t s historyCap
+  let (a, privateCache) ← prepareDirect d r m t s historyCap allowedEncodings
   let active := activate privateCache a.tenure true
   let sc := scope c r.ctx a.wire.client
   let key := Key.outgoing sc a.wire.session

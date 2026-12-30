@@ -1944,12 +1944,38 @@ theorem channel_fits_both (ch : BoundChannel) :
   repeat' first | contradiction | split at ok
   exact Nat.le_of_not_lt (by assumption)
 
-/-- Inclusive endpoint checks exclude every shared byte in either placement order. -/
+/-- Inclusive endpoint checks enforce non-null bases and exclude every shared byte in either
+placement order. -/
 theorem mapped_disjoint (r : Limits) (hb base len : Nat) (ok : mapped r hb base len) :
     hb + 39 ≤ r.addressMax ∧ base + (len - 1) ≤ r.addressMax ∧
       (hb + 40 ≤ base ∨ base + len ≤ hb) := by
   simp only [mapped, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at ok
   omega
+
+/-- Every `mapped` placement has strictly positive user-header and byte-region bases. -/
+theorem mapped_nonnull (r : Limits) (hb base len : Nat) (ok : mapped r hb base len) :
+    0 < hb ∧ 0 < base := by
+  simp only [mapped, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨ok.1.1.1.1.1.1.1, ok.1.1.1.1.2⟩
+
+-- Null-base & top-of-address-space guard: null `headerBase`/`base` are rejected by
+-- `mapped`/`grantTransmit`, and top-of-address-space frames pass `Shared.sharedLayout`.
+#guard
+  !mapped e03Limits 0 40 55 && !mapped e03Limits 64 0 55 &&
+    !grantOk e03Limits 0 40 && !grantOk e03Limits 64 0 &&
+    let lim254 := { unsignedAt 254 with objectMax := 55 }
+    (ZeroCopy.initial e03SendHandle.core).any fun p =>
+      match grantTransmit e03SendHandle e03PrefixedDecoder p lim254 8 200 4 2 e03RequestMsg with
+      | .ok g =>
+        match writeTransmitWithWitness g e03PrefixedWitness [9, 8] with
+        | some t =>
+          match publishTransmit t with
+          | .ok out =>
+            (selfAdmission lim254 e03SendHandle.core e03PrefixedDecoder out.frame).isOk &&
+              UPProtocol.Transport.Iceoryx2.Shared.sharedLayout (profileLimits lim254) out.frame []
+          | .error _ => false
+        | none => false
+      | .error _ => false
 
 /-- No ingress can expose metadata from a region overlapping its own user header. -/
 theorem physical_disjoint (r : Limits) (f : Frame) (transfer : Metadata.Transfer)
@@ -2242,7 +2268,7 @@ private def adjacentRoundTrip (hb base : Nat) : Bool :=
         (selfAdmission s.limits e03SendHandle.core e03PrefixedDecoder out.frame).isOk
 
 private def aliasDenied (hb base : Nat) : Bool :=
-  !grantOk e03Limits hb base && (initializedAt 0 base).any fun s =>
+  !grantOk e03Limits hb base && (initializedAt 8 base).any fun s =>
     s.frame.any fun f =>
       let alias := { f with headerBase := hb }
       let mixed := { s with headerBase := hb, frame := some alias }
@@ -2252,12 +2278,14 @@ private def aliasDenied (hb base : Nat) : Bool :=
         | .error .frameInvalid => true
         | _ => false
 
-/-- E03 needs 40 + 55 addresses. Identical bases and one shared byte on either side
-fail at grant, public preflight and ingress. Both adjacent orders still round-trip. -/
+/-- E03 needs 40 + 55 non-null aligned addresses. Null bases (`headerBase = 0`), identical bases,
+and one shared byte on either side fail at grant, public preflight and ingress. Both adjacent
+orders still round-trip. -/
 theorem disjoint_controls :
     setupOk (unsignedAt 63) = false ∧
     setupOk (unsignedAt 93) = false ∧
-    grantOk (unsignedAt 94) 0 40 ∧
+    grantOk (unsignedAt 94) 0 40 = false ∧
+    grantOk (unsignedAt 102) 8 48 ∧
     setupOk { e03Limits with addressMax := 94 } = false ∧
     aliasDenied 128 128 ∧ aliasDenied 128 167 ∧ aliasDenied 128 74 ∧
     adjacentRoundTrip 128 168 ∧ adjacentRoundTrip 128 73 := by

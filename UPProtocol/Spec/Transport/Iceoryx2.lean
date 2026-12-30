@@ -183,14 +183,15 @@ def checkLayout (r : Limits) (base size : Nat) (h : Layout) : Option Failure :=
   else if !alignmentOk a || a < r.alignment then some .alignment
   else if h.offset < h.metadata then some .overlap
   else if !bounded r base size h then some .extent
-  else if base + o == 0 || (base + o) % a != 0 then
+  else if base == 0 || base + o == 0 || (base + o) % a != 0 then
     some .mappedAddress
   else none
 
 /-- Seven checks run in order. The gap need not be minimal on receive. -/
 def check (r : Limits) (f : Frame) : Option Failure :=
   let bs := f.headerBytes
-  if bs.length != 40 || f.headerBase % 8 != 0 || f.headerBase + 39 > r.addressMax then
+  if bs.length != 40 || f.headerBase == 0 || f.headerBase % 8 != 0 ||
+      f.headerBase + 39 > r.addressMax then
     some .header
   else if bs.head? != some 0 then some .version
   else if (bs.drop 1 |>.take 7).any (· != 0) then some .reserved
@@ -220,7 +221,8 @@ def extract (r : Limits) (f : Frame) : Except Failure (Bytes × Nat) :=
 def write (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)
     (tail := 0) : Option Frame := do
   let a := r.alignment
-  guard (alignmentOk a && a < 2^64 && headerBase % 8 == 0 && headerBase + 39 ≤ r.addressMax)
+  guard (alignmentOk a && a < 2^64 && 0 < headerBase && 0 < base &&
+    headerBase % 8 == 0 && headerBase + 39 ≤ r.addressMax)
   let gap := (a - (base + metadata.length) % a) % a
   let offset := metadata.length + gap
   guard (offset < 2^64 && payload.length < 2^64 && gap < a)
@@ -247,15 +249,19 @@ structure Mapping where
   region : Nat
   deriving DecidableEq
 
-/-- Address arithmetic stays wide. Even an empty payload needs a representable start. -/
+/-- Address arithmetic stays wide. Even an empty payload needs a representable start.
+Region and user header endpoints both use inclusive last-byte bounds (matching `Profile.mapped`),
+while payload end satisfies `m.region + offset + payload ≤ addressMax` (matching `bounded`). -/
 def mappedAt (r : Limits) (h : Layout) (size : Nat) (m : Mapping) : Bool :=
   let top := r.addressMax
   let a := h.alignment.toNat
   let pos := m.region + h.offset.toNat
+  let last := h.offset.toNat + h.payload.toNat
   0 < m.user && m.user % 8 == 0 && m.user + 39 ≤ top && 0 < m.region &&
     (m.user + 40 ≤ m.region || m.region + size ≤ m.user) &&
-    pos ≤ top && pos % a == 0 && m.region + size ≤ top &&
-    h.offset.toNat + h.payload.toNat ≤ size
+    pos ≤ top && pos % a == 0 && m.region + last ≤ top &&
+    (size == 0 || m.region + (size - 1) ≤ top) &&
+    last ≤ size
 
 /-- All participants see the same released, native-order user header and payload extent.
 The inclusive limit applies to occupied bytes. The object limit is independent. -/
@@ -341,6 +347,13 @@ structure Pool where
   frozen : Bool
   deriving DecidableEq
 
+/-- Pool-level participant death: converts all credits held by `peer` to `.returning` without
+freeing physical slots, and freezes further publications when `peer == pool.producer`. -/
+def Pool.peerDied (pool : Pool) (peer : Nat) : Pool :=
+  { pool with
+    bank := Shared.peerDied pool.bank peer
+    frozen := pool.frozen || peer == pool.producer }
+
 /-- Reserve a fresh history credit before rotating the oldest retained sample.
 A full bank preserves the old history. Eviction still owes a physical return. -/
 def rotateHistory (s : Bank) (producer capacity depth : Nat) : Bank :=
@@ -352,24 +365,33 @@ def rotateHistory (s : Bank) (producer capacity depth : Nat) : Bank :=
     | some row => s.rows.replace row (row.1,.returning)
   offerCredit {s with rows} producer capacity depth .history
 
-/-- Admission occurs at the real mapped frame. Recipients are charged once per connection. -/
+/-- Admission occurs at the real mapped frame. Recipients are charged once per connection and
+must be distinct from `pool.producer`. When `pool.history > 0`, `pool.history < pool.capacity`
+and a free history slot are required before fanout so replay history never wedges or silently
+stales; any active producer `.tx` transmit loan is transitioned to `.returning`. -/
 def broadcast (pool : Pool) (producer : Nat) (r : Limits) (f : Frame)
     (peers : List (Nat × Mapping × Endian)) : Option Pool := do
   guard (!pool.frozen && producer == pool.producer && decide (peers.map Prod.fst).Nodup &&
+    !peers.any (·.1 == pool.producer) &&
+    (pool.history == 0 || (pool.history < pool.capacity && pool.bank.rows.length < pool.capacity)) &&
     sharedLayout r f (peers.map Prod.snd) && (checkedCheck r f).isNone &&
     peers.all fun (_,m,_) =>
       (checkedCheck r {f with headerBase := m.user, base := m.region}).isNone)
-  let s := peers.foldl (fun b x => offerCredit b x.1 pool.capacity pool.queue .queued) pool.bank
-  let b := rotateHistory s pool.producer pool.capacity pool.history
-  return {pool with bank := b}
+  let b0 := match pool.bank.rows.find? (fun x => x.1.peer == pool.producer && x.2 == .tx) with
+    | some row => { pool.bank with rows := pool.bank.rows.replace row (row.1, .returning) }
+    | none => pool.bank
+  let b1 := rotateHistory b0 pool.producer pool.capacity pool.history
+  let b2 := peers.foldl (fun b x => offerCredit b x.1 pool.capacity pool.queue .queued) b1
+  return { pool with bank := b2 }
 
-/-- Borrow and asynchronous release change state without returning a physical credit. -/
+/-- Borrow and asynchronous release change state without returning a physical credit.
+Freezing blocks new publications while allowing subscribers to borrow already-queued samples. -/
 def transferCredit (pool : Pool) (owner : Nat) (k : Token) (release : Bool) : Option Pool := do
   let b := pool.bank
   let q ← b.rows.lookup k
   guard (k.pool == b.pool && owner == k.peer && q != .returning)
   if !release then
-    guard (!pool.frozen && q == .queued &&
+    guard (q == .queued &&
       (b.rows.filter (fun x => x.1.peer == owner && x.2 == .borrowed)).length < pool.borrow)
   let next := if release then Charge.returning else Charge.borrowed
   return {pool with bank := {b with rows := b.rows.replace (k,q) (k,next)}}

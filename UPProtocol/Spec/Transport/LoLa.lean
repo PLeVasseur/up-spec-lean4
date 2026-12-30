@@ -130,22 +130,26 @@ def inspect (r : Limits) (base : Nat) (bs : Bytes) : Option Fields := do
 def checkEnvelope (r : Limits) (base : Nat) (bs : Bytes) : Option Parts :=
   (inspect r base bs).map (splitSample bs)
 
-/-- Checked geometry over the held `fits`. The checked fit also requires a non-null mapping base
-and a power-of-two alignment (`alignmentOk`, as `setupMaps` requires); a divisibility test alone
-admits the null base `0` and any positive alignment (`dsn~up-transport-lola-payload-aligned~1`).
-The address ceiling is inclusive: a mapping may end at `r.addressMax + 1` (exclusive end), so
-its last byte may sit at `r.addressMax`. The held `fits` is evaluated with that ceiling. -/
+/-- Checked geometry over the held `fits`. The checked fit also requires a non-null mapping base,
+a power-of-two alignment (`alignmentOk`, as `setupMaps` requires), and a representable payload start
+address (`base + h.offset ≤ r.addressMax`, even for zero-length payloads, matching `strideOK`); a
+divisibility test alone admits the null base `0` and any positive alignment
+(`dsn~up-transport-lola-payload-aligned~1`). The address ceiling is inclusive: a mapping may end at
+`r.addressMax + 1` (exclusive end), so its last byte may sit at `r.addressMax`. -/
 def fitsChecked (h : Fields) (r : Limits) (base size : Nat) : Bool :=
   decide (0 < base) && alignmentOk r.alignment &&
-    fits h { r with addressMax := r.addressMax + 1 } base size
+    fits h { r with addressMax := r.addressMax + 1 } base size &&
+    decide (base + h.offset ≤ r.addressMax)
 
-/-- Checked inspection over the held `inspect`: the `fitsChecked` geometry, then a source hint
-that parses as a concrete address (`Uri.concrete`). A frame's source never carries a wildcard
-field (`dsn~up-transport-lola-source-hint-content~1`), so an all-wildcard source hint is refused.
+/-- Checked inspection over the held `inspect`: the `fitsChecked` geometry (including representable
+zero-payload start address `base + h.offset ≤ r.addressMax`), then a source hint that parses as a
+concrete address (`Uri.concrete`). A frame's source never carries a wildcard field
+(`dsn~up-transport-lola-source-hint-content~1`), so an all-wildcard source hint is refused.
 The optional sink hint keeps its syntax-only check. -/
 def inspectChecked (r : Limits) (base : Nat) (bs : Bytes) : Option Fields := do
   guard (decide (0 < base) && alignmentOk r.alignment)
   let h ← inspect { r with addressMax := r.addressMax + 1 } base bs
+  guard (base + h.offset ≤ r.addressMax)
   guard ((hintUri ((bs.drop 24).take h.sourceHint)).any Uri.concrete)
   return h
 
@@ -229,7 +233,8 @@ def encode {cfg : Setup} (a : Acquisition cfg) : Option Bytes := do
   let p := partsOf m a.metadata
   let f := header p cfg.base r.alignment
   guard (widths f && fitsChecked f r cfg.base (f.offset + f.payload))
-  guard (cfg.others.all fun b => b + f.offset + f.payload ≤ r.addressMax + 1)
+  guard (cfg.others.all fun b =>
+    b + f.offset + f.payload ≤ r.addressMax + 1 && b + f.offset ≤ r.addressMax)
   return assemble p f
 
 end UPProtocol.Transport.LoLa

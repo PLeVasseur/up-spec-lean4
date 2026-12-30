@@ -667,7 +667,45 @@ theorem closed_empty (s : Channel) (r c : Nat) (ok : deleteChannel s r c) :
   simp [deleteChannel] at ok
   grind
 
-private def readyTx : Channel := ⟨3,false,true,none,0,[],[],false⟩
+/-- Once a slot has been exposed, `finishSlot` always reports publication uncertainty (`none`) and
+never wipes `contents`, even if `closing` is true or `live` is false. -/
+theorem finishSlot_exposed_uncertain (s : Channel) (a : SlotToken) (fill : Option Bytes)
+    (hgen : a.generation = s.generation) (hperm : s.permit = some a) :
+    (finishSlot s a false fill true).2 = none ∧
+      (fill = none → (finishSlot s a false fill true).1.contents = s.contents) := by
+  have h1 : (a.generation != s.generation) = false := by rw [hgen]; exact bne_self_eq_false _
+  have h2 : (s.permit != some a) = false := by rw [hperm]; exact bne_self_eq_false _
+  exact ⟨by simp [finishSlot, h1, h2], fun hf => by subst hf; simp [finishSlot, h1, h2]⟩
+
+/-- A non-live channel never confirms publication (`some true`) before exposure. -/
+theorem finishSlot_nonlive_no_publish (s : Channel) (a : SlotToken) (fill : Option Bytes)
+    (dead : s.live = false) :
+    (finishSlot s a false fill false).2 ≠ some true := by
+  unfold finishSlot
+  split
+  · simp
+  · simp [dead]
+
+/-- Any outstanding physical return debt in `awaiting` blocks all owners from acquiring or
+overwriting the channel's single buffer. -/
+theorem trySlot_awaiting_blocks (s : Channel) (g o sz st : Nat) (w : Bool)
+    (debt : s.awaiting ≠ []) :
+    trySlot s g o sz st w = (s, false) := by
+  have hne : (!s.awaiting.isEmpty) = true := by
+    cases h : s.awaiting with
+    | nil => exact absurd h debt
+    | cons _ _ => rfl
+  simp [trySlot, hne]
+
+/-- `trySlot` rejects a zero stride or any stride differing from the channel's pinned `stride`. -/
+theorem trySlot_stride_pinned (s : Channel) (g o sz st : Nat) (w : Bool)
+    (bad : st = 0 ∨ st ≠ s.stride) :
+    trySlot s g o sz st w = (s, false) := by
+  rcases bad with rfl | hne
+  · simp [trySlot]
+  · simp [trySlot, hne]
+
+private def readyTx : Channel := ⟨3,false,true,none,0,[],[],false,2⟩
 private def heldTx := (trySlot readyTx 3 9 1 2 false).1
 private def failedTx := (finishSlot {heldTx with contents := [8,9]} ⟨3,9,0⟩ false none false).1
 #guard !(trySlot {readyTx with live := false} 3 9 1 2 true).2
@@ -677,5 +715,25 @@ private def failedTx := (finishSlot {heldTx with contents := [8,9]} ⟨3,9,0⟩ 
 #guard returnedSlot failedTx ⟨2,9,0⟩ true == failedTx
 #guard !deleteChannel {failedTx with closing := true,live := false} 0 0
 #guard deleteChannel {returnedSlot failedTx ⟨3,9,0⟩ true with closing := true,live := false} 0 0
+-- Channel & fixed-stride regression guards: closing+exposed preserves contents & reports `none`;
+-- non-live never publishes; awaiting blocks other owners; zero/mismatched stride refused;
+-- fixed-stride pull rejects unpadded frames matching `screenedSample`.
+#guard
+  let finCE := finishSlot { heldTx with closing := true } ⟨3,9,0⟩ false (some [0x5A, 0x5A]) true
+  let finNoneExp := finishSlot { heldTx with contents := [0x5A, 0x5A] } ⟨3,9,0⟩ false none true
+  let finNonLive := finishSlot { heldTx with live := false } ⟨3,9,0⟩ false (some [0x5A, 0x5A]) false
+  let pub1 := (finishSlot heldTx ⟨3,9,0⟩ false (some [0x5A, 0x5A]) false).1
+  finCE.2 == none && finCE.1.contents == [0x5A, 0x5A] &&
+    finNoneExp.2 == none && finNoneExp.1.contents == [0x5A, 0x5A] &&
+    finNonLive.2 == some false && finNonLive.1.contents == [0, 0] &&
+    !(trySlot pub1 3 10 2 2 false).2 && pub1.contents == [0x5A, 0x5A] &&
+    !(trySlot readyTx 3 9 0 0 false).2 && !(trySlot readyTx 3 9 2 4 false).2 &&
+    ((trial 1).any fun cfg =>
+      let bs := rawSample fixture.source 1
+      let (res, t) := pull cfg parseSample false { queue := [bs] } (some (bs.length + 8))
+      res == .workLimit && t.counts == [(11, .envelope)] &&
+        match screenedSample cfg parseSample (bs.length + 8) bs with
+        | .error .envelope => true
+        | _ => false)
 
 end UPProtocol.Profile.Transport.LoLa

@@ -1,5 +1,5 @@
 name = "up-spec-lean4"
-version = "0.11.4"
+version = "0.11.5"
 defaultTargets = ["UPProtocol"]
 
 [leanOptions]

@@ -112,11 +112,13 @@ def remember (e : Evidence) (s : Stamp) : Evidence :=
 def before (s x : Stamp) : Bool :=
   decide (x.incarnation = s.incarnation ∧ x.counter < s.counter)
 
-/-- Subtract each evidenced prefix arrival once. -/
+/-- Subtract each evidenced prefix arrival once. Full prefix coverage proves zero even when
+earlier evidence overflowed (parity with `Safety.missingPrefix` / `full_prefix_zero`). -/
 def absent (c : Option Nat) (e : Evidence) (s : Stamp) : Count :=
-  if s.counter = 0 then .exact 0
+  let count := (e.seen.filter (before s)).length
+  if count = s.counter then .exact 0
   else if e.overflow || e.uncertain.any (before s) then .unknown
-  else readingAt c (s.counter - (e.seen.filter (before s)).length)
+  else readingAt c (s.counter - count)
 
 /-- Separate saturating figures. The pending figure is a gauge. The publication ceiling is a
 deployment parameter, absent in the neutral wire. -/

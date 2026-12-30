@@ -1259,16 +1259,21 @@ theorem reverse_connectionless_unreachable_refused (c : Contract) (s : Cache) (r
     (hKey : e.draft.key = .incoming rk) (hConn : e.draft.connection = none)
     (hSrc : e.draft.request.sink = some m.source) (hSnk : m.sink = some e.draft.request.source)
     (hOrig : e.draft.contract = c) (hAddr : c.address = m.source) (hSrv : c.server = r.ctx.server)
+    (hTrace : c.lossDeclared = true ∨ m.trace = none)
     (hWire : reverseWire c e.draft.wire m = some w) (hFresh : m.fresh r.now = true)
     (hUnreach : rk.remote ∈ unreachable) :
     reverseClaim c s r m unreachable = (.error .unavailable, count s .responseRefused) := by
   have hAbsent : reverseClientAbsent r e unreachable = true := by
     simp [reverseClientAbsent, Entry.remoteEndpoint, hKey, hConn, hUnreach]
   have hKindBne : (m.kind != .response) = false := by rw [hKind]; rfl
+  have hTraceOk : (!c.lossDeclared && m.trace.isSome) = false := by
+    rcases hTrace with hLoss | hNoTrace
+    · simp [hLoss]
+    · simp [hNoTrace]
   have hPre : reversePreflight c s r m unreachable = .error .unavailable := by
     unfold reversePreflight
-    simp [hValid, hKindBne, hPerm, hSel, hSrc, hSnk, hOrig, hAddr, hSrv, hWire, hFresh, hAbsent,
-      Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+    simp [hValid, hKindBne, hPerm, hSel, hSrc, hSnk, hOrig, hAddr, hSrv, hTraceOk, hWire, hFresh,
+      hAbsent, Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
   simp [reverseClaim, hPre]
 
 section ReverseRow7AndRow4Guards
@@ -2474,6 +2479,69 @@ theorem sd_ingest_attribution :
     (observe ambiguousPolicy [.ack keyA]).sdApplied = [] ∧
     (observe policy [.ack ⟨{ targetA with peer.host := "other" },1⟩]).sdApplied = [] := by
   decide +kernel
+/-- A preceding NACK marks the attributed attempt expired without suppressing a subsequent
+late-ACK cleanup stop (aligned with `Direct.handleAcks`). -/
+theorem applySdResult_nack_then_ack_emits_late_stop (s : Service) (p : SdSelector) (k : SdKey)
+    (a : SdAttempt) (hs : s.selector = some p) (hatt : sdAttribute k p = some a)
+    (hnone : s.sdApplied.any (fun (x, _) =>
+      x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == k) = false) :
+    let s1 := applySdResult s k false
+    let s2 := applySdResult s1 k true
+    let aExp := { a with expired := true }
+    let shared := p.active.any fun u => u.1 != a.requestId && u.2 == k.target
+    s2.lateAcks = ⟨aExp, if shared then 0 else 1⟩ :: s.lateAcks := by
+  have hfilter : p.attempts.filter (·.key == k) = [a] := (sd_attribute_unique k p a).mp hatt
+  have hka : a.key = k := by
+    have hm : a ∈ p.attempts.filter (·.key == k) := by simp [hfilter]
+    exact beq_iff_eq.mp (List.mem_filter.mp hm).2
+  let f : SdAttempt → SdAttempt := fun x =>
+    if x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == k
+    then { x with expired := true } else x
+  have hmap : (p.attempts.map f).filter (·.key == k) = [{ a with expired := true }] := by
+    rw [List.filter_map]
+    have hcomp : ((fun x => x.key == k) ∘ f) = (fun x => x.key == k) := by
+      funext x; dsimp only [Function.comp_def, f]; split <;> rfl
+    rw [hcomp, hfilter]
+    simp [f, hka]
+  have hatt' : sdAttribute k { p with attempts := p.attempts.map f } =
+      some { a with expired := true } := by
+    unfold sdAttribute; dsimp only; rw [hmap]
+  have hnotNack : (s.sdApplied.any fun (x, b) =>
+      x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == k && (b || !false)) =
+      false := by simpa using hnone
+  have hnotAck : (((a, false) :: s.sdApplied).any fun (x, b) =>
+      x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == k && (b || !true)) =
+      false := by
+    simp only [List.any_cons, Bool.not_true, Bool.or_false, Bool.and_false, Bool.false_or]
+    cases h : s.sdApplied.any (fun (x, b) =>
+        x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == k && b) with
+    | false => rfl
+    | true =>
+      obtain ⟨⟨x, b⟩, hmem, hb⟩ := List.any_eq_true.mp h
+      have hbad : s.sdApplied.any (fun (x, _) =>
+          x.requestId == a.requestId && x.attemptId == a.attemptId && x.key == k) = true :=
+        List.any_eq_true.mpr ⟨(x, b), hmem, (Bool.and_eq_true _ _ |>.mp hb).1⟩
+      rw [hnone] at hbad; cases hbad
+  have hs1 : applySdResult s k false =
+      { s with selector := some { p with attempts := p.attempts.map f },
+               sdApplied := (a, false) :: s.sdApplied } := by
+    unfold applySdResult
+    simp only [hs, hatt, hnotNack, Bool.false_eq_true, ↓reduceIte, Option.toList_none,
+      List.nil_append, f]
+  dsimp only
+  rw [hs1]
+  unfold applySdResult
+  simp only [hatt', hnotAck, Bool.false_eq_true, ↓reduceIte]
+  simp only [sdLateAckDecision, hatt', guard, Bind.bind, Option.bind, pure,
+    ↓reduceIte, Option.toList_some, List.singleton_append]
+
+-- NACK followed by late ACK emits cleanup stop (both pre-expired and initially pending),
+-- while a second ACK does not emit a duplicate stop.
+#guard (observe policy [.nack keyA, .ack keyA]).lateAcks == [⟨oldAttempt, 1⟩]
+#guard (observe policy [.nack keyA, .ack keyA, .ack keyA]).lateAcks == [⟨oldAttempt, 1⟩]
+#guard (observe policy [.nack pending.key, .ack pending.key]).lateAcks ==
+  [⟨{ pending with expired := true }, 1⟩]
+#guard (observe (withUser targetA) [.nack keyA, .ack keyA]).lateAcks == [⟨oldAttempt, 0⟩]
 end DiscoveryTraces
 
 /-- A successful send allocates exactly once using the contract domain. Segmentation can
@@ -3977,8 +4045,97 @@ theorem duplicate_before_mint (c : Contract) (s : Cache) (r : Runtime) (w : Wire
     (out : Transfer) (x : Client) (body : Option Bytes) (k : Received)
     (h : judge c s r.ctx w = .reserve x body k) (b : blocked c s (.incoming k) r.now) :
     (serverStep c s r w out).next = s.next := by
-  simp [serverStep, h, b]
-  split <;> first | rfl | split <;> rfl
+  have hjudge : judge c (compactReleases s r.now) r.ctx w = .reserve x body k := h
+  have hunlost : k.connection.all (!s.lost.contains ·) = true := by
+    unfold judge at h
+    generalize hkv : (⟨r.ctx.remote, r.ctx.server, w.client, w.session,
+      if c.reuse == .association then r.ctx.association else none⟩ : Received) = kv at h
+    cases h1 : (w.kind != 0) with
+    | true => simp [h1] at h
+    | false =>
+      simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+      cases h2 : (w.code != 0) with
+      | true => simp [h2] at h
+      | false =>
+        simp only [h2, Bool.false_eq_true, ↓reduceIte] at h
+        cases h3 : (w.session == 0) with
+        | true => simp [h3] at h
+        | false =>
+          simp only [h3, Bool.false_eq_true, ↓reduceIte] at h
+          cases h4 : (!wireDomain .method w.resource.toNat) with
+          | true => simp [h4] at h
+          | false =>
+            simp only [h4, Bool.false_eq_true, ↓reduceIte] at h
+            cases himg : image c with
+            | none => simp [himg] at h
+            | some ids =>
+              simp only [himg] at h
+              cases h5 : (c.server != r.ctx.server || ids.service != w.service) with
+              | true => simp [h5] at h
+              | false =>
+                simp only [h5, Bool.false_eq_true, ↓reduceIte] at h
+                cases h6 : (ids.major != w.major) with
+                | true => simp [h6] at h
+                | false =>
+                  simp only [h6, Bool.false_eq_true, ↓reduceIte] at h
+                  cases h7 : (c.kind != .request || ids.resource != w.resource) with
+                  | true => simp [h7] at h
+                  | false =>
+                    simp only [h7, Bool.false_eq_true, ↓reduceIte] at h
+                    cases hcl : c.clients.find? (fun x => x.id == w.client && x.remote == r.ctx.remote) with
+                    | none => simp [hcl] at h
+                    | some cx =>
+                      cases hbd : c.input.decode w.body with
+                      | none => simp [hcl, hbd] at h
+                      | some bd =>
+                        simp only [hcl, hbd] at h
+                        cases hrep : (kv.connection.any s.lost.contains ||
+                            s.pending.any (·.key == .incoming kv) || (find s (.incoming kv)).isSome)
+                        case true => simp [hrep] at h
+                        case false =>
+                          simp only [hrep, Bool.false_eq_true, ↓reduceIte] at h
+                          cases hfull : full s
+                          case true => simp [hfull] at h
+                          case false =>
+                            simp only [hfull, Bool.false_eq_true, ↓reduceIte] at h
+                            cases h
+                            cases hc : k.connection with
+                            | none => rfl
+                            | some n =>
+                              simp only [hc, Option.any_some, Bool.or_eq_false_iff] at hrep
+                              simp only [Option.all_some, hrep.1.1, Bool.not_false]
+  have hblk : blocked c (compactReleases s r.now) (.incoming k) r.now = true := by
+    have hrel :
+        (compactReleases s r.now).releases.any
+          (fun (key, t, bnd) => key == .incoming k && excluded bnd r.now t) =
+        s.releases.any (fun (key, t, bnd) => key == .incoming k && excluded bnd r.now t) := by
+      apply Bool.eq_iff_iff.mpr
+      simp only [List.any_eq_true, Prod.exists, compactReleases, List.mem_filter]
+      constructor
+      · rintro ⟨key, t, bnd, ⟨hm, _⟩, hh⟩; exact ⟨key, t, bnd, hm, hh⟩
+      · rintro ⟨key, t, bnd, hm, hh⟩
+        obtain ⟨rfl, hex⟩ := by simpa using hh
+        refine ⟨.incoming k, t, bnd, ⟨hm, ?_⟩, hh⟩
+        cases hc : k.connection with
+        | none => simp [releaseActive, hex, hc]
+        | some n =>
+          have hnf : n ∉ s.lost := by simpa [hc] using hunlost
+          simp [releaseActive, hex, hc, hnf]
+    have hr6 : row6Blocked c (compactReleases s r.now) (.incoming k) r.now =
+        row6Blocked c s (.incoming k) r.now := by
+      rw [row6Blocked, row6Blocked, hrel]; rfl
+    have hres : reserved (compactReleases s r.now) (.incoming k) = reserved s (.incoming k) := rfl
+    rw [blocked, hr6, hres]
+    exact b
+  unfold serverStep
+  dsimp only
+  split
+  · rfl
+  · rw [hjudge]
+    dsimp only
+    split
+    · rfl
+    · rfl
 
 /-- Unauthorized TP or an oversized plain body can never populate an empty pending
 cache, even when called directly. Activation at any tenure leaves the cache unchanged. -/
@@ -3989,13 +4146,15 @@ theorem server_frame (c : Contract) (s : Cache) (r : Runtime) (w : Wire) (out : 
   have same : let z := serverStep c s r w out seg
               z.pending = [] ∧ z.next = s.next ∧ z.journal = s.journal := by
     unfold serverStep
+    dsimp only
     split
-    · exact ⟨empty,rfl,rfl⟩
-    split
-    · simp [bad, count, empty]
-    · unfold offerGenerated
-      split <;> exact ⟨empty,rfl,rfl⟩
-    · exact ⟨empty,rfl,rfl⟩
+    · exact ⟨empty, rfl, rfl⟩
+    · split
+      · simp only [bad, Bool.not_false, ↓reduceIte]
+        exact ⟨empty, rfl, rfl⟩
+      · unfold offerGenerated
+        split <;> exact ⟨empty, rfl, rfl⟩
+      · exact ⟨empty, rfl, rfl⟩
   exact ⟨same.1,same.2.1,by simp [activate,same.1],by simp [byTenure,same.2.2]⟩
 
 /-- Mutation of the protocol version invalidates every role. -/
@@ -4051,7 +4210,7 @@ private def input (bs : Bytes) := ingestOne .tcp 32 bs context testSD false caps
 #guard (input { req with protocol := 2 }.bytes).1 == .bad
 private def incoming : Wire := ⟨3,7,8,17,1,1,1,0,0,[]⟩
 private def seen : Cache := { releases := [(.incoming
-  ⟨(runtime 0).ctx.remote,method.server,17,1⟩,995,.bound 5)] }
+  ⟨(runtime 0).ctx.remote,method.server,17,1,none⟩,995,.bound 5)] }
 #guard (serverStep method seen (runtime 1000) incoming .accepted).next == seen.next
 #guard (serverStep method seen (runtime 1001) incoming .accepted).next == seen.next + 1
 #guard judge method {} (runtime 0).ctx { incoming with major := 2, resource := 8 } == .reply 8
@@ -4083,11 +4242,111 @@ theorem duplicate_action (s : History) (t : Nat) (xs : List (Nat × SdTarget)) (
       [(acceptSdAck s t (s.users ++ xs) k).2,(none,none)] := by
   simp only [handleAcks, ack_once]
 
-/-- Missing reverse attribution cannot be substituted by a syntactically valid response. -/
+/-- Missing reverse attribution or any preflight error cannot be substituted by a syntactically
+valid response. `issueFailure` refuses whenever `reversePreflight` does, agrees on Rows 1–4,
+and enforces Row 4 (`OutOfRange`) ahead of Row 5 (`DeadlineExceeded`) and Row 7 (`Unavailable`). -/
 theorem no_request_no_failure (c : Contract) (s : Cache) (r : Runtime) (m : Message)
     (u : UCode) (h : reversePreflight c s r m = .error u) :
-    UPProtocol.Transport.SomeIp.Direct.issueFailure c s r m = .error u := by
-  simp [issueFailure,h]; rfl
+    (UPProtocol.Transport.SomeIp.Direct.issueFailure c s r m).isOk = false ∧
+      (u ≠ .deadlineExceeded → u ≠ .unavailable →
+        UPProtocol.Transport.SomeIp.Direct.issueFailure c s r m = .error u) := by
+  unfold reversePreflight at h
+  unfold UPProtocol.Transport.SomeIp.Direct.issueFailure
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h ⊢
+  cases h1 : (!m.valid || m.kind != .response) with
+  | true => simp [h1] at h ⊢; subst h; exact ⟨rfl, fun _ _ => rfl⟩
+  | false =>
+    simp only [h1, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    cases h2 : forbidden r m with
+    | true => simp [h2] at h ⊢; subst h; exact ⟨rfl, fun _ _ => rfl⟩
+    | false =>
+      simp only [h2, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      cases hsel : selected s m r.now with
+      | none => simp [hsel] at h ⊢; subst h; exact ⟨rfl, fun _ _ => rfl⟩
+      | some e =>
+        simp only [hsel] at h ⊢
+        cases h3 : (e.draft.request.sink != some m.source || m.sink != some e.draft.request.source) with
+        | true => simp [h3] at h ⊢; subst h; exact ⟨rfl, fun _ _ => rfl⟩
+        | false =>
+          simp only [h3, Bool.false_eq_true, ↓reduceIte] at h ⊢
+          cases h4a : (e.draft.contract != c || e.draft.contract.address != m.source ||
+              e.draft.contract.server != r.ctx.server) with
+          | true => simp [h4a] at h ⊢; subst h; exact ⟨rfl, fun _ _ => rfl⟩
+          | false =>
+            simp only [h4a, Bool.false_or, Bool.false_eq_true, ↓reduceIte] at h ⊢
+            cases h4t : (!e.draft.contract.lossDeclared && m.trace.isSome) with
+            | true =>
+              simp only [h4t, ↓reduceIte, Except.error.injEq] at h
+              subst h
+              cases hst : m.effectiveStatus with
+              | none => exact ⟨rfl, fun _ _ => rfl⟩
+              | some st =>
+                simp only [Bool.or_true, ↓reduceIte]
+                exact ⟨rfl, fun _ _ => trivial⟩
+            | false =>
+              simp only [h4t, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at h ⊢
+              cases hw : reverseWire e.draft.contract e.draft.wire m with
+              | none =>
+                rw [hw] at h
+                cases h
+                cases hst : m.effectiveStatus with
+                | none => exact ⟨rfl, fun _ _ => rfl⟩
+                | some st =>
+                  cases hok : (st == .ok) with
+                  | true =>
+                    simp only [hok, ↓reduceIte]
+                    exact ⟨rfl, fun _ _ => trivial⟩
+                  | false =>
+                    simp only [hok, Bool.false_eq_true, ↓reduceIte]
+                    cases hbp : (m.encoding.isNone && m.payload.isNone && e.draft.contract.failure.isSome)
+                    · cases henc : (m.encoding != e.draft.contract.failure.bind Slot.encoding)
+                      · simp only [Bool.false_eq_true, ↓reduceIte]
+                        exact ⟨rfl, fun _ _ => trivial⟩
+                      · simp only [Bool.false_eq_true, ↓reduceIte]
+                        exact ⟨rfl, fun _ _ => trivial⟩
+                    · simp only [↓reduceIte]
+                      exact ⟨rfl, fun _ _ => trivial⟩
+              | some w =>
+                rw [hw] at h
+                cases hst : m.effectiveStatus with
+                | none =>
+                  cases hf : (!m.fresh r.now) with
+                  | true => simp [hf] at h; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
+                  | false =>
+                    simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
+                    cases ha : reverseClientAbsent r e with
+                    | true => simp [ha] at h; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
+                    | false => simp [ha] at h
+                | some st =>
+                  cases hok : (st == .ok) with
+                  | true =>
+                    simp only [hok, ↓reduceIte]
+                    cases hf : (!m.fresh r.now) with
+                    | true => simp [hf] at h; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
+                    | false =>
+                      simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
+                      cases ha : reverseClientAbsent r e with
+                      | true => simp [ha] at h; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
+                      | false => simp [ha] at h
+                  | false =>
+                    simp only [hok, Bool.false_eq_true, ↓reduceIte]
+                    split
+                    · cases hf : (!m.fresh r.now) with
+                      | true => simp [hf] at h; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
+                      | false =>
+                        simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
+                        cases ha : reverseClientAbsent r e with
+                        | true => simp [ha] at h; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
+                        | false => simp [ha] at h
+                    · cases hf : (!m.fresh r.now) with
+                      | true =>
+                        simp [hf] at h ⊢; subst h; exact ⟨rfl, fun hd _ => absurd rfl hd⟩
+                      | false =>
+                        simp only [hf, Bool.false_eq_true, ↓reduceIte] at h ⊢
+                        cases ha : reverseClientAbsent r e with
+                        | true =>
+                          simp [ha] at h ⊢; subst h; exact ⟨rfl, fun _ hu => absurd rfl hu⟩
+                        | false => simp [ha] at h
 
 /-- Every event output inherits exactly the transfer context and allocated SessionID. -/
 theorem issue_event_policy (c : Contract) (s : Cache) (r : Runtime) (m : Message)
@@ -4342,11 +4601,11 @@ theorem compactReleases_reclaims_lost_association (s : Cache) (sc : Scope) (sid 
     (Key.outgoing sc sid, t, Boundary.association) ∉ (compactReleases s now).releases := by
   simp [compactReleases, releaseActive, conn, fenced]
 
-/-- Compaction preserves `row6Blocked` for every key outside fenced outgoing associations. -/
+/-- Compaction preserves `row6Blocked` for every key outside fenced associations. -/
 theorem compactReleases_preserves_row6 (c : Contract) (s : Cache) (k : Key) (now : Nat)
     (unlost : match k with
       | .outgoing sc _ => sc.connection.all (!s.lost.contains ·) = true
-      | .incoming _ => True) :
+      | .incoming rk => rk.connection.all (!s.lost.contains ·) = true) :
     row6Blocked c (compactReleases s now) k now = row6Blocked c s k now := by
   have hrel :
       (compactReleases s now).releases.any (fun (key, t, b) => key == k && excluded b now t) =
@@ -4360,7 +4619,12 @@ theorem compactReleases_preserves_row6 (c : Contract) (s : Cache) (k : Key) (now
       obtain ⟨rfl, hex⟩ := by simpa using hh
       refine ⟨key, t, b, ⟨hm, ?_⟩, hh⟩
       cases key with
-      | incoming _ => simp [releaseActive, hex]
+      | incoming rk =>
+        cases hconn : rk.connection with
+        | none => simp [releaseActive, hex, hconn]
+        | some n =>
+          have hnf : n ∉ s.lost := by simpa [hconn] using unlost
+          simp [releaseActive, hex, hconn, hnf]
       | outgoing sc _ =>
         cases hconn : sc.connection with
         | none => simp [releaseActive, hex, hconn]
@@ -4369,6 +4633,137 @@ theorem compactReleases_preserves_row6 (c : Contract) (s : Cache) (k : Key) (now
           simp [releaseActive, hex, hconn, hnf]
   rw [row6Blocked, row6Blocked, hrel]
   cases k <;> rfl
+
+/-- An incoming `.association` release whose connection is fenced in `s.lost` is reclaimed. -/
+theorem compactReleases_reclaims_lost_incoming_association (s : Cache) (rk : Received)
+    (t now n : Nat) (conn : rk.connection = some n) (fenced : n ∈ s.lost) :
+    (Key.incoming rk, t, Boundary.association) ∉ (compactReleases s now).releases := by
+  simp [compactReleases, releaseActive, conn, fenced]
+
+/-- Restart fences incoming `.association` release connections in `lost`. -/
+theorem restart_closes_incoming_association (c : Contract) (s : Cache) (rk : Received)
+    (t now n : Nat) (b : Boundary) (keep : Bool) (hmem : (Key.incoming rk, t, b) ∈ s.releases)
+    (conn : rk.connection = some n) :
+    n ∈ (restart c s now keep).lost := by
+  simp only [restart, List.mem_append, List.mem_filterMap]
+  left; left
+  refine ⟨Key.incoming rk, ?_, conn⟩
+  simp only [List.mem_append, List.mem_map]
+  left; right
+  exact ⟨(Key.incoming rk, t, b), hmem, rfl⟩
+
+/-- `insertPart` rejects any SOME/IP-TP segment with an empty payload (`body.length ≤ 4`). -/
+theorem insertPart_rejects_empty_segment (cap : Limits) (held : List Part) (w : Wire)
+    (hempty : w.body.length ≤ 4) :
+    insertPart cap held w = none := by
+  unfold insertPart
+  by_cases hlen : w.length.toNat = 8 + w.body.length
+  · simp only [guard, failure, Alternative.failure, hlen, UInt32.le_iff_toNat_le]
+    split
+    · next h =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      have h13 : (13 : UInt32).toNat = 13 := rfl
+      omega
+    · rfl
+  · simp [guard, failure, Alternative.failure, hlen]
+
+/-- Unmodelled `ERROR` (`0x81`) discards any payload in `Direct.replyBody`, matching L1
+`SomeIp.answerSlot`. -/
+theorem replyBody_emptyOnly_discards_body (s : Slot) (w : Wire) (allowed : List Nat)
+    (hk : w.kind = 129) (hc : w.code ≠ 0) (hv : w.protocol = 1) (hs : w.session ≠ 0)
+    (hl : w.length.toNat = 8 + w.body.length) :
+    replyBody .emptyOnly s w allowed = some (w.code, none) := by
+  simp [replyBody, guard, hk, hc, hv, hs, hl]
+
+/-- `Direct.issueFailure` enforces Row 4 (`OutOfRange`) for `status = .ok` ahead of Row 5
+(`DeadlineExceeded`) and Row 7 (`Unavailable`). -/
+theorem issueFailure_ok_status_before_row5_row7 (c : Contract) (s : Cache) (r : Runtime)
+    (m : Message) (e : Entry) (unreach : List Endpoint) (allowed : List Nat)
+    (hValid : m.valid = true) (hKind : m.kind = .response) (hPerm : forbidden r m = false)
+    (hSel : selected s m r.now = some e)
+    (hSrc : e.draft.request.sink = some m.source) (hSnk : m.sink = some e.draft.request.source)
+    (hOrig : e.draft.contract = c) (hAddr : c.address = m.source) (hSrv : c.server = r.ctx.server)
+    (hOk : m.effectiveStatus = some .ok) :
+    issueFailure c s r m unreach allowed = .error .outOfRange := by
+  have hKindBne : (m.kind != .response) = false := by rw [hKind]; rfl
+  have hOkEq : (UCode.ok == UCode.ok) = true := rfl
+  unfold issueFailure
+  simp [hValid, hKindBne, hPerm, hSel, hSrc, hSnk, hOrig, hAddr, hSrv, hOk, hOkEq,
+    Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+-- v0.11.5 SOME/IP erratum regression guards:
+-- 1. Client-server TCP `.association` reconnect (conn 1 -> conn 2, fresh session = 1),
+--    historyCap reclamation after server release/lose/restart, and serverStep compaction.
+#guard
+  let aff : Contract :=
+    { method with
+      connections := true, affinity := true, boundary := .association,
+      input := ⟨some 4, 4⟩, success := ⟨some 4, 4⟩, failure := some ⟨some 4, 4⟩ }
+  let runAt (n now : Nat) (closed : List Nat := []) : Runtime :=
+    { runtime now with ctx := { (runtime now).ctx with association := some n },
+                       closedClients := closed }
+  let setup := fun s => (deploy aff (rpc 1 s).service (declaredFor aff)).toOption
+  let reqAt := fun (t : Nat) (seq : Nat) =>
+    { request with id := ⟨UInt64.ofNat (t * 65536 + 0x7000), UInt64.ofNat (0x8000000000000000 + seq)⟩,
+                   encoding := some 4, payload := some [1] }
+  let check : Option Bool := do
+    let dCli0 ← setup (connect { capacity := 2 } 1)
+    let dSrv0 ← setup (connect { capacity := 2 } 1)
+    let (.ok (w1, c1)) := beginRpc .direct dCli0 (runAt 1 1000) (reqAt 1000 1) table online 2 | none
+    let srv1 ← dispatchUnit dSrv0 table (runAt 1 1000) online .canonical 0 none w1 false .accepted
+    let e ← byTenure srv1.cache 0
+    -- Row-4 precedes Row-7 (closed client) and Row-5 (stale response), plus bodyless error on
+    -- a contract declaring an optional failure slot emits 0x80 matching reverseWire.
+    let okResp : Message :=
+      { reply e.draft.request ⟨UInt64.ofNat (1000 * 65536 + 0x7000), 0x8000000000000010⟩ .ok with
+          encoding := some 4, payload := some [0x77] }
+    let staleOk : Message :=
+      { reply e.draft.request ⟨UInt64.ofNat (900 * 65536 + 0x7000), 0x8000000000000011⟩ .ok with
+          ttl := some 50, encoding := some 4, payload := some [0x77] }
+    let bodylessErr : Message :=
+      { reply e.draft.request ⟨UInt64.ofNat (1000 * 65536 + 0x7000), 0x8000000000000012⟩ .internal with
+          encoding := none, payload := none }
+    let tracedOk : Message :=
+      { okResp with trace := some "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" }
+    let row4Before7 := match issueFailure aff srv1.cache (runAt 1 1000 [1]) okResp with
+      | .error .outOfRange => true | _ => false
+    let row4Before5 := match issueFailure aff srv1.cache (runAt 1 1006) staleOk with
+      | .error .outOfRange => true | _ => false
+    let bodylessOk := match issueFailure aff srv1.cache (runAt 1 1000) bodylessErr with
+      | .ok (w, _) => w.kind == 0x80 && w.body.isEmpty | _ => false
+    let traceSym := match reversePreflight aff srv1.cache (runAt 1 1000) tracedOk with
+      | .error .outOfRange => true | _ => false
+    -- Complete RPC on conn 1, lose conn 1, reconnect on conn 2 (fresh session = 1).
+    let (_, sc2) := reverseClaim aff srv1.cache (runAt 1 1000) okResp
+    let sc3 := (endOffer aff sc2 0 1000 .accepted .accepted).2
+    let scLost := connect (compactReleases (restart aff (lose sc3 1) 1000 true) 2000) 2
+    let dCli2 ← setup (connect (lose (release c1 0 1000) 1) 2)
+    let dSrv2 ← setup scLost
+    let (.ok (w2, _)) := beginRpc .direct dCli2 (runAt 2 2000) (reqAt 2000 2) table online 2 | none
+    let srv2 ← dispatchUnit dSrv2 table (runAt 2 2000) online .canonical 0 none w2 false .accepted
+    -- Elapsed `.bound` release is compacted by `serverStep`.
+    let compacted := serverStep method seen (runtime 1001) incoming .accepted
+    -- Unmodelled ERROR 0x81 with non-empty body accepted by replyBody, matching answerSlot.
+    let wErr : Wire := { incoming with kind := 0x81, code := 1, length := 9, body := [1] }
+    let errParity := answerSlot method wErr == some (none, none) &&
+      replyBody (failurePolicy method) method.success wErr == some (1, none)
+    -- 0-byte TP segments rejected (standalone and trailing).
+    let wZero : Wire := { req with kind := 32, length := 12, body := [0, 0, 0, 0] }
+    let wTail : Wire := { req with kind := 32, length := 12, body := [0, 0, 0, 16] }
+    let tpZeroRefused := (reassemble true caps 0 0 context wZero none).1 == .reassemblyFailed &&
+      (reassemble true caps 0 1 context wTail (part first).2).1 == .reassemblyFailed
+    -- Custom `allowedEncodings` admits Protobuf EncodingId(1).
+    let pbC := { method with input := ⟨some 1, 4⟩, success := ⟨some 1, 4⟩ }
+    let dPb ← (deploy pbC (rpc 1).service (declaredFor pbC)).toOption
+    let pbReq := { request with encoding := some 1, payload := some [7] }
+    let pbAllowed :=
+      (prepareDirect dPb (runtime 1000) pbReq table online 4).isOk == false &&
+      (prepareDirect dPb (runtime 1000) pbReq table online 4 [1, 4, 5]).isOk == true
+    return row4Before7 && row4Before5 && bodylessOk && traceSym &&
+      scLost.releases.isEmpty && w1.session == 1 && w2.session == 1 &&
+      srv2.cache.counts.isEmpty && compacted.releases.isEmpty &&
+      errParity && tpZeroRefused && pbAllowed
+  check == some true
 
 -- Closed association releases are reclaimed on reconnect and restart while active ones stay held.
 #guard
