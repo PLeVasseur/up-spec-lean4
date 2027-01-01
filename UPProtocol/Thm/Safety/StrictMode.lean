@@ -12,9 +12,6 @@ theorem selectMode_locked_rejects_weaker (m : Mode) (hm : m ≠ .locked) :
     selectMode true (some m) = none := by
   cases m with | locked => exact absurd rfl hm | off | report | enforce => rfl
 
-/-- Unlocked builds cannot forge `.locked` via deployment data. -/
-theorem selectMode_unlocked_rejects_locked : selectMode false (some .locked) = none := rfl
-
 /-- Accepting an explicit request preserves the requested mode. -/
 theorem selectMode_some_mode (locked : Bool) (m : Mode) (s : Selection locked)
     (h : selectMode locked (some m) = some s) : s.mode = m := by

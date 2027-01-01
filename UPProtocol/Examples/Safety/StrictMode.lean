@@ -19,6 +19,9 @@ namespace UPProtocol.Safety.Examples.StrictMode
 #guard selectMode false (some .enforce) == some .enforce
 #guard (selectMode false (some .locked)).isNone
 
+/-- Unlocked builds cannot forge `.locked` via deployment data. -/
+theorem selectMode_unlocked_rejects_locked : selectMode false (some .locked) = none := rfl
+
 #guard compatible true .locked && !compatible true .enforce &&
   !compatible true .report && !compatible true .off
 #guard !compatible false .locked && compatible false .enforce &&

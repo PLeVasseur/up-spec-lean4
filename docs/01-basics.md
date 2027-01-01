@@ -11,8 +11,9 @@ Start with the [definitions](../UPProtocol/Spec/Basics.lean), the
 [proofs](../UPProtocol/Thm/Basics.lean) or the [walkthrough](../UPProtocol/Examples/Basics.lean).
 Run `lake build UPProtocol.Examples.Basics UPProtocol.Spec.Basics UPProtocol.Thm.Basics` from the
 project root to check these modules. The walkthrough uses concrete inputs. The linked general
-theorems state their assumptions. Use `up verify --stage lean` (which runs
-`lake --no-cache --wfail build`, `up-lean-check spec-audit` and `nanoda_bin`) for the full check.
+theorems state their assumptions. Run `lake --no-cache --wfail build`,
+`up-lean-check spec-audit --project .`, `nanoda_bin`, and
+`lake check --from-export ... --paranoid` for the full check.
 These checks give no SDK credit.
 
 ## Addresses and identifiers

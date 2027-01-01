@@ -46,8 +46,9 @@ import UPProtocol.Examples.Platform.Contract
 # Eclipse uProtocol — Lean 4 Formal Specification & Verification Suite
 
 The two Preludes and the Spec, Thm and Examples umbrellas for each domain bring the entire
-project into scope. `up verify --stage lean` (`up-lean-check spec-audit` and `nanoda_bin`)
-audits the compiled import graph, layering, wire neutrality, kernel axioms and source hygiene.
+project into scope. Stock `lake --no-cache --wfail build`, `up-lean-check spec-audit`,
+`nanoda_bin`, and `lake check --from-export --paranoid` audit the compiled import graph,
+layering, wire neutrality, computability, and kernel axioms.
 The executable model, proofs and walkthroughs target the sealed Eclipse uProtocol specification
 (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
 -/

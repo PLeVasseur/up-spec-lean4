@@ -17,25 +17,25 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Pinned to published v2.0.3 SHA.
+  # Pinned to hardened stock UpLeanCheck commit.
+  # Switch UP_HARNESS_REPO to eclipse-uprotocol/up-verify-harness for upstream PRs.
   UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
-  UP_HARNESS_REF: "81c914ac1707234fd2ada3609d833b7740e245e1"
-  UP_RELEASE_TAG: "v2.0.3"
+  UP_HARNESS_REF: "ad770347f787d953c022ef660fbef0dfca4170c2"
+  # Pinned nanoda_bin 0.4.31 (PR #78 stack_size_bytes support; Lean 4.36.0 bundles
+  # nanoda_bin 0.4.17 which ignores stack_size_bytes and overflows on module-wide replay).
+  NANODA_REPO: "ammkrn/nanoda_lib"
+  NANODA_REF: "8de7e0c4ed3052745a7f8725164efd9e76d84c56"
+  LAKE_NO_CACHE: "1"
+  LAKE_ARTIFACT_CACHE: "false"
+  LAKE_RESTORE_ARTIFACTS: "false"
+  ELAN_AUTO_INSTALL: "0"
+  UV_USE_IO_URING: "0"
   UP_DISCLOSURES: >-
     PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
     QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
 
 jobs:
-  verify:
-    # Reusable workflow `uses:`/`with:` cannot read workflow `env:`; keep literals in sync.
-    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@81c914ac1707234fd2ada3609d833b7740e245e1 # v2.0.3
-    with:
-      harness-repo: "PLeVasseur/up-verify-harness"
-      harness-ref: "81c914ac1707234fd2ada3609d833b7740e245e1"
-      release-tag: "v2.0.3"
-
   release:
-    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -47,13 +47,6 @@ jobs:
         with:
           path: repo
           fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: "${{ env.UP_HARNESS_REPO }}"
-          ref: "${{ env.UP_HARNESS_REF }}"
-          path: harness
           persist-credentials: false
 
       - name: Resolve release metadata
@@ -98,97 +91,218 @@ jobs:
             exit 1
           fi
 
-      - uses: ./harness/.github/actions/ci-setup
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          lane: lean
-          install-mise: "false"
-          build-up: "false"
-          require-nanoda: "true"
+          repository: "${{ env.UP_HARNESS_REPO }}"
+          ref: "${{ env.UP_HARNESS_REF }}"
+          path: tools
+          persist-credentials: false
 
-      - name: Pack and verify relocatable Lean RO store
+      # Cache elan toolchains only; omit .lake/build caches so stale .olean files never leak.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: >-
+            lean-stock-elan-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('repo/lean-toolchain', 'tools/UpLeanCheck/lean-toolchain') }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/nanoda-0.4.31
+          key: >-
+            nanoda-0.4.31-${{ runner.os }}-${{ runner.arch }}-${{ env.NANODA_REF }}
+
+      - name: Install elan and pinned Lean toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          if ! command -v elan >/dev/null 2>&1; then
+            case "$(uname -m)" in
+              x86_64)
+                triple=x86_64-unknown-linux-gnu
+                esha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+                ;;
+              aarch64 | arm64)
+                triple=aarch64-unknown-linux-gnu
+                esha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+                ;;
+              *)
+                echo "::error::Unsupported arch: $(uname -m)"
+                exit 1
+                ;;
+            esac
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              --connect-timeout 30 --max-time 300 --retry 2 \
+              -fsSL -o "$tmp/elan.tgz" \
+              "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-${triple}.tar.gz"
+            printf '%s  %s\n' "$esha" "$tmp/elan.tgz" | sha256sum -c --strict -
+            tar -xzf "$tmp/elan.tgz" -C "$tmp" --no-same-owner --no-same-permissions
+            "$tmp/elan-init" -y --no-modify-path --default-toolchain none
+          fi
+          proj_tc="$(tr -d '[:space:]' <repo/lean-toolchain)"
+          tools_tc="$(tr -d '[:space:]' <tools/UpLeanCheck/lean-toolchain)"
+          elan toolchain install "$proj_tc"
+          if [ "$tools_tc" != "$proj_tc" ]; then
+            elan toolchain install "$tools_tc"
+          fi
+          elan default "$proj_tc"
+          printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
+
+      - name: Build pinned nanoda_bin 0.4.31
+        shell: bash
+        run: |
+          set -euo pipefail
+          nanoda_dir="$HOME/.local/share/nanoda-0.4.31"
+          nanoda_bin="${nanoda_dir}/nanoda_bin"
+          if [ ! -x "$nanoda_bin" ]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            git -C "$tmp" init -q
+            git -C "$tmp" fetch --depth 1 "https://github.com/${NANODA_REPO}.git" "$NANODA_REF"
+            git -C "$tmp" checkout --quiet --detach FETCH_HEAD
+            mkdir -p "$nanoda_dir"
+            cargo build --release --locked --bin nanoda_bin \
+              --manifest-path "$tmp/Cargo.toml"
+            install -m 0755 "$tmp/target/release/nanoda_bin" "$nanoda_bin"
+          fi
+          nanoda_help="$("$nanoda_bin" --help)"
+          grep -Fq "nanoda_bin 0.4.31" <<<"$nanoda_help"
+
+      - name: Build with stock lake, run up-lean-check, and module-wide nanoda_bin replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd repo
+            lake --no-cache --wfail build
+          )
+          (
+            cd tools/UpLeanCheck
+            lake --no-cache --wfail build
+          )
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          roots_file="$tmp/nanoda_roots.txt"
+          json_out="$tmp/audit.json"
+
+          if ! tools/UpLeanCheck/.lake/build/bin/up-lean-check spec-audit \
+            --project repo --export-roots "$roots_file" --json >"$json_out"; then
+            cat "$json_out" >&2
+            exit 1
+          fi
+          cat "$json_out"
+
+          mapfile -t mod_roots < <(jq -r '.roots[]' "$json_out")
+          mapfile -t decl_roots <"$roots_file"
+          if [ "${#mod_roots[@]}" -eq 0 ] || [ "${#decl_roots[@]}" -eq 0 ]; then
+            echo "::error::up-lean-check produced zero module or Nanoda declaration roots"
+            exit 1
+          fi
+
+          sysroot="$(cd repo && lean --print-prefix)"
+          leanexport="${sysroot}/bin/leanexport"
+          nanoda_bin="$HOME/.local/share/nanoda-0.4.31/nanoda_bin"
+          if [ ! -x "$leanexport" ] || [ ! -x "$nanoda_bin" ]; then
+            echo "::error::Missing leanexport or nanoda_bin"
+            exit 1
+          fi
+
+          proj_lean_path="$(cd repo && lake env printenv LEAN_PATH)"
+
+          cat <<'EOF' >"$tmp/nanoda.json"
+          {
+            "use_stdin": true,
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "unpermitted_axiom_hard_error": true,
+            "nat_extension": true,
+            "string_extension": true,
+            "num_threads": 4,
+            "stack_size_bytes": 134217728,
+            "print_success_message": true
+          }
+          EOF
+
+          # Batch argv cleanly under Linux ARG_MAX while staying single-batch at current size.
+          batch=()
+          batch_bytes=0
+          max_bytes=1400000
+          run_batch() {
+            LEAN_PATH="$proj_lean_path" "$leanexport" "${mod_roots[@]}" -- "${batch[@]}" \
+              | "$nanoda_bin" "$tmp/nanoda.json"
+          }
+          for r in "${decl_roots[@]}"; do
+            r_bytes=$(( ${#r} + 9 ))
+            if [ "${#batch[@]}" -gt 0 ] && [ $(( batch_bytes + r_bytes )) -gt "$max_bytes" ]; then
+              run_batch
+              batch=()
+              batch_bytes=0
+            fi
+            batch+=("$r")
+            batch_bytes=$(( batch_bytes + r_bytes ))
+          done
+          if [ "${#batch[@]}" -gt 0 ]; then
+            run_batch
+          fi
+
+      - name: Theorem-scoped paranoid multi-kernel replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd repo
+          lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
+            UPProtocol.ucode_of_nat_to_nat \
+            UPProtocol.Basics.validation_iff \
+            UPProtocol.Basics.Ownership.revoked_forever \
+            UPProtocol.Transport.past_ttl \
+            UPProtocol.Wires.E2E.bit_step_injective \
+            UPProtocol.Wires.Native.span_correspondence \
+            UPProtocol.Execution.Rpc.strict_past_deadline_always_expires \
+            UPProtocol.Execution.Subscription.aggregate_covers \
+            UPProtocol.Profile.Execution.Rpc.live_snapshot_independent \
+            UPProtocol.Profile.Transport.ReturnBank.propose_valid \
+            UPProtocol.Profile.Transport.ReturnBank.step_valid \
+            UPProtocol.Profile.Transport.Owned.budget_invariant_send \
+            UPProtocol.Profile.Transport.Owned.budget_invariant_receive \
+            UPProtocol.Safety.freedom_from_interference \
+            UPProtocol.Safety.nonzero_entryTick_no_spurious_miss \
+            UPProtocol.Safety.reachable_locked_enforced \
+            UPProtocol.Safety.consumed_token_never_admitted \
+            UPProtocol.Platform.primary_torn \
+            UPProtocol.Platform.installed_refuses_unlocked_on_locked \
+            UPProtocol.Proof.Platform.AeneasBridge.tierA_equal \
+            UPProtocol.Proof.Platform.AeneasBridge.tierB_result \
+            UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result \
+            >"$tmp/scoped.ndjson"
+          # GitHub ubuntu-24.04 AppArmor blocks unprivileged bwrap network loopback
+          # (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). Pass
+          # `--inadvisably-no-sandbox` inside the ephemeral GitHub runner VM only;
+          # local runs keep default bwrap sandboxing.
+          lake check --from-export="$tmp/scoped.ndjson" --paranoid --inadvisably-no-sandbox
+
+      - name: Pack and verify deterministic source archive
         shell: bash
         env:
+          REL_TAG: "${{ steps.meta.outputs.tag }}"
           SHA12: "${{ steps.meta.outputs.sha12 }}"
         run: |
           set -euo pipefail
           rm -rf dist
           mkdir -p dist
           archive="dist/up-spec-lean4-${SHA12}.tar.zst"
-          ./harness/scripts/pack-lean-spec.sh repo "$archive"
+          git -C repo archive --format=tar --prefix="up-spec-lean4-${REL_TAG}/" HEAD \
+            | zstd -T2 -19 >"$archive"
           zstd -tq -- "$archive"
-          (cd dist && sha256sum -c --strict SHA256SUMS)
-
-      - name: Module-wide nanoda_bin kernel replay
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf -- "$tmp"' EXIT
-          threads="${LEAN_NUM_THREADS:-4}"
-          cat >"$tmp/nanoda.json" <<JSON
-          {
-            "use_stdin": true,
-            "num_threads": ${threads},
-            "stack_size_bytes": 134217728,
-            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-            "unpermitted_axiom_hard_error": false,
-            "nat_extension": true,
-            "string_extension": true,
-            "print_success_message": true
-          }
-          JSON
-          cd repo
-          env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
-            -u LAKE_OVERRIDE_LEAN -u LEAN \
-            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
-            LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
-            lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge \
-            | nanoda_bin "$tmp/nanoda.json"
-
-      - name: Theorem-scoped paranoid multi-kernel replay
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends bubblewrap
-          fi
-          tmp="$(mktemp -d)"
-          trap 'rm -rf -- "$tmp"' EXIT
-          cd repo
-          env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
-            -u LAKE_OVERRIDE_LEAN -u LEAN \
-            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
-            LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
-            lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
-              UPProtocol.ucode_of_nat_to_nat \
-              UPProtocol.Basics.validation_iff \
-              UPProtocol.Basics.Ownership.revoked_forever \
-              UPProtocol.Transport.past_ttl \
-              UPProtocol.Wires.E2E.bit_step_injective \
-              UPProtocol.Wires.Native.span_correspondence \
-              UPProtocol.Execution.Rpc.strict_past_deadline_always_expires \
-              UPProtocol.Execution.Subscription.aggregate_covers \
-              UPProtocol.Profile.Execution.Rpc.live_snapshot_independent \
-              UPProtocol.Profile.Transport.ReturnBank.propose_valid \
-              UPProtocol.Profile.Transport.ReturnBank.step_valid \
-              UPProtocol.Profile.Transport.Owned.budget_invariant_send \
-              UPProtocol.Profile.Transport.Owned.budget_invariant_receive \
-              UPProtocol.Safety.freedom_from_interference \
-              UPProtocol.Safety.nonzero_entryTick_no_spurious_miss \
-              UPProtocol.Safety.reachable_locked_enforced \
-              UPProtocol.Safety.consumed_token_never_admitted \
-              UPProtocol.Platform.primary_torn \
-              UPProtocol.Platform.installed_refuses_unlocked_on_locked \
-              UPProtocol.Proof.Platform.AeneasBridge.tierA_equal \
-              UPProtocol.Proof.Platform.AeneasBridge.tierB_result \
-              UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result \
-              >"$tmp/scoped.ndjson"
-          env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
-            -u LAKE_OVERRIDE_LEAN -u LEAN \
-            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
-            LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
-            lake check --from-export "$tmp/scoped.ndjson" --paranoid
+          (
+            cd dist
+            sha256sum "up-spec-lean4-${SHA12}.tar.zst" >SHA256SUMS
+            sha256sum -c --strict SHA256SUMS
+          )
 
       - name: Attest build provenance
         if: steps.meta.outputs.publish == 'true'
@@ -207,9 +321,11 @@ jobs:
           REL_TAG: "${{ steps.meta.outputs.tag }}"
           SHA12: "${{ steps.meta.outputs.sha12 }}"
           REL_NOTES: |
-            Relocatable prebuilt Lean 4 read-only specification store (`UPProtocol` and
-            `UPProtocol.Proof.Platform.AeneasBridge`) packed deterministically with
-            `pack-lean-spec.sh`, plus LF-only `SHA256SUMS`.
+            Deterministic source archive of `up-spec-lean4` (`UPProtocol` and
+            `UPProtocol.Proof.Platform.AeneasBridge`) verified with stock `lake --no-cache --wfail build`,
+            `up-lean-check spec-audit`, module-wide `nanoda_bin` replay
+            (`unpermitted_axiom_hard_error: true`), and theorem-scoped 6-kernel
+            `lake check --from-export --paranoid`, plus `SHA256SUMS`.
 
             ### Mandatory Scope & Safety Disclosures
             - `PRODUCTION = NO-GO`

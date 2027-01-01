@@ -12,199 +12,71 @@ decoded-owner pool. The tutorial decoder maps empty bytes to zero and `[1, x]` t
 Native traffic, RPC delivery, multi-publisher operation and allocator implementations lie
 outside this composition. The request window below is an independent comparison.
 
-## Setup and evidence
+## Strict-mode policy algebra and one-way `ModeLock` initialization
 
-[Startup](../UPProtocol/Spec/Safety/Startup.lean) checks one transport. Its endpoint keys must
-be unique. Endpoints sharing a route ID must agree on reliability, overflow choice and history
-(`entry_consistent`, `entry_shared`). `SharedDecl.resolve` fills omitted shared settings from
-the supplied defaults. The route comparison uses resolved values and models drop-oldest and
-drop-newest. Depth, priority and deadline are checked against each endpoint's own offer.
-See `req~ssr-qos-consistent-declarations~2` and `req~ssr-qos-consistent-overflow~2`.
+[StrictMode](../UPProtocol/Spec/Safety/StrictMode.lean) models build-time strict-mode locking
+without prose report schemas. `Mode` enumerates the four policy states (`off`, `report`,
+`enforce`, `locked`), and the build-indexed family `Selection : Bool → Type` makes weaker
+selections unrepresentable when `locked = true` (the sole constructor of `Selection true` is
+`.locked`).
 
-### What each mode changes
-
-[Strict mode](../UPProtocol/Spec/Safety/StrictMode.lean) runs ordinary checks in every mode.
-The table assumes enough report storage wherever reporting applies.
-
-| Mode | Local policy | Effect of a forbidden or denied finding |
+| Build flag (`locked`) | `request : Option Mode` | `selectMode locked request` |
 | --- | --- | --- |
-| Off | Skipped | No policy finding or stored report |
-| Report | Recorded | Appears in the report without a policy refusal |
-| Enforce | Enforced | Names the refusal and stores the report |
-| Locked | Enforced with the image selection fixed | Same refusal and reporting as Enforce |
+| `true` | `none` or `some .locked` | `some .locked` |
+| `true` | `some .off`, `some .report`, `some .enforce` | `none` |
+| `false` | `none` or `some .off` | `some .off` |
+| `false` | `some .report` / `some .enforce` | `some .report` / `some .enforce` |
+| `false` | `some .locked` | `none` |
 
-Warnings never block. An ordinary failure can still refuse a Report or Off build.
-`buildRoute` selects an ordinary cause first. A setup also records enforcing policy
-refusals alongside ordinary failures (`buildErrors`). For example, removal of the package
-offer from the claim-free `functional` example permits a build in Off and Report. Off
-skips the finding. Report records it. Enforce and Locked refuse on that exact finding.
-The RF2 and RF3 examples put a denial on a route. The non-route denial passed directly
-to `dispatch` is synthetic (`denied_is_declared`, `req~ssr-strict-init-only~1`).
+`compatible locked m` is `(selectMode locked (some m)).isSome`. The
+[strict-mode proofs](../UPProtocol/Thm/Safety/StrictMode.lean) establish:
 
-### Claims and packages
+* `locked_selection_unique`: every `Selection true` equals `.locked` with `s.mode = .locked`.
+* `selectMode_locked_rejects_weaker`: a locked build rejects every explicit request `m ≠ .locked`.
+* `selectMode_some_mode` and `selectMode_compatible`: every accepted explicit request preserves
+  the requested mode and satisfies `compatible locked s.mode = true`.
+* `compatible_iff_locked`: `compatible locked m = true ↔ (locked = true ↔ m = .locked)`.
 
-In every mode, **a successful build implies established support for each required timing
-or assurance claim**. The [policy proofs](../UPProtocol/Thm/Safety/StrictMode.lean) give
-the singleton implication in `admitted_claims_established` and `admitted_claims_bound`,
-and its peer-aware form in `admitted_claims_established_in` and `admitted_claims_bound_in`.
-The `zeroDepth` example passes both support checks and still fails with `.depth`.
-See `req~ssr-claim-admitted-on-evidence~1`.
+Executable ground checks for every `(locked, request)` pair live in
+[StrictMode examples](../UPProtocol/Examples/Safety/StrictMode.lean) (including
+`selectMode_unlocked_rejects_locked`).
 
-* `ClaimSupport.missing` checks the record, its source and the cited configuration.
-  An absent installed configuration revision yields `Missing.uninstalled` when the earlier
-  checks pass. Certification binds the request, support, linked parts and execution contexts.
-  Timing also requires phases, reset domain and fault sets. `Setup.resolve` adds helper
-  components and contexts before builds. Timing support stays local. Assurance also covers
-  the other resolved endpoints on that route. A peer cannot supply a missing local citation.
-* In active modes `inspectRoute` runs `packageTriggers` on the exact revisions in sources
-  and requested claim configurations. Conflicting disclosures for the same revision are
-  ambiguous in either order (`resolvePackage_perm`, `ambiguous_package_refused`).
-  The package checks cite `req~ssr-strict-rule-package-unoffered~1`,
-  `req~ssr-strict-rule-package-releaser-missing~1` and
-  `req~ssr-strict-rule-package-compat-missing~1`.
-* Compare the two assured negative controls in `ElementConfigurations`. The `partOnly`
-  route still cites package 7 revision 2 in its claim. Removing it from the route sources
-  makes the record stale and triggers an inventory finding in active modes. The `uncited`
-  route has no package in either place. It lacks a mandatory configuration in all modes.
-  For such an assured route `part_only_assured_refused` establishes a forbidden unoffered
-  finding in active modes and build refusal in Enforce and Locked. The finding itself
-  cannot block Report, and Off skips it. Neither mode waives the mandatory claim.
-* The releaser's compatibility statement must cover participating revisions and contexts,
-  including setup-wide adapter work. Installation checks the actual package context
-  (`installed_context_covered`). `admitted_context_coverage` concerns a successful assured
-  singleton build in Enforce or Locked. The [aggregate examples](../UPProtocol/Thm/Safety.lean)
-  vary the releaser, part revision and execution context separately.
+### One-way `ModeLock` lifecycle
 
-### Deadlines and detection budgets
+[Startup](../UPProtocol/Spec/Safety/Startup.lean) wraps `selectMode` in a generic one-way
+initialization state machine `ModeLock α` parameterized by the accepted runtime configuration
+type `α` and an admission predicate `allow : Mode → α → Bool`:
 
-Declaring a deadline and `event_only()` on one endpoint fails in every mode. The shared
-refusal lists both settings and all offending keys (`deadline_and_event_only_refused`,
-`req~ssr-qos-deadline-and-event-only~2`). Omitted event-only defaults to false.
-If any endpoint declares a detector, the route requires deadlines and forbids event-only
-on every receive endpoint, including on QM transports. `detectorRefusal` collects event-only
-keys independently of missing deadlines (`detector_event_only_refused`).
+* `Phase α` progresses monotonically through `.init` (`rank = 0`), `.running mode config`
+  (`rank = 1`), and terminal `.stopped mode config` (`rank = 2`).
+* `ModeLock α` carries the immutable build flag `locked`, a linear initialization handle counter
+  `nextToken`, and `phase`. `ModeLock.initial α locked` starts at `⟨locked, 0, .init⟩`.
+* `ModeLock.step allow s a` handles `.enter token request config`, `.traffic`, and `.stop`,
+  returning the next state and an optional typed `Refusal` (`.staleToken`, `.lockConflict`,
+  `.admissionFailed`, `.invalidPhase`, `.alreadyStopped`). Presenting the current `nextToken`
+  in `.init` always increments `nextToken` even on lock conflict or admission failure so a
+  consumed handle cannot be replayed.
+* `ModeLock.run allow s xs` folds `ModeLock.step` over a finite action list, `ModeLock.Invariant`
+  requires compatible mode, `allow m cfg = true`, and `0 < nextToken` once running or stopped,
+  and `Reachable` gives the reflexive-transitive closure of single steps.
 
-For a non-detector route on an ASIL transport, `neitherTriggers` checks for endpoints with
-neither choice. The transport level controls this rule independently of process status.
-With the original package and certificates, the `neitherRoute` example isolates key 19
-on route 12. Off accepts silently. Report accepts with exactly one forbidden finding under
-`req~ssr-qos-neither-asil-reported~2`. Enforce and Locked select the policy error under
-`req~ssr-qos-neither-asil-refused~2`. Its `Finding.requirements` includes the classification
-`req~ssr-qos-neither-asil-refusal-forbidden~1`. The valid deadline and event-only controls
-both pass. With two omissions, the report lists keys 19 and 21 once in sorted order
-(`asil_neither_reported`, `asil_neither_forbidden_refused`).
+The [startup proofs](../UPProtocol/Thm/Safety/Startup.lean) establish preservation across
+arbitrary traces:
 
-`routeBudget` takes the smallest declared duration in nanoseconds, including budgets from
-endpoints without a deadline. A budget on such an endpoint is already in nanoseconds.
-For a route with a budget, a deadline endpoint fails if its detection bound is unavailable
-or exceeds the budget after conversion. Equality passes. A deadline-less endpoint cannot
-fail this test. A budget alone makes no mandatory finite timing claim.
+* Single-step and multi-step monotonicity and invariant preservation: `step_mono`,
+  `step_preserves_invariant`, `run_mono`, `run_preserves_invariant`, `reachable_iff_run`, and
+  `reachable_from_initial`.
+* Immutability and absorption: once `.running m cfg`, no trace reverts to `.init` or changes
+  `(m, cfg)` (`step_running_immutable`, `run_running_immutable`); once `.stopped m cfg`, every
+  action returns `.alreadyStopped` without changing state (`step_stopped_absorbing`,
+  `run_stopped_absorbing`).
+* Lock enforcement and linear-token consumption: `reachable_locked_enforced` proves that every
+  running or stopped state reachable from `ModeLock.initial α true` runs strictly in `.locked`
+  with `allow .locked cfg = true`, and `consumed_token_never_admitted` proves that any token
+  presented in `.init` is permanently rejected across all subsequent traces.
 
-`budgetFindings` returns nothing in Off or for routes without failures. In active modes
-each failing route gets one forbidden finding with the budget and all failing endpoint keys
-in sorted order, including D, L, r, optional J, tick scale and bound or explicit absence.
-The shared finding reaches each build and appears once in the setup report. Report records
-`req~ssr-detection-bound-reported~2` without refusing on it. Enforce and Locked refuse under
-`req~ssr-detection-bound-refused~2`. See `budget_build_refused`, `budget_dispatch`,
-`budget_no_escape`, `mem_failing` and `req~ssr-detection-bound-finding-names-endpoint~2`.
-
-## Report capacity and contents
-
-For **one setup** in Report, Enforce or Locked, `requiredCapacity` computes a conservative
-bound `C` in logical rows before checks begin. Below `C`, `prepare` returns only
-`(.setup, .storage)`, with no builds or report. At `C` or above it stores the complete
-report even on refusal. The example with a failed provider check shows both sides of this
-boundary. Off skips storage preflight. At zero capacity the valid setup still produces
-one build, no errors and no report.
-
-The [lifecycle proofs](../UPProtocol/Thm/Safety/Startup.lean) separate the size bound
-(`report_fits`) from storage (`report_written`). `capacity_boundary` covers `C − 1` and
-`C`. `capacity_shortage` and `shortage_entry` give the shortage result and its effect on a
-fresh handle. See `req~ssr-strict-report-capacity-preflight~2` and
-`req~ssr-strict-report-capacity-shortage-refused~1`.
-
-### Group entry
-
-`enterGroup` uses a separate bound. The caller supplies a bounded inventory partitioned
-into ordered members and omitted live setup IDs, including those in disjoint memories.
-The caller also supplies the group's own repository and item status snapshot.
-The model checks uniqueness and mode consistency. Inventory completeness is a caller
-obligation. In active modes both the member slices and the group allocation must fit
-before the first attempt. A shortage leaves no member outcomes or partial report.
-Off skips both capacity checks and emits no group report.
-
-`requiredGroupCapacity` reserves one outcome plus each member's full single-setup bound,
-two rows for final status and observation limits, 14 unconditional duties, 15 citation
-statuses and two rows per inventory ID for a possible finding and named refusal.
-`group_shortage` and `group_report_fits` concern this group bound. `group_obligation`
-binds duties and citations to the group snapshot even for an omitted-only call.
-
-At the group bound, `partialCall` starts member 1. Member 2 fails its provider check
-and gets a fresh handle. Member 3 keeps its untouched handle (`partial_group`). Finalization
-names survivors 2, 3 and omitted setup 4 (`survivor_named`). Report records a failed final
-check and findings without adding survivor refusals. Enforce and Locked add named refusals.
-A failed member prevents group success in every mode. These counts do not establish a Rust
-memory layout or physical storage bound.
-
-### Reading a stored report
-
-* `ReportObligation` determines the report (`stored_obligation`, `report_obligation_unique`).
-  Removing a finding, a clean result, a prerequisite skip or an unconditional reminder
-  breaks it (`erased_findings_fail`, `erased_check_fails`, `erased_skip_fails`).
-  Each check key identifies its invocation. Only executed, passed predicates earn credit.
-  Both single and group reports include eleven limits on qualification, assessment,
-  assumptions of use, classification and resource guarantees. `statusAt` uses the
-  repository, SID and revision. Absent or conflicting status data defaults to Draft.
-  Integrator choices leave those rows unchanged (`adoption_independent`).
-* A missing graph differs from an empty graph. Locked and ASIL prerequisites are checked
-  separately. Linked membership comparison requires both graph and inventory. Independent
-  role checks can still run. Declared role, actual use, admission, selection and phase
-  matter separately. Missing ASIL helper and adapter declarations trigger
-  `req~ssr-strict-rule-helper-declaration~1` and `req~ssr-strict-rule-adapter-declaration~1`.
-  Active checks retain issue reach through used parts and claim records. Omitted source
-  citations or missing participants in a supplied inventory can trigger
-  `req~ssr-strict-known-failure-scope-no-unproved-exclusion~1`. The early-clock warning
-  needs an available UTC reading strictly before release midnight. Absent UTC fails the
-  core clock check.
-* `resolveAckTarget` handles bundled IDs first, then missing IDs. For a single ID,
-  `ackMatches` counts active deviations after source qualification. Zero, one or multiple
-  matches yield `zeroTargets`, `resolved` or `sourceCollision`. `AckRow` separates revision
-  status from validity. Only a known superseded lower revision is stale. An unknown lower
-  revision is unmatched. Neither discharges a deviation. A valid current acknowledgement
-  can reduce a reached deviation to a warning. It cannot clear a known failure. See
-  `ack_target_resolution_precedence`, `ack_single_entry_count`, `ack_collision_unmatched`,
-  `ack_resolution_order_independent`, `stale_or_unmatched_cannot_discharge`,
-  `req~ssr-strict-report-ack-target-resolution~1` and `req~ssr-strict-report-ack-freshness~3`.
-* Claim rows preserve endpoint results, configuration and evidence. A refusal naming the
-  route, setup or transport prevents admission. The supplied assessment remains visible.
-  A route stays unassessed without admitted assurance. Process assessment requires ASIL
-  process scope and a matching process certificate for an admitted ASIL B claim covering
-  the resolved route contexts (`processUnassessed`). Fields distinguish `undeclared`,
-  `missing` and `unavailable` from a declared `notApplicable` domain. See
-  `req~ssr-strict-report-claims-phases~2`,
-  `req~ssr-strict-report-claims-domain~3`, `req~ssr-strict-report-claims-fault-sets~2`
-  and `req~ssr-strict-report-claims-evidence-state~2`.
-* The report retains raw package disclosures separately from route and helper combination
-  rows. An unoffered revision retains its requested identity with no applicable offered ID
-  or version. A missing helper selection has a separate classification. Conflicting
-  selections retain both identities (`AdmissionRegression.competing_selections`).
-  A blank extension name differs from an omitted name. Missing credentials lead to
-  a named failure or a prerequisite skip (`AdmissionRegression.unexecuted_package`).
-* Each selected assured helper or adapter requires recovery and cleanup. Explicit
-  dependencies also count. A live admission or claim activates additional dependencies
-  from matching contracts and packages. A passive disclosure alone activates none.
-  Dependency rows preserve the consumer, helper, revision when resolved, guarantee,
-  package choice and admission. A refused consumer gets no shared-helper credit.
-  Contract, route, package and operation evidence can fail independently.
-* Each scope in `guaranteeScopes` has four rows. A unique declaration must cover the
-  actual linked inventory, contexts, exact message and reachable operations with evidence
-  bound to the releaser. A conflicting declaration cannot establish the guarantee.
-  `GuaranteeFields` preserves agreement on individual fields, marks omissions as missing
-  and differences as ambiguous. See the two orders in
-  `Regression.fieldwise_report_preserves_common`. Required, established and admitted
-  are separate. A refused route can show `(true, true, false)`. See
-  `helper_guarantee_refused`, `missing_operation_not_established`,
-  `req~ssr-strict-report-rg-transitive-closure~2` and `req~ssr-strict-report-rg-admitted~1`.
+Executable traces exercising stale tokens, lock conflicts, admission failures, traffic, and
+one-way stop live in [Startup examples](../UPProtocol/Examples/Safety/Startup.lean).
 
 ## Admission and wire checks
 
@@ -374,21 +246,19 @@ See `req~ssr-bound-work-iterations~4`, `req~ssr-wait-returns~5`,
 
 ## What the installed trace proves
 
-[Installation](../UPProtocol/Spec/Safety/EndToEndFFI.lean) checks the versioned package,
-image, provider, clock evidence, placement, graph, settings and reaction budget. The owned
-receiver requires a matching independent setup path in every mode. In active modes a
-successful installation stores that path (`checked_path_stored`). Off emits no report.
-
-`Route.endingPath` uses `endingPathField` on the effective route. Selected or running
-serialized adapters count toward ownership, including setup-wide uses. Only a route
-without owned values can report `inapplicable`. For an owned route a present setup
-declaration takes priority. An omitted path or an inapplicable marker there yields
-`undeclared`. With no setup record, an available reporting record can supply a path
-or yield `missing`. With neither record the result is `unavailable`
-(`ending_path_absence_states_distinct`, `ending_path_absence_precedence`).
-A reporting fallback cannot authorize entry.
-An unbound serialized adapter can also block setup. See `receiverReady`, `group_endings`,
-`install_requires_ending` and `req~ssr-strict-report-routes-ending-paths~2`.
+[Installation](../UPProtocol/Spec/Safety/EndToEndFFI.lean) (`installChecked` and its `Option`
+projection `install`) checks package equality, serial freshness, platform boundary checks,
+channel validation (`checkChannel`), physical access isolation (`access`), strict-mode lock
+compatibility (`selectMode p.locked request`), mandatory deadline validation (`deadlineError`),
+and full package qualification (`qualified`). Refusals return typed `InstallError` causes
+(`.packageMismatch`, `.staleSerial`, `.boundaryFailed`, `.channelRefused`, `.accessRefused`,
+`.modeRefused .lockConflict`, `.deadlineRefused`, `.notQualified`, `.reinstallNotQuiescent`).
+Both `installChecked`/`install` and `reinstallChecked`/`reinstall` accept an optional
+`entryTick : Nat := 0` to initialize `monitor`, `lastBoundary`, and `lastActual` at nonzero
+startup epochs (`nonzero_entryTick_no_spurious_miss`).
+[Platform.Contract](../UPProtocol/Spec/Platform/Contract.lean) (`platformInstalled`) composes
+`installChecked`, `admitPlatform`, and `releaseEligible` (`installed_refuses_lock_conflict`,
+`installed_refuses_unlocked_on_locked`).
 
 The [trace proofs](../UPProtocol/Thm/Safety/Trace.lean) connect each successful installed
 take to an earlier authorized offer, acquired bytes, ID, CRC and decoded octet
@@ -445,10 +315,10 @@ atomic publication and physical completion need independent evidence.
 ## Verification boundary
 
 This model targets the sealed Stage 5 up-spec tree
-`44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Run `up verify --stage lean` to build all libraries
-with `lake --no-cache --wfail build`, audit layering, wire neutrality, source hygiene and kernel
-axioms via `up-lean-check spec-audit`, and replay exported roots through `nanoda_bin`. Run
-`up boundary` to check the repository layout. The results concern the stated Lean properties and
+`44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`. Run `lake --no-cache --wfail build`,
+`up-lean-check spec-audit --project .`, module-wide `nanoda_bin` replay with
+`"unpermitted_axiom_hard_error": true`, and theorem-scoped
+`lake check --from-export ... --paranoid`. The results concern the stated Lean properties and
 grant no SDK or certification credit.
 
 [topic]: ../UPProtocol/Thm/Safety/ProtectedTopic.lean
@@ -460,24 +330,6 @@ grant no SDK or certification credit.
 ## Coverage of the sealed specification
 
 Counting the requirement and design references in the Lean sources and documentation
-gives 677 distinct identifiers among 4,102 declarations in 111 documents in the basics
-and three protocol layers, excluding the XCDRv2 family. Of those, 611 occur in the
-specification modules themselves. Twenty-four documents have no such reference.
-Including definitions and assumptions of use brings these figures to 710 overall,
-641 in the specification modules and 23 documents without a reference.
-
-These counts measure citations. The companion controls check particular historical
-behaviors and mutations. A control without a direct reference needs its individual
-declaration, witness and refinement chain to justify any claim of coverage.
-
-## Shared deployment checks in v0.11.2
-
-[StrictWitness](../UPProtocol/Spec/Safety/Startup.lean) supplies route coverage, reset
-participants, status identifiers, bounded wait facilities, release slots and timing.
-`strictIssue` checks these inputs before the strict helpers are used. Its 72-byte
-header requirement describes this deployment profile. Use `limits` and `limitsNative` for complete
-envelope admission. The `Under` helpers assume that the native representation
-identifier already fits. Budget comparison requires a positive clock period.
-A slot inventory must have at least one slot. The positive and negative
-[fixtures](../UPProtocol/Thm/Safety/Startup.lean) exercise this predicate independently
-of the deployment's responsibility to establish the full isolation graph.
+gives a traceability index to the Stage 5 sealed specification. The companion controls check
+particular historical behaviors and mutations. A control without a direct reference needs its
+individual declaration, witness and refinement chain to justify any claim of coverage.
