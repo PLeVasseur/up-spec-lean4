@@ -192,15 +192,15 @@ def scheduledTimes (sched : OfferSchedule) (firstAt deadline : Nat) : List Nat :
 On a refused offer within the deadline (FW8), retains the answer and advances the per-tenure
 next due timestamp by `max 1 s.offerSchedule.interval` without backdating. On FW7, FW9 or FW10,
 `release` clears the scheduled re-offer entry. -/
-def offer (c : Contract) (s : Service) (n now : Nat) : Service :=
+def offer (s : Service) (n now : Nat) : Service :=
   match byTenure s.cache n with
   | some e => match e.phase with
     | .forwardOffer answer =>
-      if now > e.deadline then { s with cache := expire c s.cache n now }
+      if now > e.deadline then { s with cache := expire s.cache n now }
       else
         let (result,t) := deliverChecked s answer now
         -- A forward offer never produces a generated wire reply; the last argument is inert.
-        let c1 := (endOffer c t.cache n now result .accepted).2
+        let c1 := (endOffer t.cache n now result .accepted).2
         let c2 := if result == .refused then
             scheduleReoffer c1 n (now + max 1 t.offerSchedule.interval)
           else c1
@@ -211,13 +211,13 @@ def offer (c : Contract) (s : Service) (n now : Nat) : Service :=
 /-- Drive a claimed forward entry `n` along scheduled timestamps until a terminal outcome
 (FW7 accepted, FW9 indeterminate, or FW10 expired) is reached. Returns the final service and
 the timestamps at which an offer or terminal expiry ran. -/
-def runOfferSchedule (c : Contract) (s : Service) (n : Nat) (times : List Nat)
+def runOfferSchedule (s : Service) (n : Nat) (times : List Nat)
     (env : Nat → Service → Service := fun _ s => s) : Service × List Nat :=
   times.foldl (fun (acc : Service × List Nat) t =>
     let (cur, log) := acc
     match byTenure cur.cache n with
     | some e => match e.phase with
-      | .forwardOffer _ => (offer c (env t cur) n t, log ++ [t])
+      | .forwardOffer _ => (offer (env t cur) n t, log ++ [t])
       | _ => acc
     | none => acc) (s, [])
 
@@ -241,7 +241,7 @@ answer triggers no offer. -/
 def receiveAnswer (c : Contract) (s : Service) (r : Runtime) (w : Wire) : Service :=
   let claimed := forward c s.cache r w
   match claimedByForward c s.cache r w with
-  | some e' => offer c { s with cache := claimed } e'.draft.tenure r.now
+  | some e' => offer { s with cache := claimed } e'.draft.tenure r.now
   | none => { s with cache := claimed }
 
 /-- End-to-end forward answer handling: FW5 claim with immediate first offer, followed by
@@ -255,8 +255,8 @@ def driveForwardAnswer (c : Contract) (s : Service) (r : Runtime)
   match claimedByForward c s.cache r w with
   | none => ({ s with cache := forward c s.cache r w }, [])
   | some e' =>
-    let afterFirst := offer c { s with cache := forward c s.cache r w } e'.draft.tenure r.now
-    let (final, reoffers) := runOfferSchedule c afterFirst e'.draft.tenure
+    let afterFirst := offer { s with cache := forward c s.cache r w } e'.draft.tenure r.now
+    let (final, reoffers) := runOfferSchedule afterFirst e'.draft.tenure
       (scheduledTimes s.offerSchedule r.now e'.deadline) env
     (final, r.now :: reoffers)
 
@@ -323,7 +323,7 @@ def receiveRequest (c : Contract) (s : Service) (r : Runtime) (w : Wire)
   | none => { s with cache := a }
   | some e =>
     let (result,t) := deliverChecked { s with cache := a } e.draft.request r.now
-    { t with cache := (settle c t.cache n r.now result generatedResult).2 }
+    { t with cache := (settle t.cache n r.now result generatedResult).2 }
 
 /-- Reverse lookup excludes prepared, released, expired and already claimed occurrences. -/
 def selected (s : Cache) (m : Message) (now : Nat) : Option Entry :=
@@ -562,23 +562,23 @@ def offerTimeout (s : Service) (n now : Nat) : Service :=
 /-- Settlement and clock observations drive both due FW8 re-offers (at most once per tick when
 `dueAt ≤ now ≤ e.deadline`, never backdating) and terminal expiry / one-shot FW11 timeout offers
 (`dsn~up-transport-someip-fw8-reoffer-until-terminal~1`). -/
-def tick (c : Contract) (s : Service) (n now : Nat) (wireResult := Transfer.accepted) : Service :=
+def tick (s : Service) (n now : Nat) (wireResult := Transfer.accepted) : Service :=
   let s1 := match byTenure s.cache n with
     | some e => match e.phase with
       | .forwardOffer _ =>
         if now ≤ e.deadline then
           match s.cache.reoffers.lookup n with
-          | some dueAt => if dueAt ≤ now then offer c s n now else s
+          | some dueAt => if dueAt ≤ now then offer s n now else s
           | none => s
         else s
       | _ => s
     | none => s
-  offerTimeout { s1 with cache := expire c s1.cache n now wireResult } n now
+  offerTimeout { s1 with cache := expire s1.cache n now wireResult } n now
 
 /-- Even late reentrant settlement must complete the service-level offer. -/
-def settleRequest (c : Contract) (s : Service) (n now : Nat) (result generated : Transfer) :
+def settleRequest (s : Service) (n now : Nat) (result generated : Transfer) :
     UCode × Service :=
-  let (code,a) := settle c s.cache n now result generated
+  let (code,a) := settle s.cache n now result generated
   (code,offerTimeout { s with cache := a } n now)
 
 /-- Request dispatch consumes a scope with checked reuse and delivery declarations. -/
@@ -588,7 +588,7 @@ def sendRequest (d : Deployment) (r : Runtime) (m : Message)
   | .error e => (e,d.service)
   | .ok (draft,a) =>
     -- Outgoing keys never produce a generated wire reply; the last argument is inert.
-    settleRequest d.contract { d.service with cache := a } draft.tenure settledAt outcome .accepted
+    settleRequest { d.service with cache := a } draft.tenure settledAt outcome .accepted
 
 end UPProtocol.Transport.SomeIp
 
@@ -685,7 +685,7 @@ def dispatchUnit (d : Deployment) (t : InstanceTable) (r : Runtime) (s : Ready)
     let cache := activate (serverStep c d.service.cache r w result wasSegmented historyCap) id
     let some e := byTenure cache id | return { d.service with cache }
     let (status,next) := deliverChecked { d.service with cache } e.draft.request r.now
-    return { next with cache := (settle c next.cache id r.now status result).2 }
+    return { next with cache := (settle next.cache id r.now status result).2 }
   guard (i.service == w.service && i.major == w.major && i.resource == w.resource)
   if w.kind == 2 then
     guard (c.kind != .request && frameAllowed c w wasSegmented &&

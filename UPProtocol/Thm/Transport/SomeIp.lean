@@ -221,7 +221,7 @@ def rpc (capacity : Nat) (cache : Cache := {}) : Deployment :=
 def issue (s : Cache) (q : Message) (time : Nat) (result : Transfer) : Cache :=
   match prepare (rpc 4 s) (runtime time) q with
   | .error _ => s
-  | .ok (d,t) => (settle method t d.tenure time result .accepted).2
+  | .ok (d,t) => (settle t d.tenure time result .accepted).2
 
 /-- Decode one complete inbound response against a zero-capacity pull store so the mandatory FW5
 first offer is refused under FW8, retaining the claimed answer in `.forwardOffer` for inspection. -/
@@ -449,14 +449,14 @@ private theorem release_fields (s : Cache) (n now : Nat) :
   split <;> simp [withdraw, clearReoffer]
 
 /-- RV10 expiry counts `expired` exactly once, uses the expiry code stored
-on `e.draft.contract` (independent of any external contract argument `c`), offers at most one
-generated reply, and adds exactly one `generatedFailed` iff that offer did not succeed. -/
-theorem timeout_incoming_counts (c : Contract) (s : Cache) (e : Entry) (now : Nat)
+on `e.draft.contract`, offers at most one generated reply, and adds exactly one
+`generatedFailed` iff that offer did not succeed. -/
+theorem timeout_incoming_counts (s : Cache) (e : Entry) (now : Nat)
     (g : Transfer) (rk : Received) (k : e.draft.key = .incoming rk) :
-    (timeout c s e now g).counts =
+    (timeout s e now g).counts =
         (if e.draft.contract.expiry.isSome && g != .accepted then [Count.generatedFailed]
          else []) ++ Count.expired :: s.counts ∧
-      (timeout c s e now g).generatedOffers.length =
+      (timeout s e now g).generatedOffers.length =
         s.generatedOffers.length + (if e.draft.contract.expiry.isSome then 1 else 0) := by
   obtain ⟨counts, offers⟩ := release_fields s e.draft.tenure now
   unfold timeout
@@ -873,9 +873,9 @@ theorem restart_settles_once (c : Contract) (s : Cache) (t now later : Nat) (kee
     (activated : s.pending.find? (·.tenure == d.tenure) = none)
     (consumed : result ≠ .refused) :
     let a := restart c s t keep
-    let b := (settle c a d.tenure now result .accepted).2
+    let b := (settle a d.tenure now result .accepted).2
     candidate b sc = successor x ∧ b.releases = s.releases ∧ b.journal = [] ∧
-      (settle c b d.tenure later repeated .accepted).2 = b := by
+      (settle b d.tenure later repeated .accepted).2 = b := by
   intro a
   have nodup : (a.assignments.map Draft.tenure).Nodup :=
     unique.sublist (List.filter_sublist.map Draft.tenure)
@@ -900,10 +900,10 @@ theorem restart_private_opens (c : Contract) (s : Cache) (t now later : Nat) (ke
     (consumed : result ≠ .refused) (timely : now ≤ d.request.id.unix + d.request.ttl.getD 0)
     (unfenced : quarantined (restart c s t keep) d.key now = false) :
     let a := restart c s t keep
-    let b := (settle c a d.tenure now result .accepted).2
+    let b := (settle a d.tenure now result .accepted).2
     candidate b sc = successor x ∧ b.releases = s.releases ∧
       byTenure b d.tenure = some ⟨d,d.request.id.unix + d.request.ttl.getD 0,.openCall⟩ ∧
-      (settle c b d.tenure later repeated .accepted).2 = b := by
+      (settle b d.tenure later repeated .accepted).2 = b := by
   intro a
   have saved : d ∈ a.assignments := List.mem_filter.mpr ⟨mem,by simp [cont]⟩
   have retained : d ∈ a.pending :=
@@ -942,8 +942,8 @@ theorem assign_full_refused (c : Contract) (s : Cache) (r : Runtime) (m : Messag
 
 /-- A prepared request whose transfer fails before exposure is dropped, not released: it starts
 no exclusion record (`dsn~up-transport-someip-entry-lifecycles~3`, eligibility table). -/
-theorem refused_transfer_not_release (c : Contract) (s : Cache) (n now : Nat) (g : Transfer) :
-    (settle c s n now .refused g).2.releases = s.releases := by
+theorem refused_transfer_not_release (s : Cache) (n now : Nat) (g : Transfer) :
+    (settle s n now .refused g).2.releases = s.releases := by
   have act : (dropPrivate s n).releases = s.releases := by
     unfold dropPrivate
     split
@@ -1214,9 +1214,9 @@ end PublishSelectionGuards
 
 /-- `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`: once a forward entry has terminated
 (released under FW7, FW9, or FW10), `runOfferSchedule` makes no further offers. -/
-theorem fw8_reoffer_stops_on_terminal (c : Contract) (s : Service) (n : Nat) (times : List Nat)
+theorem fw8_reoffer_stops_on_terminal (s : Service) (n : Nat) (times : List Nat)
     (env : Nat → Service → Service) (hGone : byTenure s.cache n = none) :
-    runOfferSchedule c s n times env = (s, []) := by
+    runOfferSchedule s n times env = (s, []) := by
   induction times with
   | nil => rfl
   | cons t ts ih =>
@@ -1243,11 +1243,11 @@ private theorem byTenure_release_none_of_unique (s : Cache) (n now : Nat) (e : E
 
 /-- `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`: for any claimed forward entry whose
 tenure occurs uniquely in the live journal, `offer` at `now > e.deadline` releases it under FW10. -/
-theorem fw10_offer_past_deadline_releases (c : Contract) (s : Service) (n now : Nat) (e : Entry)
+theorem fw10_offer_past_deadline_releases (s : Service) (n now : Nat) (e : Entry)
     (ans : Message) (hTen : byTenure s.cache n = some e) (hPhase : e.phase = .forwardOffer ans)
     (hPast : now > e.deadline)
     (hUnique : ∀ p ∈ live s.cache.journal, p.2.draft.tenure = n → p.1 = e.draft.key) :
-    byTenure (offer c s n now).cache n = none := by
+    byTenure (offer s n now).cache n = none := by
   have hNotLe : ¬(now ≤ e.deadline) := by omega
   simp only [offer, hTen, hPhase, hPast, ↓reduceIte, expire, hNotLe, count]
   exact byTenure_release_none_of_unique s.cache n now e hTen hUnique
@@ -1266,13 +1266,13 @@ theorem deliverChecked_cache (s : Service) (m : Message) (now : Nat) :
 /-- `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`: an `offer` step on a uniquely-tenured
 claimed forward entry either releases it (FW7/FW9/FW10) or leaves `journal` identical (FW8, while
 advancing `reoffers`). -/
-private theorem offer_releases_or_preserves_journal (c : Contract) (s : Service) (n t : Nat)
+private theorem offer_releases_or_preserves_journal (s : Service) (n t : Nat)
     (e : Entry) (ans : Message) (hTen : byTenure s.cache n = some e)
     (hPhase : e.phase = .forwardOffer ans)
     (hUnique : ∀ p ∈ live s.cache.journal, p.2.draft.tenure = n → p.1 = e.draft.key) :
-    byTenure (offer c s n t).cache n = none ∨ (offer c s n t).cache.journal = s.cache.journal := by
+    byTenure (offer s n t).cache n = none ∨ (offer s n t).cache.journal = s.cache.journal := by
   by_cases hPast : t > e.deadline
-  · exact Or.inl (fw10_offer_past_deadline_releases c s n t e ans hTen hPhase hPast hUnique)
+  · exact Or.inl (fw10_offer_past_deadline_releases s n t e ans hTen hPhase hPast hUnique)
   · simp only [offer, hTen, hPhase, hPast, ↓reduceIte]
     have hDelCache := deliverChecked_cache s ans t
     rw [hDelCache]
@@ -1288,16 +1288,16 @@ private theorem offer_releases_or_preserves_journal (c : Contract) (s : Service)
 /-- `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`: running `runOfferSchedule` along
 `scheduledTimes sched firstAt e.deadline` (with static delivery environment) ALWAYS terminates a
 uniquely-tenured claimed forward entry (`byTenure final.cache n = none`) via FW7, FW9, or FW10. -/
-theorem fw8_reoffer_schedule_terminates (c : Contract) (sched : OfferSchedule) (s : Service)
+theorem fw8_reoffer_schedule_terminates (sched : OfferSchedule) (s : Service)
     (n firstAt : Nat) (e : Entry) (ans : Message)
     (hTen : byTenure s.cache n = some e) (hPhase : e.phase = .forwardOffer ans)
     (hUnique : ∀ p ∈ live s.cache.journal, p.2.draft.tenure = n → p.1 = e.draft.key) :
-    byTenure (runOfferSchedule c s n
+    byTenure (runOfferSchedule s n
       (scheduledTimes sched firstAt e.deadline)).1.cache n = none := by
   let stepFn : Service × List Nat → Nat → Service × List Nat := fun acc t =>
     match byTenure acc.1.cache n with
     | some e0 => match e0.phase with
-      | .forwardOffer _ => (offer c acc.1 n t, acc.2 ++ [t])
+      | .forwardOffer _ => (offer acc.1 n t, acc.2 ++ [t])
       | _ => acc
     | none => acc
   have hStep : ∀ (ts : List Nat) (cur : Service) (log : List Nat),
@@ -1318,13 +1318,13 @@ theorem fw8_reoffer_schedule_terminates (c : Contract) (sched : OfferSchedule) (
           unfold byTenure; rw [hEq]; exact hTen
         have hCurUniq : ∀ p ∈ live cur.cache.journal, p.2.draft.tenure = n → p.1 = e.draft.key := by
           rw [hEq]; exact hUnique
-        have hStepEq : stepFn (cur, log) t = (offer c cur n t, log ++ [t]) := by
+        have hStepEq : stepFn (cur, log) t = (offer cur n t, log ++ [t]) := by
           simp [stepFn, hCurTen, hPhase]
         rw [hStepEq]
-        rcases offer_releases_or_preserves_journal c cur n t e ans hCurTen hPhase hCurUniq with
+        rcases offer_releases_or_preserves_journal cur n t e ans hCurTen hPhase hCurUniq with
           hRel | hPres
-        · exact ih (offer c cur n t) (log ++ [t]) (Or.inl hRel)
-        · exact ih (offer c cur n t) (log ++ [t]) (Or.inr (hPres.trans hEq))
+        · exact ih (offer cur n t) (log ++ [t]) (Or.inl hRel)
+        · exact ih (offer cur n t) (log ++ [t]) (Or.inr (hPres.trans hEq))
   unfold runOfferSchedule scheduledTimes
   rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
   let prefixTimes := (List.range
@@ -1342,17 +1342,17 @@ theorem fw8_reoffer_schedule_terminates (c : Contract) (sched : OfferSchedule) (
     have hMidUniq : ∀ p ∈ live mid.1.cache.journal, p.2.draft.tenure = n → p.1 = e.draft.key := by
       rw [hEq]; exact hUnique
     simp only [stepFn, hMidTen, hPhase]
-    exact fw10_offer_past_deadline_releases c mid.1 n (e.deadline + 1) e ans hMidTen hPhase
+    exact fw10_offer_past_deadline_releases mid.1 n (e.deadline + 1) e ans hMidTen hPhase
       (by omega) hMidUniq
 
 /-- Every timestamp logged by `runOfferSchedule` is one of the supplied `times`. -/
-theorem run_offer_schedule_log_mem (c : Contract) (s : Service) (n : Nat) (times : List Nat)
+theorem run_offer_schedule_log_mem (s : Service) (n : Nat) (times : List Nat)
     (env : Nat → Service → Service) (t : Nat)
-    (mem : t ∈ (runOfferSchedule c s n times env).2) : t ∈ times := by
+    (mem : t ∈ (runOfferSchedule s n times env).2) : t ∈ times := by
   let stepFn : Service × List Nat → Nat → Service × List Nat := fun acc u =>
     match byTenure acc.1.cache n with
     | some e0 => match e0.phase with
-      | .forwardOffer _ => (offer c (env u acc.1) n u, acc.2 ++ [u])
+      | .forwardOffer _ => (offer (env u acc.1) n u, acc.2 ++ [u])
       | _ => acc
     | none => acc
   have step : ∀ (ts : List Nat) (acc : Service × List Nat),
@@ -1411,7 +1411,7 @@ theorem drive_forward_answer_times_scheduled (c : Contract) (s : Service) (r : R
   rcases mem with first | later
   · exact Or.inl first
   · exact Or.inr (scheduled_times_mem s.offerSchedule r.now e.deadline t
-      (run_offer_schedule_log_mem c _ _ _ env t later))
+      (run_offer_schedule_log_mem _ _ _ env t later))
 
 /-- `dsn~up-transport-someip-entry-lifecycles~3`: strict expiry boundary (`t ≤ deadline`
 is matchable, `t = deadline + 1` is unmatchable). -/
@@ -1707,18 +1707,18 @@ theorem deliverChecked_draining_atomic (s : Service) (m : Message) (now : Nat)
 /-- A still-private draft whose scope is quarantined never activates: the settlement reports
 `Unavailable` and drops the draft as refused, keeping the cursor
 (`dsn~up-transport-someip-restart-bound-d-resume-coverage~2`). -/
-theorem settle_quarantined_fenced (c : Contract) (s : Cache) (n now : Nat)
+theorem settle_quarantined_fenced (s : Cache) (n now : Nat)
     (result g : Transfer) (d : Draft) (hf : s.pending.find? (·.tenure == n) = some d)
     (hq : quarantined s d.key now = true) :
-    settle c s n now result g = (.unavailable, settleCursor (dropPrivate s n) n .refused) := by
+    settle s n now result g = (.unavailable, settleCursor (dropPrivate s n) n .refused) := by
   simp [settle, hf, hq]
 
 /-- A fenced settlement adds no journal entry, so nothing can claim an answer for it. -/
-theorem settle_fenced_no_entry (c : Contract) (s : Cache) (n now : Nat)
+theorem settle_fenced_no_entry (s : Cache) (n now : Nat)
     (result g : Transfer) (d : Draft) (hf : s.pending.find? (·.tenure == n) = some d)
     (hq : quarantined s d.key now = true) :
-    (settle c s n now result g).2.journal = s.journal := by
-  rw [settle_quarantined_fenced c s n now result g d hf hq]
+    (settle s n now result g).2.journal = s.journal := by
+  rw [settle_quarantined_fenced s n now result g d hf hq]
   have dropped : (dropPrivate s n).journal = s.journal := by
     unfold dropPrivate
     split
@@ -1731,16 +1731,16 @@ theorem settle_fenced_no_entry (c : Contract) (s : Cache) (n now : Nat)
 
 /-- A forward offer that ends past its deadline reports `DeadlineExceeded` together with the
 FW10 expiry, never the offer outcome's code. -/
-theorem endOffer_late_forward (c : Contract) (s : Cache) (n now : Nat) (result g : Transfer)
+theorem endOffer_late_forward (s : Cache) (n now : Nat) (result g : Transfer)
     (e : Entry) (m : Message) (he : byTenure s n = some e) (hp : e.phase = .forwardOffer m)
     (hl : now > e.deadline) :
-    endOffer c s n now result g = (.deadlineExceeded, expire c s n now) := by
+    endOffer s n now result g = (.deadlineExceeded, expire s n now) := by
   simp [endOffer, he, hp, hl]
 
 /-- A forward offer that ends within its deadline reports the offer outcome's code. -/
-theorem endOffer_timely_forward (c : Contract) (s : Cache) (n now : Nat) (result g : Transfer)
+theorem endOffer_timely_forward (s : Cache) (n now : Nat) (result g : Transfer)
     (e : Entry) (m : Message) (he : byTenure s n = some e) (hp : e.phase = .forwardOffer m)
-    (hl : now ≤ e.deadline) : (endOffer c s n now result g).1 = result.code := by
+    (hl : now ≤ e.deadline) : (endOffer s n now result g).1 = result.code := by
   simp [endOffer, he, hp, Nat.not_lt.mpr hl]
 
 namespace HammerFixA1

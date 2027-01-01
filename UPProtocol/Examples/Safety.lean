@@ -455,43 +455,43 @@ private def traffic : List Input :=
 
 private def initial : Receiver pkg := { instanceId := 1 }
 
-private def active : Receiver pkg := run pkg initial traffic
+private def active : Receiver pkg := runTimely pkg initial traffic
 private def held : Cell := active.cells 0
 private def ticket : Token := token (poolId pkg 1) 0 held
-private def returning : Receiver pkg := run pkg active [.submit ticket, .service 0]
-private def done : Receiver pkg := run pkg returning [.complete ticket .returned]
+private def returning : Receiver pkg := runTimely pkg active [.submit ticket, .service 0]
+private def done : Receiver pkg := runTimely pkg returning [.complete ticket .returned]
 
 #guard (install platform pkg pkg (some .locked) 1).any fun r =>
-  decide (((run pkg r traffic).cells 0).bytes = [7])
+  decide (((runTimely pkg r traffic).cells 0).bytes = [7])
 #guard active.losses (.other .excluded) = 1
 #guard active.losses .e2e = 1
 #guard active.losses .newest = 1
 #guard held.stage = .held
-#guard (step pkg active (.take 0 none false)).refusal = some .pressure
-#guard (step pkg active (.offer 8 wrongSource (some 15) ⟨12, 1, 3⟩)).cost = 44
-#guard (step pkg active
+#guard (stepTimely pkg active (.take 0 none false)).refusal = some .pressure
+#guard (stepTimely pkg active (.offer 8 wrongSource (some 15) ⟨12, 1, 3⟩)).cost = 44
+#guard (stepTimely pkg active
   (.offer 8 (message (frame 1 (List.replicate 9 0))) (some 15) ⟨12, 1, 3⟩)).cost = 10
-#guard (step pkg active (.submit ticket)).cost = 12
-#guard ((step pkg active (.forget ticket)).next.cells 0).stage = .forgotten
+#guard (stepTimely pkg active (.submit ticket)).cost = 12
+#guard ((stepTimely pkg active (.forget ticket)).next.cells 0).stage = .forgotten
 -- Only a labelled wait on the policy-named dependency 76 of the element's slot 0 is
 -- admissible (waiting, charge kept). An unlabelled wait, a wait on another dependency, or any
 -- wait after the policy's names are removed is an explicit contract failure, charge kept.
 #guard approvedWaits graph = [(.element, 0, 76)]
-#guard (step pkg returning (.complete ticket (.waits ⟨.element, 0, 76, false⟩))).status =
+#guard (stepTimely pkg returning (.complete ticket (.waits ⟨.element, 0, 76, false⟩))).status =
   some .waiting
-#guard (step pkg returning (.complete ticket .blocked)).status = some .failed
-#guard ((step pkg returning (.complete ticket .blocked)).next.cells 0).contractFailures = 1
-#guard ((step pkg returning (.complete ticket .blocked)).next.cells 0).stage = .executing
-#guard (step pkg returning (.complete ticket (.waits ⟨.element, 0, 75, false⟩))).status =
+#guard (stepTimely pkg returning (.complete ticket .blocked)).status = some .failed
+#guard ((stepTimely pkg returning (.complete ticket .blocked)).next.cells 0).contractFailures = 1
+#guard ((stepTimely pkg returning (.complete ticket .blocked)).next.cells 0).stage = .executing
+#guard (stepTimely pkg returning (.complete ticket (.waits ⟨.element, 0, 75, false⟩))).status =
   some .failed
 #guard (approvedWaits { graph with named := [] }) = []
-#guard (step pkg returning (.complete ticket .incomplete)).status = some .waiting
-#guard (step pkg returning (.complete ticket .panic)).status = some .failed
-#guard (step pkg returning (.complete ticket .reentry)).status = some .rejected
+#guard (stepTimely pkg returning (.complete ticket .incomplete)).status = some .waiting
+#guard (stepTimely pkg returning (.complete ticket .panic)).status = some .failed
+#guard (stepTimely pkg returning (.complete ticket .reentry)).status = some .rejected
 #guard (done.cells 0).stage = .free
 #guard (done.cells 0).elementCredits = 1
 #guard (done.cells 0).bindingCredits = 1
-#guard (step pkg done (.complete ticket .returned)).status = some .rejected
+#guard (stepTimely pkg done (.complete ticket .returned)).status = some .rejected
 #guard !(supportedRelease none none (some 1))
 #guard !(supportedRelease (some 1) none none)
 
@@ -499,7 +499,7 @@ private def twin : Pool := fun _ => returning.cells 0
 
 #guard (updatePool (poolId pkg 1) 2 twin 1 (.confirm ticket .returned)).2 = .rejected
 #guard (updatePool (poolId pkg 1) 2 twin 0 (.confirm ticket .returned)).2 = .restored
-#guard (step pkg returning (.complete { ticket with generation := 0 } .returned)).status =
+#guard (stepTimely pkg returning (.complete { ticket with generation := 0 } .returned)).status =
   some .rejected
 
 -- Independently exercise binding-owned credit and a blocked dispatch in the same pool.
@@ -533,36 +533,36 @@ private def otherFormat := { good with attributes := { attrs with encoding := so
 private def push (e : Envelope) (wall : Option Nat) (n := 0) : Input :=
   .offer 8 e wall ⟨16, 1, n⟩
 private def base : Receiver pushPkg := { instanceId := 1 }
-private def stale := step pushPkg base (push good (some 16))
-private def queued := run pushPkg base [push good (some 15)]
+private def stale := stepTimely pushPkg base (push good (some 16))
+private def queued := runTimely pushPkg base [push good (some 15)]
 
 #guard stale.refusal = some .expired
 #guard stale.next.binding.sample = none
 #guard stale.next.monitor.serial = 0
-#guard (step pushPkg queued (push good (some 16) 1)).next.binding.sample = some good
-#guard (step pushPkg queued (.take 0 (some 16) false)).refusal = some .expired
+#guard (stepTimely pushPkg queued (push good (some 16) 1)).next.binding.sample = some good
+#guard (stepTimely pushPkg queued (.take 0 (some 16) false)).refusal = some .expired
 #guard (install platform pushPkg pushPkg (some .locked) 1).any fun r =>
-  let state := run pushPkg r [push good (some 16), push newer (some 16)]
-  let out := step pushPkg state (.take 0 (some 16) false)
+  let state := runTimely pushPkg r [push good (some 16), push newer (some 16)]
+  let out := stepTimely pushPkg state (.take 0 (some 16) false)
   out.delivered == some 8 && out.next.losses (.other .expired) == 1 &&
     out.next.losses .newest == 0 && out.next.monitor.serial == 1
-#guard (step pushPkg base (push wrongSource none)).refusal = some .undeclaredSource
-#guard (step pushPkg base (push missing none)).refusal = some .clock
-#guard (step pushPkg base (push otherFormat (some 16))).refusal = some .expired
-#guard (step pushPkg queued (push missing none 1)).next.monitor = queued.monitor
+#guard (stepTimely pushPkg base (push wrongSource none)).refusal = some .undeclaredSource
+#guard (stepTimely pushPkg base (push missing none)).refusal = some .clock
+#guard (stepTimely pushPkg base (push otherFormat (some 16))).refusal = some .expired
+#guard (stepTimely pushPkg queued (push missing none 1)).next.monitor = queued.monitor
 #guard [missing, otherFormat].all fun e =>
-  let out := step pushPkg base (push e (some 15))
+  let out := stepTimely pushPkg base (push e (some 15))
   decide (out.refusal = some .unprotected ∧ out.loss = some .unprotected) &&
     out.next.losses .unprotected == 1 && out.next.losses .e2e == 0
-#guard (run pushPkg base [push { good with payload := some #[], metadataBytes := 0 } (some 15),
+#guard (runTimely pushPkg base [push { good with payload := some #[], metadataBytes := 0 } (some 15),
   .take 0 (some 15) false]).losses .e2e = 1
-#guard (step pushPkg queued (push newer (some 16) 1)).loss = some .newest
-#guard (step pushPkg queued (push newer (some 16) 1)).next.monitor.serial = 2
-#guard (step pushPkg queued (push newer (some 16) 1)).next.binding.sample = some good
+#guard (stepTimely pushPkg queued (push newer (some 16) 1)).loss = some .newest
+#guard (stepTimely pushPkg queued (push newer (some 16) 1)).next.monitor.serial = 2
+#guard (stepTimely pushPkg queued (push newer (some 16) 1)).next.binding.sample = some good
 
 private def evictPkg : Package := { pushPkg with dropOldest := true }
 
-private def evicted := run evictPkg { instanceId := 1 }
+private def evicted := runTimely evictPkg { instanceId := 1 }
   [push good (some 15), push newer (some 16) 1]
 
 #guard evicted.losses .oldest = 1
@@ -570,36 +570,36 @@ private def evicted := run evictPkg { instanceId := 1 }
 #guard evicted.binding.sample = some newer
 #guard evicted.binding.acquired = 2
 #guard evicted.binding.released = 1
-#guard (step pkg active (.take 0 none false)).loss = none
-#guard (step pkg active (.take 0 none false)).next.blockedPolls = 1
+#guard (stepTimely pkg active (.take 0 none false)).loss = none
+#guard (stepTimely pkg active (.take 0 none false)).next.blockedPolls = 1
 
 private def pullStale :=
-  let q := step pkg initial (.offer 8 good (some 16) ⟨10, 1, 0⟩)
-  step pkg q.next (.report ⟨⟨10, 20⟩, 1, 0⟩)
+  let q := stepTimely pkg initial (.offer 8 good (some 16) ⟨10, 1, 0⟩)
+  stepTimely pkg q.next (.report ⟨⟨10, 20⟩, 1, 0⟩)
 #guard pullStale.next.monitor.origin = 20
 #guard pullStale.next.binding.sample = some good
-#guard (step pkg pullStale.next (.take 0 (some 16) false)).refusal = some .expired
+#guard (stepTimely pkg pullStale.next (.take 0 (some 16) false)).refusal = some .expired
 #guard
-  let q := step pkg initial (.offer 8 good none ⟨0, 1, 0⟩)
-  let out := step pkg q.next (.report ⟨⟨0, 25⟩, 1, 0⟩)
+  let q := stepTimely pkg initial (.offer 8 good none ⟨0, 1, 0⟩)
+  let out := stepTimely pkg q.next (.report ⟨⟨0, 25⟩, 1, 0⟩)
   q.next.monitor.serial == 0 && out.refusal.isNone && out.reporting == some ⟨true, false⟩ &&
     out.next.monitor.serial == 1 && out.next.monitor.origin == 25
 -- A pull arrival recorded at 12 ends its band at 1062. A read at 1063 may be stale,
 -- but a completed transport receive at 1063 is an ordered service point: it checks the gap and
 -- publishes, independently of queue success and without recording an arrival, so the next read
 -- at 1064 sees the miss. An unstamped take alone is only a sub-operation.
-private def gap12 := run pkg initial
+private def gap12 := runTimely pkg initial
   [.offer 8 good (some 16) ⟨10, 1, 0⟩, .report ⟨⟨10, 12⟩, 1, 0⟩]
 #guard gap12.monitor.origin = 12
-#guard ((run pkg gap12 [.observe (.read 1063), .received 0 1063 (some 16) false,
+#guard ((runTimely pkg gap12 [.observe (.read 1063), .received 0 1063 (some 16) false,
   .observe (.read 1064)]).monitor.readout.map (·.value)) = some 1
-#guard ((run pkg gap12 [.observe (.read 1063), .received 0 1063 (some 16) false,
+#guard ((runTimely pkg gap12 [.observe (.read 1063), .received 0 1063 (some 16) false,
   .observe (.read 1064)]).monitor.serial) = gap12.monitor.serial
-#guard ((run pkg gap12 [.observe (.read 1063), .take 0 (some 16) false,
+#guard ((runTimely pkg gap12 [.observe (.read 1063), .take 0 (some 16) false,
   .observe (.read 1064)]).monitor.readout.map (·.value)) = some 0
 #guard
-  let q := step pkg initial (.offer 8 good none ⟨20, 1, 0⟩)
-  let bad := step pkg q.next (.report ⟨⟨20, 10⟩, 1, 0⟩)
+  let q := stepTimely pkg initial (.offer 8 good none ⟨20, 1, 0⟩)
+  let bad := stepTimely pkg q.next (.report ⟨⟨20, 10⟩, 1, 0⟩)
   bad.refusal == some .arrivalReport && bad.next.monitor.serial == 0 &&
     bad.next.pendingReport 0 == some 20 && bad.next.binding == q.next.binding
 #guard active.monitor.serial = 3
@@ -609,25 +609,25 @@ private def gap12 := run pkg initial
 
 -- Emit the overflow first. The earlier actual tick remains valid once, despite reordering.
 #guard
-  let q := step pkg initial (offer 8 good)
-  let drop := step pkg q.next (.offer 8 newer (some 16) ⟨11, 1, 1⟩)
-  let newest := step pkg drop.next (.report ⟨⟨11, 12⟩, 1, 1⟩)
-  let old := step pkg newest.next (.report ⟨⟨10, 13⟩, 1, 0⟩)
-  let repeatOld := step pkg old.next (.report ⟨⟨10, 14⟩, 1, 0⟩)
+  let q := stepTimely pkg initial (offer 8 good)
+  let drop := stepTimely pkg q.next (.offer 8 newer (some 16) ⟨11, 1, 1⟩)
+  let newest := stepTimely pkg drop.next (.report ⟨⟨11, 12⟩, 1, 1⟩)
+  let old := stepTimely pkg newest.next (.report ⟨⟨10, 13⟩, 1, 0⟩)
+  let repeatOld := stepTimely pkg old.next (.report ⟨⟨10, 14⟩, 1, 0⟩)
   drop.loss == some .newest && drop.next.monitor.serial == 0 &&
     newest.reporting == some ⟨false, false⟩ && newest.next.monitor.serial == 1 &&
     newest.next.monitor.origin == 12 && old.reporting == some ⟨false, true⟩ &&
     old.next.monitor.serial == 2 && old.next.monitor.origin == 13 &&
     old.next.binding.sample == some good && old.next.binding == drop.next.binding &&
     repeatOld.refusal == some .staleReport && repeatOld.next.monitor == old.next.monitor
-#guard (run pkg active (scheduledInputs [⟨1061, 3, true⟩] 3
+#guard (runTimely pkg active (scheduledInputs [⟨1061, 3, true⟩] 3
   ⟨1063, 1072, 1092, 1122⟩)).monitor.reacted = some 1122
 #guard (reinstall platform pkg pkg (some .locked) active).isNone
 #guard (reinstall platform pkg pkg (some .locked) pullStale.next).isNone
 #guard (reinstall platform pkg pkg (some .locked) done).any fun fresh =>
-  let second := run pkg fresh [offer 8 newer 0 fresh.instanceId,
+  let second := runTimely pkg fresh [offer 8 newer 0 fresh.instanceId,
     .report ⟨⟨10, 12⟩, fresh.instanceId, 0⟩, .take 0 (some 16) false]
-  let old := step pkg second (.submit ticket)
+  let old := stepTimely pkg second (.submit ticket)
   fresh.instanceId == 2 && decide (old.status = some .rejected) &&
     decide ((old.next.cells 0).stage = .held ∧ (old.next.cells 0).bytes = [8])
 
@@ -635,16 +635,16 @@ private def gap12 := run pkg initial
 
 -- Push skips preflight but charges the Data-ID authority. Pull performs full admission.
 private def pushTakePlan := takePlan pushPkg queued 0 (some 15) false
-private def pullQueued := (step pkg initial (offer 8 good)).next
+private def pullQueued := (stepTimely pkg initial (offer 8 good)).next
 private def pullTakePlan := takePlan pkg pullQueued 0 (some 15) false
 
 #guard queued.binding.queued = some (.validatedPush good)
 #guard AdmissionStage.preflight ∉ pushTakePlan.admissionStages
 #guard pushTakePlan.metaExamined = 17 && good.idBytes = 17
-#guard (step pushPkg queued (.take 0 (some 15) false)).cost = 65
-#guard (step pushPkg queued (.take 0 (some 16) false)).cost = 48
+#guard (stepTimely pushPkg queued (.take 0 (some 15) false)).cost = 65
+#guard (stepTimely pushPkg queued (.take 0 (some 16) false)).cost = 48
 #guard pushTakePlan.value = some 7
-#guard (step pushPkg queued (.take 0 (some 15) false)).delivered = some 7
+#guard (stepTimely pushPkg queued (.take 0 (some 15) false)).delivered = some 7
 #guard pullQueued.binding.queued = some (.rawPull good)
 #guard AdmissionStage.preflight ∈ pullTakePlan.admissionStages
 #guard pullTakePlan.metaExamined = good.metadataWorkBytes
@@ -716,17 +716,17 @@ private def longerMeta : Envelope :=
   { good with attributes := { good.attributes with traceparent := some validTraceparent } }
 
 #guard preflight channel oversizedMeta = some .oversized
-#guard (step pushPkg base (push oversizedMeta (some 15))).refusal = some .oversized
-#guard (step pushPkg base (push oversizedMeta (some 15))).cost =
+#guard (stepTimely pushPkg base (push oversizedMeta (some 15))).refusal = some .oversized
+#guard (stepTimely pushPkg base (push oversizedMeta (some 15))).cost =
   charge pushPkg.costs ⟨0, 0, 0⟩
-#guard (step pushPkg base (push shortMeta (some 15))).cost <
-  (step pushPkg base (push longerMeta (some 15))).cost
-#guard (step pushPkg base (push longerMeta (some 15))).cost ≤ worst pushPkg
-#guard (step pushPkg base (push shortMeta (some 16))).refusal = some .expired
-#guard (step pushPkg base (push longerMeta (some 16))).refusal = some .expired
-#guard (step pushPkg base (push shortMeta (some 16))).cost <
-  (step pushPkg base (push longerMeta (some 16))).cost
-#guard (step pushPkg base (push longerMeta (some 16))).cost ≤ worst pushPkg
+#guard (stepTimely pushPkg base (push shortMeta (some 15))).cost <
+  (stepTimely pushPkg base (push longerMeta (some 15))).cost
+#guard (stepTimely pushPkg base (push longerMeta (some 15))).cost ≤ worst pushPkg
+#guard (stepTimely pushPkg base (push shortMeta (some 16))).refusal = some .expired
+#guard (stepTimely pushPkg base (push longerMeta (some 16))).refusal = some .expired
+#guard (stepTimely pushPkg base (push shortMeta (some 16))).cost <
+  (stepTimely pushPkg base (push longerMeta (some 16))).cost
+#guard (stepTimely pushPkg base (push longerMeta (some 16))).cost ≤ worst pushPkg
 
 /-! ## Additional safety checks -/
 
@@ -772,7 +772,7 @@ private def utf : String := String.ofList (List.replicate 60 '海')
 private def multi : Envelope := { good with attributes := { attrs with traceparent := some utf } }
 #guard utf.utf8ByteSize = 180 && multi.metadataWorkBytes = 197
 #guard preflight channel multi = some .oversized
-#guard (step pkg { instanceId := 1 }
+#guard (stepTimely pkg { instanceId := 1 }
   (.offer 8 multi (some 10) ⟨10, 1, 0⟩)).next.binding.queued.isNone
 
 -- Shared peer-death and peer-restart work with a heap-class-none route.
@@ -878,9 +878,7 @@ end Examples
 
 /-! ## Pull timing and rejection traces
 
-The fixtures exercise pending credits and delayed reports. Every trace is driven by
-`stepTimely`, which equals the governed `step` on every offer, take, service and observation
-(`stepTimely_eq_step`). -/
+The fixtures exercise pending credits and delayed reports, driven by `stepTimely`. -/
 namespace HammerFixB
 
 /-- Pull receiver timing configuration (`latency = 24`, `deadline = 1024`). -/
@@ -1014,12 +1012,10 @@ theorem h3_01_prongB_blocked :
       ok q free (by omega)).1
     rw [r, i]
 
--- The fresh installation at serial `2` succeeds, so the drained receiver is no longer deadlocked;
--- the governed `step` path still refuses the same report.
+-- The fresh installation at serial `2` succeeds, so the drained receiver is not deadlocked.
 #guard (install platform pkg pkg (some .locked) 2).isSome &&
   (reinstall platform pkg pkg (some .locked)
-    (stepTimely pkg rxB (.report timelyReport20)).next).isSome &&
-  (step pkg rxB (.report timelyReport20)).refusal == some .arrivalReport
+    (stepTimely pkg rxB (.report timelyReport20)).next).isSome
 
 /-- The later queue boundary at `35` allows
 any stamp-valid report of occurrence `0`; both credits are then spent in emission order and the

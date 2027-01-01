@@ -73,88 +73,90 @@ private def receipt (t : Nat) : RequestReceipt :=
 
 private def deliverAt (t : Nat) : Event :=
   let a : Response := ⟨1, 0, method, client, 1, .cs4, some 0, some [], none⟩
-  .deliver false 0 1 (checkedArrival (exampleRequest 100 false) 1 100 t t a .plain .plainChecked)
+  .deliver 0 0 1 (checkedArrival (exampleRequest 100 false) 1 100 t t a .plain .plainChecked)
 
 private def setup : List (Nat × Event) :=
-  [(100, .register method .empty), (100, .invoke false call),
-   (100, .act false 0 (.submit .ok)), (100, .receive 0 (receipt 100)), (100, .dispatch 0),
+  [(100, .register method .empty), (100, .invoke 0 call),
+   (100, .act 0 0 (.submit .ok)), (100, .receive 0 (receipt 100)), (100, .dispatch 0),
    (100, .unregister), (100, .complete (.success []) .ok 100)]
 
 private def delivery (es : List (Nat × Event)) : Option Delivery :=
-  ((run es).slots false).bind Slot.observed
+  ((run es).slots 0).bind Slot.observed
 
 #guard (run setup).traffic.map Request.ttl = [1]
 #guard (run setup).traffic.map Request.payload = [some [42]]
 #guard (run setup).replies.map (fun p => p.response.priority) = [.cs4]
-#guard delivery (setup ++ [(101, deliverAt 101), (120, .act false 0 .observe)]) =
+#guard delivery (setup ++ [(101, deliverAt 101), (120, .act 0 0 .observe)]) =
   some ⟨0, some [], none, none, none, none⟩
-#guard delivery (setup ++ [(102, deliverAt 102), (103, .act false 0 .observe)]) =
+#guard delivery (setup ++ [(102, deliverAt 102), (103, .act 0 0 .observe)]) =
   some (Delivery.ofUCode .deadlineExceeded)
-#guard delivery (setup ++ [(99, deliverAt 99), (101, .act false 0 .observe)]) = none
+#guard delivery (setup ++ [(99, deliverAt 99), (101, .act 0 0 .observe)]) = none
 #guard (run (setup ++ [(101, .dispatch 0)])).refusals = [.notFound]
 #guard (run (setup.take 5 ++ [(100, .dispatch 0)])).refusals = [.resourceExhausted]
 #guard (run (setup.take 6 ++ [(100, .complete (.success []) .unavailable 100)])).replies = []
 
 -- Late transport receipt is rejected with DeadlineExceeded before handler dispatch.
-#guard (run [(100, .register method .record), (100, .invoke false call),
-  (100, .act false 0 (.submit .ok)), (102, .receive 0 (receipt 102)),
+#guard (run [(100, .register method .record), (100, .invoke 0 call),
+  (100, .act 0 0 (.submit .ok)), (102, .receive 0 (receipt 102)),
   (102, .dispatch 0)]).dispatched = []
 
 private def failedSend : List (Nat × Event) :=
-  [(0, .invoke false call), (0, .act false 0 (.submit .unavailable)),
-   (10, .act false 0 .poll), (11, .act false 0 .observe)]
+  [(0, .invoke 0 call), (0, .act 0 0 (.submit .unavailable)),
+   (10, .act 0 0 .poll), (11, .act 0 0 .observe)]
 #guard (run failedSend).traffic = []
 #guard delivery failedSend = some (Delivery.ofUCode .unavailable)
-#guard (run [(0, .invoke true { call with micros := 0 }),
-  (0, .act true 0 (.submit .ok))]).traffic = []
-#guard (run [(0, .invoke true call), (0, .act true 0 (.abandon {})),
-  (0, .act true 0 (.submit .ok))]).traffic = []
+#guard (run [(0, .invoke 1 { call with micros := 0 }),
+  (0, .act 1 0 (.submit .ok))]).traffic = []
+#guard (run [(0, .invoke 1 call), (0, .act 1 0 (.abandon {})),
+  (0, .act 1 0 (.submit .ok))]).traffic = []
 
--- Stale timer fired at t = 1 (within TTL 1) does not expire slot false; past D (t = 2),
--- any action including abandon closes the call with DeadlineExceeded.
+-- Stale timer fired at t = 1 (within TTL 1) does not expire slot 0; past D (t = 2),
+-- any action including abandon closes the call with DeadlineExceeded. Three concurrent
+-- caller slots (0, 1, 2) operate independently without a 2-slot cap.
 private def two : List (Nat × Event) :=
-  [(0, .invoke false call), (0, .invoke true call), (0, .act false 0 .notify),
-   (0, .act true 1 (.register 9)), (0, .act false 0 (.register 8)),
-   (0, .act false 0 (.arm 1)), (0, .act false 0 (.register 7)),
-   (1, .act false 0 (.fire 1))]
-#guard ((run two).slots false).map Slot.wakes = some [8]
+  [(0, .invoke 0 call), (0, .invoke 1 call), (0, .invoke 2 call), (0, .act 0 0 .notify),
+   (0, .act 1 1 (.register 9)), (0, .act 0 0 (.register 8)),
+   (0, .act 0 0 (.arm 1)), (0, .act 0 0 (.register 7)),
+   (1, .act 0 0 (.fire 1))]
+#guard ((run two).slots 0).map Slot.wakes = some [8]
+#guard ((run two).slots 2).map Slot.tenure = some 2
 -- A pending registration for 42 followed by a runtime submit failure wakes 42.
 private def pending42 : List (Nat × Event) :=
-  [(0, .invoke false call), (0, .act false 0 (.register 42))]
-#guard ((run (pending42 ++ [(0, .act false 0 (.submit .unavailable))])).slots false).map
+  [(0, .invoke 0 call), (0, .act 0 0 (.register 42))]
+#guard ((run (pending42 ++ [(0, .act 0 0 (.submit .unavailable))])).slots 0).map
   Slot.wakes = some [42]
-#guard ((run (pending42 ++ [(0, .act false 0 (.submit .unavailable))])).slots false).bind
+#guard ((run (pending42 ++ [(0, .act 0 0 (.submit .unavailable))])).slots 0).bind
   Slot.reg = none
-#guard ((run two).slots false).bind Slot.outcome = none
-#guard ((run two).slots true).bind Slot.reg = some ⟨1, 9, true⟩
-#guard (run (two ++ [(1, .act true 1 .lose), (1, .invoke true call)])).refusals =
+#guard ((run two).slots 0).bind Slot.outcome = none
+#guard ((run two).slots 1).bind Slot.reg = some ⟨1, 9, true⟩
+#guard (run (two ++ [(1, .act 1 1 .lose), (1, .invoke 1 call)])).refusals =
   [.resourceExhausted]
 -- Abandon strictly past D commits DeadlineExceeded and separates handle disposal.
-#guard ((run (two ++ [(2, .act false 0 (.abandon {}))])).slots false).bind Slot.outcome =
+#guard ((run (two ++ [(2, .act 0 0 (.abandon {}))])).slots 0).bind Slot.outcome =
   some (.delivered (Delivery.ofUCode .deadlineExceeded))
 
 private def slow : Pass := { ready := [.request, .result], waiting := [.result] }
 private def cleanup : List (Nat × Event) :=
-  setup ++ [(100, .act false 0 (.abandon slow)),
-    (101, .act false 0 (.cleanup { ready := [.result, .request] })),
-    (102, .act false 0 (.cleanup { ready := [.callback] }))]
-#guard ((run cleanup).slots false).map Slot.released = some [.request, .result, .callback]
+  setup ++ [(100, .act 0 0 (.abandon slow)),
+    (101, .act 0 0 (.cleanup { ready := [.result, .request] })),
+    (102, .act 0 0 (.cleanup { ready := [.callback] }))]
+#guard ((run cleanup).slots 0).map Slot.released = some [.request, .result, .callback]
 #guard (run cleanup).dispatched = [0]
-#guard ((run (cleanup ++ [(102, .invoke false call), (103, .act false 0 .poll)])).slots false
+#guard ((run (cleanup ++ [(102, .invoke 0 call), (103, .act 0 0 .poll)])).slots 0
   ).bind Slot.outcome = none
 
 #guard !valid { call with method := { method with instanceId := 0 } }
 #guard valid { call with method := { method with service := 0 } }
-#guard delivery (setup ++ [(102, .act false 0 .peerDeath), (103, .act false 0 .observe)]) =
+#guard delivery (setup ++ [(102, .act 0 0 .peerDeath), (103, .act 0 0 .observe)]) =
   some (Delivery.ofUCode .deadlineExceeded)
-#guard delivery (setup ++ [(101, .act false 0 .peerDeath), (102, .act false 0 .observe)]) =
+#guard delivery (setup ++ [(101, .act 0 0 .peerDeath), (102, .act 0 0 .observe)]) =
   some (Delivery.ofUCode .unavailable)
 private def dropped := run (setup ++ [(101, deliverAt 101),
-  (102, .act false 0 (.abandon slow)), (103, .act false 0 .observe),
-  (104, .act false 0 (.cleanup { ready := [.result, .callback] }))])
-#guard (dropped.slots false).bind Slot.observed = none
-#guard (dropped.slots false).map available = some true
-#guard ((run (setup ++ [(100, .act false 0 .poll)])).slots false).bind Slot.reg =
+  (102, .act 0 0 (.abandon slow)), (103, .act 0 0 .observe),
+  (104, .act 0 0 (.cleanup { ready := [.result, .callback] }))])
+#guard (dropped.slots 0).bind Slot.observed = none
+#guard (dropped.slots 0).map available = some true
+#guard ((run (setup ++ [(100, .act 0 0 .poll)])).slots 0).bind Slot.reg =
   some ⟨1, 0, true⟩
 private def reversed : Response :=
   { id := 1, reqid := 0, source := method, sink := client, ttl := 1, priority := .cs4
@@ -168,29 +170,29 @@ private def reversed : Response :=
 #guard (consume { reversed with code := some 17 }).code = 17
 #guard (consume { reversed with code := some (-1) }).code = -1
 
-private def armed := run (setup ++ [(100, .act false 0 (.register 9)),
-  (100, .act false 0 (.register 10)), (101, deliverAt 101)])
-#guard (armed.slots false).map Slot.wakes = some [10]
+private def armed := run (setup ++ [(100, .act 0 0 (.register 9)),
+  (100, .act 0 0 (.register 10)), (101, deliverAt 101)])
+#guard (armed.slots 0).map Slot.wakes = some [10]
 -- Refused/unprotected responses NEVER populate advisory; admitted `.advisory k`
 -- survives later ordinary refusals in `timeoutReason`.
-private def protectedCall := run [(0, .invoke false { call with protectedRoute := true }),
-  (0, .act false 0 (.submit .ok)),
-  (0, .act false 0 (.response (checkedArrival (exampleRequest 0 true) 1 0 0 0
+private def protectedCall := run [(0, .invoke 0 { call with protectedRoute := true }),
+  (0, .act 0 0 (.submit .ok)),
+  (0, .act 0 0 (.response (checkedArrival (exampleRequest 0 true) 1 0 0 0
     { reversed with code := some 10, body := none, parsed := none }
     .header (.advisory .aborted 4)))),
-  (1, .act false 0 (.response (checkedArrival (exampleRequest 0 true) 2 0 1 1
+  (1, .act 0 0 (.response (checkedArrival (exampleRequest 0 true) 2 0 1 1
     { reversed with code := none, parsed := none } .plain .unchecked))),
-  (2, .act false 0 .poll), (3, .act false 0 .observe)]
-#guard (protectedCall.slots false).map timeoutReason = some (.advisory 4)
-#guard (protectedCall.slots false).map Slot.refused = some 1
+  (2, .act 0 0 .poll), (3, .act 0 0 .observe)]
+#guard (protectedCall.slots 0).map timeoutReason = some (.advisory 4)
+#guard (protectedCall.slots 0).map Slot.refused = some 1
 
-#guard (protectedCall.slots false).bind Slot.observed =
+#guard (protectedCall.slots 0).bind Slot.observed =
   some { code := 4, timeout := some (.advisory 4) }
 
 -- Losing the handle leaves the runtime free to accept a response. No owner is released.
-private def forgotten := run (setup ++ [(100, .act false 0 .lose), (101, deliverAt 101),
-  (102, .act false 0 .observe), (103, .act false 0 (.cleanup slow))])
-#guard (forgotten.slots false).any fun s =>
+private def forgotten := run (setup ++ [(100, .act 0 0 .lose), (101, deliverAt 101),
+  (102, .act 0 0 .observe), (103, .act 0 0 (.cleanup slow))])
+#guard (forgotten.slots 0).any fun s =>
   s.forgotten && !s.dropped && s.observed.isNone && s.released.isEmpty && !available s &&
     s.outcome == some (.delivered { code := 0, bytes := some [] })
 

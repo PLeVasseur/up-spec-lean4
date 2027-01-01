@@ -47,16 +47,16 @@ private def protectedReply (t : Nat) (w : ResponseWire) : Action :=
 /--  (`lateCancel`, `latePoll`, `otherSlot`):
 for a call created at 100 with TTL 10, abandoning at 111 commits `DeadlineExceeded` (with
 `dropped = true` recorded independently), polling at 111 commits `DeadlineExceeded`, and
-invoking in the other slot at 111 closes slot `false` with `DeadlineExceeded`. -/
+invoking in another slot at 111 closes slot `0` with `DeadlineExceeded`. -/
 theorem defeats_late_cancel_and_other_slot :
     let started := drive (beginCall 0 0 100 w4Inv) 0 100 (.submit .ok)
     let afterAbandon := drive started 0 111 (.abandon {})
     let afterPoll := drive started 0 111 .poll
-    let sys := run [(100, .invoke false w4Inv), (111, .invoke true w4Inv)]
+    let sys := run [(100, .invoke 0 w4Inv), (111, .invoke 1 w4Inv)]
     afterAbandon.outcome = some (.delivered (Delivery.ofUCode .deadlineExceeded)) ∧
     afterAbandon.dropped = true ∧
     afterPoll.outcome = some (.delivered (Delivery.ofUCode .deadlineExceeded)) ∧
-    ((sys.slots false).map Slot.outcome) =
+    ((sys.slots 0).map Slot.outcome) =
       some (some (.delivered (Delivery.ofUCode .deadlineExceeded))) := by decide
 
 /--  (`unknownCode`):
@@ -108,12 +108,12 @@ transport receipt is explicit and checks request TTL; a request created at 100 w
 cannot be admitted at 112 (refused with `DeadlineExceeded`) nor dispatched without prior timely
 receipt, whereas timely receipt at 105 admits dispatch. -/
 theorem explicit_transport_receipt_blocks_late_dispatch :
-    let lateNoRecv := run [(100, .register w4Meth .record), (100, .invoke false w4Inv),
-      (100, .act false 0 (.submit .ok)), (112, .dispatch 0)]
-    let lateRecv := run [(100, .register w4Meth .record), (100, .invoke false w4Inv),
-      (100, .act false 0 (.submit .ok)), (112, .receive 0 (receipt 112)), (112, .dispatch 0)]
-    let timelyRecv := run [(100, .register w4Meth .record), (100, .invoke false w4Inv),
-      (100, .act false 0 (.submit .ok)), (105, .receive 0 (receipt 105)), (108, .dispatch 0)]
+    let lateNoRecv := run [(100, .register w4Meth .record), (100, .invoke 0 w4Inv),
+      (100, .act 0 0 (.submit .ok)), (112, .dispatch 0)]
+    let lateRecv := run [(100, .register w4Meth .record), (100, .invoke 0 w4Inv),
+      (100, .act 0 0 (.submit .ok)), (112, .receive 0 (receipt 112)), (112, .dispatch 0)]
+    let timelyRecv := run [(100, .register w4Meth .record), (100, .invoke 0 w4Inv),
+      (100, .act 0 0 (.submit .ok)), (105, .receive 0 (receipt 105)), (108, .dispatch 0)]
     lateNoRecv.dispatched = [] ∧
     lateRecv.dispatched = [] ∧
     lateRecv.refusals = [.deadlineExceeded, .notFound] ∧
@@ -232,11 +232,11 @@ theorem request_gate_precedence :
     requestFailure (req false) 101 (receipt 101) = none := by decide
 
 private def internalTrace (e : RequestReceipt) (x : Arrival) : System :=
-  run [(100, .register w4Meth .record), (100, .invoke false { w4Inv with protectedRoute := true }),
-    (100, .act false 0 (.submit .ok)), (100, .receive 0 e), (100, .dispatch 0),
+  run [(100, .register w4Meth .record), (100, .invoke 0 { w4Inv with protectedRoute := true }),
+    (100, .act 0 0 (.submit .ok)), (100, .receive 0 e), (100, .dispatch 0),
     (100, .complete (.failure { code := .internal } false) .ok 100),
-    (101, .deliver false 0 1 x),
-    (102, .act false 0 .observe)]
+    (101, .deliver 0 0 1 x),
+    (102, .act 0 0 .observe)]
 
 /-- Internally generated Internal has no application body. Its dispatch needs server evidence,
 and its observation still needs a verified header on precisely the reply handed off. -/
@@ -244,7 +244,7 @@ theorem internal_reply_needs_both_checks :
     let e : RequestReceipt := ⟨req true, 100, passes, .header, true, true, .verified, false⟩
     let a := { w4Ans with code := some 13, body := none }
     let x := packet (req true) 101 a .header (.ordinary .internal)
-    let readBack := fun y => ((internalTrace e y).slots false).bind Slot.observed
+    let readBack := fun y => ((internalTrace e y).slots 0).bind Slot.observed
     (internalTrace (receipt 100) x).dispatched = [] ∧
     (internalTrace { e with outer := .absent } x).dispatched = [] ∧
     (internalTrace { e with wire := .unchecked } x).dispatched = [] ∧
@@ -304,8 +304,8 @@ private def localReceipt : RequestReceipt :=
 
 private def localSent : System :=
   let i := { w4Inv with method := localMethod, protectedRoute := true, payload := some [7] }
-  run [(100, .register localMethod .record), (100, .invoke false i),
-    (100, .act false 0 (.submit .ok))]
+  run [(100, .register localMethod .record), (100, .invoke 0 i),
+    (100, .act 0 0 (.submit .ok))]
 
 private def localReceived := step localSent 100 (.receive 0 localReceipt)
 
@@ -320,16 +320,16 @@ private def arrivalAt (wire : ResponseWire) (wall : Option Nat := some 102) (ser
   let c : ResponseCopy := ⟨serial, localAnswer, .header, created, wall⟩
   ⟨c, ⟨localRequest, 0, 102, c, { passes with member }, wire⟩⟩
 
-private def direct (m : System) (x : Arrival) := step m 102 (.act false 0 (.response x))
+private def direct (m : System) (x : Arrival) := step m 102 (.act 0 0 (.response x))
 
 private def routed (x : Arrival) (created : Nat := 100) :=
-  step (completedAt created) 102 (.deliver false 0 1 x)
+  step (completedAt created) 102 (.deliver 0 0 1 x)
 
 private def readAt (m : System) (t : Nat) : Option Delivery :=
-  ((step m t (.act false 0 .observe)).slots false).bind Slot.observed
+  ((step m t (.act 0 0 .observe)).slots 0).bind Slot.observed
 
 private def timeoutPair (m : System) :=
-  (readAt m 111, readAt (step m 103 (.act false 0 .clockFailed)) 104)
+  (readAt m 111, readAt (step m 103 (.act 0 0 .clockFailed)) 104)
 
 private def bothTimeouts (reason : TimeoutReason) :=
   let d : Delivery := { code := 4, timeout := some reason }
@@ -363,7 +363,7 @@ theorem internal_response_clocks :
     let ok := some (Delivery.ofUCode .aborted)
     readAt (routed fresh) 103 = ok ∧ readAt (direct localSent fresh) 103 = ok ∧
     timeoutPair (routed old) = expired ∧ timeoutPair (direct localSent old) = expired ∧
-    ((routed old).slots false).map Slot.refused = some 1 ∧
+    ((routed old).slots 0).map Slot.refused = some 1 ∧
     timeoutPair (routed (arrivalAt (.ordinary .aborted) none)) = missing ∧
     timeoutPair (routed (arrivalAt (.ordinary .aborted) (some 101) 1 none)) = missing ∧
     readAt (routed remote 900) 103 = ok ∧
@@ -395,7 +395,7 @@ theorem distinct_observed_refusals :
     timeoutPair (direct localSent corrupt) = bothTimeouts (.refused .corrupt) ∧
     timeoutPair (direct localSent unknown) = bothTimeouts (.refused .undeclaredSource) ∧
     timeoutPair ordinary = bothTimeouts (.refused .corrupt) ∧
-    (later.slots false).bind Slot.lastRefusal = some .statusMismatch ∧
+    (later.slots 0).bind Slot.lastRefusal = some .statusMismatch ∧
     timeoutPair later = bothTimeouts (.advisory 1) ∧
     wireClass (req true) (packet (req true) 102 w4Ans .header .unchecked).packet
       (.final .aborted 1) = .refused .statusMismatch ∧
@@ -410,12 +410,12 @@ theorem per_copy_refusal_count :
     let same := direct first bad
     let other := direct first (arrivalAt (.ordinary .internal) (serial := 2))
     let ok := arrivalAt (.ordinary .aborted)
-    (first.slots false).map Slot.refused = some 1 ∧
-    (same.slots false).map Slot.refused = some 1 ∧ same.slots false = first.slots false ∧
-    (other.slots false).map Slot.refused = some 2 ∧
-    (other.slots false).map Slot.processed =
+    (first.slots 0).map Slot.refused = some 1 ∧
+    (same.slots 0).map Slot.refused = some 1 ∧ same.slots 0 = first.slots 0 ∧
+    (other.slots 0).map Slot.refused = some 2 ∧
+    (other.slots 0).map Slot.processed =
       some [(2, some .statusMismatch), (1, some .statusMismatch)] ∧
-    (direct first ok).slots false = first.slots false ∧
+    (direct first ok).slots 0 = first.slots 0 ∧
     readAt (direct first (arrivalAt (.ordinary .aborted) (serial := 2))) 103 =
       some { code := 10 } := by decide +kernel
 
@@ -448,7 +448,7 @@ private def issued (host : String) : System :=
   let i : Invocation := {
     method := namedServer, source := namedClient, micros := 100000
     protectedRoute := true, localAuthority := host }
-  run [(0, .invoke false i), (0, .act false 0 (.submit .ok))]
+  run [(0, .invoke 0 i), (0, .act 0 0 (.submit .ok))]
 
 private def incoming (u : Uri) (w : ResponseWire) (t : Nat := 40) (n : Nat := 8)
     (id : Nat := 3) : Arrival :=
@@ -456,13 +456,13 @@ private def incoming (u : Uri) (w : ResponseWire) (t : Nat := 40) (n : Nat := 8)
   let c : ResponseCopy := ⟨n, a, .header, some 20, some t⟩
   ⟨c, ⟨namedRequest, 0, t, c, { passes with member := false }, w⟩⟩
 
-private def at40 (m : System) (x : Arrival) := step m 40 (.act false 0 (.response x))
+private def at40 (m : System) (x : Arrival) := step m 40 (.act 0 0 (.response x))
 
 private def observedPair (m : System) :=
-  (readAt m 101, readAt (step m 41 (.act false 0 .clockFailed)) 42)
+  (readAt m 101, readAt (step m 41 (.act 0 0 .clockFailed)) 42)
 
 private def history (m : System) :=
-  ((m.slots false).map Slot.refused, (m.slots false).bind Slot.lastRefusal)
+  ((m.slots 0).map Slot.refused, (m.slots 0).bind Slot.lastRefusal)
 
 #guard resolveLocal namedServer.host rawServer == namedServer
 
@@ -475,9 +475,9 @@ refuses it before the unchecked wire. Advice at 20 ms outranks this refusal at e
 theorem configured_local_membership :
     let m := issued namedServer.host
     let x := incoming rawServer .unchecked
-    let tiedSlot := (closeAllDue m 40).slots false
+    let tiedSlot := (closeAllDue m 40).slots 0
     let refused := at40 m x
-    let advised := step m 20 (.act false 0 (.response
+    let advised := step m 20 (.act 0 0 (.response
       (incoming namedServer (.advisory .aborted 5) 20 7)))
     let later := at40 advised x
     let good := incoming namedServer (.ordinary .aborted) 40 9
@@ -497,7 +497,7 @@ theorem configured_correlation_controls :
     let m := issued namedServer.host
     let x := incoming rawServer .unchecked
     let y := incoming namedServer .unchecked
-    let inert := fun sys a => (at40 sys a).slots false = (closeAllDue sys 40).slots false
+    let inert := fun sys a => (at40 sys a).slots 0 = (closeAllDue sys 40).slots 0
     inert (issued "") x ∧ inert (issued "other.example") x ∧ inert (issued "*") x ∧
     inert m (incoming { namedServer with host := "other.example" } .unchecked) ∧
     inert m (incoming { rawServer with host := "*" } .unchecked) ∧
@@ -514,14 +514,14 @@ theorem queued_raw_membership :
       0 (.receive 0 e)) 0 (.dispatch 0)) 20 (.complete (.failure { code := .aborted } false) .ok 20)
     let x := incoming rawServer (.ordinary .aborted) 40 8 1
     let permitted := { x with evidence := { x.evidence with gates := passes } }
-    let prior := step m 20 (.act false 0 (.response
+    let prior := step m 20 (.act 0 0 (.response
       (incoming namedServer (.rejected .corrupt) 20 7)))
-    let refused := step prior 40 (.deliver false 0 1 x)
+    let refused := step prior 40 (.deliver 0 0 1 x)
     history (at40 m x) = (some 1, some .undeclaredSource) ∧
     history prior = (some 1, some .corrupt) ∧
     refused.refusals = [] ∧ history refused = (some 2, some .undeclaredSource) ∧
     observedPair refused = bothTimeouts (.refused .undeclaredSource) ∧
-    readAt (step m 40 (.deliver false 0 1 permitted)) 40 = some { code := 10 } := by
+    readAt (step m 40 (.deliver 0 0 1 permitted)) 40 = some { code := 10 } := by
   decide +kernel
 
 private def alterReply (x : Arrival) (a : Response) : Arrival :=
@@ -552,11 +552,11 @@ theorem queued_outer_status_mismatch :
     history a = (some 1, some .statusMismatch) ∧ history b = history a ∧
     readAt a 103 = none ∧ readAt b 103 = none ∧
     timeoutPair a = mismatch ∧ timeoutPair b = mismatch ∧
-    (direct b x).slots false = b.slots false ∧
+    (direct b x).slots 0 = b.slots 0 ∧
     history stale = (some 1, some .responseExpired) ∧
     history mixed = (some 2, some .statusMismatch) ∧ timeoutPair mixed = mismatch ∧
     readAt (direct mixed retry) 103 = some { code := 10 } ∧
-    readAt (step a 102 (.deliver false 0 1 retry)) 103 = some { code := 10 } := by
+    readAt (step a 102 (.deliver 0 0 1 retry)) 103 = some { code := 10 } := by
   decide +kernel
 
 /-- A changed outer status cannot hide an earlier failure or substitute a payload. -/
@@ -588,17 +588,17 @@ theorem data_id_refusal_history :
     let unknown := incoming namedServer (.rejected .undeclaredID) 40 9
     let a := at40 m wrong
     let b := at40 a unknown
-    let advised := step m 20 (.act false 0 (.response
+    let advised := step m 20 (.act 0 0 (.response
       (incoming namedServer (.advisory .aborted 5) 20 7)))
     let later := at40 (at40 advised wrong) unknown
     let ok := incoming namedServer (.ordinary .aborted) 40 10
     history a = (some 1, some .identityMismatch) ∧
     observedPair a = bothTimeouts (.refused .identityMismatch) ∧
     history b = (some 2, some .undeclaredID) ∧
-    (b.slots false).map Slot.processed =
+    (b.slots 0).map Slot.processed =
       some [(9, some .undeclaredID), (8, some .identityMismatch)] ∧
     observedPair b = bothTimeouts (.refused .undeclaredID) ∧
-    (at40 b unknown).slots false = b.slots false ∧
+    (at40 b unknown).slots 0 = b.slots 0 ∧
     history later = history b ∧ observedPair later = bothTimeouts (.advisory 5) ∧
     readAt (at40 a ok) 40 = some { code := 10 } ∧
     readAt (at40 b ok) 40 = some { code := 10 } := by decide +kernel
@@ -608,15 +608,15 @@ Direct ingress succeeds. The unrelated local queue cannot supply a delivery for 
 theorem reply_id_scoped_to_request :
     let other : Uri := ⟨"other", 8, 1, 1, 1⟩
     let i := { w4Inv with method := other, protectedRoute := true, payload := some [7] }
-    let m := step (step (completedAt 100) 100 (.invoke true i)) 100 (.act true 1 (.submit .ok))
+    let m := step (step (completedAt 100) 100 (.invoke 1 i)) 100 (.act 1 1 (.submit .ok))
     let r := { localRequest with id := 2, method := other }
     let a := { localAnswer with reqid := 2, source := other, code := some 0, body := some [9] }
     let c : ResponseCopy := ⟨32, a, .header, some 100, some 101⟩
     let x : Arrival := ⟨c, ⟨r, 1, 102, c, passes, .ordinary .ok⟩⟩
-    let ok := step m 102 (.act true 1 (.response x))
+    let ok := step m 102 (.act 1 1 (.response x))
     m.replies = [⟨localAnswer, 100, .aborted⟩] ∧ m.traffic = [localRequest, r] ∧
-    (step m 102 (.deliver true 1 1 x)).refusals = [.notFound] ∧
-    ok.refusals = [] ∧ ((step ok 103 (.act true 1 .observe)).slots true).bind Slot.observed =
+    (step m 102 (.deliver 1 1 1 x)).refusals = [.notFound] ∧
+    ok.refusals = [] ∧ ((step ok 103 (.act 1 1 .observe)).slots 1).bind Slot.observed =
       some { code := 0, bytes := some [9] } := by decide +kernel
 
 -- Serialized response, server 21, echo 40 and (1,1), ordinary Aborted.
@@ -650,7 +650,7 @@ private def diagnosticQueueWith (c : UPProtocol.Basics.StatusCodec) : System :=
     protectedRoute := true, localAuthority := namedServer.host }
   let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
   runFrom { statusCodec := c }
-    [(0, .register namedServer .record), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
+    [(0, .register namedServer .record), (0, .invoke 0 i), (0, .act 0 0 (.submit .ok)),
     (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.failure diagnosticError true) .ok 20)]
 
 private def diagnosticQueue : System := diagnosticQueueWith diagnosticCodec
@@ -668,10 +668,10 @@ private def diagnosticRaw : Arrival :=
   let e := { a.evidence with gates := { passes with member := false }, wire := .unchecked }
   { a with evidence := e }
 
-private def deliverDiagnostic (x : Arrival) := step diagnosticQueue 40 (.deliver false 0 1 x)
+private def deliverDiagnostic (x : Arrival) := step diagnosticQueue 40 (.deliver 0 0 1 x)
 
 private def pendingDiagnostic (m : System) (why : RefusalCause) : Bool :=
-  m.refusals.isEmpty && (m.slots false).any (fun s =>
+  m.refusals.isEmpty && (m.slots 0).any (fun s =>
     s.outcome.isNone && s.advisory.isNone && s.processed == [(5, some why)]) &&
     history m == (some 1, some why) && observedPair m == bothTimeouts (.refused why)
 
@@ -714,7 +714,7 @@ theorem queued_diagnostic_delivery :
     let retry := diagnosticCopy 10 (some diagnosticError.toReceived) 6
     readAt (deliverDiagnostic x) 40 = some bytesOnly ∧
     readAt (at40 diagnosticQueue x) 40 = some bytesOnly ∧
-    (at40 prior x).slots false = prior.slots false ∧
+    (at40 prior x).slots 0 = prior.slots 0 ∧
     readAt (at40 prior retry) 40 =
       some { bytesOnly with details := some diagnosticError.toReceived } := by
   decide +kernel
@@ -734,7 +734,7 @@ theorem queued_diagnostic_controls :
     (deliverDiagnostic conflict).refusals = [.failedPrecondition] ∧
     (at40 diagnosticQueue conflict).refusals = [.failedPrecondition] ∧
     (deliverDiagnostic invented).refusals = [.failedPrecondition] ∧
-    (deliverDiagnostic stale).slots false = (closeAllDue diagnosticQueue 40).slots false ∧
+    (deliverDiagnostic stale).slots 0 = (closeAllDue diagnosticQueue 40).slots 0 ∧
     pendingDiagnostic (deliverDiagnostic forged) .inconsistentEvidence := by decide +kernel
 
 /-- The packaged observations hold for the fixture codec. -/
@@ -758,7 +758,7 @@ private def fieldlessQueue (c : UPProtocol.Basics.StatusCodec) : System :=
     protectedRoute := true, localAuthority := namedServer.host }
   let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
   runFrom { statusCodec := c }
-    [(0, .register namedServer .empty), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
+    [(0, .register namedServer .empty), (0, .invoke 0 i), (0, .act 0 0 (.submit .ok)),
     (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.success [99]) .ok 20)]
 
 /-- A successful copy of the fieldless reply carrying `body`. -/
@@ -799,30 +799,30 @@ private def allPass : Pass := { ready := [.request, .result, .callback] }
 held the slot is not available, so the second invoke is refused with `ResourceExhausted` and
 tenure 0 survives. -/
 theorem h1_07_held_handle_regression :
-    let m0 := step {} 100 (.invoke false inv1)
-    let m1 := step m0 100 (.act false 0 (.submit .ok))
-    let r0 := ((m1.slots false).bind Slot.request).getD
+    let m0 := step {} 100 (.invoke 0 inv1)
+    let m1 := step m0 100 (.act 0 0 (.submit .ok))
+    let r0 := ((m1.slots 0).bind Slot.request).getD
       ⟨0, 100, inv1.method, inv1.source, 10, .cs4, some [1], false, false⟩
-    let m2 := step m1 102 (.act false 0 (.response (answer r0)))
-    let m3 := step m2 103 (.act false 0 .observe)
-    let m4 := step m3 103 (.act false 0 (.cleanup allPass))
-    let m5 := step m4 104 (.invoke false inv2)
-    (m4.slots false).map (fun s => (s.tenure, s.dropped, s.observed.isSome, available s)) =
+    let m2 := step m1 102 (.act 0 0 (.response (answer r0)))
+    let m3 := step m2 103 (.act 0 0 .observe)
+    let m4 := step m3 103 (.act 0 0 (.cleanup allPass))
+    let m5 := step m4 104 (.invoke 0 inv2)
+    (m4.slots 0).map (fun s => (s.tenure, s.dropped, s.observed.isSome, available s)) =
       some (0, false, true, false) ∧
-    (m5.slots false).map (fun s => s.tenure) = some 0 ∧
+    (m5.slots 0).map (fun s => s.tenure) = some 0 ∧
     m5.refusals = [.resourceExhausted] := by
   decide +kernel
 
 /-- Control: once the caller gives the handle up after delivery, the slot is reused at once. -/
 theorem h1_07_dropped_reuse_control :
-    let m0 := step {} 100 (.invoke false inv1)
-    let m1 := step m0 100 (.act false 0 (.submit .ok))
-    let r0 := ((m1.slots false).bind Slot.request).getD
+    let m0 := step {} 100 (.invoke 0 inv1)
+    let m1 := step m0 100 (.act 0 0 (.submit .ok))
+    let r0 := ((m1.slots 0).bind Slot.request).getD
       ⟨0, 100, inv1.method, inv1.source, 10, .cs4, some [1], false, false⟩
-    let m2 := step m1 102 (.act false 0 (.response (answer r0)))
-    let m3 := step m2 103 (.act false 0 (.abandon allPass))
-    let m4 := step m3 104 (.invoke false inv2)
-    (m4.slots false).map (fun s => s.tenure) = some 1 ∧ m4.refusals = [] := by
+    let m2 := step m1 102 (.act 0 0 (.response (answer r0)))
+    let m3 := step m2 103 (.act 0 0 (.abandon allPass))
+    let m4 := step m3 104 (.invoke 0 inv2)
+    (m4.slots 0).map (fun s => s.tenure) = some 1 ∧ m4.refusals = [] := by
   decide +kernel
 
 end HammerFixA1

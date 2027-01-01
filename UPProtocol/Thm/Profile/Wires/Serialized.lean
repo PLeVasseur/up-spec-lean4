@@ -37,8 +37,9 @@ open UPProtocol.Profile.Wires.Rpc
 /-- The returned state can be fed back to either checked receiver, including on rejection. -/
 theorem serialized_history {α : Type} (d : Composition α) (t : RustTable) (a : Arrival)
     (outer : Nat) (present available : Bool) :
-    TableHistory (receiveValueBounded d t a outer present available).receipt.table := by
-  simp only [receiveValueBounded, receiveValue, ingress, UPProtocol.Wires.Rpc.screen]
+    TableHistory (receiveValueBoundedChecked d t a outer present available).receipt.table := by
+  simp only [receiveValueBoundedChecked, receiveValueChecked, receiveValueCheckedWith, ingress,
+    UPProtocol.Wires.Rpc.screen]
   repeat' first | exact t.checked | exact TableHistory.step _ _ t.checked | split |
     (simp only [receiptOf, receive]; split)
 
@@ -50,12 +51,12 @@ theorem receive_value_bounded_rejects_oversize {α : Type} (d : Composition α)
     (hPres : present = true) (hOuter : outer = d.outer)
     (hSetup : setup d = true) (hKind : d.kind = incoming t.table.plan.key)
     (hOver : a.payload.length > d.maxExtent) :
-    let del := receiveValueBounded d t a outer present available
+    let del := receiveValueBoundedChecked d t a outer present available
     del.receipt = ⟨t.table, .encoding⟩ ∧ del.readback = none := by
   have hOverCeil : d.outerCeiling < a.payload.length := by
     unfold Composition.outerCeiling; omega
-  simp [receiveValueBounded, receiveValue, ingress, UPProtocol.Wires.Rpc.screen,
-    hMem, hTime, hPres, hOuter, hSetup, hKind, hOverCeil, receiptOf]
+  simp [receiveValueBoundedChecked, receiveValueChecked, receiveValueCheckedWith, ingress,
+    UPProtocol.Wires.Rpc.screen, hMem, hTime, hPres, hOuter, hSetup, hKind, hOverCeil, receiptOf]
 
 /-- A serialized frame exceeding the route's configured payload bound `B` (`d.routeBound`) is
 rejected as `.encoding` before replay state is updated (`req~ssr-e2e-max-length-stated~3`). -/
@@ -65,12 +66,12 @@ theorem receive_value_bounded_rejects_over_route_bound {α : Type} (d : Composit
     (hPres : present = true) (hOuter : outer = d.outer)
     (hSetup : setup d = true) (hKind : d.kind = incoming t.table.plan.key)
     (hOver : a.payload.length > d.routeBound) :
-    let del := receiveValueBounded d t a outer present available
+    let del := receiveValueBoundedChecked d t a outer present available
     del.receipt = ⟨t.table, .encoding⟩ ∧ del.readback = none := by
   have hOverCeil : d.outerCeiling < a.payload.length := by
     unfold Composition.outerCeiling; omega
-  simp [receiveValueBounded, receiveValue, ingress, UPProtocol.Wires.Rpc.screen,
-    hMem, hTime, hPres, hOuter, hSetup, hKind, hOverCeil, receiptOf]
+  simp [receiveValueBoundedChecked, receiveValueChecked, receiveValueCheckedWith, ingress,
+    UPProtocol.Wires.Rpc.screen, hMem, hTime, hPres, hOuter, hSetup, hKind, hOverCeil, receiptOf]
 
 /-- Profile E2E declared maximum encoded length maps a finite inner largest encoding `M` to
 `M + H` (`H = 32` on topic, `H = 48` on RPC) and an unbounded inner wire (`none`) to `none`
@@ -285,41 +286,12 @@ private def undeclared := packet {wrong with server := 0} 17
 
 /-! ## The checked bounded receive -/
 
-/-- The checked bounded receive keeps the receipt of `receiveValueBounded` (one replay update,
-the same table history) and agrees with it on every frame within the inner input bound. -/
-theorem receiveValueBoundedChecked_receipt {α : Type} (d : Composition α) (t : RustTable)
-    (a : Arrival) (outer : Nat) (present available : Bool) :
-    (receiveValueBoundedChecked d t a outer present available).receipt =
-      (receiveValueBounded d t a outer present available).receipt := by
-  simp only [receiveValueBoundedChecked, receiveValueBounded, receiveValueChecked_spec]
-  split
-  · split <;> rfl
-  · rfl
-
-/-- Within the inner input bound the checked bounded receive is `receiveValueBounded` itself. -/
-theorem receiveValueBoundedChecked_within {α : Type} (d : Composition α) (t : RustTable)
-    (a : Arrival) (outer : Nat) (present available : Bool)
-    (hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput) :
-    receiveValueBoundedChecked d t a outer present available =
-      receiveValueBounded d t a outer present available := by
-  simp only [receiveValueBoundedChecked, receiveValueBounded]
-  exact receiveValueChecked_within d t.table _ outer present available hb
-
-/-- The returned replay state of the checked bounded receive is a legal table history. -/
-theorem receiveValueBoundedChecked_history {α : Type} (d : Composition α) (t : RustTable)
-    (a : Arrival) (outer : Nat) (present available : Bool) :
-    TableHistory (receiveValueBoundedChecked d t a outer present available).receipt.table := by
-  rw [receiveValueBoundedChecked_receipt]
-  exact serialized_history d t a outer present available
-
 /-- A committed, refusal-free bounded frame beyond the inner input bound is refused as
 `.invalidInput` with one element debit, and the result is that of every decoder: no decoder,
 relabeled or permissive, is consulted. -/
 theorem receiveValueBoundedChecked_over_inner_bound {α : Type} (d : Composition α)
     (t : RustTable) (a : Arrival) (outer : Nat) (present available : Bool) (j : Replay.Result)
-    (hc : (receiveValue d t.table
-      { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
-      outer present available).receipt.stage = .committed j)
+    (hc : (receiveValueBoundedChecked d t a outer present available).receipt.stage = .committed j)
     (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput)
     (dec : Bytes → Except UPProtocol.Wires.Rpc.Failure α) :
     let v := receiveValueBoundedChecked d t a outer present available

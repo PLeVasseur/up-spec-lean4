@@ -348,7 +348,7 @@ theorem coverage_length (a : Agreement) (h : Nat) (bs : Bytes) (r : Release)
 
 /-- Admitted storage always has a non-null address, including for a present
 zero-byte value. -/
-theorem storage_non_null (a : Agreement) (f : Frame) (ok : storageOK a f) : f.base ≠ 0 := by
+theorem storage_non_null (f : Frame) (ok : storageOK f) : f.base ≠ 0 := by
   simp [storageOK] at ok
   exact ok.2.1
 
@@ -398,7 +398,7 @@ theorem extent_select_agrees (m : Mode) (a : Agreement) (bs : Bytes) (x : Admitt
 
 /-- A passed pre-copy admission had legal storage and an eligible access path. -/
 theorem precopy_ok_access (m : Mode) (a : Agreement) (f : Frame) (x : AdmittedExtent)
-    (h : precopy m a f = .ok x) : storageOK a f = true ∧ permitted a.path a f = true := by
+    (h : precopy m a f = .ok x) : storageOK f = true ∧ permitted a.path a f = true := by
   unfold precopy at h
   simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
   repeat' split at h
@@ -423,7 +423,7 @@ admission itself, before any post-admission payload copy. -/
 theorem precopy_value_writer_refused (m : Mode) (a : Agreement) (f : Frame)
     (hSetup : setup a (header m) = none)
     (hExit : header m = 0 → f.packet.present = true ∧ f.packet.encoding = a.encoding)
-    (hStore : storageOK a f = true) (hPerm : permitted a.path a f = true)
+    (hStore : storageOK f = true) (hPerm : permitted a.path a f = true)
     (hX : admittedExtent m a f.packet.bytes.length = some .value)
     (hW : f.writer.any (matchesWriter a) = false) :
     precopy m a f = .error .writer := by
@@ -439,7 +439,7 @@ theorem precopy_value_writer_refused (m : Mode) (a : Agreement) (f : Frame)
 ABI comparison and without any outer-address check, whatever its writer evidence
 (`req~wire-native-agreement~3`). -/
 theorem precopy_header_no_identity (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agreement)
-    (f : Frame) (hSetup : setup a 48 = none) (hStore : storageOK a f = true)
+    (f : Frame) (hSetup : setup a 48 = none) (hStore : storageOK f = true)
     (hPerm : permitted a.path a f = true) (hLen : f.packet.bytes.length = 48)
     (hE : extent a 48 ≠ 48) :
     precopy (.reply c tie) a f = .ok .header := by
@@ -451,7 +451,7 @@ theorem precopy_header_no_identity (c : Rpc.Client) (tie : Rpc.Tenure) (a : Agre
 admitted to the E2E wire whatever its outer payload address, for example base `65` with
 `A = 2`: no outer-address alignment, inner address, layout or ABI check runs. -/
 theorem preflight_header_only_unaligned_admitted (c : Rpc.Client) (tie : Rpc.Tenure)
-    (a : Agreement) (f : Frame) (hSetup : setup a 48 = none) (hStore : storageOK a f = true)
+    (a : Agreement) (f : Frame) (hSetup : setup a 48 = none) (hStore : storageOK f = true)
     (hPerm : permitted a.path a f = true) (hLen : f.packet.bytes.length = 48)
     (hE : extent a 48 ≠ 48) :
     preflight (.reply c tie) a f = .ok .headerOnly := by
@@ -462,7 +462,7 @@ theorem preflight_header_only_unaligned_admitted (c : Rpc.Client) (tie : Rpc.Ten
 address of the judged storage that is not `A`-aligned (for example `65` with `A = 2`) is refused
 as a native-shape storage failure before any copy, inner pointer or view. -/
 theorem preflight_value_unaligned_refused (m : Mode) (a : Agreement) (f : Frame)
-    (prot : header m ≠ 0) (hSetup : setup a (header m) = none) (hStore : storageOK a f = true)
+    (prot : header m ≠ 0) (hSetup : setup a (header m) = none) (hStore : storageOK f = true)
     (hPerm : permitted a.path a f = true)
     (hX : admittedExtent m a f.packet.bytes.length = some .value)
     (hW : f.writer.any (matchesWriter a) = true)
@@ -764,7 +764,7 @@ comparison. -/
 theorem precopy_storage_refused (m : Mode) (a : Agreement) (f : Frame)
     (hSetup : setup a (header m) = none)
     (hExit : header m = 0 → f.packet.present = true ∧ f.packet.encoding = a.encoding)
-    (bad : storageOK a f = false ∨ permitted a.path a f = false) :
+    (bad : storageOK f = false ∨ permitted a.path a f = false) :
     precopy m a f = .error .storage := by
   by_cases h0 : header m = 0
   · obtain ⟨hp, he⟩ := hExit h0
@@ -776,7 +776,7 @@ theorem precopy_storage_refused (m : Mode) (a : Agreement) (f : Frame)
 theorem precopy_length_refused (m : Mode) (a : Agreement) (f : Frame)
     (hSetup : setup a (header m) = none)
     (hExit : header m = 0 → f.packet.present = true ∧ f.packet.encoding = a.encoding)
-    (hStore : storageOK a f = true) (hPerm : permitted a.path a f = true)
+    (hStore : storageOK f = true) (hPerm : permitted a.path a f = true)
     (hX : admittedExtent m a f.packet.bytes.length = none) :
     precopy m a f = .error .length := by
   by_cases h0 : header m = 0

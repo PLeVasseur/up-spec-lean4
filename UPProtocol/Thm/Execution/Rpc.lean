@@ -252,10 +252,14 @@ theorem old_timer (s : Slot) (r : Request) (g : Registration) (n : Nat)
     active s r (.fire n) = s := by
   simp [active, activeCore, Action.async, current, Ne.symm stale, wakeRetired]
 
-/-- Arming or replacing one registration cannot displace the other slot. -/
-theorem isolation (m : System) (i : Bool) (n : Nat) (a : Action) :
-    (act m i n a).slots (!i) = m.slots (!i) := by
-  cases i <;> unfold act <;> split <;> rfl
+/-- Arming or replacing one registration cannot displace any other slot. -/
+theorem isolation (m : System) (i j : Nat) (hne : j ≠ i) (n : Nat) (a : Action) :
+    (act m i n a).slots j = m.slots j := by
+  unfold act
+  split
+  · rfl
+  · rfl
+  · simp [put, hne]
 
 /-- The cleanup transition partitions each identity's multiplicity exactly. -/
 theorem release_balance (s : Slot) (p : Pass) (o : Owner) :
@@ -299,7 +303,7 @@ theorem drain (s : Slot) (ps : List Pass) (ready : ∀ o ∈ s.owned, ∃ p ∈ 
   exact Bool.noConfusion (ok.symm.trans (blocked p hp))
 
 /-- Abandonment never retracts traffic or changes recorded peer dispatch. -/
-theorem peer_effects (m : System) (i : Bool) (n : Nat) (p : Pass) :
+theorem peer_effects (m : System) (i : Nat) (n : Nat) (p : Pass) :
     (act m i n (.abandon p)).traffic = m.traffic ∧
     (act m i n (.abandon p)).dispatched = m.dispatched := by
   simp only [act, bindAction]
@@ -822,7 +826,7 @@ theorem clockFailed_preserves_timeoutReason (s : Slot) (r : Request) :
 /-! ## Composed response and request regressions -/
 
 private def readAt (m : System) (t : Nat) : Option Delivery :=
-  ((step m t (.act false 0 .observe)).slots false).bind Slot.observed
+  ((step m t (.act 0 0 .observe)).slots 0).bind Slot.observed
 
 private def bothTimeouts (reason : TimeoutReason) :=
   let d : Delivery := { code := 4, timeout := some reason }
@@ -865,12 +869,12 @@ private def rawServer := { namedServer with host := "" }
 private def namedRequest : Request :=
   ⟨0, 0, namedServer, namedClient, 100, .cs4, none, true, false⟩
 
-private def at40 (m : System) (x : Arrival) := step m 40 (.act false 0 (.response x))
+private def at40 (m : System) (x : Arrival) := step m 40 (.act 0 0 (.response x))
 private def observedPair (m : System) :=
-  (readAt m 101, readAt (step m 41 (.act false 0 .clockFailed)) 42)
+  (readAt m 101, readAt (step m 41 (.act 0 0 .clockFailed)) 42)
 
 private def history (m : System) :=
-  ((m.slots false).map Slot.refused, (m.slots false).bind Slot.lastRefusal)
+  ((m.slots 0).map Slot.refused, (m.slots 0).bind Slot.lastRefusal)
 
 private def alterReply (x : Arrival) (a : Response) : Arrival :=
   let c := { x.packet with response := a }
@@ -927,7 +931,7 @@ private def diagnosticQueueWith (c : UPProtocol.Basics.StatusCodec) : System :=
     protectedRoute := true, localAuthority := namedServer.host }
   let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
   runFrom { statusCodec := c }
-    [(0, .register namedServer .record), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
+    [(0, .register namedServer .record), (0, .invoke 0 i), (0, .act 0 0 (.submit .ok)),
     (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.failure diagnosticError true) .ok 20)]
 
 private def diagnosticCopy (code : RawCode) (parsed : Option ReceivedStatus := none)
@@ -944,7 +948,7 @@ private def diagnosticRaw : Arrival :=
   { a with evidence := e }
 
 private def pendingDiagnostic (m : System) (why : RefusalCause) : Bool :=
-  m.refusals.isEmpty && (m.slots false).any (fun s =>
+  m.refusals.isEmpty && (m.slots 0).any (fun s =>
     s.outcome.isNone && s.advisory.isNone && s.processed == [(5, some why)]) &&
     history m == (some 1, some why) && observedPair m == bothTimeouts (.refused why)
 
@@ -954,7 +958,7 @@ provider's status codec `c` in place of the fixture codec. It is `true` for the 
 (`queued_diagnostic_holds_fixture`); a wire binding instantiates `c` with its registration. -/
 def queuedDiagnosticHolds (c : UPProtocol.Basics.StatusCodec) : Bool :=
   let q := diagnosticQueueWith c
-  let deliver := fun (x : Arrival) => step q 40 (.deliver false 0 1 x)
+  let deliver := fun (x : Arrival) => step q 40 (.deliver 0 0 1 x)
   let x := diagnosticCopy 0
   let y := diagnosticRaw
   let z := diagnosticCopy 10
@@ -971,7 +975,7 @@ def queuedDiagnosticHolds (c : UPProtocol.Basics.StatusCodec) : Bool :=
     pendingDiagnostic (at40 q y) .undeclaredSource &&
     readAt (deliver z) 40 == some bytesOnly &&
     readAt (at40 q z) 40 == some bytesOnly &&
-    decide ((at40 prior z).slots false = prior.slots false) &&
+    decide ((at40 prior z).slots 0 = prior.slots 0) &&
     readAt (at40 prior retry) 40 ==
       some { bytesOnly with details := some diagnosticError.toReceived }
 
@@ -985,7 +989,7 @@ private def fieldlessQueue (c : UPProtocol.Basics.StatusCodec) : System :=
     protectedRoute := true, localAuthority := namedServer.host }
   let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
   runFrom { statusCodec := c }
-    [(0, .register namedServer .empty), (0, .invoke false i), (0, .act false 0 (.submit .ok)),
+    [(0, .register namedServer .empty), (0, .invoke 0 i), (0, .act 0 0 (.submit .ok)),
     (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.success [99]) .ok 20)]
 
 /-- A successful copy of the fieldless reply carrying `body`. -/
@@ -1000,7 +1004,7 @@ the queued reply bodies, the caller's delivery at 40 and the counted refusals. -
 def fieldlessObserved (c : UPProtocol.Basics.StatusCodec) (body : Option Bytes) :
     List (Option Bytes) × Option Delivery × List UCode :=
   let q := fieldlessQueue c
-  let m := step q 40 (.deliver false 0 1 (fieldlessCopy body))
+  let m := step q 40 (.deliver 0 0 1 (fieldlessCopy body))
   (q.replies.map (·.response.body), readAt m 40, m.refusals)
 
 /-! ## A held handle keeps its slot -/
@@ -1022,7 +1026,7 @@ theorem observed_cleanup_keeps_slot (s : Slot) (d : Delivery) (p : Pass)
 
 /-- While a delivered call's handle is held, a new invocation on that slot is refused with
 `ResourceExhausted` and overwrites nothing. -/
-theorem invoke_refused_while_handle_held (m : System) (now : Nat) (i : Bool) (args : Invocation)
+theorem invoke_refused_while_handle_held (m : System) (now : Nat) (i : Nat) (args : Invocation)
     (s : Slot) (d : Delivery) (hn : m.now ≤ now) (hs : m.slots i = some s)
     (hOut : s.outcome = some (.delivered d)) (hk : s.dropped = false) :
     step m now (.invoke i args) = refuse (closeAllDue m now) .resourceExhausted := by

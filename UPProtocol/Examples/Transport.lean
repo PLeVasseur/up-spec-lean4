@@ -811,7 +811,7 @@ private def active := activate incoming 0
 private def reconstructed := (byTenure active 0).map (·.draft.request)
 private def response := reply (reconstructed.getD request) ⟨0x44C7000,0x8000000000000012⟩ .ok
 private def claimed := (reverseClaim method active (runtime 1100) response).2
-private def reopened := (endOffer method claimed 0 1200 .refused .accepted).2
+private def reopened := (endOffer claimed 0 1200 .refused .accepted).2
 private def pushService : SomeIp.Service :=
   { classic := service, mechanism := .push, bound := 1 }
 private def pullService := { pushService with mechanism := Mechanism.pull }
@@ -872,14 +872,14 @@ private def extra := { method with tables := [⟨.method,[],[(32767,1)]⟩] }
 #guard correlation atTie 0 == some request.id
 #guard (answer atTie 1500 (answerBytes 1)).counts == [.unmatched]
 #guard unknown.counts == [.unlisted]
-#guard (expire method unknown 0 1501).counts == [.answerNotDelivered,.unlisted]
-#guard (expire method outgoing 0 1501).counts.isEmpty
-#guard (expire method outgoing 0 1501).due.map (·.2.requestId) == [some request.id]
-#guard (expire method inFlight 0 1501).due.isEmpty
-#guard (settle method inFlight 0 1501 .accepted .accepted).2.due.length == 1
-#guard (settle method inFlight 0 1501 .refused .accepted).2.due.isEmpty
-#guard (endOffer method atTie 0 1500 .refused .accepted).2 == atTie
-#guard (endOffer method atTie 0 1500 .indeterminate .accepted).2.counts == [.uncertain]
+#guard (expire unknown 0 1501).counts == [.answerNotDelivered,.unlisted]
+#guard (expire outgoing 0 1501).counts.isEmpty
+#guard (expire outgoing 0 1501).due.map (·.2.requestId) == [some request.id]
+#guard (expire inFlight 0 1501).due.isEmpty
+#guard (settle inFlight 0 1501 .accepted .accepted).2.due.length == 1
+#guard (settle inFlight 0 1501 .refused .accepted).2.due.isEmpty
+#guard (endOffer atTie 0 1500 .refused .accepted).2 == atTie
+#guard (endOffer atTie 0 1500 .indeterminate .accepted).2.counts == [.uncertain]
 #guard (attemptsFor retried request.id).length == 2
 #guard (SomeIp.prepare (rpc 4 { indeterminate with capacity := 1 })
   (runtime 1001) request).toOption.isNone
@@ -894,12 +894,12 @@ private def timedState :=
 #guard !quarantined (restart timedMethod outgoing 1490 false) bindKey 1500
 #guard
   let a := restart method inFlight 1010 false
-  let b := (settle method a 0 1100 .accepted .accepted).2
+  let b := (settle a 0 1100 .accepted .accepted).2
   assignedUnsettled a bindKey && (byTenure a 0).isNone &&
     (SomeIp.prepare (rpc 4 a) (runtime 1100) renewed).toOption.isNone &&
     b.cursor == [(⟨17,method.server,none⟩,1)] && !assignedUnsettled b bindKey &&
     candidate b ⟨17,method.server,none⟩ == 2 && b.journal.isEmpty &&
-    (settle method b 0 1101 .indeterminate .accepted).2 == b
+    (settle b 0 1101 .indeterminate .accepted).2 == b
 
 -- This second history restarts before activation, while the draft still occupies a slot.
 #guard Id.run do
@@ -907,7 +907,7 @@ private def timedState :=
   let .ok d := deploy c (rpc 4).service (declaredFor c) | return false
   let .ok (q,p) := SomeIp.prepare d (runtime 1000) request | return false
   let a := restart c p 1010 false
-  let (_,b) := settleRequest c { d.service with cache := a } q.tenure 1011
+  let (_,b) := settleRequest { d.service with cache := a } q.tenure 1011
     .indeterminate .accepted
   let s := restart c b.cache 1099 false
   let .ok retry := deploy c { b with cache := s } (declaredFor c) | return false
@@ -929,26 +929,26 @@ private def timedState :=
 #guard !reconstructed.any (providerReply · { response with ttl := some 1 })
 #guard (reverseClaim method active (runtime 1100) response).1.toOption ==
   some (generated stock 0)
-#guard (settle method reopened 0 1201 .refused .accepted).2 == reopened
-#guard (endOffer method claimed 0 1501 .refused .refused).2.counts == [.expired]
+#guard (settle reopened 0 1201 .refused .accepted).2 == reopened
+#guard (endOffer claimed 0 1501 .refused .refused).2.counts == [.expired]
 --  +. Immediate RV10 expiry uses the stored tenure contract's expiry
 -- (not caller's) and records the generated offer's own outcome exactly once.
 private def expiryIncoming := reserve expiryMethod {} (runtime 1000) stock .accepted
 private def expiryActive := activate expiryIncoming 0
 private def expiryClaimed := (reverseClaim expiryMethod expiryActive (runtime 1100) response).2
-private def expiryReopened := (endOffer expiryMethod expiryClaimed 0 1200 .refused .accepted).2
-#guard (endOffer expiryMethod claimed 0 1501 .refused .refused).2.counts == [.expired]
-#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .refused).2.counts ==
+private def expiryReopened := (endOffer expiryClaimed 0 1200 .refused .accepted).2
+#guard (endOffer claimed 0 1501 .refused .refused).2.counts == [.expired]
+#guard (endOffer expiryClaimed 0 1501 .refused .refused).2.counts ==
   [.generatedFailed,.expired]
-#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .indeterminate).2.counts ==
+#guard (endOffer expiryClaimed 0 1501 .refused .indeterminate).2.counts ==
   [.generatedFailed,.expired]
-#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .accepted).2.counts == [.expired]
-#guard (endOffer expiryMethod expiryClaimed 0 1501 .refused .refused).2.generatedOffers.length == 1
-#guard (settle expiryMethod expiryActive 0 1501 .accepted .refused).2.counts ==
+#guard (endOffer expiryClaimed 0 1501 .refused .accepted).2.counts == [.expired]
+#guard (endOffer expiryClaimed 0 1501 .refused .refused).2.generatedOffers.length == 1
+#guard (settle expiryActive 0 1501 .accepted .refused).2.counts ==
   [.generatedFailed,.expired]
-#guard (settle expiryMethod expiryActive 0 1501 .accepted .accepted).2.counts == [.expired]
-#guard (expire expiryMethod expiryReopened 0 1501 .refused).counts == [.generatedFailed,.expired]
-#guard (expire expiryMethod expiryReopened 0 1501).generatedOffers == [generated stock 1]
+#guard (settle expiryActive 0 1501 .accepted .accepted).2.counts == [.expired]
+#guard (expire expiryReopened 0 1501 .refused).counts == [.generatedFailed,.expired]
+#guard (expire expiryReopened 0 1501).generatedOffers == [generated stock 1]
 -- A separately valid contract cannot claim a tenure prepared under another one.
 private def altContract := { method with success := { encoding := some 13, limit := 1 } }
 private def answerWire := (parse (answerBytes 1)).getD stock
@@ -1067,12 +1067,12 @@ private def afterRestart : Deployment :=
 #guard (sendRequest afterRestart (connection 5 1002) request .accepted 1002).1 == .unavailable
 #guard (restart affinity (connect {} 7) 1000 true).lost.contains 7
 private def timeoutService := { pullService with cache := outgoing }
-private def timedOut := tick method timeoutService 0 1501
+private def timedOut := tick timeoutService 0 1501
 private def eventOnly := { event with kind := .notification, recipients := [SomeIp.request.source] }
 private def notification := { publication with kind := .notification, sink := some request.source }
 private def badRequest := { request with priority := .cs2 }
 private def deferred := answer inFlight 1100 (answerBytes 1)
-private def freshAttempt := (settle method deferred 0 1102 .refused .accepted).2
+private def freshAttempt := (settle deferred 0 1102 .refused .accepted).2
 
 #guard (sendRequest (rpc 1) (runtime 1000) request .indeterminate 1000).1 == .unavailable
 #guard (sendRequest (rpc 1) (runtime 1000) badRequest .accepted 1000).1 == .invalidArgument
@@ -1085,8 +1085,8 @@ private def freshAttempt := (settle method deferred 0 1102 .refused .accepted).2
 #guard (forward affinity (lose connectionState 5) (connection 5 1499)
   (generated stock 0)).counts == [.unmatched]
 #guard (live timedOut.cache.journal).isEmpty && timedOut.classic.fifo.length == 1
-#guard (tick method timedOut 0 1502).classic.fifo.length == 1
-#guard (tick method { timeoutService with bound := 0 } 0 1501).cache.counts == [.timeoutFailed]
+#guard (tick timedOut 0 1502).classic.fifo.length == 1
+#guard (tick { timeoutService with bound := 0 } 0 1501).cache.counts == [.timeoutFailed]
 #guard correlation freshAttempt 0 == some request.id
 private def candidate := [255,255,129,0] ++ stock.bytes.drop 4
 private def testKey : SdKey := ⟨⟨method.server,3,1,1,1⟩,1⟩
@@ -1290,7 +1290,7 @@ theorem pos_timeout_uses_stored_contract :
       { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 0 }
     let expM := { method with expiry := some 1 }
     let act := activate (reserve expM {} (runtime 1000) stock .accepted) 0
-    let settled := (settle method act 0 1501 .accepted .refused).2
+    let settled := (settle act 0 1501 .accepted .refused).2
     settled.counts = [.generatedFailed, .expired] ∧
       settled.generatedOffers = [generated stock 1] := by decide +kernel
 

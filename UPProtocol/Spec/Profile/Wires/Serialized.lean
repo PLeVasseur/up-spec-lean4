@@ -13,7 +13,7 @@ and arbitrated serialized reply reception (`req~ssr-e2e-client-refusal-named~3`)
 
 ## Main definitions
 
-`profileDeclaredMaxLength`, `profileSetupCheck`, `receiveValueBounded`,
+`profileDeclaredMaxLength`, `profileSetupCheck`,
 `receiveValueBoundedChecked`, `receiveReplyArbitrated`, `receiveReplyArbitratedClaimed`.
 
 ## Main theorems
@@ -55,25 +55,13 @@ def profileSetupCheck {α : Type} (d : Composition α) (extentLimit : Option Nat
     Except SetupError Unit :=
   setupCheck d extentLimit
 
-/-- Bounded serialized receive enforcing `a.payload.length ≤ d.outerCeiling` (i.e. within header
-`Length` capacity `2^32 - 1`, composition `P_max`, and route payload bound `B`) before replay
-and inner decoding, while admitting every valid evolved writer up to `d.outerCeiling` without
-artificially capping at a smaller local writer output maximum (`req~ssr-e2e-max-length-stated~3`).
-The neutral `receiveValue` enforces the same ceiling; this profile wrapper additionally records
-the outcome in the arrival's format flag. -/
-def receiveValueBounded {α : Type} (d : Composition α) (t : RustTable) (a : Arrival)
-    (outer : Nat) (present available : Bool) : Delivery α :=
-  let boundedArrival :=
-    { a with formatOK := a.formatOK && decide (a.payload.length ≤ d.outerCeiling) }
-  receiveValue d t.table boundedArrival outer present available
-
-/-- Checked bounded serialized receive: the format-flagged bounded arrival of
-`receiveValueBounded` received through the checked receive `receiveValueChecked`. A committed,
-refusal-free frame beyond the inner input bound (`d.branchMax d.inner.effectiveMaxInput`) is
-refused as `.invalidInput` and charged once to the element without entering the inner decoder,
-so no relabeled or permissive decoder can widen the admitted input; every other frame is received
-exactly as by `receiveValueBounded` (`req~ssr-e2e-max-length-stated~3`,
-`req~wire-serialized-invalid-input-refused~1`). -/
+/-- Checked bounded serialized receive enforcing `a.payload.length ≤ d.outerCeiling` (within
+header `Length` capacity `2^32 - 1`, composition `P_max`, and route payload bound `B`) before
+replay and inner decoding, recording the outcome in the arrival's format flag, and refusing any
+committed, refusal-free frame beyond the inner input bound
+(`d.branchMax d.inner.effectiveMaxInput`) as `.invalidInput` with one element debit without
+entering the inner decoder, so no relabeled or permissive decoder can widen the admitted input
+(`req~ssr-e2e-max-length-stated~3`, `req~wire-serialized-invalid-input-refused~1`). -/
 def receiveValueBoundedChecked {α : Type} (d : Composition α) (t : RustTable) (a : Arrival)
     (outer : Nat) (present available : Bool) : Delivery α :=
   let boundedArrival :=

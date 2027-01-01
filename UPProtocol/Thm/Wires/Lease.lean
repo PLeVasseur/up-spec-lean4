@@ -528,7 +528,7 @@ theorem borrow_writer_debit_once (a : Agreement) (f : Frame) (w : Wait)
     (created ttl : Option Nat) (counts : String → Nat)
     (live : eventOK .plain w = true) (valid : setup a 0 = none)
     (id : f.packet.present = true ∧ f.packet.encoding = a.encoding)
-    (store : storageOK a f = true) (access : permitted a.path a f = true)
+    (store : storageOK f = true) (access : permitted a.path a f = true)
     (len : f.packet.bytes.length = extent a 0) (bad : f.writer.any (matchesWriter a) = false) :
     let r := borrow .plain a f w created ttl
     r.report.outcome = .error .writer ∧ r.report.charge = none ∧ r.image = none ∧

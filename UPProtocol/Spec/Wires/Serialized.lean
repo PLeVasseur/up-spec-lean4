@@ -6,9 +6,9 @@ import UPProtocol.Spec.Wires.Xcdr
 # Checked formats, storage and protected delivery
 
 ## Main definitions
-send and read use fixed formats. receiveValue commits replay before inner decode.
-receiveValueChecked also refuses input beyond the inner input bound, as checkReply does,
-before the inner decoder is entered (receiveValueCheckedWith).
+send and read use fixed formats. receiveValueChecked commits replay before inner decode
+and refuses input beyond the inner input bound, as checkReply does, before the inner
+decoder is entered (receiveValueCheckedWith).
 setupCheckBounded applies the target extent arithmetic to the whole composition ceiling.
 
 ## Main theorems
@@ -617,29 +617,15 @@ def stopped : Replay.Stage → Option Rpc.Failure
   | .committed j => j.refusal.map Rpc.Failure.replay
   | .acquired => none
 
-/-- A decode error is charged to the element, never a second wire judgment. -/
-def receiveValue (d : Composition α) (t : Replay.Table) (a : Replay.Arrival)
-    (outer : Nat) (present available : Bool) : Delivery α :=
-  let q := ingress d t a outer present
-  let r := receiptOf t q
-  let readback := match r.stage with
-    | .committed j =>
-      if j.refusal.isSome then none
-      else some (decodeBody d.inner (a.payload.drop (headerSize d.kind)) available)
-    | _ => none
-  let cause := match readback with
-    | some (.error why) => some why
-    | _ => stopped r.stage
-  ⟨r,readback,cause.map (Rpc.debit t.plan.key),q.trace⟩
-
 /-- Checked serialized receive core over an explicit inner decoder `dec`. It runs `ingress` and
-`receiptOf` exactly as `receiveValue` does. Only in the committed, refusal-free branch does it
-test the inner input bound (`d.branchMax d.inner.effectiveMaxInput`), as `checkReply` does, and
-only a frame within that bound reaches `dec`. A frame beyond it is refused as `.invalidInput`
-and charged once to the element without entering the decoder, so no decoder reserves storage on
-the strength of input beyond the admitted bound and a relabeled decoder cannot widen it
+`receiptOf`, commits replay, and only in the committed, refusal-free branch tests the inner
+input bound (`d.branchMax d.inner.effectiveMaxInput`), as `checkReply` does, so only a frame
+within that bound reaches `dec`. A frame beyond it is refused as `.invalidInput` and charged
+once to the element without entering the decoder, so no decoder reserves storage on the
+strength of input beyond the admitted bound and a relabeled decoder cannot widen it
 (`req~wire-serialized-invalid-input-refused~1`,
-`req~wire-serialized-decode-reservation-bounded~1`). -/
+`req~wire-serialized-decode-reservation-bounded~1`). A decode error is charged to the element,
+never a second wire judgment. -/
 def receiveValueCheckedWith (dec : Bytes → Except Rpc.Failure α) (d : Composition α)
     (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool) : Delivery α :=
   let q := ingress d t a outer present
@@ -657,9 +643,8 @@ def receiveValueCheckedWith (dec : Bytes → Except Rpc.Failure α) (d : Composi
   ⟨r,readback,cause.map (Rpc.debit t.plan.key),q.trace⟩
 
 /-- Checked serialized receive: `receiveValueCheckedWith` over the inner contract's
-`decodeBody`. The receipt, its replay commit, the gates and every outcome within the inner input
-bound are those of `receiveValue`; a committed, refusal-free frame beyond the bound is refused
-as `.invalidInput` before `decodeBody` is entered. -/
+`decodeBody`. A committed, refusal-free frame beyond the inner input bound is refused as
+`.invalidInput` before `decodeBody` is entered. -/
 def receiveValueChecked (d : Composition α) (t : Replay.Table) (a : Replay.Arrival)
     (outer : Nat) (present available : Bool) : Delivery α :=
   receiveValueCheckedWith (fun bs => decodeBody d.inner bs available) d t a outer present

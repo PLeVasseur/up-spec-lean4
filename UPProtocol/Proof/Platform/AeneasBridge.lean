@@ -68,33 +68,6 @@ theorem cast_u64_usize (w : WordWidth) {x : Nat} (h : x ≤ maximum w) :
 theorem cast_usize_le (w : WordWidth) {x n : Nat} (h : x ≤ n) (hn : n ≤ maximum w) :
     x % size w = x := Nat.mod_eq_of_lt (usize_lt w (Nat.le_trans h hn))
 
-/-- The observation type includes refusals, history and output together. -/
-def TierA {I O : Type} (spec : I → O) (accepts : I → Prop) (run : I → O) : Prop :=
-  ∀ i, accepts i → run i = spec i
-
-/-- Two realizations refining one specification agree on their shared inputs. -/
-theorem tierA_equal {I O : Type} {spec a b : I → O} {pa pb : I → Prop}
-    (ha : TierA spec pa a) (hb : TierA spec pb b) (i : I) (ia : pa i) (ib : pb i) :
-    a i = b i := (ha i ia).trans (hb i ib).symm
-
-/-- The represented input and the cfg-specific implementation are explicit. -/
-structure TierB {I R O : Type} (t : TargetParams) (bits : Nat) (cfg : TargetParams)
-    (repr : R → I → Prop) (run : R → O) (spec : TargetParams → I → O) : Prop where
-  /-- Bit width observed in the extraction. -/
-  width : Matches t bits
-  /-- Full configuration linkage. -/
-  config : cfg = t
-  /-- At least one realizable input. -/
-  inhabited : ∃ r i, repr r i
-  /-- Actual implementation equation. -/
-  refine : ∀ r i, repr r i → run r = spec cfg i
-
-/-- Transport the extraction result to the installed target. -/
-theorem tierB_result {I R O : Type} {t cfg : TargetParams} {bits : Nat}
-    {repr : R → I → Prop} {run : R → O} {spec : TargetParams → I → O}
-    (h : TierB t bits cfg repr run spec) (r : R) (i : I) (hi : repr r i) :
-    run r = spec t i := (h.refine r i hi).trans (congrArg (fun x => spec x i) h.config)
-
 /-- A fixed big-endian decode fits both supported widths. -/
 theorem be_pair (w : WordWidth) (hi lo : Fin 256) :
     (hi.val * 256 + lo.val) % size w = hi.val * 256 + lo.val := by
@@ -112,14 +85,10 @@ structure TierATotal {I O : Type} (spec : I → O) (accepts : I → Prop) (run :
   /-- Implementation agrees with specification on every accepted input. -/
   refine : ∀ i, accepts i → run i = spec i
 
-/-- Every total `TierATotal` bridge projects to the backward-compatible `TierA` predicate. -/
-theorem tierATotal_to_tierA {I O : Type} {spec run : I → O} {accepts : I → Prop}
-    (h : TierATotal spec accepts run) : TierA spec accepts run := h.refine
-
 /-- Two total width-independent realizations refining one specification agree on shared inputs. -/
 theorem tierATotal_equal {I O : Type} {spec a b : I → O} {pa pb : I → Prop}
     (ha : TierATotal spec pa a) (hb : TierATotal spec pb b) (i : I) (ia : pa i) (ib : pb i) :
-    a i = b i := tierA_equal ha.refine hb.refine i ia ib
+    a i = b i := (ha.refine i ia).trans (hb.refine i ib).symm
 
 /-- Non-vacuous target-linked bridge requiring domain totality: every abstract input in `dom`
 admits a concrete representation `r`, preventing vacuous or cherry-picked `repr` relations. -/
@@ -136,14 +105,6 @@ structure TierBTotal {I R O : Type} (t : TargetParams) (bits : Nat) (cfg : Targe
   total : ∀ i, dom i → ∃ r, repr r i
   /-- Actual implementation equation over represented inputs. -/
   refine : ∀ r i, repr r i → run r = spec cfg i
-
-/-- Every `TierBTotal` bridge projects to the backward-compatible `TierB` structure. -/
-theorem tierBTotal_to_tierB {I R O : Type} {t cfg : TargetParams} {bits : Nat}
-    {dom : I → Prop} {repr : R → I → Prop} {run : R → O} {spec : TargetParams → I → O}
-    (h : TierBTotal t bits cfg dom repr run spec) : TierB t bits cfg repr run spec := by
-  obtain ⟨i, hi⟩ := h.inhabited
-  obtain ⟨r, hr⟩ := h.total i hi
-  exact ⟨h.width, h.config, ⟨r, i, hr⟩, h.refine⟩
 
 /-- Transport a `TierBTotal` result to the installed target for any input in `dom`. -/
 theorem tierBTotal_result {I R O : Type} {t cfg : TargetParams} {bits : Nat}

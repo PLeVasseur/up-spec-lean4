@@ -7,7 +7,8 @@ import UPProtocol.Spec.Safety.Timing
 # Freedom from interference for a dedicated Publish endpoint
 
 ## Main definitions
-`Package`, `install`, `planStep`, `commit` and `run` compose one dedicated route.
+`Package`, `install`, `planStepTimely`, `commitTimely`, `stepTimely`, and `runTimely` compose
+one dedicated route.
 
 ## Main theorems
 See `Thm.Safety.EndToEndFFI` for the installation and scoped isolation results.
@@ -495,10 +496,14 @@ def freshCredit {p : Package} (s : Receiver p) (a : QueueReport) : Bool :=
   decide (p.timing.binding = .pull true ∧ a.instanceId = s.instanceId ∧
     a.occurrence < s.binding.acquired ∧ s.pendingReport a.occurrence = some a.actual)
 
-/-- Only emission times must be ordered. The binding latency promise is checked separately. -/
-def reportOK (p : Package) (s : Receiver p) (a : QueueReport) : Bool :=
-  freshCredit s a && decide (s.monitor.now ≤ a.recorded ∧ a.actual ≤ a.recorded ∧
-    s.lastBoundary ≤ a.recorded)
+/-- Fresh pull report acceptance: accepts a fresh credit whose emission is not before its own
+queue tick and is ordered against either the last recorded emission (`s.monitor.origin`) or
+both the monitor clock and latest queue boundary, independently of interleaved service points
+and later boundaries (`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). -/
+def reportAccepted (p : Package) (s : Receiver p) (a : QueueReport) : Bool :=
+  freshCredit s a && decide (a.actual ≤ a.recorded ∧
+    (s.monitor.origin ≤ a.recorded ∨
+      (s.monitor.now ≤ a.recorded ∧ s.lastBoundary ≤ a.recorded)))
 
 /-- Binding observations for a committed queue occurrence. Reordering alone says nothing
 about whether this occurrence met its latency promise. -/
@@ -605,14 +610,16 @@ def takePlan (p : Package) (s : Receiver p) (idx : Nat) (wall : Option Nat)
           history := result.history, value := result.value,
           error := result.error, update := acquire }
 
-/-- Cleanup is scheduled independently from application traffic. -/
-def planStep (p : Package) (s : Receiver p) (input : Input) : Plan :=
+/-- Cleanup is scheduled independently from application traffic. Pull reports are decided by
+`reportAccepted`, so interleaved service points or later queue boundaries never block timely
+report acceptance (`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). -/
+def planStepTimely (p : Package) (s : Receiver p) (input : Input) : Plan :=
   let cleanup := fun i cmd =>
     { history := s.history, probe := some i, update := some (i, cmd) : Plan }
   match input with
   | .offer writer e wall a => offerPlan p s writer e wall a
   | .report a =>
-    let ok := reportOK p s a
+    let ok := reportAccepted p s a
     { history := s.history, report := if ok then some a else none,
       error := if ok then none
                else some (if freshCredit s a then .arrivalReport else .staleReport) }
@@ -637,21 +644,26 @@ def applyUpdate (p : Package) (s : Receiver p) (cmd : Option (Nat × Command)) :
 /-- The route uses the full unsigned 32-bit fault-counter ceiling. -/
 def ceiling : Nat := 2^32 - 1
 
-/-- Arrival and service occur on the same monitor. Neither poll nor rejection resets it. -/
-def track (p : Package) (s : Receiver p) (d : Plan) : Monitor × Nat :=
+/-- Arrival and service occur on the same monitor. Neither poll nor rejection resets it.
+Validated pull reports are recorded at their own emission tick via `recordDelayedReport` while
+keeping the monitor clock monotone. -/
+def trackTimely (p : Package) (s : Receiver p) (d : Plan) : Monitor × Nat :=
   let update := monitorStep p.timing ceiling s.monitor
-  match d.emitted p with
-  | some a => (recordReport p.timing ceiling s.monitor a false, a.actual)
-  | none =>
-    let next := match d.observation with
-      | none => s.monitor
-      | some (.probe x) => update x.stamp (.check x.serial x.early)
-      | some (.publish t) => update t .publish
-      | some (.read t) => update t .read
-      | some (.react t) => update t .react
-      | some (.service t) =>
-        monitorStep p.timing ceiling (update t (.check s.monitor.serial false)) t .publish
-    (next, s.lastActual)
+  match d.movement.boundary, d.report with
+  | none, some a => (recordDelayedReport p.timing ceiling s.monitor a.toArrival false, a.actual)
+  | _, _ =>
+    match d.emitted p with
+    | some a => (recordReport p.timing ceiling s.monitor a false, a.actual)
+    | none =>
+      let next := match d.observation with
+        | none => s.monitor
+        | some (.probe x) => update x.stamp (.check x.serial x.early)
+        | some (.publish t) => update t .publish
+        | some (.read t) => update t .read
+        | some (.react t) => update t .react
+        | some (.service t) =>
+          monitorStep p.timing ceiling (update t (.check s.monitor.serial false)) t .publish
+      (next, s.lastActual)
 
 /-- Observable result and abstract service charge of a single opportunity. -/
 structure Step (p : Package) where
@@ -684,67 +696,8 @@ def updateReports (p : Package) (s : Receiver p) (d : Plan) : Nat → Option Nat
     | some a => fun i => if i = a.occurrence then none else s.pendingReport i
     | none => s.pendingReport
 
-/-- Commit the cached decision atomically in this transition model. -/
-def commit (p : Package) (s : Receiver p) (d : Plan) : Step p :=
-  let (cells, status) := applyUpdate p s d.update
-  let loss := lossEvent s.binding d.movement d.error
-  let observed := track p s d
-  let next : Receiver p :=
-    { s with
-      binding := move s.binding d.movement, history := d.history, cells,
-      pendingReport := updateReports p s d,
-      lastBoundary := d.movement.boundary.getD s.lastBoundary,
-      losses := book s.losses loss, monitor := observed.1, lastActual := observed.2,
-      blockedPolls := saturating s.blockedPolls (decide (d.error = some .pressure)).toNat }
-  ⟨next, d.value, status, d.error, loss, charge p.costs d.work,
-    reportStatus p s d, d.admissionStages⟩
-
-/-- A dispatch contains no peer-controlled drain or retry loop. -/
-def step (p : Package) (s : Receiver p) (e : Input) : Step p :=
-  commit p s (planStep p s e)
-
-/-- Mixed traffic, timing and physical ownership on a single installation. -/
-def run (p : Package) (s : Receiver p) (xs : List Input) : Receiver p :=
-  xs.foldl (fun state e => (step p state e).next) s
-
-/-! ### Timely pull-report wrappers around the governed report path
-
-`reportOK`, `freshCredit`, `planStep`, `track` and `updateReports` stay byte-identical. The
-governed `reportOK` orders a pull report against the monitor's latest linearization time and the
-latest queue boundary, although the binding stamps reports independently. An interleaved service
-point or a later offer therefore made every timely report of an earlier occurrence unacceptable
-and blocked quiescence (`monitor.serial = binding.acquired`) forever. The wrappers below
-additionally accept a fresh report whose stamps are ordered against the last recorded emission
-(the monitor origin), record it at its own emission tick and keep the monitor clock monotone
-(`req~ssr-binding-arrival-reports~1`, `req~ssr-qos-arrival-pull~2`). `runDraining` dispatches
-every already emitted report before an input that checks the open gap. -/
-
-/-- Fresh pull report acceptance: everything the governed `reportOK` accepts, plus a fresh
-report whose emission is not before the last recorded emission (`s.monitor.origin`) and not
-before its own queue tick, independently of interleaved service points and later boundaries. -/
-def reportAccepted (p : Package) (s : Receiver p) (a : QueueReport) : Bool :=
-  reportOK p s a ||
-    (freshCredit s a && decide (s.monitor.origin ≤ a.recorded ∧ a.actual ≤ a.recorded))
-
-/-- `planStep` with the report decision taken by `reportAccepted`. Every other input is planned
-by the governed `planStep` unchanged. -/
-def planStepTimely (p : Package) (s : Receiver p) (input : Input) : Plan :=
-  match input with
-  | .report a =>
-    let ok := reportAccepted p s a
-    { history := s.history, report := if ok then some a else none,
-      error := if ok then none
-               else some (if freshCredit s a then .arrivalReport else .staleReport) }
-  | x => planStep p s x
-
-/-- `track` with a validated pull report recorded by `recordDelayedReport`. Every other plan is
-tracked by the governed `track` unchanged. -/
-def trackTimely (p : Package) (s : Receiver p) (d : Plan) : Monitor × Nat :=
-  match d.movement.boundary, d.report with
-  | none, some a => (recordDelayedReport p.timing ceiling s.monitor a.toArrival false, a.actual)
-  | _, _ => track p s d
-
-/-- `commit` with the monitor update taken by `trackTimely`. -/
+/-- Commit the cached decision atomically in this transition model, updating the monitor via
+`trackTimely`. -/
 def commitTimely (p : Package) (s : Receiver p) (d : Plan) : Step p :=
   let (cells, status) := applyUpdate p s d.update
   let loss := lossEvent s.binding d.movement d.error
@@ -759,11 +712,12 @@ def commitTimely (p : Package) (s : Receiver p) (d : Plan) : Step p :=
   ⟨next, d.value, status, d.error, loss, charge p.costs d.work,
     reportStatus p s d, d.admissionStages⟩
 
-/-- One dispatch with timely pull reports never blocked by interleaved service or offers. -/
+/-- One dispatch with no peer-controlled drain or retry loop and with timely pull reports
+never blocked by interleaved service or offers. -/
 def stepTimely (p : Package) (s : Receiver p) (e : Input) : Step p :=
   commitTimely p s (planStepTimely p s e)
 
-/-- `run` over `stepTimely`. -/
+/-- Mixed traffic, timing and physical ownership on a single installation over `stepTimely`. -/
 def runTimely (p : Package) (s : Receiver p) (xs : List Input) : Receiver p :=
   xs.foldl (fun state e => (stepTimely p state e).next) s
 

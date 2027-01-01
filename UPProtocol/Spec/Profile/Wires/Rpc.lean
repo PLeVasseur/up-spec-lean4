@@ -163,7 +163,8 @@ inductive PolicyError where
   deriving DecidableEq, Repr
 
 /-- Check the client declaration before deriving an effective replay policy.
-See `req~ssr-strict-rule-e2e-rpc-clients~1`. Counter persistence is a deployment premise. -/
+Applies when strict mode is enabled on an E2E request route. Counter persistence is a deployment
+premise. -/
 def rustPolicy (route : Route) (start : ClientStart) (app : StrictApplicability)
     (limit : Limit) : Except PolicyError Policy :=
   if strictApplicable route app && start != .counter then .error .forbidden

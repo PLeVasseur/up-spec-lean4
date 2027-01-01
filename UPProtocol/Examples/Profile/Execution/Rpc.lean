@@ -148,7 +148,7 @@ private def pBinding : Binding := { protection := some pCfg }
 
 private def pBase (i : Invocation) (peer : Option PeerTie := none)
     (binding : Binding := pBinding) : ProfileSystem :=
-  runProfile [(.both 100, .invoke false i peer binding), (.both 100, .act false 0 (.submit .ok))]
+  runProfile [(.both 100, .invoke 0 i peer binding), (.both 100, .act 0 0 (.submit .ok))]
 
 private def withCRC (head body : UPProtocol.Wires.Bytes) : UPProtocol.Wires.Bytes :=
   head ++ UPProtocol.Wires.writeBE 8 (crc (head ++ body)).toNat ++ body
@@ -182,7 +182,7 @@ private def pAll : Pass :=
   { ready := [.request, .result, .callback], waiting := [], nonwaiting := true }
 
 private def pOutcome (m : ProfileSystem) : Option ProfileEnd :=
-  (m.slots false).bind ProfileSlot.outcome
+  (m.slots 0).bind ProfileSlot.outcome
 
 private def pDelivOk : Option ProfileEnd := some (.delivered ⟨0, some [1], none, none, none⟩)
 
@@ -190,7 +190,7 @@ private def pExpired : Option ProfileEnd :=
   some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded))
 
 private def sendTo (m : ProfileSystem) (e : ArrivalEvidence) (w : Nat := 102) : ProfileSystem :=
-  stepProfile m (.both w) (.deliver false 0 e)
+  stepProfile m (.both w) (.deliver 0 0 e)
 
 #guard pOutcome (sendTo (pBase pProtInv) pOk) == pDelivOk
 
@@ -206,13 +206,13 @@ set_option maxRecDepth 6000 in
 theorem deadline_equality_all_orders :
     let s1 := pBase pProtInv
     let c := ClockSample.both 110
-    let timer : ProfileEvent := .act false 0 .closeDeadline
-    let ok : ProfileEvent := .deliver false 0 pOk
+    let timer : ProfileEvent := .act 0 0 .closeDeadline
+    let ok : ProfileEvent := .deliver 0 0 pOk
     let empty := stepInstant s1 c []
     let timersOnly := stepInstant s1 c [.closeDue, timer]
-    let refused := stepInstant s1 c [timer, .deliver false 0 (pAbsent 0), .closeDue]
-    let advisory := stepInstant s1 c [.closeDue, .deliver false 0 (pAdv 3), timer]
-    let cancel := stepInstant s1 c [.closeDue, timer, .act false 0 (.abandon {})]
+    let refused := stepInstant s1 c [timer, .deliver 0 0 (pAbsent 0), .closeDue]
+    let advisory := stepInstant s1 c [.closeDue, .deliver 0 0 (pAdv 3), timer]
+    let cancel := stepInstant s1 c [.closeDue, timer, .act 0 0 (.abandon {})]
     let o1 := stepInstant s1 c [.closeDue, timer, ok]
     let o2 := stepInstant s1 c [timer, .closeDue, ok]
     let o3 := stepInstant s1 c [ok, .closeDue, timer]
@@ -223,15 +223,15 @@ theorem deadline_equality_all_orders :
     let after := stepInstant empty (ClockSample.both 111) []
     pOutcome empty = none ∧ pOutcome timersOnly = none ∧
     pOutcome refused = none ∧ pOutcome advisory = none ∧
-    (advisory.slots false).bind ProfileSlot.lastAdvisory = some 3 ∧
+    (advisory.slots 0).bind ProfileSlot.lastAdvisory = some 3 ∧
     pOutcome cancel = some .abandoned ∧
     pOutcome o1 = pDelivOk ∧ pOutcome o2 = pDelivOk ∧ pOutcome o3 = pDelivOk ∧
     pOutcome o4 = pDelivOk ∧ pOutcome o5 = pDelivOk ∧ pOutcome o6 = pDelivOk ∧
     pOutcome splitBatch = pDelivOk ∧
-    (o1.slots false).bind ProfileSlot.logicalClosedAt = some 110 ∧
+    (o1.slots 0).bind ProfileSlot.logicalClosedAt = some 110 ∧
     pOutcome after = pExpired ∧
-    (after.slots false).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
-    (after.slots false).bind ProfileSlot.timeoutDiag = some .deadline := by decide +kernel
+    (after.slots 0).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
+    (after.slots 0).bind ProfileSlot.timeoutDiag = some .deadline := by decide +kernel
 
 set_option maxRecDepth 6000 in
 /-- Clock domains, all on full
@@ -247,14 +247,14 @@ set_option maxRecDepth 6000 in
 theorem clock_domains_failed_read_and_rollback :
     let s1 := pBase pProtInv
     let rollFail := stepProfile s1 ⟨some 99, none⟩ .closeDue
-    let recovered := stepProfile rollFail (ClockSample.both 106) (.deliver false 0 pOk)
+    let recovered := stepProfile rollFail (ClockSample.both 106) (.deliver 0 0 pOk)
     let failedRead := stepProfile s1 (ClockSample.wallFailed 105) .closeDue
     let wallAdjust := stepProfile (stepProfile s1 (ClockSample.both 105)
-      (.deliver false 0 (pAbsent 14))) ⟨some 106, some 102⟩ (.deliver false 0 pOk)
-    let monoBack := stepProfile s1 ⟨some 99, some 103⟩ (.deliver false 0 pOk)
-    let dueClosed := stepProfile s1 (ClockSample.both 111) (.act false 0 (.abandon {}))
+      (.deliver 0 0 (pAbsent 14))) ⟨some 106, some 102⟩ (.deliver 0 0 pOk)
+    let monoBack := stepProfile s1 ⟨some 99, some 103⟩ (.deliver 0 0 pOk)
+    let dueClosed := stepProfile s1 (ClockSample.both 111) (.act 0 0 (.abandon {}))
     pOutcome rollFail = pExpired ∧
-    (rollFail.slots false).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
+    (rollFail.slots 0).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
     rollFail.ingress.deadlineClockFailures = 1 ∧
     rollFail.ingress.totalClientRefusals = 0 ∧
     rollFail.routeFaults pMeth .deadlineClockFailure = 1 ∧
@@ -275,23 +275,23 @@ with no frame refusal. -/
 theorem clock_failure_still_serves_caller :
     let s1 := pBase pProtInv
     let failed := stepProfile s1 (ClockSample.wallFailed 105) .closeDue
-    let obs := stepProfile failed (ClockSample.wallFailed 106) (.act false 0 .observe)
-    let cleaned := stepProfile obs (ClockSample.wallFailed 107) (.act false 0 (.cleanup pAll))
-    let dropped := stepProfile cleaned (ClockSample.wallFailed 108) (.act false 0 .dropLease)
-    let good := runProfile [(ClockSample.both 100, .invoke false pProtInv none pBinding),
-      (ClockSample.both 100, .act false 0 (.submit .ok)),
-      (ClockSample.both 102, .deliver false 0 pOk),
-      (ClockSample.both 103, .act false 0 .observe),
-      (ClockSample.both 104, .act false 0 (.cleanup pAll))]
-    let goodDrop := stepProfile good (ClockSample.wallFailed 105) (.act false 0 .dropLease)
-    let concurrent := stepProfile s1 (ClockSample.wallFailed 105) (.deliver false 0 pOk)
-    (obs.slots false).bind ProfileSlot.observed =
+    let obs := stepProfile failed (ClockSample.wallFailed 106) (.act 0 0 .observe)
+    let cleaned := stepProfile obs (ClockSample.wallFailed 107) (.act 0 0 (.cleanup pAll))
+    let dropped := stepProfile cleaned (ClockSample.wallFailed 108) (.act 0 0 .dropLease)
+    let good := runProfile [(ClockSample.both 100, .invoke 0 pProtInv none pBinding),
+      (ClockSample.both 100, .act 0 0 (.submit .ok)),
+      (ClockSample.both 102, .deliver 0 0 pOk),
+      (ClockSample.both 103, .act 0 0 .observe),
+      (ClockSample.both 104, .act 0 0 (.cleanup pAll))]
+    let goodDrop := stepProfile good (ClockSample.wallFailed 105) (.act 0 0 .dropLease)
+    let concurrent := stepProfile s1 (ClockSample.wallFailed 105) (.deliver 0 0 pOk)
+    (obs.slots 0).bind ProfileSlot.observed =
       some (ProfileDelivery.ofUCode .deadlineExceeded) ∧
-    (obs.slots false).bind ProfileSlot.observedAt = none ∧
-    (cleaned.slots false).map ProfileSlot.owned = some [] ∧
-    (dropped.slots false).map slotAvailable = some true ∧
-    (goodDrop.slots false).map ProfileSlot.leaseHeld = some false ∧
-    (goodDrop.slots false).map slotAvailable = some true ∧
+    (obs.slots 0).bind ProfileSlot.observedAt = none ∧
+    (cleaned.slots 0).map ProfileSlot.owned = some [] ∧
+    (dropped.slots 0).map slotAvailable = some true ∧
+    (goodDrop.slots 0).map ProfileSlot.leaseHeld = some false ∧
+    (goodDrop.slots 0).map slotAvailable = some true ∧
     pOutcome concurrent = pExpired ∧ concurrent.ingress.lateResponses = 1 ∧
     concurrent.ingress.wallClockInvalid = 0 ∧ concurrent.ingress.wireExpired = 0 := by
   decide +kernel
@@ -303,20 +303,20 @@ expiring strictly after `D` names the same advisory. With only an ordinary refus
 names that refusal; with no history, expiry alone. -/
 theorem expiry_diagnostic_precedence_trace :
     let s1 := pBase pProtInv
-    let hist := stepProfile (stepProfile s1 (ClockSample.both 102) (.deliver false 0 (pAdv 5)))
-      (ClockSample.both 103) (.deliver false 0 (pAbsent 16))
+    let hist := stepProfile (stepProfile s1 (ClockSample.both 102) (.deliver 0 0 (pAdv 5)))
+      (ClockSample.both 103) (.deliver 0 0 (pAbsent 16))
     let viaClock := stepProfile hist (ClockSample.wallFailed 104) .closeDue
     let viaDeadline := stepProfile hist (ClockSample.both 111) .closeDue
     let ordOnly := stepProfile (stepProfile s1 (ClockSample.both 102)
-      (.deliver false 0 (pAbsent 16))) (ClockSample.wallFailed 104) .closeDue
+      (.deliver 0 0 (pAbsent 16))) (ClockSample.wallFailed 104) .closeDue
     let bare := stepProfile s1 (ClockSample.wallFailed 104) .closeDue
-    (viaClock.slots false).bind ProfileSlot.timeoutDiag = some (.verifiedAdvisory 5) ∧
-    (viaClock.slots false).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
-    (viaDeadline.slots false).bind ProfileSlot.timeoutDiag = some (.verifiedAdvisory 5) ∧
-    (viaDeadline.slots false).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
-    (ordOnly.slots false).bind ProfileSlot.timeoutDiag =
+    (viaClock.slots 0).bind ProfileSlot.timeoutDiag = some (.verifiedAdvisory 5) ∧
+    (viaClock.slots 0).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
+    (viaDeadline.slots 0).bind ProfileSlot.timeoutDiag = some (.verifiedAdvisory 5) ∧
+    (viaDeadline.slots 0).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
+    (ordOnly.slots 0).bind ProfileSlot.timeoutDiag =
       some (.ordinaryRefusal (.unprotected 16)) ∧
-    (bare.slots false).bind ProfileSlot.timeoutDiag = some .deadline := by decide +kernel
+    (bare.slots 0).bind ProfileSlot.timeoutDiag = some .deadline := by decide +kernel
 
 set_option maxRecDepth 6000 in
 /-- Owner release follows use state: a cleanup naming all owners ready on a
@@ -325,21 +325,21 @@ observation with a live lease, only request storage is freed; result and callbac
 charged until observation. The slot is reusable only after the lease drops. -/
 theorem owner_release_follows_use_state :
     let s1 := pBase pProtInv
-    let early := stepProfile s1 (ClockSample.both 101) (.act false 0 (.cleanup pAll))
-    let done := stepProfile early (ClockSample.both 102) (.deliver false 0 pOk)
-    let partly := stepProfile done (ClockSample.both 103) (.act false 0 (.cleanup pAll))
-    let lateArr := stepProfile partly (ClockSample.both 104) (.deliver false 0 pOk)
-    let observed := stepProfile lateArr (ClockSample.both 105) (.act false 0 .observe)
-    let full := stepProfile observed (ClockSample.both 106) (.act false 0 (.cleanup pAll))
-    let reuse := stepProfile full (ClockSample.both 107) (.act false 0 .dropLease)
-    (early.slots false).map ProfileSlot.owned = some [.request, .result, .callback] ∧
+    let early := stepProfile s1 (ClockSample.both 101) (.act 0 0 (.cleanup pAll))
+    let done := stepProfile early (ClockSample.both 102) (.deliver 0 0 pOk)
+    let partly := stepProfile done (ClockSample.both 103) (.act 0 0 (.cleanup pAll))
+    let lateArr := stepProfile partly (ClockSample.both 104) (.deliver 0 0 pOk)
+    let observed := stepProfile lateArr (ClockSample.both 105) (.act 0 0 .observe)
+    let full := stepProfile observed (ClockSample.both 106) (.act 0 0 (.cleanup pAll))
+    let reuse := stepProfile full (ClockSample.both 107) (.act 0 0 .dropLease)
+    (early.slots 0).map ProfileSlot.owned = some [.request, .result, .callback] ∧
     pOutcome done = pDelivOk ∧
-    (partly.slots false).map ProfileSlot.owned = some [.result, .callback] ∧
+    (partly.slots 0).map ProfileSlot.owned = some [.result, .callback] ∧
     lateArr.ingress.lateResponses = 1 ∧
-    (lateArr.slots false).map ProfileSlot.owned = some [.result, .callback] ∧
-    (full.slots false).map ProfileSlot.owned = some [] ∧
-    (full.slots false).map slotAvailable = some false ∧
-    (reuse.slots false).map slotAvailable = some true := by decide +kernel
+    (lateArr.slots 0).map ProfileSlot.owned = some [.result, .callback] ∧
+    (full.slots 0).map ProfileSlot.owned = some [] ∧
+    (full.slots 0).map slotAvailable = some false ∧
+    (reuse.slots 0).map slotAvailable = some true := by decide +kernel
 
 end PacketTraces
 
@@ -369,11 +369,11 @@ theorem defeats_wrong_inc_and_order :
     (parsePeer none (some 7)).toOption = none ∧
     (parsePeer (some pMeth) none).toOption = none ∧
     (parsePeer (some pMeth) (some 7)).toOption = some (some peer) ∧
-    (afterWrong.slots false).bind ProfileSlot.lastOrdinary = none ∧
+    (afterWrong.slots 0).bind ProfileSlot.lastOrdinary = none ∧
     afterWrong.ingress.peerTieMismatch = 1 ∧ afterId.ingress.peerTieMismatch = 1 ∧
     afterId.ingress.totalClientRefusals = 1 ∧
-    (afterId.slots false).bind ProfileSlot.lastOrdinary = none ∧
-    (afterDue.slots false).bind ProfileSlot.timeoutDiag = some .deadline ∧
+    (afterId.slots 0).bind ProfileSlot.lastOrdinary = none ∧
+    (afterDue.slots 0).bind ProfileSlot.timeoutDiag = some .deadline ∧
     pOutcome (sendTo tied good) = pDelivOk := by decide +kernel
 
 set_option maxRecDepth 6000 in
@@ -388,10 +388,10 @@ theorem sender_and_membership_order :
     let returned := stepInstant fail (.both 104) [.returnFrame 0,.returnFrame 0]
     pOutcome (sendTo accepted raw) = pDelivOk ∧ pOutcome mismatch = none ∧
     mismatch.ingress.unrelatedResponses = 1 ∧
-    (mismatch.slots false).bind ProfileSlot.lastOrdinary = none ∧
+    (mismatch.slots 0).bind ProfileSlot.lastOrdinary = none ∧
     fail.ingress.undeclaredSource = 1 ∧ fail.ingress.totalClientRefusals = 1 ∧
     fail.ingress.wallClockInvalid = 0 ∧
-    (fail.slots false).bind ProfileSlot.lastOrdinary = some (.preWire .membership) ∧
+    (fail.slots 0).bind ProfileSlot.lastOrdinary = some (.preWire .membership) ∧
     fail.returns.charged = [(0,.client pMeth 1)] ∧ returned.returns.charged = [] ∧
     returned.returns.released = [(0,.client pMeth 1)] := by decide +kernel
 
@@ -401,10 +401,10 @@ theorem zero_ttl_and_single_header_ttl :
     let base := pBase pInv
     let z := { pPlain with response := { pAns with ttl := 0 }, ageRead := .separate none }
     let old := sendTo base { pPlain with responseCreatedAt := 90 }
-    let dead := stepProfile base (.wallFailed 102) (.deliver false 0 z)
+    let dead := stepProfile base (.wallFailed 102) (.deliver 0 0 z)
     let refused := sendTo base { z with outer := some (.serialized 0 [] false) }
     pOutcome (sendTo base z) = pDelivOk ∧ pOutcome old = none ∧ old.ingress.wireExpired = 1 ∧
-    (old.slots false).bind ProfileSlot.lastOrdinary = some (.preWire .wireExpired) ∧
+    (old.slots 0).bind ProfileSlot.lastOrdinary = some (.preWire .wireExpired) ∧
     pOutcome dead = pExpired ∧ dead.ingress.deadlineClockFailures = 1 ∧
     dead.ingress.lateResponses = 1 ∧ dead.ingress.wireExpired = 0 ∧
     refused.ingress.wireCorrupt = 1 ∧ refused.ingress.wireExpired = 0 := by decide +kernel
@@ -415,7 +415,7 @@ theorem separate_age_read_reachable :
     let failed := sendTo (pBase pProtInv) { pOk with ageRead := .separate none }
     pOutcome failed = none ∧ failed.ingress.wallClockInvalid = 1 ∧
     failed.ingress.deadlineClockFailures = 0 ∧
-    (failed.slots false).bind ProfileSlot.lastOrdinary = some (.preWire .wallClockInvalid) ∧
+    (failed.slots 0).bind ProfileSlot.lastOrdinary = some (.preWire .wallClockInvalid) ∧
     pOutcome (sendTo failed pOk 103) = pDelivOk := by decide +kernel
 
 set_option maxRecDepth 6000 in
@@ -439,7 +439,7 @@ theorem plain_wire_refusal_and_protected_mismatch_rejected :
     pOutcome mis = none ∧ mis.ingress.statusMismatch = 1 ∧ echo.ingress.echoMismatch = 1 ∧
     pOutcome fake = none ∧ fake.ingress.wireCorrupt = 1 ∧
     noHeader.ingress.unprotectedResponses = 1 ∧
-    (noHeader.slots false).bind ProfileSlot.lastOrdinary = some (.unprotected 0) := by
+    (noHeader.slots 0).bind ProfileSlot.lastOrdinary = some (.unprotected 0) := by
   decide +kernel
 
 set_option maxRecDepth 6000 in
@@ -454,7 +454,7 @@ theorem protected_out_of_range_rejected :
     bad.all (fun e =>
       let m := sendTo base e
       (pOutcome m).isNone && m.ingress.wireCorrupt == 1 &&
-        ((m.slots false).bind ProfileSlot.lastAdvisory).isNone) = true ∧
+        ((m.slots 0).bind ProfileSlot.lastAdvisory).isNone) = true ∧
     pOutcome (sendTo base (pFinal 7)) =
       some (.delivered { code := 10, finalRefusalKind := some 7 }) ∧
     pOutcome (sendTo (pBase pInv) st17) = some (.delivered { code := 17, bytes := some [1] }) := by
@@ -491,25 +491,25 @@ theorem protected_diagnostics_bound_to_response :
     pOutcome (sendTo base forged) = none ∧ absent.ingress.unprotectedResponses = 1 ∧
     wrong.ingress.unprotectedResponses = 1 ∧ pOutcome wrong = none ∧ pOutcome absent = none ∧
     pOutcome (sendTo base { (pFinal 7) with outer := none }) = none ∧
-    ((sendTo base { (pAdv 3) with outer := none }).slots false).bind
+    ((sendTo base { (pAdv 3) with outer := none }).slots 0).bind
       ProfileSlot.lastAdvisory = none := by decide +kernel
 
 set_option maxRecDepth 6000 in
 /-- Two caller outputs survive subsequent refusal and expiry. -/
 theorem advisories_and_observation :
     let m := stepInstant (pBase pProtInv) (.both 103)
-      [.deliver false 0 (pAdv 3), .act false 0 .observe, .deliver false 0 (pAdv 5),
-        .act false 0 .observe, .deliver false 0 (pAbsent 16)]
-    let seen := stepProfile m (.both 111) (.act false 0 .observe)
-    let failed := stepProfile m (.wallFailed 104) (.act false 0 .observe)
+      [.deliver 0 0 (pAdv 3), .act 0 0 .observe, .deliver 0 0 (pAdv 5),
+        .act 0 0 .observe, .deliver 0 0 (pAbsent 16)]
+    let seen := stepProfile m (.both 111) (.act 0 0 .observe)
+    let failed := stepProfile m (.wallFailed 104) (.act 0 0 .observe)
     pOutcome m = none ∧
-    (m.slots false).map ProfileSlot.advisories =
+    (m.slots 0).map ProfileSlot.advisories =
       some [(.outOfWindow,pAborted),(.contended,pAborted)] ∧
-    (seen.slots false).bind ProfileSlot.observed =
+    (seen.slots 0).bind ProfileSlot.observed =
       some (ProfileDelivery.ofUCode .deadlineExceeded) ∧
-    (seen.slots false).bind ProfileSlot.observedReason =
+    (seen.slots 0).bind ProfileSlot.observedReason =
       some (.expiry .deadlinePassed (.verifiedAdvisory 5)) ∧
-    (failed.slots false).bind ProfileSlot.observedReason =
+    (failed.slots 0).bind ProfileSlot.observedReason =
       some (.expiry .clockReadFailed (.verifiedAdvisory 5)) := by decide +kernel
 
 set_option maxRecDepth 6000 in
@@ -518,19 +518,19 @@ Reports for earlier generations and substitutes are inert. -/
 theorem reports_and_peer_loss :
     let exactBase := pBase pProtInv (some peer) { pBinding with exactReceivers := true }
     let ordinary := pBase pProtInv (some peer)
-    let report := fun m gen event => stepProfile m (.both 103) (.act false gen (.report event))
+    let report := fun m gen event => stepProfile m (.both 103) (.act 0 gen (.report event))
     let absent := report exactBase 0 (.exact 0 0)
     let lost := report ordinary 0 (.peerFailure peer)
     let during := sendTo ordinary { (pAbsent 10) with
       peer := some peer
       lostDuringCheck := some peer }
     let ok := { pOk with peer := some peer }
-    let seen := stepProfile absent (.both 104) (.act false 0 .observe)
+    let seen := stepProfile absent (.both 104) (.act 0 0 .observe)
     let keep := report (sendTo exactBase ok) 0 (.exact 0 0)
-    (seen.slots false).bind ProfileSlot.observedReason = some (.localFailure .noServer) ∧
-    (seen.slots false).bind ProfileSlot.observed = some (ProfileDelivery.ofUCode .unavailable) ∧
-    (lost.slots false).bind ProfileSlot.localFailure = some .peerLost ∧
-    (during.slots false).bind ProfileSlot.localFailure = some .peerLost ∧
+    (seen.slots 0).bind ProfileSlot.observedReason = some (.localFailure .noServer) ∧
+    (seen.slots 0).bind ProfileSlot.observed = some (ProfileDelivery.ofUCode .unavailable) ∧
+    (lost.slots 0).bind ProfileSlot.localFailure = some .peerLost ∧
+    (during.slots 0).bind ProfileSlot.localFailure = some .peerLost ∧
     during.ingress.unprotectedResponses = 1 ∧
     (sendTo during ok 104).ingress.lateResponses = 1 ∧
     (sendTo lost ok 104).ingress.lateResponses = 1 ∧
@@ -542,22 +542,22 @@ theorem reports_and_peer_loss :
     pOutcome (report exactBase 1 (.exact 0 0)) = none ∧
     pOutcome (report ordinary 0 (.restart ⟨pMeth,6⟩)) = none ∧
     (report ordinary 0 (.restart ⟨pMeth,8⟩)).ingress.totalClientRefusals = 0 ∧
-    ((report ordinary 0 (.restart ⟨pMeth,8⟩)).slots false).bind ProfileSlot.localFailure =
+    ((report ordinary 0 (.restart ⟨pMeth,8⟩)).slots 0).bind ProfileSlot.localFailure =
       some .peerLost ∧
     pOutcome (report ordinary 0 (.peerFailure ⟨pMeth,8⟩)) = none := by decide +kernel
 
 set_option maxRecDepth 6000 in
 /-- TTL zero, method validation and rounded range failure remain distinct before traffic. -/
 theorem named_validation_failure :
-    let check := fun inv => stepProfile (pBase inv) (.both 101) (.act false 0 .observe)
+    let check := fun inv => stepProfile (pBase inv) (.both 101) (.act 0 0 .observe)
     let zero := check { pInv with micros := 0 }
     let bad := check { pInv with method := pSrc }
     let large := check { pInv with micros := 4294967295001 }
     let small := check { pInv with micros := 1 }
-    (zero.slots false).bind ProfileSlot.observed = some (ProfileDelivery.ofUCode .invalidArgument) ∧
-    (zero.slots false).bind ProfileSlot.observedReason = some (.localFailure .zeroTtl) ∧
-    (bad.slots false).bind ProfileSlot.observedReason = some (.localFailure .method) ∧
-    (large.slots false).bind ProfileSlot.observedReason = some (.localFailure .ttlRange) ∧
+    (zero.slots 0).bind ProfileSlot.observed = some (ProfileDelivery.ofUCode .invalidArgument) ∧
+    (zero.slots 0).bind ProfileSlot.observedReason = some (.localFailure .zeroTtl) ∧
+    (bad.slots 0).bind ProfileSlot.observedReason = some (.localFailure .method) ∧
+    (large.slots 0).bind ProfileSlot.observedReason = some (.localFailure .ttlRange) ∧
     zero.traffic = [] ∧ bad.traffic = [] ∧ large.traffic = [] ∧
     small.traffic.map Request.ttl = [1] := by decide +kernel
 
@@ -566,14 +566,14 @@ set_option maxRecDepth 6000 in
 consume the lease. Only a completed return pass and an ended call permit reuse. -/
 theorem competing_terminal_orders :
     let m := pBase pProtInv
-    let abandon := ProfileEvent.act false 0 (.abandon pAll)
-    let accept := ProfileEvent.deliver false 0 pOk
+    let abandon := ProfileEvent.act 0 0 (.abandon pAll)
+    let accept := ProfileEvent.deliver 0 0 pOk
     let a := stepInstant m (.both 110) [abandon,accept]
     let b := stepInstant m (.both 110) [accept,abandon]
-    let later := stepProfile b (.both 111) (.invoke false pInv)
+    let later := stepProfile b (.both 111) (.invoke 0 pInv)
     pOutcome a = some .abandoned ∧ a.ingress.lateResponses = 1 ∧
-    pOutcome b = pDelivOk ∧ (a.slots false).map slotAvailable = some true ∧
-    (b.slots false).map slotAvailable = some true ∧ later.next = 2 := by decide +kernel
+    pOutcome b = pDelivOk ∧ (a.slots 0).map slotAvailable = some true ∧
+    (b.slots 0).map slotAvailable = some true ∧ later.next = 2 := by decide +kernel
 
 set_option maxRecDepth 6000 in
 /-- Single entry and unified ledger: every arrival enters through `deliver` -> `deliverIngress`,
@@ -581,13 +581,13 @@ and each refusal debits exactly its own cause, flat and route-keyed. -/
 theorem single_entry_and_unified_ledger :
     let s0 := pBase pProtInv
     let lateSys := stepProfile s0 (ClockSample.both 111) .closeDue
-    let afterLate := stepProfile lateSys (ClockSample.both 112) (.deliver false 0 pOk)
+    let afterLate := stepProfile lateSys (ClockSample.both 112) (.deliver 0 0 pOk)
     let unprotSys := stepProfile s0 (ClockSample.both 102)
-      (.deliver false 0 (pAbsent 16))
+      (.deliver 0 0 (pAbsent 16))
     let unrelEv : ArrivalEvidence :=
       { response := { pAns with reqid := 99 }, responseCreatedAt := 101,
         outer := pOk.outer }
-    let unrelSys := stepProfile s0 (ClockSample.both 102) (.deliver false 0 unrelEv)
+    let unrelSys := stepProfile s0 (ClockSample.both 102) (.deliver 0 0 unrelEv)
     afterLate.ingress.lateResponses = 1 ∧
     afterLate.ingress.totalClientRefusals = 1 ∧
     afterLate.routeFaults pMeth (.client .late) = 1 ∧
@@ -605,8 +605,8 @@ stays at `2^32 − 1`; below the ceiling an increment is observed. -/
 theorem fault_observation_saturates :
     let s0 := stepProfile (pBase pProtInv) (ClockSample.both 111) .closeDue
     let full := { s0 with routeFaults := fun _ _ => faultCeiling }
-    let afterFull := stepProfile full (ClockSample.both 112) (.deliver false 0 pOk)
-    let afterLow := stepProfile s0 (ClockSample.both 112) (.deliver false 0 pOk)
+    let afterFull := stepProfile full (ClockSample.both 112) (.deliver 0 0 pOk)
+    let afterLow := stepProfile s0 (ClockSample.both 112) (.deliver 0 0 pOk)
     afterFull.routeFaults pMeth (.client .late) = 2 ^ 32 ∧
     faultObservation afterFull pMeth (.client .late) = 2 ^ 32 - 1 ∧
     faultObservation afterLow pMeth (.client .late) = 1 := by decide +kernel
@@ -621,19 +621,19 @@ theorem empty_instant_regression :
     let at110 := stepInstant s1 (ClockSample.both 110) []
     let at111 := stepInstant s1 (ClockSample.both 111) []
     let at111Again := stepInstant at111 (ClockSample.both 111) []
-    let revAfter111 := stepInstant at111 (ClockSample.both 109) [.deliver false 0 pOk]
+    let revAfter111 := stepInstant at111 (ClockSample.both 109) [.deliver 0 0 pOk]
     let fail105 := stepInstant s1 (ClockSample.wallFailed 105) []
     let fail105Again := stepInstant fail105 (ClockSample.wallFailed 105) []
-    let revAfterFail := stepInstant fail105 (ClockSample.both 109) [.deliver false 0 pOk]
+    let revAfterFail := stepInstant fail105 (ClockSample.both 109) [.deliver 0 0 pOk]
     pOutcome at110 = none ∧
     pOutcome at111 = pExpired ∧
-    (at111.slots false).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
-    (at111.slots false).bind ProfileSlot.logicalClosedAt = some 110 ∧
+    (at111.slots 0).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
+    (at111.slots 0).bind ProfileSlot.logicalClosedAt = some 110 ∧
     at111.ingress.totalClientRefusals = 0 ∧
     at111Again = at111 ∧
     pOutcome revAfter111 = pExpired ∧ revAfter111.ingress.lateResponses = 1 ∧
     pOutcome fail105 = pExpired ∧
-    (fail105.slots false).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
+    (fail105.slots 0).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
     fail105.ingress.deadlineClockFailures = 1 ∧
     fail105.ingress.totalClientRefusals = 0 ∧
     fail105.routeFaults pMeth .deadlineClockFailure = 1 ∧
@@ -665,25 +665,25 @@ theorem retained_image_controls :
 set_option maxRecDepth 6000 in
 /-- Each pending call expires once. Recovery and repeated failures cannot double count. -/
 theorem two_pending_failed_read :
-    let start := stepInstant {} (.both 100) [.invoke false pInv,.invoke true pInv]
+    let start := stepInstant {} (.both 100) [.invoke 0 pInv,.invoke 1 pInv]
     let failed := stepInstant start (.wallFailed 101) [.closeDue,.closeDue]
     let again := stepProfile failed (.wallFailed 102) .closeDue
-    pOutcome again = pExpired ∧ (again.slots true).bind ProfileSlot.outcome = pExpired ∧
+    pOutcome again = pExpired ∧ (again.slots 1).bind ProfileSlot.outcome = pExpired ∧
     again.ingress.deadlineClockFailures = 2 ∧ again.ingress.totalClientRefusals = 0 ∧
     again.routeFaults pMeth .deadlineClockFailure = 2 := by decide +kernel
 
 set_option maxRecDepth 6000 in
 /-- A valid-looking copy cannot start an unsent or reused tenure. -/
 theorem transfer_boundary :
-    let openCall := stepProfile {} (.both 100) (.invoke false pProtInv none pBinding)
+    let openCall := stepProfile {} (.both 100) (.invoke 0 pProtInv none pBinding)
     let before := sendTo openCall pOk
-    let pre := stepProfile before (.both 103) (.act false 0 (.submit .ok))
+    let pre := stepProfile before (.both 103) (.act 0 0 (.submit .ok))
     let win := sendTo pre pOk 104
-    let next := stepInstant win (.both 105) [.act false 0 (.abandon pAll), .invoke false pInv]
+    let next := stepInstant win (.both 105) [.act 0 0 (.abandon pAll), .invoke 0 pInv]
     let late := sendTo next pOk 106
     before.ingress.preSendResponses = 1 ∧ pOutcome before = none ∧
     pOutcome win = pDelivOk ∧ late.ingress.lateResponses = 1 ∧ pOutcome late = none ∧
-    (late.slots false).bind ProfileSlot.lastOrdinary = none := by decide +kernel
+    (late.slots 0).bind ProfileSlot.lastOrdinary = none := by decide +kernel
 
 end MoreTraces
 
@@ -746,14 +746,14 @@ The first failed check on each copy wins its debit. Expiry reports the second fa
 theorem shape_agreement_then_expiry :
     let first := sendTo nativeCall (nativeEv (image pMeth (List.replicate 56 0) false))
     let next := sendTo first (nativeEv (image pMeth (List.replicate 64 0) false)) 103
-    let seen := stepProfile next (.both 111) (.act false 0 .observe)
-    (first.slots false).bind ProfileSlot.lastOrdinary = some (.payload (.native .shape)) ∧
+    let seen := stepProfile next (.both 111) (.act 0 0 .observe)
+    (first.slots 0).bind ProfileSlot.lastOrdinary = some (.payload (.native .shape)) ∧
     next.ingress.nativeShape = 1 ∧ next.ingress.nativeAgreement = 1 ∧
     next.routeFaults pMeth (.client .nativeShape) = 1 ∧
     next.routeFaults pMeth (.client .nativeAgreement) = 1 ∧
     next.ingress.totalClientRefusals = 2 ∧ next.ingress.wireCorrupt = 0 ∧
     next.ingress.unprotectedResponses = 0 ∧ pOutcome next = none ∧
-    (seen.slots false).bind ProfileSlot.observedReason =
+    (seen.slots 0).bind ProfileSlot.observedReason =
       some (.expiry .deadlinePassed (.ordinaryRefusal (.payload (.native .agreement)))) := by
   decide +kernel
 
@@ -765,7 +765,7 @@ theorem unchecked_value_stays_open :
     let success := sendTo failed (nativeEv (image pMeth bytes true)) 103
     pOutcome failed = none ∧ failed.ingress.nativeShape = 1 ∧
     failed.ingress.totalClientRefusals = 1 ∧
-    (failed.slots false).bind ProfileSlot.lastOrdinary = some (.payload (.native .unchecked)) ∧
+    (failed.slots 0).bind ProfileSlot.lastOrdinary = some (.payload (.native .unchecked)) ∧
     pOutcome success = some (.delivered { code := 0, bytes := some (innerBytes valueBody) }) := by
   decide +kernel
 
@@ -1233,12 +1233,12 @@ theorem serialized_forbidden_body_first :
     let bs := pReply 1 3 0 [42] pTag id
     let ev := pEv { pAns with body := none, code := some 3 } bs
     let tr := sendTo (pBase pProtInv) ev
-    let seen := stepProfile tr (.both 111) (.act false 0 .observe)
+    let seen := stepProfile tr (.both 111) (.act 0 0 .observe)
     integrity .response bs [42] true = true ∧ classifyID pCfg.numbers id = some .undeclaredID ∧
     tr.ingress.wireCorrupt = 1 ∧ tr.ingress.totalClientRefusals = 1 ∧
     tr.routeFaults pMeth (.client .wireCorrupt) = 1 ∧
-    (tr.slots false).bind ProfileSlot.lastOrdinary = some (.payload .wireCorrupt) ∧
-    (seen.slots false).bind ProfileSlot.observedReason =
+    (tr.slots 0).bind ProfileSlot.lastOrdinary = some (.payload .wireCorrupt) ∧
+    (seen.slots 0).bind ProfileSlot.observedReason =
       some (.expiry .deadlinePassed (.ordinaryRefusal (.payload .wireCorrupt))) := by decide +kernel
 
 set_option maxRecDepth 9000 in
@@ -1329,7 +1329,7 @@ theorem response_physical_limit :
     (pOutcome (sendTo wide big)).isSome = true ∧ pOutcome t = none ∧
     t.ingress.totalClientRefusals = 1 ∧ t.ingress.encoding = 1 ∧
     t.routeFaults pMeth (.client .encoding) = 1 ∧
-    (t.slots false).bind ProfileSlot.lastOrdinary = some (.payload .encoding) ∧
+    (t.slots 0).bind ProfileSlot.lastOrdinary = some (.payload .encoding) ∧
     damaged.ingress.encoding = 1 ∧ damaged.ingress.totalClientRefusals = 1 ∧
     pOutcome (sendTo t pOk 103) = pDelivOk := by decide +kernel
 
@@ -1353,11 +1353,11 @@ theorem request_physical_limit :
 
 set_option maxRecDepth 9000 in
 private def exactFailure (t : ProfileSystem) (why : PayloadFailure) : Bool :=
-  let seen := stepProfile t (.both 111) (.act false 0 .observe)
+  let seen := stepProfile t (.both 111) (.act 0 0 .observe)
   pOutcome t == none && t.ingress.totalClientRefusals == 1 &&
     t.routeFaults pMeth (.client why.toCause) == 1 &&
-    (t.slots false).bind ProfileSlot.lastOrdinary == some (.payload why) &&
-    (seen.slots false).bind ProfileSlot.observedReason ==
+    (t.slots 0).bind ProfileSlot.lastOrdinary == some (.payload why) &&
+    (seen.slots 0).bind ProfileSlot.observedReason ==
       some (.expiry .deadlinePassed (.ordinaryRefusal (.payload why)))
 
 set_option maxRecDepth 9000 in
@@ -1380,12 +1380,12 @@ theorem serialized_reader_to_expiry :
     let ev := { pOk with outer := unavailable, response := {pAns with body := none} }
     let t := sendTo m ev
     let a := sendTo (sendTo m (pAdv 5)) ev 103
-    let done := stepProfile a (.both 111) (.act false 0 .observe)
+    let done := stepProfile a (.both 111) (.act 0 0 .observe)
     exactFailure t .allocationFailed = true ∧ t.ingress.allocationFailed = 1 ∧
     t.ingress.wireCorrupt = 0 ∧ pOutcome (sendTo m pOk) = pDelivOk ∧
     pOutcome (sendTo (pBase pProtInv) {pOk with outer := unavailable}) = pDelivOk ∧
-    (a.slots false).bind ProfileSlot.lastOrdinary = some (.payload .allocationFailed) ∧
-    (done.slots false).bind ProfileSlot.observedReason =
+    (a.slots 0).bind ProfileSlot.lastOrdinary = some (.payload .allocationFailed) ∧
+    (done.slots 0).bind ProfileSlot.observedReason =
       some (.expiry .deadlinePassed (.verifiedAdvisory 5)) := by decide +kernel
 
 set_option maxRecDepth 9000 in
@@ -1519,9 +1519,9 @@ private def sameRoute (m : ProfileSystem) (ev : ArrivalEvidence) (c : ClientRefu
   let full := {ev with rawSource := pBare}
   let a := sendTo m bare
   let b := sendTo a full 103
-  (m.slots false).any fun s => s.request.any fun r =>
-    r.method == pMeth && checkTenureTie (m.slots false) 0 bare == .tied r &&
-    checkTenureTie (a.slots false) 0 full == .tied r &&
+  (m.slots 0).any fun s => s.request.any fun r =>
+    r.method == pMeth && checkTenureTie (m.slots 0) 0 bare == .tied r &&
+    checkTenureTie (a.slots 0) 0 full == .tied r &&
     a.routeFaults pMeth (.client c) == 1 && b.routeFaults pMeth (.client c) == 2 &&
     b.routeFaults pBare (.client c) == 0 && b.ingress.totalClientRefusals == 2 &&
     b.returns.next == 2 && pOutcome b == none
@@ -1551,10 +1551,10 @@ theorem distinct_tied_routes :
       let cfg := {pCfg with method := u, plan := q, numbers := ns}
       let inv := {pProtInv with method := u, localAuthority := "c"}
       let m := stepInstant (pBase pProtInv) (.both 101)
-        [.invoke true inv none {protection := some cfg},.act true 1 (.submit .ok)]
+        [.invoke 1 inv none {protection := some cfg},.act 1 1 (.submit .ok)]
       let e := {pOk with response := {pAns with source := pBare},rawSource := pBare}
       let f := {e with response := {e.response with reqid := 2,id := 5}}
-      let a := stepInstant m (.both 103) [.deliver false 0 e,.deliver true 1 f]
+      let a := stepInstant m (.both 103) [.deliver 0 0 e,.deliver 1 1 f]
       m.traffic.map Request.method == [pMeth,u] && a.ingress.undeclaredSource == 2 &&
       faultObservation a pBare (.client .undeclaredSource) == 0 &&
       faultObservation a pMeth (.client .undeclaredSource) == 1 &&
@@ -1581,8 +1581,8 @@ private def localCall (name : String) : Bool :=
       pOutcome a == pDelivOk && a.ingress.totalClientRefusals == 0
     else
       deriveID q.key (rawFields pMeth) != some ns.expected && m.traffic.isEmpty &&
-      (m.slots false).bind ProfileSlot.request == none &&
-      (m.slots false).bind ProfileSlot.localFailure == some .authorityMismatch &&
+      (m.slots 0).bind ProfileSlot.request == none &&
+      (m.slots 0).bind ProfileSlot.localFailure == some .authorityMismatch &&
       pOutcome m == some (.delivered (ProfileDelivery.ofUCode .invalidArgument)) &&
       pOutcome a == pOutcome m && a.ingress.lateResponses == 1
   | _ => false
@@ -1623,7 +1623,7 @@ private def refusedFrame (cfg : Protection) (id : Nat) : ArrivalEvidence :=
             outer := some (.serialized 0xf001 packet false)}
 
 set_option maxRecDepth 9000 in
-private def checkedCharge (m : ProfileSystem) (i : Bool) (gen : Nat) (ev : ArrivalEvidence) :
+private def checkedCharge (m : ProfileSystem) (i : Nat) (gen : Nat) (ev : ArrivalEvidence) :
     Option Rpc.Charge := do
   let s ← m.slots i
   let r ← s.request
@@ -1645,16 +1645,16 @@ private def responsePair (declared samePlan : Bool) : Bool := Id.run do
   let i := {pProtInv with method := pBare}
   let j := {pProtInv with method := b.method, localAuthority := u.host}
   let m := stepInstant {} (.both 100)
-    [.invoke false i none {protection := some a}, .act false 0 (.submit .ok),
-     .invoke true j none {protection := some b}, .act true 1 (.submit .ok)]
+    [.invoke 0 i none {protection := some a}, .act 0 0 (.submit .ok),
+     .invoke 1 j none {protection := some b}, .act 1 1 (.submit .ok)]
   let e := refusedFrame a 0
   let f := refusedFrame b 2
-  let some x := checkedCharge m false 0 e | return false
-  let some y := checkedCharge m true 1 f | return false
+  let some x := checkedCharge m 0 0 e | return false
+  let some y := checkedCharge m 1 1 f | return false
   let wire := Rpc.postTo (Rpc.postTo (fun _ _ _ => 0) a.plan x) b.plan y
   let why := if declared then Rpc.Failure.allocationFailed else .membership
   let c := if declared then ClientRefusalCause.allocationFailed else .undeclaredSource
-  let t := stepInstant m (.both 102) [.deliver false 0 e, .deliver true 1 f]
+  let t := stepInstant m (.both 102) [.deliver 0 0 e, .deliver 1 1 f]
   let total := if samePlan then 2 else 1
   let agrees := fun method plan =>
     t.responseFaults ⟨method, some plan⟩ c == total &&
@@ -1678,8 +1678,8 @@ theorem response_route_conservation :
 set_option maxRecDepth 9000 in
 private def setupRefusal (cfg : Option Protection) (why : LocalFailure) : Bool :=
   let m := stepProfile (pBase pProtInv none {protection := cfg}) (.both 101)
-    (.act false 0 .observe)
-  m.traffic.isEmpty && (m.slots false).any fun s =>
+    (.act 0 0 .observe)
+  m.traffic.isEmpty && (m.slots 0).any fun s =>
     s.request.isNone && s.responseRoute.isNone && !s.sent &&
     s.observed == some (ProfileDelivery.ofUCode .invalidArgument) &&
     s.observedReason == some (.localFailure why)
@@ -1733,10 +1733,10 @@ private def nativeSetupRefusal (ctx : UPProtocol.Profile.Wires.Native.ProfileCon
   let iss : UPProtocol.Profile.Wires.Native.ProfileSetupIssue := ⟨"method","value",cause⟩
   let m := stepProfile (pBase pProtInv none
     {protection := some { pCfg with wire := .native agreement ctx agreement_ok }}) (.both 101)
-    (.act false 0 .observe)
+    (.act 0 0 .observe)
   (Composition.native agreement ctx agreement_ok).setupIssue == some iss &&
     m.traffic.isEmpty && m.returns == {} && m.ingress == {} &&
-    (m.slots false).any fun s => s.request.isNone && !s.sent &&
+    (m.slots 0).any fun s => s.request.isNone && !s.sent &&
       s.localFailure == some (.nativeSetup iss) &&
       s.observedReason == some (.localFailure (.nativeSetup iss))
 
@@ -1859,7 +1859,7 @@ private def misboundObserved (q : Plan) (issue : UPProtocol.Profile.Wires.Identi
     Bool :=
   let cfg := { pCfg with role := "clientA", plan := q }
   let m := stepProfile (pBase pProtInv none {protection := some cfg}) (.both 101)
-    (.act false 0 .observe)
+    (.act 0 0 .observe)
   setupRefusal (some cfg) (.receivingRole issue) && m.returns == {} && m.ingress == {}
 
 set_option maxRecDepth 9000 in
@@ -1977,23 +1977,23 @@ drop the same response is delivered at 102 and observed at 103, and the slot is 
 while the lease is held. -/
 theorem pending_lease_drop_regression :
     let m0 := stepInstant {} (.both 100)
-      [.invoke false cancelInvocation none {}, .act false 0 (.submit .ok)]
-    let m1 := stepProfile m0 (.both 101) (.act false 0 .dropLease)
-    let m2 := stepProfile m1 (.both 102) (.deliver false 0 cancelResponse)
+      [.invoke 0 cancelInvocation none {}, .act 0 0 (.submit .ok)]
+    let m1 := stepProfile m0 (.both 101) (.act 0 0 .dropLease)
+    let m2 := stepProfile m1 (.both 102) (.deliver 0 0 cancelResponse)
     let m3 := stepInstant m2 (.both 103)
-      [.act false 0 .observe, .act false 0 (.cleanup cancelPass)]
-    let c2 := stepProfile m0 (.both 102) (.deliver false 0 cancelResponse)
+      [.act 0 0 .observe, .act 0 0 (.cleanup cancelPass)]
+    let c2 := stepProfile m0 (.both 102) (.deliver 0 0 cancelResponse)
     let c3 := stepInstant c2 (.both 103)
-      [.act false 0 .observe, .act false 0 (.cleanup cancelPass)]
-    (m1.slots false).map (fun s => (s.leaseHeld, s.outcome)) = some (false, some .abandoned) ∧
-    (m2.slots false).map (·.outcome) = some (some .abandoned) ∧
+      [.act 0 0 .observe, .act 0 0 (.cleanup cancelPass)]
+    (m1.slots 0).map (fun s => (s.leaseHeld, s.outcome)) = some (false, some .abandoned) ∧
+    (m2.slots 0).map (·.outcome) = some (some .abandoned) ∧
     m2.ingress.lateResponses = 1 ∧ m1.ingress.lateResponses = 0 ∧
-    (m3.slots false).map (fun s => (s.observed.isSome, s.owned, slotAvailable s)) =
+    (m3.slots 0).map (fun s => (s.observed.isSome, s.owned, slotAvailable s)) =
       some (false, [], true) ∧
     c2.ingress.lateResponses = 0 ∧
-    (c2.slots false).map (fun s => (s.leaseHeld, s.outcome == some .abandoned,
+    (c2.slots 0).map (fun s => (s.leaseHeld, s.outcome == some .abandoned,
       s.outcome.isSome)) = some (true, false, true) ∧
-    (c3.slots false).map (fun s => (s.observed.isSome, slotAvailable s)) =
+    (c3.slots 0).map (fun s => (s.observed.isSome, slotAvailable s)) =
       some (true, false) := by
   decide +kernel
 

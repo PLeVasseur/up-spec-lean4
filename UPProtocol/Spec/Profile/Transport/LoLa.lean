@@ -318,9 +318,9 @@ registration. With no published minimum nothing beyond the no-use point is requi
 def RegisteredCallable.minimumElapsed (c : RegisteredCallable) (elapsed : Nat) : Bool :=
   c.minValidity.all (· ≤ elapsed)
 
-/-- Whether the binding may free a registered callable and what it uses, in receiver state
-`s`, once LoLa has passed the no-use points in `reached` and `elapsed` has passed since
-registration (`req~ssr-binding-lola-callback-documented-point~1`,
+/-- Whether the binding may free a registered callable and what it uses once LoLa has passed the
+no-use points in `reached` and `elapsed` has passed since registration
+(`req~ssr-binding-lola-callback-documented-point~1`,
 `req~ssr-binding-lola-callback-documented-point-uses~1`,
 `req~ssr-binding-lola-callback-no-point~1`,
 `req~ssr-binding-lola-callback-no-point-uses~1`,
@@ -331,8 +331,7 @@ minimum validity has also run out. Custody grants nothing: an empty pending list
 queue is not a no-use point. A published minimum alone is never a no-use point
 (`req~ssr-binding-lola-callback-minimum-not-no-use-point~1`). Without a documented point the
 callable stays valid until the process is gone, which no receiver state models. -/
-def mayFree {cfg : ProfileSetup} (_s : Receiver cfg) (reached : List Nat) (elapsed : Nat)
-    (c : RegisteredCallable) : Bool :=
+def mayFree (reached : List Nat) (elapsed : Nat) (c : RegisteredCallable) : Bool :=
   match c.noUsePoint with
   | none => false
   | some p => reached.contains p && c.minimumElapsed elapsed

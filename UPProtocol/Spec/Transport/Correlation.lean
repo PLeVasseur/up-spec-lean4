@@ -558,8 +558,8 @@ def freshId (s : Cache) (now : Nat) (avoid : Id) : Option Id := do
   if id == avoid then makeId now (2 * s.next + 1) else some id
 
 /-- Open expiry performs FW11 or RV10 exactly once, using the contract captured on the
-entry (`e.draft.contract`) rather than an external argument. -/
-def timeout (_c : Contract) (s : Cache) (e : Entry) (now : Nat) (result : Transfer) : Cache :=
+entry (`e.draft.contract`). -/
+def timeout (s : Cache) (e : Entry) (now : Nat) (result : Transfer) : Cache :=
   let a := release s e.draft.tenure now
   match e.draft.key with
   | .incoming _ =>
@@ -575,7 +575,7 @@ def timeout (_c : Contract) (s : Cache) (e : Entry) (now : Nat) (result : Transf
       { a with due := (e.draft.tenure,m) :: a.due, next := s.next + 1 }
 
 /-- Unknown exposure waits for settlement. Reverse offers wait even after expiry. -/
-def expire (c : Contract) (s : Cache) (n now : Nat) (result := Transfer.accepted) : Cache :=
+def expire (s : Cache) (n now : Nat) (result := Transfer.accepted) : Cache :=
   match byTenure s n with
   | none => s
   | some e =>
@@ -583,7 +583,7 @@ def expire (c : Contract) (s : Cache) (n now : Nat) (result := Transfer.accepted
     else match e.phase with
       | .transferring false | .reverseOffer _ => s
       | .forwardOffer _ => count (release s n now) .answerNotDelivered
-      | _ => timeout c s e now result
+      | _ => timeout s e now result
 
 /-- Refusal preserves the cursor. Late settlement never reopens an entry. -/
 def settleCursor (s : Cache) (n : Nat) (result : Transfer) : Cache :=
@@ -615,7 +615,7 @@ quarantine lasts: the scope sends no new request then, so the draft is dropped a
 cursor is kept, and the call reports `Unavailable`
 (`dsn~up-transport-someip-restart-bound-d-resume-coverage~2`,
 `dsn~up-transport-someip-restart-exclusion~1`). -/
-def settle (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
+def settle (s : Cache) (n now : Nat) (result generated : Transfer) :
     UCode × Cache :=
   if (s.pending.find? (·.tenure == n)).any (fun d => quarantined s d.key now) then
     (.unavailable, settleCursor (dropPrivate s n) n .refused)
@@ -630,7 +630,7 @@ def settle (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer
           match e.draft.key with
           | .incoming _ => count b .requestNotDelivered
           | _ => b
-        else expire c (store a { e with phase := .openCall }) n now generated
+        else expire (store a { e with phase := .openCall }) n now generated
       | _ => a
     | none => a
   (result.code,next)
@@ -700,7 +700,7 @@ refused reverse offer past its deadline reopens and expires immediately; the gen
 offer then records its own outcome `generated` exactly once. A forward offer that ends past its
 deadline takes the FW10 expiry and counts `answerNotDelivered`, so its code is
 `DeadlineExceeded`, never the offer outcome's `Ok`. -/
-def endOffer (c : Contract) (s : Cache) (n now : Nat) (result generated : Transfer) :
+def endOffer (s : Cache) (n now : Nat) (result generated : Transfer) :
     UCode × Cache :=
   let late := (byTenure s n).any fun e =>
     (match e.phase with | .forwardOffer _ => true | _ => false) && decide (now > e.deadline)
@@ -708,14 +708,14 @@ def endOffer (c : Contract) (s : Cache) (n now : Nat) (result generated : Transf
     | none => s
     | some e => match e.phase with
       | .forwardOffer _ =>
-        if now > e.deadline then expire c s n now
+        if now > e.deadline then expire s n now
         else match result with
           | .accepted => release s n now
           | .refused => s
           | .indeterminate => count (release s n now) .uncertain
       | .reverseOffer _ =>
         if result == .refused then
-          expire c (store s { e with phase := .reopened }) n now generated
+          expire (store s { e with phase := .reopened }) n now generated
         else release s n now
       | _ => s
   (if late then .deadlineExceeded else result.code,next)

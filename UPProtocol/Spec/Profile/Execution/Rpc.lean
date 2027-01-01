@@ -2022,8 +2022,16 @@ def Returns.complete (b : Returns) (ticket : Nat) : Returns :=
 
 /-! ## System -/
 
-/-- Two-slot profile RPC system with dual clock domains, flat and route-keyed exact ledgers,
-ordered server admission and completion, and lease-guarded slot reuse. -/
+/-- Write `some s` at index `i` in a finite slot table, extending with `none` entries as needed
+so arbitrary caller slot keys `i : Nat` are supported with no fixed 2-slot cap. -/
+def setSlot : List (Option ProfileSlot) → Nat → ProfileSlot → List (Option ProfileSlot)
+  | [], 0, s => [some s]
+  | [], i + 1, s => none :: setSlot [] i s
+  | _ :: xs, 0, s => some s :: xs
+  | x :: xs, i + 1, s => x :: setSlot xs i s
+
+/-- Indexed profile RPC system with arbitrary finite caller slots, dual clock domains, flat and
+route-keyed exact ledgers, ordered server admission and completion, and lease-guarded slot reuse. -/
 structure ProfileSystem where
   /-- Last valid monotonic sample (never rolled back by ordinary wall-clock adjustments). -/
   monoNow : Nat := 0
@@ -2031,8 +2039,8 @@ structure ProfileSystem where
   wallNow : Option Nat := some 0
   /-- Monotonic tenure counter across slots. -/
   next : Nat := 0
-  /-- Two caller slots. -/
-  slots : Bool → Option ProfileSlot := fun _ => none
+  /-- Finite indexed table of caller slots (arbitrary `Nat` keys, no 2-slot cap). -/
+  slotTable : List (Option ProfileSlot) := []
   /-- Independent refused-frame return service. -/
   returns : Returns := {}
   /-- Registered server handler. -/
@@ -2062,6 +2070,10 @@ structure ProfileSystem where
   /-- Method totals across plans, including untied refusals at the presented address. -/
   routeFaults : Uri → FaultCause → Nat := fun _ _ => 0
 
+/-- Look up caller slot `i` in `m.slotTable`. -/
+def ProfileSystem.slots (m : ProfileSystem) (i : Nat) : Option ProfileSlot :=
+  (m.slotTable[i]?).join
+
 /-- Observable bounded fault counter of `(route, cause)`. -/
 def faultObservation (m : ProfileSystem) (u : Uri) (c : FaultCause) : Nat :=
   saturate (m.routeFaults u c)
@@ -2071,22 +2083,26 @@ the expiry once in `deadlineClockFailures` and under the call's resolved method 
 response route's method, else the requested one, exactly as `recordClient` keys refusals), with
 no frame refusal (`req~ssr-clock-failure-counted~1`, `req~ssr-clock-failure-no-frame-refusal~1`).
 -/
-def expireIndexOnClockFailure (m : ProfileSystem) (i : Bool) : ProfileSystem :=
+def expireIndexOnClockFailure (m : ProfileSystem) (i : Nat) : ProfileSystem :=
   match m.slots i with
   | none => m
   | some s =>
     match s.outcome, s.request with
     | none, some r =>
       { m with
-        slots := fun k => if k == i then some (expireSlotOnClockFailure s).1 else m.slots k
+        slotTable := setSlot m.slotTable i (expireSlotOnClockFailure s).1
         ingress := { m.ingress with
           deadlineClockFailures := m.ingress.deadlineClockFailures + 1 }
         routeFaults := bumpFault m.routeFaults
           ((s.responseRoute.map ResponseRoute.method).getD r.method) .deadlineClockFailure }
     | _, _ => m
 
+/-- Expire every still-pending allocated slot in `m.slotTable` once on a failed wall-clock read. -/
+def expireAllOnClockFailure (m : ProfileSystem) : ProfileSystem :=
+  (List.range m.slotTable.length).foldl expireIndexOnClockFailure m
+
 /-- Apply the step's clock sample: on a readable wall, strictly expire every slot with `D < wall`;
-on a failed wall read, expire every still-pending slot once. -/
+on a failed wall read, expire every still-pending allocated slot once. -/
 def closeAllDue (m : ProfileSystem) (clk : ClockSample) : ProfileSystem :=
   let nextMono := match clk.mono with
     | some mn => max m.monoNow mn
@@ -2096,10 +2112,9 @@ def closeAllDue (m : ProfileSystem) (clk : ClockSample) : ProfileSystem :=
     { m with
       monoNow := nextMono
       wallNow := some w
-      slots := fun i => (m.slots i).map (fun s => closeSlotIfDue s w) }
+      slotTable := m.slotTable.map (Option.map fun s => closeSlotIfDue s w) }
   | none =>
-    expireIndexOnClockFailure
-      (expireIndexOnClockFailure { m with monoNow := nextMono, wallNow := none } false) true
+    expireAllOnClockFailure { m with monoNow := nextMono, wallNow := none }
 
 /-- The next issuer-local response ID. Requests issued by this system use even IDs, so an odd
 ID never names one of its own requests (`dsn~up-attributes-id~3`). -/
@@ -2239,7 +2254,7 @@ def recordClient (m : ProfileSystem) (presented : Uri) (route : Option ResponseR
 
 /-- Deciding refusal cause of an arrival, stated from the tie and the tied-response checks
 (`none` = accepted: the call completed or recorded a verified advisory). -/
-def arrivalCause (m : ProfileSystem) (i : Bool) (generation : Nat) (ev : ArrivalEvidence) :
+def arrivalCause (m : ProfileSystem) (i : Nat) (generation : Nat) (ev : ArrivalEvidence) :
     Option ClientRefusalCause :=
   match checkTenureTie (m.slots i) generation ev with
   | .late => some .late
@@ -2258,7 +2273,7 @@ def arrivalRoute (slot : Option ProfileSlot) : TieResult → Option ResponseRout
 
 /-- One debit on the identified route per refusal. Frame return retains the packet's
 identity independently of the ledger key. -/
-def deliverIngress (m : ProfileSystem) (i : Bool) (generation : Nat)
+def deliverIngress (m : ProfileSystem) (i : Nat) (generation : Nat)
     (ev : ArrivalEvidence) : ProfileSystem :=
   let tie := checkTenureTie (m.slots i) generation ev
   let refuse (t : ProfileSystem) (c : ClientRefusalCause) :=
@@ -2276,7 +2291,7 @@ def deliverIngress (m : ProfileSystem) (i : Bool) (generation : Nat)
     | some s =>
       let (s', refusal?) := applyTiedResponse s r ev m.wallNow
       let result := settleClaim s' ev m.wallNow
-      let m1 := { m with slots := fun k => if k == i then some result else m.slots k }
+      let m1 := { m with slotTable := setSlot m.slotTable i result }
       match refusal? with
       | none => m1
       | some cause => refuse m1 cause
@@ -2284,12 +2299,12 @@ def deliverIngress (m : ProfileSystem) (i : Bool) (generation : Nat)
 /-- Runtime events on `ProfileSystem`. -/
 inductive ProfileEvent where
   /-- Allocate an empty slot or reuse a terminal slot after lease and owner release. -/
-  | invoke (index : Bool) (i : Invocation) (expectedPeer : Option PeerTie := none)
+  | invoke (index : Nat) (i : Invocation) (expectedPeer : Option PeerTie := none)
       (binding : Binding := {})
   /-- The binding completed return of a previously submitted whole frame. -/
   | returnFrame (ticket : Nat)
   /-- Execute a caller/lifecycle slot action (never a response arrival). -/
-  | act (index : Bool) (generation : Nat) (a : ProfileAction)
+  | act (index : Nat) (generation : Nat) (a : ProfileAction)
   /-- Deadline timer wakeup: only the step's strict expiry applies (no expiry at `wall = D`). -/
   | closeDue
   /-- Register method handler. -/
@@ -2299,7 +2314,7 @@ inductive ProfileEvent where
   /-- Complete the active server handler and record sent/unsent answer. -/
   | serverComplete (result : Finish) (reverseCanSend : Bool := true)
   /-- Single external response arrival path through `deliverIngress`. -/
-  | deliver (index : Bool) (generation : Nat) (ev : ArrivalEvidence)
+  | deliver (index : Nat) (generation : Nat) (ev : ArrivalEvidence)
 
 /-- Advance the profile system at raw dual clock sample `raw`.
 The sample is first normalized (`ClockSample.normalize`): a monotonic value that steps back is a
@@ -2320,7 +2335,7 @@ def stepProfile (m : ProfileSystem) (raw : ClockSample) (e : ProfileEvent) : Pro
         let s := beginProfileCall t.next (2 * t.next) w args expPeer binding
         { t with
           next := t.next + 1
-          slots := fun k => if k == i then some s else t.slots k }
+          slotTable := setSlot t.slotTable i s }
       else { t with refusals := t.refusals ++ [.resourceExhausted] }
   | .act i gen a =>
     match t.slots i with
@@ -2331,7 +2346,7 @@ def stepProfile (m : ProfileSystem) (raw : ClockSample) (e : ProfileEvent) : Pro
         | none => driveProfileUnclocked s gen a
       let transmit := !s.sent && s'.sent
       { t with
-        slots := fun k => if k == i then some s' else t.slots k
+        slotTable := setSlot t.slotTable i s'
         traffic := t.traffic ++ (if transmit then s'.request.toList else []) }
   | .closeDue => t
   | .register u k =>

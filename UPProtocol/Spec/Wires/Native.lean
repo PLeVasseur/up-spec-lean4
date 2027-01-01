@@ -576,9 +576,8 @@ def matchesWriter (a : Agreement) (w : Writer) : Bool :=
 inside the available and initialized bytes, even for a present zero-byte value (
 `req~wire-native-zero-size-present-payload~1`, `req~binding-lending-empty-frame-non-null~1`).
 It checks no alignment: the outer payload address is checked against `A` on the Value branch
-only, and a copy route checks its own storage (`req~wire-native-agreement~3`). The agreement
-argument is kept for call-site stability. -/
-def storageOK (_a : Agreement) (f : Frame) : Bool :=
+only, and a copy route checks its own storage (`req~wire-native-agreement~3`). -/
+def storageOK (f : Frame) : Bool :=
   let n := f.packet.bytes.length
   f.packet.present && decide (f.base ≠ 0 ∧ n ≤ f.capacity ∧ n ≤ f.initialized)
 
@@ -680,7 +679,7 @@ def precopy (m : Mode) (a : Agreement) (f : Frame) : Except Refusal AdmittedExte
   if header m = 0 then
     if !pkt.present then throw .missingPayload
     if pkt.encoding != a.encoding then throw .encoding
-  if !storageOK a f || !permitted a.path a f then throw .storage
+  if !storageOK f || !permitted a.path a f then throw .storage
   let some x := admittedExtent m a pkt.bytes.length | throw .length
   if x = .value then valueIdentity m a f
   return x

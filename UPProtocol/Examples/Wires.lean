@@ -1451,7 +1451,7 @@ private def failure {α : Type} : Except Rpc.Failure α → Option Rpc.Failure
   | .ok _ => none
 
 private def deliver (t : Replay.Table) (a : Replay.Arrival) :=
-  receiveValue composition t a 0xf003 true true
+  receiveValueChecked composition t a 0xf003 true true
 private def first := deliver (table id04Key id04Src) (arrival 4 [1,0,0,0,7])
 private def forward := deliver first.receipt.table (arrival 6 [8])
 private def late := deliver forward.receipt.table (arrival 5 [])
@@ -1826,7 +1826,7 @@ private def outcomeOf (r : Reply) := (emptyResult r).result.bind Except.toOption
   let d := {composition with kind := Replay.incoming key}
   let t := table key src
   let a : Replay.Arrival := ⟨src,[],true,true⟩
-  let test := fun x id b => (receiveValue d t x id b true).charge
+  let test := fun x id b => (receiveValueChecked d t x id b true).charge
   test a 0xf003 false == some (Rpc.debit key .unprotected) &&
   test a 0 true == some (Rpc.debit key .unprotected) &&
   test a 0xf003 true == some (Rpc.debit key (.wire .corrupt)) &&
@@ -1891,9 +1891,9 @@ private def nativeOnly : Agreement :=
 #guard reservation composition == 20000
 #guard reservation {composition with routeBound := 100} == 100
 -- A minimum-only writer fits exactly 52 bytes. At the cap the bad CRC reaches integrity.
-#guard (receiveValue (ceil {composition with inner := bytesContractUpTo counted 0} 52) nonuniform
+#guard (receiveValueChecked (ceil {composition with inner := bytesContractUpTo counted 0} 52) nonuniform
   ⟨id04Src,List.replicate 53 0,true,true⟩ 0xf003 true true).receipt.stage == .encoding
-#guard (receiveValue (ceil {composition with inner := bytesContractUpTo counted 0} 52) nonuniform
+#guard (receiveValueChecked (ceil {composition with inner := bytesContractUpTo counted 0} 52) nonuniform
   ⟨id04Src,List.replicate 52 0,true,true⟩ 0xf003 true true).receipt.stage == .integrity .corrupt
 #guard !Serialized.setup (ceil composition 0)
 #guard !Serialized.setup (ceil {composition with inner := bytesContractUpTo counted 0} 51)
@@ -1901,10 +1901,11 @@ private def nativeOnly : Agreement :=
 #guard (let d := ceil {composition with inner := bytesContractUpTo counted 0} 52
         let a := arrival 4 [0,0,0,0]
         a.payload.length == 52 &&
-          (receiveValue d nonuniform a 0xf003 true true).readback.bind Except.toOption == some [])
+          (receiveValueChecked d nonuniform a 0xf003 true true).readback.bind Except.toOption ==
+            some [])
 -- The checked receive tests the inner input bound before its decoder on a committed frame. With
--- no read heap an entered decoder reports `.allocationFailed`, as the held `receiveValue` does;
--- over the bound the decoder is not entered and the frame is `.invalidInput`, charged once.
+-- no read heap an entered decoder reports `.allocationFailed`; over the bound the decoder is
+-- not entered and the frame is `.invalidInput`, charged once.
 #guard (let d := ceil {composition with inner := {bytesContractUpTo counted 0 with
           maxInput := some 4}} 52
         let a := arrival 4 [0,0,0,0]
@@ -1916,11 +1917,9 @@ private def nativeOnly : Agreement :=
         let a := arrival 4 [0,0,0,0]
         let v := receiveValueChecked d nonuniform a 0xf003 true false
         d.branchMax d.inner.effectiveMaxInput == 51 &&
-          (receiveValue d nonuniform a 0xf003 true false).readback.bind failure ==
-            some .allocationFailed &&
           v.readback.bind failure == some .invalidInput &&
           v.charge.map Rpc.Charge.cause == some .invalidInput &&
-          v.receipt.stage == (receiveValue d nonuniform a 0xf003 true false).receipt.stage)
+          v.receipt.stage == (receiptOf nonuniform (ingress d nonuniform a 0xf003 true)).stage)
 #guard !Serialized.setup {composition with routeBound := 51}
 #guard Serialized.setup (ceil {emptyRows with kind := .topic} 32)
 #guard !Serialized.setup (ceil {emptyRows with kind := .response} 32)
@@ -1945,7 +1944,7 @@ private def retry := sendProtected composition failed.1 [1] true
 private def finalAttempt := sendProtected composition {sender with next := 2^48 - 1} [] false
 #guard sendCause finalAttempt.2 == some .allocationFailed
 #guard sendCause (sendProtected composition finalAttempt.1 [] true).2 == some .exhausted
-private def noHeap := receiveValue composition first.receipt.table
+private def noHeap := receiveValueChecked composition first.receipt.table
   (arrival 6 [0,0,0,0]) 0xf003 true false
 #guard noHeap.readback.bind failure == some .allocationFailed
 #guard (noHeap.receipt.table.cells 0x7bf89893).figures.pending == 1
@@ -1991,7 +1990,7 @@ private def xsend := sendProtected xc sender [] true
 #guard Serialized.setup xc && !Serialized.setup {xc with maxExtent := 55}
 #guard sendCause (sendProtected xc sender [] false).2 == some .allocationFailed
 private def xarrival : Replay.Arrival := ⟨id04Src,xsend.2.toOption.getD [],true,true⟩
-#guard (receiveValue xc nonuniform xarrival 0xf005 true true).readback.bind Except.toOption ==
+#guard (receiveValueChecked xc nonuniform xarrival 0xf005 true true).readback.bind Except.toOption ==
   some []
 private def xr := {xc with kind := .response}
 private def xp : Rpc.Packet :=

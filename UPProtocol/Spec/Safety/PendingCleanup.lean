@@ -291,7 +291,7 @@ inductive EndingPathChoice where
   deriving DecidableEq, Repr
 
 /-- A serialized ending declaration excludes all three native work origins independently
-of the existence of a deferred service (`req~ssr-strict-rule-ending-path~2`). -/
+of the existence of a deferred service. -/
 def independentEnding : ExecContext → Bool
   | .nativeWork | .nativeCaused | .nativeShared => false
   | .eligible | .peerFailureSharedHeapNone _ => true

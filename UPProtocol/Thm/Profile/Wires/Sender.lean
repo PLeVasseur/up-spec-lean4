@@ -544,33 +544,27 @@ theorem openBoundSender_ok (role : SendingRole) (sid : Option Nat) (expected st 
 theorem screenRequest_serialized_ok {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (j : Replay.Result) (val : α)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .committed j)
     (hRef : j.refusal = none)
     (hRead : (Serialized.receiveValueBoundedChecked d t a outer present available).readback =
       some (.ok val)) :
     screenRequest t (.serialized d a outer present available) = some (a.payload, none) := by
-  simp [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, hRead]
+  simp [screenRequest, hStage, hRef, hRead]
 
 /-- Serialized `.committed` acceptance whose inner decode fails (`readback = some (.error err)`)
 prescribes the `invalidRow` reply (`⟨1, .invalidArgument, 0⟩`). -/
 theorem screenRequest_serialized_decode_error {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (j : Replay.Result) (err : UPProtocol.Wires.Rpc.Failure)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .committed j)
     (hRef : j.refusal = none)
-    (hRead : (Serialized.receiveValueBounded d t a outer present available).readback =
+    (hRead : (Serialized.receiveValueBoundedChecked d t a outer present available).readback =
       some (.error err)) :
     screenRequest t (.serialized d a outer present available) =
       some (a.payload, some ⟨1, .invalidArgument, 0⟩) := by
-  obtain ⟨e, he⟩ : ∃ e, (Serialized.receiveValueBoundedChecked d t a outer present
-      available).readback = some (.error e) := by
-    by_cases hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput
-    · exact ⟨err, by rw [Serialized.receiveValueBoundedChecked_within _ _ _ _ _ _ hb]; exact hRead⟩
-    · exact ⟨.invalidInput, (Serialized.receiveValueBoundedChecked_over_inner_bound d t a outer
-        present available j hStage hRef (by omega) (fun _ => .error .invalidInput)).1⟩
-  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, he]
+  simp only [screenRequest, hStage, hRef, hRead]
   rfl
 
 /-- A committed, refusal-free serialized request beyond the inner input bound
@@ -579,51 +573,53 @@ decoder, so no relabeled or permissive decoder can turn it into an accepted requ
 theorem screenRequest_serialized_over_inner_bound {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (j : Replay.Result)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .committed j)
     (hRef : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
     screenRequest t (.serialized d a outer present available) =
       some (a.payload, some ⟨1, .invalidArgument, 0⟩) := by
   have he := (Serialized.receiveValueBoundedChecked_over_inner_bound d t a outer present
     available j hStage hRef hb (fun _ => .error .invalidInput)).1
-  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef, he]
+  simp only [screenRequest, hStage, hRef, he]
   rfl
 
 /-- Serialized pre-wire rejection stages (`.unprotected`, `.encoding`, `.membership`, `.ttl`)
 never produce a reply tag. -/
 theorem screenRequest_serialized_prewire_none {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
         .unprotected ∨
-      (Serialized.receiveValueBounded d t a outer present available).receipt.stage = .encoding ∨
-      (Serialized.receiveValueBounded d t a outer present available).receipt.stage = .membership ∨
-      (Serialized.receiveValueBounded d t a outer present available).receipt.stage = .ttl) :
+      (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
+        .encoding ∨
+      (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
+        .membership ∨
+      (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage = .ttl) :
     screenRequest t (.serialized d a outer present available) = none := by
   rcases hStage with h | h | h | h <;>
-    simp [screenRequest, Serialized.receiveValueBoundedChecked_receipt, h]
+    simp [screenRequest, h]
 
 /-- Serialized `.integrity .undeclaredID` prescribes exact `invalidRow` (`⟨1, .invalidArgument,
 0⟩`). -/
 theorem screenRequest_serialized_undeclared_id {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .integrity .undeclaredID) :
     screenRequest t (.serialized d a outer present available) =
       some (a.payload, some ⟨1, .invalidArgument, 0⟩) := by
-  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage]
+  simp only [screenRequest, hStage]
   rfl
 
 /-- Serialized `.integrity f` with `f ≠ .undeclaredID` produces no reply tag. -/
 theorem screenRequest_serialized_other_integrity_none {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (f : Fault) (hNe : f ≠ .undeclaredID)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .integrity f) :
     screenRequest t (.serialized d a outer present available) = none := by
   cases f with
   | undeclaredID => exact absurd rfl hNe
   | corrupt | identityMismatch =>
-    simp [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage]
+    simp [screenRequest, hStage]
 
 /-- Serialized `.committed` replay refusal pins every arm of `refusedTag`: `.silent → none`,
 `.invalidArgument → ⟨1, .invalidArgument, 0⟩`, `.control true k → ⟨2, .aborted, k⟩`, and
@@ -631,7 +627,7 @@ theorem screenRequest_serialized_other_integrity_none {α : Type} (t : Rpc.RustT
 theorem screenRequest_serialized_committed_refusal {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
     (j : Replay.Result) (why : Replay.Cause)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .committed j)
     (hRef : j.refusal = some why) :
     let id := field a.payload 0 4
@@ -643,7 +639,7 @@ theorem screenRequest_serialized_committed_refusal {α : Type} (t : Rpc.RustTabl
       | .control true kind => some (a.payload, some ⟨2, .aborted, kind⟩)
       | .control false kind => some (a.payload, some ⟨3, .aborted, kind⟩) := by
   dsimp only
-  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage, hRef]
+  simp only [screenRequest, hStage, hRef]
   change (match Rpc.profileAnswer (t.table.policy (field a.payload 0 4))
         (t.table.cells (field a.payload 0 4)) (stamp a.payload) why with
       | .silent => none
@@ -660,7 +656,7 @@ theorem screenRequest_serialized_committed_refusal {α : Type} (t : Rpc.RustTabl
 `Rpc.profileAnswer` branch. -/
 theorem screenRequest_serialized_contended {α : Type} (t : Rpc.RustTable)
     (d : Serialized.Composition α) (a : Replay.Arrival) (outer : Nat) (present available : Bool)
-    (hStage : (Serialized.receiveValueBounded d t a outer present available).receipt.stage =
+    (hStage : (Serialized.receiveValueBoundedChecked d t a outer present available).receipt.stage =
       .contended) :
     let id := field a.payload 0 4
     let ans := Rpc.profileAnswer (t.table.policy id) (t.table.cells id) (stamp a.payload)
@@ -672,7 +668,7 @@ theorem screenRequest_serialized_contended {α : Type} (t : Rpc.RustTable)
       | .control true kind => some (a.payload, some ⟨2, .aborted, kind⟩)
       | .control false kind => some (a.payload, some ⟨3, .aborted, kind⟩) := by
   dsimp only
-  simp only [screenRequest, Serialized.receiveValueBoundedChecked_receipt, hStage]
+  simp only [screenRequest, hStage]
   change (match Rpc.profileAnswer (t.table.policy (field a.payload 0 4))
         (t.table.cells (field a.payload 0 4)) (stamp a.payload) .contended with
       | .silent => none

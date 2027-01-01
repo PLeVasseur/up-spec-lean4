@@ -77,8 +77,7 @@ sender minimum. Native routes derive their type's size `N`; serialized receive a
 bidirectional routes accept `0` on receive; send-only serialized routes honor any declared
 numeric `senderMin` and default to `0` when unstated (never inventing `1`). For
 bidirectional routes, setup checks `receiveMinimum` and `sendMinimum` separately. -/
-def wireMinimum (w : Wire) (dir : Direction) (_zeroLength : Bool)
-    (senderMin : Option Nat := none) : Nat :=
+def wireMinimum (w : Wire) (dir : Direction) (senderMin : Option Nat := none) : Nat :=
   if dir.hasReceiver then receiveMinimum w else sendMinimum w senderMin
 
 /-- Effective numeric minimum payload length supported by a binding capability, combining
@@ -192,7 +191,7 @@ the route's admitted `effectiveExtents` (using `wireMinimum` for `.bounded` seri
 routes, `exact` for `.single exact`, and `lo` for `.dual lo hi`). -/
 def routeMinimum (r : Route) (dir : Direction) (senderMin : Option Nat := none) : Nat :=
   match r.effectiveExtents with
-  | .bounded => wireMinimum r.wire dir r.zeroLength senderMin
+  | .bounded => wireMinimum r.wire dir senderMin
   | .single exact => exact
   | .dual lo _ => lo
 

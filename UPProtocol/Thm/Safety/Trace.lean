@@ -20,17 +20,17 @@ namespace UPProtocol.Safety
 
 /-- A queued sample can enter only via an authorized offer that passed arrival admission. -/
 theorem queue_source (p : Package) (s : Receiver p) (x : Input) (q : QueuedSample)
-    (stored : (step p s x).next.binding.queued = some q) :
+    (stored : (stepTimely p s x).next.binding.queued = some q) :
     s.binding.queued = some q ∨
       ∃ wall a, x = .offer p.writer q.envelope wall a ∧ arrivalCheck p q.envelope wall = none ∧
         boundaryOK s a = true ∧
         q = (match p.timing.binding with
           | .push => .validatedPush q.envelope
           | .pull _ => .rawPull q.envelope) := by
-  change (move s.binding (planStep p s x).movement).queued = some q at stored
+  change (move s.binding (planStepTimely p s x).movement).queued = some q at stored
   cases x with
   | offer writer sample wall a =>
-    dsimp only [planStep, offerPlan] at stored
+    dsimp only [planStepTimely, offerPlan] at stored
     split at stored
     · exact .inl stored
     split at stored
@@ -47,7 +47,7 @@ theorem queue_source (p : Package) (s : Receiver p) (x : Input) (q : QueuedSampl
       · exact ⟨wall, a, by grind, by grind, by grind⟩
   | take i time busy =>
     left
-    dsimp only [planStep, takePlan] at stored
+    dsimp only [planStepTimely, takePlan] at stored
     split at stored
     · exact stored
     cases hq : s.binding.queued with
@@ -62,7 +62,7 @@ theorem queue_source (p : Package) (s : Receiver p) (x : Input) (q : QueuedSampl
         split at stored <;> simp [move] at stored
   | received i t time busy =>
     left
-    dsimp only [planStep, takePlan] at stored
+    dsimp only [planStepTimely, takePlan] at stored
     split at stored
     · exact stored
     cases hq : s.binding.queued with
@@ -83,17 +83,17 @@ theorem queue_source (p : Package) (s : Receiver p) (x : Input) (q : QueuedSampl
 
 /-- Trace provenance uses the actual prefix of the offer, including its clock evidence. -/
 theorem queued_origin (p : Package) (s : Receiver p) (xs : List Input) (q : QueuedSample)
-    (stored : (run p s xs).binding.queued = some q) :
+    (stored : (runTimely p s xs).binding.queued = some q) :
     s.binding.queued = some q ∨
     ∃ pre post wall a, xs = pre ++ .offer p.writer q.envelope wall a :: post ∧
-      arrivalCheck p q.envelope wall = none ∧ boundaryOK (run p s pre) a = true ∧
+      arrivalCheck p q.envelope wall = none ∧ boundaryOK (runTimely p s pre) a = true ∧
       q = (match p.timing.binding with
         | .push => .validatedPush q.envelope
         | .pull _ => .rawPull q.envelope) := by
   induction xs generalizing s with
   | nil => exact .inl stored
   | cons x xs ih =>
-    rcases ih (step p s x).next stored with prior | later
+    rcases ih (stepTimely p s x).next stored with prior | later
     · rcases queue_source p s x q prior with before | ⟨wall, a, rfl, pass, ok, tag⟩
       · exact .inl before
       · exact .inr ⟨[], xs, wall, a, rfl, pass, ok, tag⟩
@@ -104,7 +104,7 @@ theorem queued_origin (p : Package) (s : Receiver p) (xs : List Input) (q : Queu
 Includes frames kept across multiple polls and rejected offers. -/
 theorem queued_id_bounded (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat} (r : Receiver p) (installed : install b p actual request serial = some r)
-    (xs : List Input) (q : QueuedSample) (queued : (run p r xs).binding.queued = some q) :
+    (xs : List Input) (q : QueuedSample) (queued : (runTimely p r xs).binding.queued = some q) :
     q.envelope.idBytes ≤ q.envelope.metadataWorkBytes ∧
     q.envelope.metadataWorkBytes ≤ p.channel.maxMetadataBytes := by
   obtain ⟨_, _, _, _, _, rfl⟩ := installed_evidence _ _ _ _ _ installed
@@ -114,7 +114,8 @@ theorem queued_id_bounded (b : Boundaries) (p actual : Package) (request : Optio
 
 /-- Any delivered octet used an actual acquired frame and one free owner cell. -/
 theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
-    (busy : Bool) (v : UInt8) (delivered : (step p s (.take i wall busy)).delivered = some v) :
+    (busy : Bool) (v : UInt8)
+    (delivered : (stepTimely p s (.take i wall busy)).delivered = some v) :
     i < p.slots ∧ (s.cells i).stage = .free ∧ ∃ q, s.binding.queued = some q ∧
       q.envelope.outer.size ≤ 32 + p.channel.maxInner ∧
       (match q with
@@ -153,12 +154,12 @@ theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
 theorem delivery_provenance (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat} (r : Receiver p) (installed : install b p actual request serial = some r)
     (xs : List Input) (i : Nat) (wall : Option Nat) (busy : Bool) (v : UInt8)
-    (delivered : (step p (run p r xs) (.take i wall busy)).delivered = some v) :
-    let state := run p r xs
-    let out := step p state (.take i wall busy)
+    (delivered : (stepTimely p (runTimely p r xs) (.take i wall busy)).delivered = some v) :
+    let state := runTimely p r xs
+    let out := stepTimely p state (.take i wall busy)
     ∃ pre post e time a block,
       xs = pre ++ .offer p.writer e time a :: post ∧ arrivalCheck p e time = none ∧
-      boundaryOK (run p r pre) a = true ∧ state.binding.sample = some e ∧
+      boundaryOK (runTimely p r pre) a = true ∧ state.binding.sample = some e ∧
       preflight p.channel e = none ∧ expiry e wall = none ∧ protection p.channel e = none ∧
       expectedId p.channel e = some p.channel.dataId ∧ parseBlock e.outer = some block ∧
       checkBlock p.channel.dataId p.channel.dataId e.outer.size block = none ∧
@@ -171,7 +172,7 @@ theorem delivery_provenance (b : Boundaries) (p actual : Package) (request : Opt
   rcases queued_origin _ _ _ _ queued with empty | origin
   · contradiction
   obtain ⟨pre, post, time, a, input, adm, recorded, tag⟩ := origin
-  have hSample : (run p { instanceId := serial } xs).binding.sample = some q.envelope := by
+  have hSample : (runTimely p { instanceId := serial } xs).binding.sample = some q.envelope := by
     simp [BindingQueue.sample, queued]
   cases q with
   | validatedPush e =>
@@ -208,9 +209,10 @@ theorem delivery_provenance (b : Boundaries) (p actual : Package) (request : Opt
 /-- Inspection charges reflect the actual extent and mode-appropriate metadata work on the
 successful take path. -/
 theorem delivery_charge (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
-    (busy : Bool) (v : UInt8) (delivered : (step p s (.take i wall busy)).delivered = some v) :
+    (busy : Bool) (v : UInt8)
+    (delivered : (stepTimely p s (.take i wall busy)).delivered = some v) :
     ∃ q, s.binding.queued = some q ∧
-      (step p s (.take i wall busy)).cost = charge p.costs (match q with
+      (stepTimely p s (.take i wall busy)).cost = charge p.costs (match q with
         | .validatedPush e => ⟨2, e.outer.size, e.idBytes⟩
         | .rawPull e => ⟨2, e.outer.size, e.metadataWorkBytes⟩) := by
   obtain ⟨slot, free, q, held, bound, modeOk⟩ := take_source _ _ _ _ _ _ delivered
@@ -219,12 +221,12 @@ theorem delivery_charge (p : Package) (s : Receiver p) (i : Nat) (wall : Option 
   | validatedPush e =>
     dsimp only [QueuedSample.envelope] at bound
     obtain ⟨ttl, prot, _⟩ := takeSample_accepted_checks _ _ _ _ _ _ modeOk.2
-    simp [step, planStep, commit, takePlan, Nat.not_le.mpr slot, free, held,
+    simp [stepTimely, planStepTimely, commitTimely, takePlan, Nat.not_le.mpr slot, free, held,
       Nat.not_lt.mpr bound, Nat.not_lt.mpr modeOk.1, Plan.work, pushIdWork,
       takeSampleTrace, takeSampleCore, stagesOfCounts, ttl, prot]
   | rawPull e =>
     dsimp only [QueuedSample.envelope] at bound
-    simp [step, planStep, commit, takePlan, Nat.not_le.mpr slot, free, held,
+    simp [stepTimely, planStepTimely, commitTimely, takePlan, Nat.not_le.mpr slot, free, held,
       Nat.not_lt.mpr bound, Nat.not_lt.mpr modeOk.1, Plan.work]
 
 /-- A fresh acquisition with valid bytes remains possible after any excluded prefix. -/
@@ -232,25 +234,25 @@ theorem enabled_after_prefix (p : Package) (serial : Nat) (xs : List (Nat × Env
     (outside : ∀ x ∈ xs, x.1 ≠ p.writer) (e : Envelope) (wall : Option Nat) (v : UInt8)
     (slot : 0 < p.slots) (pass : arrivalCheck p e wall = none)
     (valid : (receive p.channel {} e wall false).value = some v) :
-    let before := run p { instanceId := serial }
+    let before := runTimely p { instanceId := serial }
       (xs.map fun x => .offer x.1 x.2 none ⟨0, serial, 0⟩)
-    let queued := (step p before (.offer p.writer e wall ⟨0, serial, 0⟩)).next
-    (step p queued (.take 0 wall false)).delivered = some v := by
-  let before := run p { instanceId := serial }
+    let queued := (stepTimely p before (.offer p.writer e wall ⟨0, serial, 0⟩)).next
+    (stepTimely p queued (.take 0 wall false)).delivered = some v := by
+  let before := runTimely p { instanceId := serial }
     (xs.map fun x => .offer x.1 x.2 none ⟨0, serial, 0⟩)
   have keep (ys : List (Nat × Envelope)) (s : Receiver p)
       (off : ∀ x ∈ ys, x.1 ≠ p.writer) :
-      let state := run p s (ys.map fun x => .offer x.1 x.2 none ⟨0, serial, 0⟩)
+      let state := runTimely p s (ys.map fun x => .offer x.1 x.2 none ⟨0, serial, 0⟩)
       state.binding = s.binding ∧ state.monitor = s.monitor ∧ state.lastBoundary = s.lastBoundary ∧
         state.history = s.history ∧ state.cells = s.cells := by
     induction ys generalizing s with
     | nil => exact ⟨rfl, rfl, rfl, rfl, rfl⟩
     | cons a ys ih =>
       have other := off a (by simp)
-      have rest := ih (step p s (.offer a.1 a.2 none ⟨0, serial, 0⟩)).next
+      have rest := ih (stepTimely p s (.offer a.1 a.2 none ⟨0, serial, 0⟩)).next
         (fun x hx => off x (by simp [hx]))
-      simpa [run, step, planStep, offerPlan, other, commit, track, Plan.emitted,
-        Movement.boundary, move, applyUpdate] using rest
+      simpa [runTimely, stepTimely, planStepTimely, offerPlan, other, commitTimely, trackTimely,
+        Plan.emitted, Movement.boundary, move, applyUpdate] using rest
   have unchanged := keep xs { instanceId := serial } outside
   have empty : before.binding = {} := unchanged.1
   have start : before.monitor = enterMonitor 0 := unchanged.2.1
@@ -272,30 +274,30 @@ theorem enabled_after_prefix (p : Package) (serial : Nat) (xs : List (Nat × Env
     simpa [receive, receiveCore, hPre, hFst] using valid
   have hFits := arrival_fits p e wall pass
   have hPass : (arrivalCheckTrace p e wall).1 = none := pass
-  let q := (step p before (.offer p.writer e wall ⟨0, serial, 0⟩)).next
+  let q := (stepTimely p before (.offer p.writer e wall ⟨0, serial, 0⟩)).next
   cases hB : p.timing.binding with
   | push =>
     apply (enabled_delivery p q 0 (.validatedPush e) wall false v slot _ _ hFits.1 hFits.2 _).1
-    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, applyUpdate, free,
+    · simp [q, stepTimely, planStepTimely, offerPlan, hPass, good, empty, commitTimely,
+        applyUpdate, free, BindingQueue.sample]
+    · simp [q, stepTimely, planStepTimely, offerPlan, hPass, good, empty, commitTimely, move, hB,
         BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, move, hB,
-        BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, hist, hTakeVal,
-        BindingQueue.sample]
+    · simp [q, stepTimely, planStepTimely, offerPlan, hPass, good, empty, commitTimely, hist,
+        hTakeVal, BindingQueue.sample]
   | pull b =>
     apply (enabled_delivery p q 0 (.rawPull e) wall false v slot _ _ hFits.1 hFits.2 _).1
-    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, applyUpdate, free,
+    · simp [q, stepTimely, planStepTimely, offerPlan, hPass, good, empty, commitTimely,
+        applyUpdate, free, BindingQueue.sample]
+    · simp [q, stepTimely, planStepTimely, offerPlan, hPass, good, empty, commitTimely, move, hB,
         BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, move, hB,
-        BindingQueue.sample]
-    · simp [q, step, planStep, offerPlan, hPass, good, empty, commit, hist, valid,
+    · simp [q, stepTimely, planStepTimely, offerPlan, hPass, good, empty, commitTimely, hist, valid,
         BindingQueue.sample]
 
 /-- Either overflow policy commits exactly one credit at the boundary. Push emits at
 delivery. Pull leaves a timestamp for reporting, even if the frame is discarded. -/
 theorem offer_recording (p : Package) (s : Receiver p) (e : Envelope) (wall : Option Nat)
     (a : QueueArrival) (pass : arrivalCheck p e wall = none) (valid : boundaryOK s a) :
-    let out := step p s (.offer p.writer e wall a)
+    let out := stepTimely p s (.offer p.writer e wall a)
     out.next.binding.acquired = s.binding.acquired + 1 ∧ out.next.lastBoundary = a.actual ∧
     out.refusal = none ∧
     (p.timing.binding = .push →
@@ -305,10 +307,11 @@ theorem offer_recording (p : Package) (s : Receiver p) (e : Envelope) (wall : Op
   have hPass : (arrivalCheckTrace p e wall).1 = none := pass
   have credit := (of_decide_eq_true (Bool.and_eq_true_iff.mp valid).1 :
     a.instanceId = s.instanceId ∧ a.occurrence = s.binding.acquired).2
-  dsimp only [step, planStep, offerPlan, commit]
+  dsimp only [stepTimely, planStepTimely, offerPlan, commitTimely]
   simp only [hPass, valid, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ite_false]
   split <;> cases hb : p.timing.binding <;>
-    simp [track, move, reportStatus, Plan.emitted, Movement.boundary, updateReports, hb, credit]
+    simp [trackTimely, move, reportStatus, Plan.emitted, Movement.boundary, updateReports, hb,
+      credit]
   all_goals intro h; simp [h]
 
 private theorem take_no_evidence (p : Package) (s : Receiver p) (i : Nat)
@@ -320,12 +323,12 @@ private theorem take_no_evidence (p : Package) (s : Receiver p) (i : Nat)
 
 /-- Only an admitted, authorized offer at its actual tick can create a queue credit. -/
 theorem boundary_source (p : Package) (s : Receiver p) (x : Input) (t : Nat)
-    (event : (planStep p s x).movement.boundary = some t) :
+    (event : (planStepTimely p s x).movement.boundary = some t) :
     ∃ e wall a, x = .offer p.writer e wall a ∧ arrivalCheck p e wall = none ∧
       boundaryOK s a ∧ a.actual = t := by
   cases x with
   | offer w e wall a =>
-    dsimp only [planStep, offerPlan] at event
+    dsimp only [planStepTimely, offerPlan] at event
     split at event
     · contradiction
     split at event
@@ -340,22 +343,22 @@ theorem boundary_source (p : Package) (s : Receiver p) (x : Input) (t : Nat)
 
 /-- Trace provenance for a report credit, including frames already taken or discarded. -/
 theorem pending_origin (p : Package) (s : Receiver p) (xs : List Input) (i t : Nat)
-    (pending : (run p s xs).pendingReport i = some t) :
+    (pending : (runTimely p s xs).pendingReport i = some t) :
     s.pendingReport i = some t ∨
     ∃ pre post e wall a, xs = pre ++ .offer p.writer e wall a :: post ∧
-      arrivalCheck p e wall = none ∧ boundaryOK (run p s pre) a ∧
+      arrivalCheck p e wall = none ∧ boundaryOK (runTimely p s pre) a ∧
       a.occurrence = i ∧ a.actual = t := by
   induction xs generalizing s with
   | nil => exact .inl pending
   | cons x xs ih =>
-    rcases ih (step p s x).next pending with here | later
+    rcases ih (stepTimely p s x).next pending with here | later
     · by_cases old : s.pendingReport i = some t
       · exact .inl old
-      change updateReports p s (planStep p s x) i = some t at here
-      have added : (planStep p s x).movement.boundary = some t ∧ i = s.binding.acquired := by
-        cases hb : (planStep p s x).movement.boundary with
+      change updateReports p s (planStepTimely p s x) i = some t at here
+      have added : (planStepTimely p s x).movement.boundary = some t ∧ i = s.binding.acquired := by
+        cases hb : (planStepTimely p s x).movement.boundary with
         | none =>
-          cases hr : (planStep p s x).report <;>
+          cases hr : (planStepTimely p s x).report <;>
             simp [updateReports, hb, hr, old] at here
         | some tick =>
           by_cases pull : p.timing.binding = .pull true
@@ -375,13 +378,13 @@ theorem pending_origin (p : Package) (s : Receiver p) (xs : List Input) (i t : N
 /-- Every accepted report on an installation has an actual offer in its trace prefix. -/
 theorem report_provenance (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat} (r : Receiver p) (ok : install b p actual request serial = some r)
-    (xs : List Input) (a : QueueReport) (valid : reportOK p (run p r xs) a) :
+    (xs : List Input) (a : QueueReport) (valid : reportAccepted p (runTimely p r xs) a) :
     ∃ pre post e wall, xs = pre ++
       .offer p.writer e wall ⟨a.actual, a.instanceId, a.occurrence⟩ :: post ∧
       arrivalCheck p e wall = none ∧
-      boundaryOK (run p r pre) ⟨a.actual, a.instanceId, a.occurrence⟩ := by
+      boundaryOK (runTimely p r pre) ⟨a.actual, a.instanceId, a.occurrence⟩ := by
   obtain ⟨_, _, _, _, _, rfl⟩ := installed_evidence _ _ _ _ _ ok
-  simp only [reportOK, freshCredit, Bool.and_eq_true, decide_eq_true_eq] at valid
+  simp only [reportAccepted, freshCredit, Bool.and_eq_true, decide_eq_true_eq] at valid
   rcases pending_origin _ _ _ _ _ valid.1.2.2.2 with empty | origin
   · contradiction
   obtain ⟨pre, post, e, wall, event, eq, pass, vetted, credit, tick⟩ := origin
@@ -398,105 +401,118 @@ theorem report_provenance (b : Boundaries) (p actual : Package) (request : Optio
 /-- Even a malformed or replayed report performs only fixed work and no queue or owner
 operation. It cannot manufacture a second loss for a previously discarded frame. -/
 theorem report_preserves_queue (p : Package) (s : Receiver p) (a : QueueReport) :
-    let out := step p s (.report a)
+    let out := stepTimely p s (.report a)
     out.next.binding = s.binding ∧ out.next.cells = s.cells ∧ out.loss = none ∧
     out.next.losses = s.losses ∧ out.cost = charge p.costs {} := by
   refine ⟨rfl, rfl, ?_, ?_, rfl⟩
-  · simp only [step, planStep, commit, lossEvent]
+  · simp only [stepTimely, planStepTimely, commitTimely, lossEvent]
     split <;> first | rfl | split <;> rfl
   · funext key
-    simp only [step, planStep, commit, lossEvent, book]
+    simp only [stepTimely, planStepTimely, commitTimely, lossEvent, book]
     split <;> first | rfl | split <;> rfl
 
 /-- Consume exactly the pending tick being emitted. Latency and reordering are diagnostics. -/
 theorem report_recording (p : Package) (s : Receiver p) (a : QueueReport)
-    (valid : reportOK p s a) :
-    let out := step p s (.report a)
-    out.next.monitor = recordReport p.timing ceiling s.monitor a.toArrival false ∧
+    (valid : reportAccepted p s a) :
+    let out := stepTimely p s (.report a)
+    out.next.monitor = recordDelayedReport p.timing ceiling s.monitor a.toArrival false ∧
     out.next.lastActual = a.actual ∧ out.next.pendingReport a.occurrence = none ∧
     out.reporting = some ⟨lateReport p.timing a.toArrival, decide (a.actual < s.lastActual)⟩ ∧
     out.refusal = none ∧ ∀ i, i ≠ a.occurrence → out.next.pendingReport i = s.pendingReport i := by
-  simp [step, planStep, valid, commit, track, Plan.emitted, Movement.boundary, updateReports,
-    reportStatus]
+  simp [stepTimely, planStepTimely, valid, commitTimely, trackTimely, Plan.emitted,
+    Movement.boundary, updateReports, reportStatus]
   grind
 
 /-- Invalid evidence causes no monitor event and does not consume another credit. -/
 theorem stale_credit_suppressed (p : Package) (s : Receiver p) (a : QueueReport)
     (stale : freshCredit s a = false) :
-    let out := step p s (.report a)
+    let out := stepTimely p s (.report a)
     out.refusal = some .staleReport ∧ out.next.monitor = s.monitor ∧
     out.next.pendingReport = s.pendingReport ∧ out.reporting = none ∧ out.loss = none := by
-  simp [step, planStep, reportOK, stale, commit, track, Plan.emitted, Movement.boundary,
-    updateReports, reportStatus, lossEvent, refusalLoss]
+  simp [stepTimely, planStepTimely, reportAccepted, stale, commitTimely, trackTimely, Plan.emitted,
+    Movement.boundary, updateReports, reportStatus, lossEvent, refusalLoss]
 
 /-- No later offer, take or report can restore a spent credit, even with altered timestamps. -/
 theorem credit_consumed (p : Package) (s : Receiver p) (a : QueueReport)
-    (valid : reportOK p s a) (xs : List Input) :
-    let state := run p (step p s (.report a)).next xs
+    (valid : reportAccepted p s a) (xs : List Input) :
+    let state := runTimely p (stepTimely p s (.report a)).next xs
     ∀ later : Arrival, freshCredit state { a with toArrival := later } = false := by
   have gone (start : Receiver p) (ys : List Input)
       (prior : a.occurrence < start.binding.acquired)
       (spent : start.pendingReport a.occurrence = none) :
-      (run p start ys).pendingReport a.occurrence = none := by
+      (runTimely p start ys).pendingReport a.occurrence = none := by
     induction ys generalizing start with
     | nil => exact spent
     | cons y ys ih =>
-      apply ih (step p start y).next
-      · change _ < (move start.binding (planStep p start y).movement).acquired
-        cases (planStep p start y).movement <;> simp [move] <;> omega
-      · change updateReports p start (planStep p start y) _ = none
-        cases hb : (planStep p start y).movement.boundary with
+      apply ih (stepTimely p start y).next
+      · change _ < (move start.binding (planStepTimely p start y).movement).acquired
+        cases (planStepTimely p start y).movement <;> simp [move] <;> omega
+      · change updateReports p start (planStepTimely p start y) _ = none
+        cases hb : (planStepTimely p start y).movement.boundary with
         | none =>
-          cases hr : (planStep p start y).report <;> simp [updateReports, hb, hr, spent]
+          cases hr : (planStepTimely p start y).report <;> simp [updateReports, hb, hr, spent]
         | some t =>
           by_cases pull : p.timing.binding = .pull true <;>
             simp [updateReports, hb, pull, Nat.ne_of_lt prior, spent]
   have spent := (report_recording p s a valid).2.2.1
-  simp only [reportOK, freshCredit, Bool.and_eq_true, decide_eq_true_eq] at valid
-  have absent := gone (step p s (.report a)).next xs valid.1.2.2.1 spent
+  simp only [reportAccepted, freshCredit, Bool.and_eq_true, decide_eq_true_eq] at valid
+  have absent := gone (stepTimely p s (.report a)).next xs valid.1.2.2.1 spent
   intro state later
   simp [state, freshCredit, absent]
 
 private theorem validated_emission (p : Package) (s : Receiver p) (x : Input) (a : Arrival)
-    (emitted : (planStep p s x).emitted p = some a) :
-    a.actual ≤ a.recorded ∧ s.monitor.now ≤ a.recorded := by
+    (emitted : (planStepTimely p s x).emitted p = some a) :
+    a.actual ≤ a.recorded ∧
+      ((planStepTimely p s x).movement.boundary = none →
+        ∃ b, (planStepTimely p s x).report = some b ∧ b.toArrival = a) := by
   unfold Plan.emitted at emitted
   split at emitted
   · next t h =>
       obtain ⟨_, _, event, _, _, ok, rfl⟩ := boundary_source _ _ _ _ h
       split at emitted
       · cases emitted
-        simp only [boundaryOK, Bool.and_eq_true, decide_eq_true_eq] at ok
-        exact ⟨Nat.le_refl _, ok.2.2⟩
+        exact ⟨Nat.le_refl _, fun hnone => absurd hnone (by simp [h])⟩
       · contradiction
-  · cases x with
-    | report b =>
-      dsimp only [planStep] at emitted
-      split at emitted
-      · next ok =>
-          cases emitted
-          simp only [reportOK, Bool.and_eq_true, decide_eq_true_eq] at ok
-          exact ⟨ok.2.2.1, ok.2.1⟩
-      · contradiction
-    | offer w e wall b =>
-      dsimp only [planStep, offerPlan] at emitted
-      repeat' first | contradiction | split at emitted
-    | take i wall busy | received i _ wall busy =>
-      change (takePlan p s i wall busy).report.map _ = some a at emitted
-      rw [(take_no_evidence p s i wall busy).2] at emitted
-      contradiction
-    | _ => contradiction
+  · next hnone =>
+      cases x with
+      | report b =>
+        dsimp only [planStepTimely] at emitted ⊢
+        split at emitted
+        · next ok =>
+            cases emitted
+            have hok : reportAccepted p s b = true := ok
+            simp only [reportAccepted, Bool.and_eq_true, decide_eq_true_eq] at ok
+            exact ⟨ok.2.1, fun _ => ⟨b, by simp [hok], rfl⟩⟩
+        · contradiction
+      | offer w e wall b =>
+        dsimp only [planStepTimely, offerPlan] at emitted
+        repeat' first | contradiction | split at emitted
+      | take i wall busy | received i _ wall busy =>
+        change (takePlan p s i wall busy).report.map _ = some a at emitted
+        rw [(take_no_evidence p s i wall busy).2] at emitted
+        contradiction
+      | _ => contradiction
 
-/-- A valid push delivery or pull emission resets the gap once, including overflow. -/
+/-- A valid push delivery or ordered pull emission resets the gap once, including overflow. -/
 theorem arrival_recorded (p : Package) (s : Receiver p) (x : Input) (a : Arrival)
-    (emitted : (planStep p s x).emitted p = some a) :
-    let after := (step p s x).next
+    (emitted : (planStepTimely p s x).emitted p = some a)
+    (ordered : s.monitor.now ≤ a.recorded) :
+    let after := (stepTimely p s x).next
     after.monitor.origin = a.recorded ∧ after.lastActual = a.actual ∧
       after.monitor.serial = s.monitor.serial + 1 ∧ after.monitor.credited = false := by
-  obtain ⟨stamp, ordered⟩ := validated_emission _ _ _ _ emitted
+  obtain ⟨stamp, hpull⟩ := validated_emission _ _ _ _ emitted
   have timing := report_recorded_at_emission p.timing ceiling s.monitor a false stamp ordered
-  simp only [step, commit, track, emitted]
-  exact ⟨timing.2.1, trivial, timing.1, timing.2.2.2⟩
+  simp only [stepTimely, commitTimely, trackTimely]
+  cases hb : (planStepTimely p s x).movement.boundary with
+  | none =>
+    obtain ⟨b, hr, hto⟩ := hpull hb
+    subst hto
+    simp only [hr]
+    rw [recordDelayedReport_eq_recordReport _ _ _ _ _ ordered]
+    exact ⟨timing.2.1, trivial, timing.1, timing.2.2.2⟩
+  | some t =>
+    simp only [emitted]
+    exact ⟨timing.2.1, trivial, timing.1, timing.2.2.2⟩
 
 /-- (`req~ssr-qos-deadline~4`): a push frame refused before reaching the queue (e.g., already
 expired at route-arrival TTL check) has not arrived and leaves the deadline monitor gap origin,
@@ -507,7 +523,7 @@ theorem prequeue_expiry_no_arrival (p : Package) (s : Receiver p) (e : Envelope)
     (hPush : p.timing.binding = .push)
     (hPre : preflight p.channel e = none)
     (hExp : expiry e wall = some .expired) :
-    let out := step p s (.offer p.writer e wall a)
+    let out := stepTimely p s (.offer p.writer e wall a)
     out.refusal = some .expired ∧
     out.next.monitor = s.monitor ∧
     out.next.lastActual = s.lastActual ∧
@@ -517,24 +533,25 @@ theorem prequeue_expiry_no_arrival (p : Package) (s : Receiver p) (e : Envelope)
   have hRef := ingress_refused p s e wall a .expired hBad
   refine ⟨hRef.1, hRef.2.2.1, ?_, hRef.2.1⟩
   have hTr : (arrivalCheckTrace p e wall).1 = some .expired := hBad
-  simp [step, planStep, offerPlan, hTr, commit, track, Plan.emitted, Movement.boundary]
+  simp [stepTimely, planStepTimely, offerPlan, hTr, commitTimely, trackTimely, Plan.emitted,
+    Movement.boundary]
 
 /-- The receiver's actual sequence of competing service opportunities realizes the gap fold. -/
 theorem probes_agree (p : Package) (s : Receiver p) (xs : List Probe) :
-    (run p s (xs.map fun x => .observe (.probe x))).monitor =
+    (runTimely p s (xs.map fun x => .observe (.probe x))).monitor =
       silent p.timing ceiling s.monitor xs := by
   induction xs generalizing s with
   | nil => rfl
-  | cons x xs ih => exact ih (step p s (.observe (.probe x))).next
+  | cons x xs ih => exact ih (stepTimely p s (.observe (.probe x))).next
 
 /-- Service is an explicit sequence of actions on the same receiver. -/
 theorem service_agrees (p : Package) (s : Receiver p) (xs : List Probe) (path : Service) :
-    (run p s (scheduledInputs xs s.monitor.serial path)).monitor =
+    (runTimely p s (scheduledInputs xs s.monitor.serial path)).monitor =
       serve p.timing ceiling (silent p.timing ceiling s.monitor xs) path := by
-  let prior := run p s (xs.map fun x => .observe (.probe x))
+  let prior := runTimely p s (xs.map fun x => .observe (.probe x))
   have serial := (silent_invariant p.timing ceiling s.monitor xs).2.1
   rw [← probes_agree] at serial ⊢
-  unfold run scheduledInputs
+  unfold runTimely scheduledInputs
   rw [List.foldl_append]
   have same : prior.monitor.serial = s.monitor.serial := serial
   rw [← same]
@@ -545,21 +562,23 @@ Recording a valid report alone establishes neither premise. -/
 theorem installed_reaction (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat} (r : Receiver p) (ok : install b p actual request serial = some r)
     (xs : List Input) (x : Input) (a : Arrival)
-    (emitted : (planStep p (run p r xs) x).emitted p = some a)
+    (emitted : (planStepTimely p (runTimely p r xs) x).emitted p = some a)
+    (orderedReport : (runTimely p r xs).monitor.now ≤ a.recorded)
     (latency : a.recorded ≤ a.actual + p.timing.latency) (j : Nat)
     (finite : p.timing.publication = some j)
     (checks : List Probe) (paths : Service → Prop) (path : Service)
     (contract : ∀ q, paths q → scheduled p.timing p.budget a.recorded j q)
     (selected : paths path)
     (ordered : (silent p.timing ceiling
-      (step p (run p r xs) x).next.monitor checks).now ≤ path.check) :
-    let after := (step p (run p r xs) x).next
-    ∃ done, (run p after (scheduledInputs checks after.monitor.serial path)).monitor.reacted =
-      some done ∧ done ≤ a.actual + p.budget.ftti := by
-  let state := run p r xs
-  let after := (step p state x).next
+      (stepTimely p (runTimely p r xs) x).next.monitor checks).now ≤ path.check) :
+    let after := (stepTimely p (runTimely p r xs) x).next
+    ∃ done,
+      (runTimely p after (scheduledInputs checks after.monitor.serial path)).monitor.reacted =
+        some done ∧ done ≤ a.actual + p.budget.ftti := by
+  let state := runTimely p r xs
+  let after := (stepTimely p state x).next
   have fit := (freedom_from_interference b p actual request r xs (.service 0) ok).reaction
-  obtain ⟨origin, _, _, fresh⟩ := arrival_recorded p state x a emitted
+  obtain ⟨origin, _, _, fresh⟩ := arrival_recorded p state x a emitted orderedReport
   have start : after.monitor.origin = a.recorded := origin
   have timely : after.monitor.origin ≤ a.actual + p.timing.latency := by
     rw [start]
@@ -586,28 +605,29 @@ theorem reinstall_fresh (b : Boundaries) (p actual : Package) (request : Option 
 /-- Even equal generation, slot and partition cannot authorize a different installation. -/
 theorem foreign_token (p : Package) (s : Receiver p) (t : Token)
     (foreign : t.pool.instanceId ≠ s.instanceId) (outcome : Outcome) :
-    (step p s (.submit t)).status = some .rejected ∧
-    (step p s (.forget t)).status = some .rejected ∧
-    (step p s (.complete t outcome)).status = some .rejected ∧
-    (step p s (.submit t)).next.cells = s.cells := by
+    (stepTimely p s (.submit t)).status = some .rejected ∧
+    (stepTimely p s (.forget t)).status = some .rejected ∧
+    (stepTimely p s (.complete t outcome)).status = some .rejected ∧
+    (stepTimely p s (.submit t)).next.cells = s.cells := by
   have mismatch : token (poolId p s.instanceId) t.index (s.cells t.index) ≠ t := by
     intro eq
     exact foreign (congrArg (fun u : Token => u.pool.instanceId) eq).symm
   by_cases slot : t.index < p.slots
-  · simp [step, planStep, commit, applyUpdate, updatePool, slot, stepCell, mismatch]
+  · simp [stepTimely, planStepTimely, commitTimely, applyUpdate, updatePool, slot, stepCell,
+      mismatch]
     funext j
     split <;> simp_all
-  · simp [step, planStep, commit, applyUpdate, updatePool, slot]
+  · simp [stepTimely, planStepTimely, commitTimely, applyUpdate, updatePool, slot]
 
 /-- Only an explicit service action can initiate destruction in the matching cell. -/
 theorem dispatch_source (p : Package) (s : Receiver p) (x : Input) (j : Nat)
-    (requested : (planStep p s x).update = some (j, .dispatch)) : x = .service j := by
+    (requested : (planStepTimely p s x).update = some (j, .dispatch)) : x = .service j := by
   cases x with
   | offer writer e wall a =>
-    dsimp only [planStep, offerPlan] at requested
+    dsimp only [planStepTimely, offerPlan] at requested
     repeat split at requested <;> try contradiction
   | take i wall busy =>
-    dsimp only [planStep, takePlan] at requested
+    dsimp only [planStepTimely, takePlan] at requested
     split at requested
     · contradiction
     · cases hq : s.binding.queued with
@@ -615,26 +635,26 @@ theorem dispatch_source (p : Package) (s : Receiver p) (x : Input) (j : Nat)
       | some q =>
         cases q <;> simp only [hq] at requested <;> split at requested <;> simp at requested
   | received i t wall busy =>
-    dsimp only [planStep, takePlan] at requested
+    dsimp only [planStepTimely, takePlan] at requested
     split at requested
     · contradiction
     · cases hq : s.binding.queued with
       | none => simp [hq] at requested
       | some q =>
         cases q <;> simp only [hq] at requested <;> split at requested <;> simp at requested
-  | _ => simp_all [planStep]
+  | _ => simp_all [planStepTimely]
 
 /-- A pending submission persists through all competing operations before its first service. -/
 theorem pending_preserved (p : Package) (s : Receiver p) (j : Nat) (xs : List Input)
     (pending : (s.cells j).stage = .pending) (waiting : Input.service j ∉ xs) :
-    (run p s xs).cells j = s.cells j := by
+    (runTimely p s xs).cells j = s.cells j := by
   induction xs generalizing s with
   | nil => rfl
   | cons x xs ih =>
     simp at waiting
-    have keep : (step p s x).next.cells j = s.cells j := by
-      change (applyUpdate p s (planStep p s x).update).1 j = _
-      cases op : (planStep p s x).update with
+    have keep : (stepTimely p s x).next.cells j = s.cells j := by
+      change (applyUpdate p s (planStepTimely p s x).update).1 j = _
+      cases op : (planStepTimely p s x).update with
       | none => rfl
       | some pair =>
         obtain ⟨i, cmd⟩ := pair
@@ -655,21 +675,21 @@ theorem fair_release (p : Package) (s : Receiver p) (j : Nat) (xs : List Input)
     (slot : j < p.slots) (pending : (s.cells j).stage = .pending)
     (beforeFirst : Input.service j ∉ xs) :
     let ticket := token (poolId p s.instanceId) j (s.cells j)
-    let after := run p s (xs ++ [.service j, .complete ticket .returned])
+    let after := runTimely p s (xs ++ [.service j, .complete ticket .returned])
     (after.cells j).stage = .free ∧ (after.cells j).physical = (s.cells j).physical + 1 ∧
     (after.cells j).bindingCredits = (s.cells j).bindingCredits + 1 ∧
     (after.cells j).elementCredits = (s.cells j).elementCredits + 1 := by
   have kept := pending_preserved _ _ _ _ pending beforeFirst
-  have serial : (run p s xs).instanceId = s.instanceId := by
+  have serial : (runTimely p s xs).instanceId = s.instanceId := by
     clear pending beforeFirst kept
     induction xs generalizing s with
     | nil => rfl
-    | cons x xs ih => exact ih (step p s x).next
-  have result := normal_completion (poolId p (run p s xs).instanceId) p.slots j
-    (run p s xs).cells slot (by rw [kept]; exact pending)
-  dsimp only [run]
+    | cons x xs ih => exact ih (stepTimely p s x).next
+  have result := normal_completion (poolId p (runTimely p s xs).instanceId) p.slots j
+    (runTimely p s xs).cells slot (by rw [kept]; exact pending)
+  dsimp only [runTimely]
   rw [List.foldl_append]
-  unfold run at serial kept
+  unfold runTimely at serial kept
   rw [← serial, ← kept]
   exact result.2
 

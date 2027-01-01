@@ -77,9 +77,9 @@ private def zcCap : Capability :=
 
 -- PA4 requires receive support for empty payloads. Only a positive sender floor
 -- permits a send-only route to use noZeroCap.
-#guard wireMinimum .serialized .receive false = 0
-#guard wireMinimum .serialized .sendOnly false = 0
-#guard wireMinimum .serialized .sendOnly false (some 8) = 8
+#guard wireMinimum .serialized .receive = 0
+#guard wireMinimum .serialized .sendOnly = 0
+#guard wireMinimum .serialized .sendOnly (some 8) = 8
 #guard prepareProfile .receive serRoute noZeroCap =
   some ⟨10, .invalidArgument, .receiveMinimum 0⟩
 #guard setupProfile .receive serRoute noZeroCap =
@@ -740,20 +740,20 @@ private def succEv : ArrivalEvidence :=
     outer := successPayload }
 
 private def sysA14_1 := runProfile [
-  (ClockSample.both 100, .invoke false protInv none rpcBinding),
-  (ClockSample.both 100, .act false 0 (.submit .ok))
+  (ClockSample.both 100, .invoke 0 protInv none rpcBinding),
+  (ClockSample.both 100, .act 0 0 (.submit .ok))
 ]
-private def sysA14_2 := stepProfile sysA14_1 (ClockSample.both 101) (.deliver false 0 unprotEv)
-private def sysA14_3 := stepProfile sysA14_2 (ClockSample.both 102) (.deliver false 0 advEv)
-private def sysA14_4 := stepProfile sysA14_3 (ClockSample.both 105) (.deliver false 0 succEv)
+private def sysA14_2 := stepProfile sysA14_1 (ClockSample.both 101) (.deliver 0 0 unprotEv)
+private def sysA14_3 := stepProfile sysA14_2 (ClockSample.both 102) (.deliver 0 0 advEv)
+private def sysA14_4 := stepProfile sysA14_3 (ClockSample.both 105) (.deliver 0 0 succEv)
 
-#guard (sysA14_2.slots false).map ProfileSlot.unprotectedCount = some 1
+#guard (sysA14_2.slots 0).map ProfileSlot.unprotectedCount = some 1
 #guard sysA14_2.ingress.unprotectedResponses = 1
-#guard (sysA14_2.slots false).bind ProfileSlot.lastAdvisory = none
-#guard (sysA14_2.slots false).bind ProfileSlot.outcome = none
-#guard (sysA14_3.slots false).bind ProfileSlot.lastAdvisory = some 3
-#guard (sysA14_3.slots false).bind ProfileSlot.outcome = none
-#guard (sysA14_4.slots false).bind ProfileSlot.outcome =
+#guard (sysA14_2.slots 0).bind ProfileSlot.lastAdvisory = none
+#guard (sysA14_2.slots 0).bind ProfileSlot.outcome = none
+#guard (sysA14_3.slots 0).bind ProfileSlot.lastAdvisory = some 3
+#guard (sysA14_3.slots 0).bind ProfileSlot.outcome = none
+#guard (sysA14_4.slots 0).bind ProfileSlot.outcome =
   some (.delivered ⟨0, some [42], none, none, none⟩)
 
 -- Control rows compare the retained copy's body and diagnostic too. A header-only final
@@ -762,59 +762,59 @@ private def sysA14_4 := stepProfile sysA14_3 (ClockSample.both 105) (.deliver fa
 private def controlEv (row : Nat) (body : Option UPProtocol.Execution.Bytes) : ArrivalEvidence :=
   { advEv with outer := replyPayload row .aborted 3 (.detail none), response.body := body }
 private def controlRun (row : Nat) (body : Option UPProtocol.Execution.Bytes) :=
-  stepProfile sysA14_1 (.both 102) (.deliver false 0 (controlEv row body))
+  stepProfile sysA14_1 (.both 102) (.deliver 0 0 (controlEv row body))
 
 #guard RefusalKind.ofNat? 999 == none && RefusalKind.ofNat? 3 == some .outOfWindow
-#guard (controlRun 2 none |>.slots false).bind ProfileSlot.outcome ==
+#guard (controlRun 2 none |>.slots 0).bind ProfileSlot.outcome ==
   some (.delivered { code := 10, finalRefusalKind := some 3 })
-#guard (controlRun 3 none |>.slots false).bind ProfileSlot.lastAdvisory == some 3 &&
-  (controlRun 3 none |>.slots false).bind ProfileSlot.outcome == none
+#guard (controlRun 3 none |>.slots 0).bind ProfileSlot.lastAdvisory == some 3 &&
+  (controlRun 3 none |>.slots 0).bind ProfileSlot.outcome == none
 #guard [2, 3].all fun row =>
   let t := controlRun row (some [17])
   t.ingress.wireCorrupt == 1 && t.ingress.totalClientRefusals == 1 &&
-    (t.slots false).bind ProfileSlot.outcome == none &&
-    (t.slots false).bind ProfileSlot.lastAdvisory == none
+    (t.slots 0).bind ProfileSlot.outcome == none &&
+    (t.slots 0).bind ProfileSlot.lastAdvisory == none
 
 -- A success at D wins. Abandonment at D + 1 observes the earlier deadline close.
 private def sTimeoutAfterAbandon :=
-  stepProfile sysA14_1 (ClockSample.both 111) (.act false 0 (.abandon { ready := [.request] }))
+  stepProfile sysA14_1 (ClockSample.both 111) (.act 0 0 (.abandon { ready := [.request] }))
 private def sEqualTimeSuccess :=
-  stepInstant sysA14_1 (ClockSample.both 110) [.deliver false 0 succEv]
+  stepInstant sysA14_1 (ClockSample.both 110) [.deliver 0 0 succEv]
 
-#guard (sTimeoutAfterAbandon.slots false).bind ProfileSlot.outcome =
+#guard (sTimeoutAfterAbandon.slots 0).bind ProfileSlot.outcome =
   some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded))
-#guard (sTimeoutAfterAbandon.slots false).bind ProfileSlot.logicalClosedAt = some 110
-#guard (sEqualTimeSuccess.slots false).bind ProfileSlot.outcome =
+#guard (sTimeoutAfterAbandon.slots 0).bind ProfileSlot.logicalClosedAt = some 110
+#guard (sEqualTimeSuccess.slots 0).bind ProfileSlot.outcome =
   some (.delivered ⟨0, some [42], none, none, none⟩)
-#guard (sEqualTimeSuccess.slots false).bind ProfileSlot.logicalClosedAt = some 110
+#guard (sEqualTimeSuccess.slots 0).bind ProfileSlot.logicalClosedAt = some 110
 
 -- These traces use one slot without a peer tie. An exact zero-receiver report
 -- is decisive only when supported and received before terminal success.
 private def reportZero (m : ProfileSystem) :=
-  stepProfile m (.both 106) (.act false 0 (.report (.exact 0 0)))
+  stepProfile m (.both 106) (.act 0 0 (.report (.exact 0 0)))
 #guard
   let exactCall := runProfile [
-    (.both 100, .invoke false protInv none { rpcBinding with exactReceivers := true }),
-    (.both 100, .act false 0 (.submit .ok))]
+    (.both 100, .invoke 0 protInv none { rpcBinding with exactReceivers := true }),
+    (.both 100, .act 0 0 (.submit .ok))]
   let absent := reportZero exactCall
-  let late := stepProfile absent (.both 107) (.deliver false 0 succEv)
-  let won := stepProfile exactCall (.both 105) (.deliver false 0 succEv)
-  (absent.slots false).bind ProfileSlot.localFailure == some .noServer &&
-    late.ingress.lateResponses == 1 && (sysA14_4.slots false).bind ProfileSlot.outcome ==
-      ((reportZero won).slots false).bind ProfileSlot.outcome &&
-    ((reportZero sysA14_1).slots false).bind ProfileSlot.outcome == none
+  let late := stepProfile absent (.both 107) (.deliver 0 0 succEv)
+  let won := stepProfile exactCall (.both 105) (.deliver 0 0 succEv)
+  (absent.slots 0).bind ProfileSlot.localFailure == some .noServer &&
+    late.ingress.lateResponses == 1 && (sysA14_4.slots 0).bind ProfileSlot.outcome ==
+      ((reportZero won).slots 0).bind ProfileSlot.outcome &&
+    ((reportZero sysA14_1).slots 0).bind ProfileSlot.outcome == none
 #guard
-  let seen := stepProfile sysA14_3 (.both 111) (.act false 0 .observe)
-  (seen.slots false).bind ProfileSlot.observedReason ==
+  let seen := stepProfile sysA14_3 (.both 111) (.act 0 0 .observe)
+  (seen.slots 0).bind ProfileSlot.observedReason ==
     some (.expiry .deadlinePassed (.verifiedAdvisory 3))
 
 -- Zero response TTL skips the age read. A later missing outer still fails separately.
 #guard
   let zero := { succEv with response.ttl := 0, responseCreatedAt := 1, ageRead := .separate none }
-  let accepted := stepProfile sysA14_1 (.both 105) (.deliver false 0 zero)
-  let refused := stepProfile sysA14_1 (.both 105) (.deliver false 0 { zero with outer := none })
+  let accepted := stepProfile sysA14_1 (.both 105) (.deliver 0 0 zero)
+  let refused := stepProfile sysA14_1 (.both 105) (.deliver 0 0 { zero with outer := none })
   accepted.ingress.wireExpired == 0 && refused.ingress.wireExpired == 0 &&
-    (accepted.slots false).bind ProfileSlot.outcome ==
+    (accepted.slots 0).bind ProfileSlot.outcome ==
       some (.delivered ⟨0, some [42], none, none, none⟩) &&
     refused.ingress.unprotectedResponses == 1 && refused.returns.charged ==
       [(0, .client rpcMethodUri 50)]
@@ -841,13 +841,13 @@ private def srvTrace := serverAt 120
 private def agedRespEv : ArrivalEvidence :=
   { response := corrResp 0 3 (some 0), responseCreatedAt := 100,
     outer := successPayload }
-private def sysAged := stepProfile sysA14_1 (ClockSample.both 105) (.deliver false 0 agedRespEv)
+private def sysAged := stepProfile sysA14_1 (ClockSample.both 105) (.deliver 0 0 agedRespEv)
 
 #guard (serverAt 105).dispatched == [0] && (serverAt 105).handlerTag == some requestTag
 #guard srvTrace.dispatched = []
 #guard srvTrace.ingress.serverExpired = 1
-#guard (sysAged.slots false).bind ProfileSlot.outcome = none
-#guard (sysAged.slots false).bind ProfileSlot.lastOrdinary = some (.preWire .wireExpired)
+#guard (sysAged.slots 0).bind ProfileSlot.outcome = none
+#guard (sysAged.slots 0).bind ProfileSlot.lastOrdinary = some (.preWire .wireExpired)
 #guard sysAged.ingress.wireExpired = 1
 
 -- A distinct second copy must still pass TTL admission while the handler is occupied.
@@ -1034,22 +1034,35 @@ private def receiveCase (e2e : Bool) (src : UPProtocol.Transport.Uri) (frame : M
 private def allPass : Pass :=
   { ready := [.request, .result, .callback], waiting := [], nonwaiting := true }
 private def reuseTrace := runProfile [
-  (ClockSample.both 100, .invoke false protInv none rpcBinding),
-  (ClockSample.both 100, .act false 0 (.submit .ok)),
-  (ClockSample.both 105, .deliver false 0 succEv),
-  (ClockSample.both 106, .deliver false 0 succEv),
-  (ClockSample.both 107, .act false 0 .observe),
-  (ClockSample.both 108, .act false 0 (.cleanup allPass)),
-  (ClockSample.both 109, .invoke false protInv none rpcBinding)
+  (ClockSample.both 100, .invoke 0 protInv none rpcBinding),
+  (ClockSample.both 100, .act 0 0 (.submit .ok)),
+  (ClockSample.both 105, .deliver 0 0 succEv),
+  (ClockSample.both 106, .deliver 0 0 succEv),
+  (ClockSample.both 107, .act 0 0 .observe),
+  (ClockSample.both 108, .act 0 0 (.cleanup allPass)),
+  (ClockSample.both 109, .invoke 0 protInv none rpcBinding)
 ]
 private def afterDrop :=
-  stepProfile (stepProfile reuseTrace (ClockSample.both 110) (.act false 0 .dropLease))
-    (ClockSample.both 111) (.invoke false protInv none rpcBinding)
+  stepProfile (stepProfile reuseTrace (ClockSample.both 110) (.act 0 0 .dropLease))
+    (ClockSample.both 111) (.invoke 0 protInv none rpcBinding)
 
 #guard reuseTrace.ingress.lateResponses = 1
-#guard (reuseTrace.slots false).any fun s => s.leaseHeld && !slotAvailable s
+#guard (reuseTrace.slots 0).any fun s => s.leaseHeld && !slotAvailable s
 #guard reuseTrace.refusals.contains .resourceExhausted
-#guard (afterDrop.slots false).any fun s => s.tenure == 1
+#guard (afterDrop.slots 0).any fun s => s.tenure == 1
+
+-- Three concurrent caller slots (0, 1, 2) operate independently and all expire on failed wall read.
+#guard
+  let s3 := runProfile [
+    (ClockSample.both 100, .invoke 0 protInv none rpcBinding),
+    (ClockSample.both 100, .invoke 1 protInv none rpcBinding),
+    (ClockSample.both 100, .invoke 2 protInv none rpcBinding)]
+  let failed := stepProfile s3 (ClockSample.wallFailed 105) .closeDue
+  (s3.slots 0).map ProfileSlot.tenure == some 0 &&
+    (s3.slots 1).map ProfileSlot.tenure == some 1 &&
+    (s3.slots 2).map ProfileSlot.tenure == some 2 &&
+    failed.ingress.deadlineClockFailures == 3 &&
+    [0, 1, 2].all fun i => (failed.slots i).bind ProfileSlot.expiryCause == some .clockReadFailed
 
 /-! ## 4. Transport boundary proofs -/
 
@@ -1841,11 +1854,11 @@ section LifetimeAndCapacityChecks
     let documented : RegisteredCallable := { id := 2, noUsePoint := some 5 }
     let minimum : RegisteredCallable := { id := 3, noUsePoint := some 5, minValidity := some 10 }
     drained.queue.isEmpty && drained.pending.isEmpty && drained.completions.length == 1 &&
-      !mayFree drained [5] 5 noPoint && !mayFree r0 [5] 5 noPoint &&
-      !mayFree drained [] 5 documented && mayFree drained [5] 5 documented &&
+      !mayFree [5] 5 noPoint && !mayFree [5] 100 { id := 2, noUsePoint := none, minValidity := some 10 } &&
+      !mayFree [] 5 documented && mayFree [5] 5 documented &&
       -- RTFIX-A `RT-06`: a published 10 ms minimum outlasts the passed point at 5 ms.
-      !mayFree drained [5] 5 minimum && !mayFree drained [5] 9 minimum &&
-      mayFree drained [5] 10 minimum
+      !mayFree [5] 5 minimum && !mayFree [5] 9 minimum &&
+      mayFree [5] 10 minimum && !mayFree [] 10 minimum
 
 -- The E03 pairing check also passes at a 32-bit address ceiling rebuilt with
 -- `withAddressMax`, but that pass is arithmetic only. A 32-bit target or a bare release label

@@ -90,9 +90,9 @@ private def installed (p : Package) (request : Option Mode) (check : Receiver p 
 not move the monitor, and the 1051 service detects no miss. -/
 theorem late_pull_service :
     let start : Receiver pkg := { instanceId := 1 }
-    let queued := step pkg start (offer 0 1)
-    let out := step pkg queued.next (report 0 1 26)
-    let service := step pkg out.next (.observe (.service 1051))
+    let queued := stepTimely pkg start (offer 0 1)
+    let out := stepTimely pkg queued.next (report 0 1 26)
+    let service := stepTimely pkg out.next (.observe (.service 1051))
     queued.next.monitor.serial = 0 ∧ out.next.monitor.serial = 1 ∧
     out.next.monitor.origin = 26 ∧ out.reporting = some ⟨true, false⟩ ∧
     service.next.monitor.visible.value = 0 := by
@@ -105,18 +105,18 @@ private def newer := message (sealBlock (header channel ⟨42, 1⟩ 2) [1, 9])
 -- A and B reach the queue in that order. Only their report order changes. Test both
 -- policies with a take between emissions as well as with a take after both emissions.
 private def reportPair (p : Package) (r : Receiver p) (reverse between : Bool) : Bool :=
-  let a := step p r (offer 0 4)
-  let b := step p a.next (offer 1 5 newer)
-  let first := step p b.next (if reverse then report 1 5 5 else report 0 4 5)
+  let a := stepTimely p r (offer 0 4)
+  let b := stepTimely p a.next (offer 1 5 newer)
+  let first := stepTimely p b.next (if reverse then report 1 5 5 else report 0 4 5)
   let take := Input.take 0 (some 15) false
-  let mid := if between then (step p first.next take).next else first.next
-  let second := step p mid (if reverse then report 0 4 6 else report 1 5 6)
-  let taken := step p (if between then first.next else second.next) take
+  let mid := if between then (stepTimely p first.next take).next else first.next
+  let second := stepTimely p mid (if reverse then report 0 4 6 else report 1 5 6)
+  let taken := stepTimely p (if between then first.next else second.next) take
   let evict := p.dropOldest
   let kept := if evict then newer else good
   let loss := if evict then Loss.oldest else Loss.newest
-  let repeatA := step p second.next (report 0 4 7)
-  let repeatB := step p second.next (report 1 5 7)
+  let repeatA := stepTimely p second.next (report 0 4 7)
+  let repeatB := stepTimely p second.next (report 1 5 7)
   a.refusal.isNone && a.loss.isNone && a.next.binding.sample == some good &&
     a.next.binding.acquired == 1 && a.next.binding.released == 0 &&
     b.refusal.isNone && b.loss == some loss && b.next.losses loss == 1 &&
@@ -145,13 +145,13 @@ private def reportPair (p : Package) (r : Receiver p) (reverse between : Bool) :
 
 -- Fresh equal-tick credits for identical frames, reordered late emission, and latency edge.
 #guard installed pkg (some .locked) fun r =>
-  let q := (step pkg r (offer 0 1)).next
-  let a := step pkg q (report 0 1 26)
-  let timely := step pkg q (report 0 1 25)
-  let service := step pkg a.next (.observe (.service 1051))
-  let pair := run pkg r [offer 0 5, offer 1 5, report 1 5 5, report 0 5 5]
-  let before := run pkg r [offer 0 4, offer 1 5, report 1 5 5]
-  let late := step pkg before (report 0 4 30)
+  let q := (stepTimely pkg r (offer 0 1)).next
+  let a := stepTimely pkg q (report 0 1 26)
+  let timely := stepTimely pkg q (report 0 1 25)
+  let service := stepTimely pkg a.next (.observe (.service 1051))
+  let pair := runTimely pkg r [offer 0 5, offer 1 5, report 1 5 5, report 0 5 5]
+  let before := runTimely pkg r [offer 0 4, offer 1 5, report 1 5 5]
+  let late := stepTimely pkg before (report 0 4 30)
   a.refusal.isNone && a.reporting == some ⟨true, false⟩ && a.next.monitor.serial == 1 &&
     a.next.monitor.origin == 26 && service.next.monitor.visible.value == 0 &&
     timely.reporting == some ⟨false, false⟩ && timely.next.monitor.origin == 25 &&
@@ -161,20 +161,20 @@ private def reportPair (p : Package) (r : Receiver p) (reverse between : Bool) :
 -- Reject spurious, foreign, mistimed, mismatched and repeated evidence without spending
 -- the original credit. A reversed boundary is invalid even before the first report.
 #guard installed pkg (some .locked) fun r =>
-  let q := (step pkg r (offer 0 5)).next
-  let before := (step pkg q (offer 1 6)).next
-  let first := (step pkg before (report 1 6 9)).next
-  let past := step pkg first (report 0 5 8)
-  let future := step pkg q (report 0 5 4)
-  let reversed := step pkg q (offer 1 4)
-  let foreign := step pkg q (.report ⟨⟨5, 6⟩, 2, 0⟩)
-  let mismatch := step pkg q (report 0 4 6)
-  let repeated := step pkg q (offer 0 5)
-  let spurious := step pkg r (report 0 5 6)
+  let q := (stepTimely pkg r (offer 0 5)).next
+  let before := (stepTimely pkg q (offer 1 6)).next
+  let first := (stepTimely pkg before (report 1 6 9)).next
+  let past := stepTimely pkg first (report 0 5 8)
+  let future := stepTimely pkg q (report 0 5 4)
+  let reversed := stepTimely pkg q (offer 1 4)
+  let foreign := stepTimely pkg q (.report ⟨⟨5, 6⟩, 2, 0⟩)
+  let mismatch := stepTimely pkg q (report 0 4 6)
+  let repeated := stepTimely pkg q (offer 0 5)
+  let spurious := stepTimely pkg r (report 0 5 6)
   [past, future, reversed].all (fun x => x.refusal == some .arrivalReport &&
     x.next.pendingReport 0 == some 5 && x.loss.isNone) &&
     past.next.monitor == first.monitor && past.next.binding == first.binding &&
-    (step pkg past.next (report 0 5 9)).next.monitor.serial == 2 &&
+    (stepTimely pkg past.next (report 0 5 9)).next.monitor.serial == 2 &&
     [foreign, mismatch, repeated].all (fun x => x.refusal == some .staleReport &&
       x.next.pendingReport 0 == some 5 && x.next.monitor == q.monitor &&
       x.next.binding == q.binding && x.loss.isNone) &&
@@ -184,15 +184,15 @@ private def reportPair (p : Package) (r : Receiver p) (reverse between : Bool) :
 -- A take may precede reporting. The empty queue cannot erase a pending credit on
 -- reinstall. Even the same index and tick in the next installation require its own serial.
 #guard installed pkg (some .locked) fun r =>
-  let empty := run pkg r [offer 0 4, .take 0 (some 16) false]
-  let done := (step pkg empty (report 0 4 5)).next
+  let empty := runTimely pkg r [offer 0 4, .take 0 (some 16) false]
+  let done := (stepTimely pkg empty (report 0 4 5)).next
   empty.binding.queued.isNone && empty.pendingReport 0 == some 4 &&
     (reinstall platform pkg pkg (some .locked) empty).isNone &&
     !(reinstallChecked platform pkg pkg (some .locked) empty).isOk &&
     (reinstall platform pkg pkg (some .locked) done).any fun fresh =>
-      let q := (step pkg fresh (.offer 8 good none ⟨4, 2, 0⟩)).next
-      let stale := step pkg q (report 0 4 6)
-      let valid := step pkg stale.next (.report ⟨⟨4, 6⟩, 2, 0⟩)
+      let q := (stepTimely pkg fresh (.offer 8 good none ⟨4, 2, 0⟩)).next
+      let stale := stepTimely pkg q (report 0 4 6)
+      let valid := stepTimely pkg stale.next (.report ⟨⟨4, 6⟩, 2, 0⟩)
       stale.refusal == some .staleReport && stale.next.monitor.serial == 0 &&
         valid.next.monitor.serial == 1 && valid.next.monitor.origin == 6
 
@@ -205,24 +205,24 @@ wall-clock expiry gate terminates before reading the authority. -/
 theorem push_tariff :
     let state : Receiver push :=
       { instanceId := 1, binding := { queued := some (.validatedPush good), acquired := 1 } }
-    (step push state (.take 0 (some 15) false)).cost = 65 ∧
-    (step push state (.take 0 (some 16) false)).cost = 48 := by
+    (stepTimely push state (.take 0 (some 15) false)).cost = 65 ∧
+    (stepTimely push state (.take 0 (some 16) false)).cost = 48 := by
   decide
 
 #guard installed push (some .locked) fun r =>
-  let q := (step push r (offer 0 1)).next
-  let reportOnly := step push q (report 0 1 2)
-  let taken := step push q (.take 0 (some 15) false)
+  let q := (stepTimely push r (offer 0 1)).next
+  let reportOnly := stepTimely push q (report 0 1 2)
+  let taken := stepTimely push q (.take 0 (some 15) false)
   let oversized := { good with
     attributes.source := some { publisher with
       authorityName := String.ofList (List.replicate 65 'é') } }
   let forged := { q with binding.queued := some (.validatedPush oversized) }
-  let early := step push forged (.take 0 (some 15) false)
+  let early := stepTimely push forged (.take 0 (some 15) false)
   let work := (takePlan push q 0 (some 15) false).work
-  let expired := step push q (.take 0 (some 16) false)
+  let expired := stepTimely push q (.take 0 (some 16) false)
   let broken := { good with payload := some (Array.replicate 34 0) }
-  let corrupt := (step push r (offer 0 1 broken)).next
-  let rejected := step push corrupt (.take 0 (some 15) false)
+  let corrupt := (stepTimely push r (offer 0 1 broken)).next
+  let rejected := stepTimely push corrupt (.take 0 (some 15) false)
   let changed := { good with attributes.source := some { publisher with authorityName := "x" } }
   q.monitor.serial == 1 && q.pendingReport 0 == none && reportOnly.next.monitor == q.monitor &&
     reportOnly.refusal == some .staleReport &&

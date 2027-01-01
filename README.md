@@ -1,6 +1,6 @@
 # Eclipse uProtocol — Lean 4 formal specification and verification suite
 
-The [package manifest](lakefile.toml) identifies the model version (`0.12.1`). This project uses
+The [package manifest](lakefile.toml) identifies the model version (`0.12.2`). This project uses
 Lean 4.36.0. The [root module](UPProtocol.lean) imports the executable definitions, proofs,
 counterexamples, and walkthroughs for the sealed Stage 5 `up-spec` snapshot
 (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
@@ -32,7 +32,7 @@ The engineering guides connect the model to source clauses and explain the scope
 7. [XCDR2 interop](docs/07-xcdr2-interop.md) documents XCDR2 / CDR2 wire encapsulation, sizing,
    and decoding status rules.
 
-## Model highlights (v0.12.0–v0.12.1)
+## Model highlights (v0.12.0–v0.12.2)
 
 - **Inductive custody and budget preservation without post-hoc guards:**
   [ReturnBank](UPProtocol/Spec/Profile/Transport/ReturnBank.lean) and
@@ -56,8 +56,17 @@ The engineering guides connect the model to source clauses and explain the scope
   copy-destination exclusion, and claim-threaded RPC commit into canonical transitions.
 - **Domain-total Aeneas bridge:**
   [AeneasBridge](UPProtocol/Proof/Platform/AeneasBridge.lean) provides `TierATotal` and
-  `TierBTotal` bridges together with unsigned wrapping/checked subtraction and signed `isize`
-  overflow/underflow lemmas.
+  `TierBTotal` bridges (with vacuous legacy `TierA`/`TierB` removed) together with unsigned
+  wrapping/checked subtraction and signed `isize` overflow/underflow lemmas.
+- **Canonical checked transitions and arbitrary-key RPC slots:**
+  [EndToEndFFI](UPProtocol/Spec/Safety/EndToEndFFI.lean) uses `reportAccepted`/`stepTimely`/
+  `runTimely` directly (removing deadlocking `reportOK`/`step`/`run`),
+  [Wires.Serialized](UPProtocol/Spec/Wires/Serialized.lean) and
+  [Profile.Wires.Serialized](UPProtocol/Spec/Profile/Wires/Serialized.lean) expose only the
+  inner-input-bound-checked `receiveValueChecked`/`receiveValueBoundedChecked`, and
+  [Execution.Rpc](UPProtocol/Spec/Execution/Rpc.lean) and
+  [Profile.Execution.Rpc](UPProtocol/Spec/Profile/Execution/Rpc.lean) generalize caller slots
+  from the legacy 2-slot `Bool` cap to arbitrary `Nat` slot keys.
 - **Transport, execution, wire, and XCDR2 coverage:**
   Protocol-neutral [Basics](UPProtocol/Spec/Basics/), [Transport](UPProtocol/Spec/Transport/),
   [Execution](UPProtocol/Spec/Execution/), [Safety](UPProtocol/Spec/Safety/), and
@@ -91,6 +100,7 @@ lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
   UPProtocol.Safety.freedom_from_interference \
   UPProtocol.Profile.Transport.ReturnBank.step_valid \
   UPProtocol.Profile.Transport.Owned.budget_invariant_send \
+  UPProtocol.Proof.Platform.AeneasBridge.tierATotal_equal \
   UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result > /tmp/scoped.ndjson
 lake check --from-export=/tmp/scoped.ndjson --paranoid
 ```

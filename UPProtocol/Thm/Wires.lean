@@ -15,7 +15,7 @@ import UPProtocol.Thm.Wires.XcdrInterop
 # Wire invariants and counterexamples
 
 ## Main definitions
-Use Serialized.receiveValue or Native.assess after route setup and metadata admission.
+Use Serialized.receiveValueChecked or Native.assess after route setup and metadata admission.
 
 ## Main theorems
 See docs/03-wires.md for verification scopes, source findings and executable scenarios.

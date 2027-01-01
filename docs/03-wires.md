@@ -24,7 +24,7 @@ the sealed `oft-sid` values.
    derivation. An explicit source bypasses that comparison only without an empty fixed sink.
    The shared [screen](../UPProtocol/Spec/Wires/Rpc.lean) delays later computations.
    Its trace records the common gates entered. Failure at membership yields just `[membership]`.
-3. Use [Serialized.receiveValue](../UPProtocol/Spec/Wires/Serialized.lean) or
+3. Use [Serialized.receiveValueChecked](../UPProtocol/Spec/Wires/Serialized.lean) or
    [Native.assess](../UPProtocol/Spec/Wires/Native.lean). Absence and wrong identifiers mean
    `unprotected`. A present empty payload bearing the right identifier reaches either
    serialized corruption or native shape refusal after earlier admission succeeds.

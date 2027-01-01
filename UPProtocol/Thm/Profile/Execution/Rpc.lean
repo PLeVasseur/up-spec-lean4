@@ -178,9 +178,65 @@ theorem wrong_encoding_before_wire (cfg : Protection) (r : Request) (ev : Arriva
     (wrong : p.encoding ≠ cfg.wire.encoding) :
     checkProtected cfg r ev w = .unprotected := by simp [checkProtected, h, wrong]
 
+/-- Writing `s` to index `i` in `setSlot` returns `some s` when reading index `i`. -/
+@[simp] theorem slots_setSlot_self (xs : List (Option ProfileSlot)) (i : Nat) (s : ProfileSlot) :
+    ((setSlot xs i s)[i]?).join = some s := by
+  induction i generalizing xs with
+  | zero => cases xs <;> rfl
+  | succ i ih => cases xs <;> exact ih _
+
+/-- Writing to index `i` in `setSlot` leaves every distinct index `j ≠ i` unchanged. -/
+@[simp] theorem slots_setSlot_ne (xs : List (Option ProfileSlot)) (i j : Nat) (s : ProfileSlot)
+    (hne : j ≠ i) :
+    ((setSlot xs i s)[j]?).join = (xs[j]?).join := by
+  induction i generalizing xs j with
+  | zero =>
+    cases j with
+    | zero => exact absurd rfl hne
+    | succ j => cases xs <;> rfl
+  | succ i ih =>
+    cases j with
+    | zero => cases xs <;> rfl
+    | succ j =>
+      have hne' : j ≠ i := fun h => hne (congrArg Nat.succ h)
+      cases xs with
+      | nil => exact ih [] j hne'
+      | cons x xs => exact ih xs j hne'
+
+/-- `setSlot` extends the table only as far as `i + 1`. -/
+theorem setSlot_length (xs : List (Option ProfileSlot)) (i : Nat) (s : ProfileSlot) :
+    (setSlot xs i s).length = max xs.length (i + 1) := by
+  induction i generalizing xs with
+  | zero => cases xs <;> simp [setSlot]
+  | succ i ih =>
+    cases xs with
+    | nil => simp [setSlot, ih []]
+    | cons x xs => simp [setSlot, ih xs]
+
+/-- Any populated slot key lies strictly below `m.slotTable.length`. -/
+theorem slots_lt_length (m : ProfileSystem) (i : Nat) (s : ProfileSlot)
+    (h : m.slots i = some s) : i < m.slotTable.length := by
+  apply Classical.byContradiction
+  intro hge
+  have hnone : m.slotTable[i]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hge)
+  simp [ProfileSystem.slots, hnone] at h
+
+/-- Joining an `Option.map (Option.map f)` commutes with `Option.map f`. -/
+@[simp] theorem option_join_map_map {α β : Type} (o : Option (Option α)) (f : α → β) :
+    (o.map (Option.map f)).join = o.join.map f := by
+  cases o with
+  | none => rfl
+  | some os => cases os <;> rfl
+
+/-- Mapping `Option.map f` across `slotTable` maps `f` pointwise on `slots`. -/
+theorem slots_map (xs : List (Option ProfileSlot)) (f : ProfileSlot → ProfileSlot)
+    (i : Nat) :
+    ((xs.map (Option.map f))[i]?).join = ((xs[i]?).join).map f := by
+  rw [List.getElem?_map, option_join_map_map]
+
 /-- Every delivered protected ordinary error comes through the correlated, sent tenure.
 The verified retained packet supplies the actual bytes and both diagnostic projections. -/
-theorem protected_ordinary_diagnostics_from_response (m : ProfileSystem) (i : Bool) (gen : Nat)
+theorem protected_ordinary_diagnostics_from_response (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) (s : ProfileSlot) (r : Request) (cfg : Protection)
     (d : ProfileDelivery) (hslot : m.slots i = some s) (hopen : s.outcome = none)
     (hremote : ((deliverIngress m i gen ev).slots i).bind ProfileSlot.localFailure ≠
@@ -209,23 +265,27 @@ theorem protected_ordinary_diagnostics_from_response (m : ProfileSystem) (i : Bo
     | none =>
       cases hl : ev.lostDuringCheck with
       | none =>
-        simp [applyTiedResponse,ha,hcheck,settleClaim,hl] at hout
+        simp [ProfileSystem.slots, applyTiedResponse, ha, hcheck, settleClaim, hl] at hout
         exact hout.symm
       | some peer =>
         by_cases he : s.expectedPeer = some peer <;>
-          simp [applyTiedResponse,ha,hcheck,settleClaim,hl,applyReport,he] at hout <;>
+          simp [ProfileSystem.slots, applyTiedResponse, ha, hcheck, settleClaim, hl,
+            applyReport, he] at hout <;>
           exact hout.symm
     | some a =>
       cases hl : ev.lostDuringCheck with
-      | none => simp [applyTiedResponse,ha,settleClaim,hl,recordClient,hopen] at hout
+      | none =>
+        simp [ProfileSystem.slots, applyTiedResponse, ha, settleClaim, hl, recordClient,
+          hopen] at hout
       | some peer =>
         by_cases he : s.expectedPeer = some peer
         · by_cases hreq : s.request.isNone
-          · simp [applyTiedResponse,ha,settleClaim,hl,recordClient,hopen,applyReport,
-              he,hreq] at hout
-          · simp [applyTiedResponse,ha,settleClaim,hl,recordClient,hopen,applyReport,
-              he,hreq] at hremote
-        · simp [applyTiedResponse,ha,settleClaim,hl,recordClient,hopen,applyReport,he] at hout
+          · simp [ProfileSystem.slots, applyTiedResponse, ha, settleClaim, hl, recordClient,
+              hopen, applyReport, he, hreq] at hout
+          · simp [ProfileSystem.slots, applyTiedResponse, ha, settleClaim, hl, recordClient,
+              hopen, applyReport, he, hreq] at hremote
+        · simp [ProfileSystem.slots, applyTiedResponse, ha, settleClaim, hl, recordClient,
+            hopen, applyReport, he] at hout
   subst d
   refine ⟨protected_packet_bound cfg r ev _ _ ht (.inl rfl), ?_⟩
   simp [deliveryOf,consume,herr]
@@ -336,15 +396,16 @@ theorem closeSlotIfDue_not_due (s : ProfileSlot) (r : Request) (wall : Nat)
   cases s.outcome <;> simp [hReq, hNot]
 
 /-- A `closeDue` event at any readable `wall ≤ D` leaves a pending call pending. -/
-theorem closeDue_at_or_before_deadline_keeps_pending (m : ProfileSystem) (i : Bool)
+theorem closeDue_at_or_before_deadline_keeps_pending (m : ProfileSystem) (i : Nat)
     (s : ProfileSlot) (r : Request) (w : Nat)
     (hSlot : m.slots i = some s) (hReq : s.request = some r) (hOpen : s.outcome = none)
     (hLe : w ≤ callDeadline r) :
     ((stepProfile m (ClockSample.both w) .closeDue).slots i).bind ProfileSlot.outcome =
       none := by
   have hNot : ¬ callDeadline r < w := Nat.not_lt.mpr hLe
-  simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both, hSlot,
-    closeSlotIfDue, hReq, hOpen, hNot]
+  simp [ProfileSystem.slots] at hSlot
+  simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both, ProfileSystem.slots,
+    hSlot, closeSlotIfDue, hReq, hOpen, hNot]
 
 /-- A timer wakeup (`closeDeadline`) at any `wall ≤ D` leaves a pending call pending. -/
 theorem timer_at_or_before_deadline_keeps_pending (s : ProfileSlot) (r : Request) (w : Nat)
@@ -361,7 +422,7 @@ def ProfileEvent.isTimer : ProfileEvent → Bool
   | _ => false
 
 /-- One timer event at readable `wall ≤ D` keeps a pending call with request `r` pending. -/
-theorem timer_step_keeps_pending (m : ProfileSystem) (i : Bool) (r : Request) (w : Nat)
+theorem timer_step_keeps_pending (m : ProfileSystem) (i : Nat) (r : Request) (w : Nat)
     (e : ProfileEvent) (he : e.isTimer = true) (hLe : w ≤ callDeadline r)
     (h : ∃ s, m.slots i = some s ∧ s.request = some r ∧ s.outcome = none) :
     ∃ s, (stepProfile m (ClockSample.both w) e).slots i = some s ∧ s.request = some r ∧
@@ -370,10 +431,12 @@ theorem timer_step_keeps_pending (m : ProfileSystem) (i : Bool) (r : Request) (w
   have hNot : ¬ callDeadline r < w := Nat.not_lt.mpr hLe
   have hClose : closeSlotIfDue s w = { s with wallNow := w } := by
     simp [closeSlotIfDue, hReq, hOpen, hNot]
+  simp only [ProfileSystem.slots] at hSlot
   cases e with
   | closeDue =>
     exact ⟨{ s with wallNow := w },
-      by simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both, hSlot, hClose],
+      by simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both,
+        ProfileSystem.slots, hSlot, hClose],
       hReq, hOpen⟩
   | act j gen a =>
     cases a
@@ -383,17 +446,18 @@ theorem timer_step_keeps_pending (m : ProfileSystem) (i : Bool) (r : Request) (w
         by_cases hg : gen = s.tenure
         · subst hg
           exact ⟨{ s with wallNow := w, timerDelivered := true },
-            by simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both, hSlot,
-              driveProfile, driveSettled, drivePending, closeSlotIfDue, hReq, hOpen, hNot],
+            by simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both,
+              ProfileSystem.slots, hSlot, driveProfile, driveSettled, drivePending,
+              closeSlotIfDue, hReq, hOpen, hNot],
             hReq, hOpen⟩
         · exact ⟨{ s with wallNow := w },
-            by simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both, hSlot,
-              driveProfile, closeSlotIfDue, hReq, hOpen, hNot, hg],
+            by simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both,
+              ProfileSystem.slots, hSlot, driveProfile, closeSlotIfDue, hReq, hOpen, hNot, hg],
             hReq, hOpen⟩
       · exact ⟨{ s with wallNow := w },
-          by cases hmj : m.slots j <;>
-            simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both, hSlot,
-              hClose, hmj, Ne.symm hj],
+          by cases hmj : m.slotTable[j]?.join <;>
+            simp [stepProfile, closeAllDue, ClockSample.normalize, ClockSample.both,
+              ProfileSystem.slots, hSlot, hClose, hmj, Ne.symm hj],
           hReq, hOpen⟩
     all_goals simp [ProfileEvent.isTimer] at he
   | _ => simp [ProfileEvent.isTimer] at he
@@ -401,7 +465,7 @@ theorem timer_step_keeps_pending (m : ProfileSystem) (i : Bool) (r : Request) (w
 /-- Pending preservation through ANY prefix of timer events at a readable `wall ≤ D`, in any
 order and number: no timer form can expire a call at `wall = D`. -/
 theorem timers_at_or_before_deadline_keep_pending (es : List ProfileEvent)
-    (hT : ∀ e ∈ es, e.isTimer = true) (m : ProfileSystem) (i : Bool) (r : Request) (w : Nat)
+    (hT : ∀ e ∈ es, e.isTimer = true) (m : ProfileSystem) (i : Nat) (r : Request) (w : Nat)
     (hLe : w ≤ callDeadline r)
     (h : ∃ s, m.slots i = some s ∧ s.request = some r ∧ s.outcome = none) :
     ∃ s, (stepInstant m (ClockSample.both w) es).slots i = some s ∧ s.request = some r ∧
@@ -447,19 +511,54 @@ private theorem closeSlotIfDue_idem (s : ProfileSlot) (w : Nat) :
       · simp [hlt]
       · simp [hlt]
 
-private theorem expireIndex_monoNow (x : ProfileSystem) (i : Bool) :
+private theorem expireIndex_monoNow (x : ProfileSystem) (i : Nat) :
     (expireIndexOnClockFailure x i).monoNow = x.monoNow := by
   unfold expireIndexOnClockFailure
   cases x.slots i with
   | none => rfl
   | some s => dsimp only; cases s.outcome <;> cases s.request <;> rfl
 
-private theorem expireIndex_wallNow (x : ProfileSystem) (i : Bool) :
+private theorem expireIndex_wallNow (x : ProfileSystem) (i : Nat) :
     (expireIndexOnClockFailure x i).wallNow = x.wallNow := by
   unfold expireIndexOnClockFailure
   cases x.slots i with
   | none => rfl
   | some s => dsimp only; cases s.outcome <;> cases s.request <;> rfl
+
+private theorem expireIndex_slotTable_length (x : ProfileSystem) (i : Nat) :
+    (expireIndexOnClockFailure x i).slotTable.length = x.slotTable.length := by
+  unfold expireIndexOnClockFailure
+  cases hi : x.slots i with
+  | none => rfl
+  | some s =>
+    have hlt := slots_lt_length x i s hi
+    dsimp only
+    cases s.outcome <;> cases s.request
+    · rfl
+    · simp [setSlot_length]; omega
+    · rfl
+    · rfl
+
+private theorem foldl_expireIndex_monoNow (idxs : List Nat) (x : ProfileSystem) :
+    (idxs.foldl expireIndexOnClockFailure x).monoNow = x.monoNow := by
+  induction idxs generalizing x with
+  | nil => rfl
+  | cons k ks ih =>
+    rw [List.foldl_cons, ih, expireIndex_monoNow]
+
+private theorem foldl_expireIndex_wallNow (idxs : List Nat) (x : ProfileSystem) :
+    (idxs.foldl expireIndexOnClockFailure x).wallNow = x.wallNow := by
+  induction idxs generalizing x with
+  | nil => rfl
+  | cons k ks ih =>
+    rw [List.foldl_cons, ih, expireIndex_wallNow]
+
+private theorem foldl_expireIndex_slotTable_length (idxs : List Nat) (x : ProfileSystem) :
+    (idxs.foldl expireIndexOnClockFailure x).slotTable.length = x.slotTable.length := by
+  induction idxs generalizing x with
+  | nil => rfl
+  | cons k ks ih =>
+    rw [List.foldl_cons, ih, expireIndex_slotTable_length]
 
 private theorem closeAllDue_monoNow (m : ProfileSystem) (clk : ClockSample) :
     (closeAllDue m (clk.normalize m.monoNow)).monoNow =
@@ -469,7 +568,7 @@ private theorem closeAllDue_monoNow (m : ProfileSystem) (clk : ClockSample) :
   unfold closeAllDue
   cases (clk.normalize m.monoNow).wall with
   | some _ => rfl
-  | none => dsimp only; rw [expireIndex_monoNow, expireIndex_monoNow]; rfl
+  | none => dsimp only [expireAllOnClockFailure]; rw [foldl_expireIndex_monoNow] ; rfl
 
 private theorem normalize_after_closeAllDue (m : ProfileSystem) (clk : ClockSample) :
     let m' := closeAllDue m (clk.normalize m.monoNow)
@@ -498,7 +597,7 @@ private theorem normalize_after_closeAllDue (m : ProfileSystem) (clk : ClockSamp
       dsimp only
       rw [hnorm]
 
-private theorem expireIndex_other_closed (m : ProfileSystem) (i j : Bool) (hne : i ≠ j)
+private theorem expireIndex_other_closed (m : ProfileSystem) (i j : Nat) (hne : i ≠ j)
     (h : ∀ s r, m.slots j = some s → s.outcome = none → s.request ≠ some r) :
     ∀ s r, (expireIndexOnClockFailure m i).slots j = some s → s.outcome = none →
       s.request ≠ some r := by
@@ -507,10 +606,16 @@ private theorem expireIndex_other_closed (m : ProfileSystem) (i j : Bool) (hne :
   cases hi : m.slots i with
   | none => rw [hi] at hs; exact h s r hs ho
   | some si =>
-    cases hoi : si.outcome <;> cases hri : si.request <;> simp [hi, hoi, hri, hne.symm] at hs
-    all_goals exact h s r hs ho
+    rw [hi] at hs
+    dsimp only at hs
+    cases hoi : si.outcome <;> cases hri : si.request <;> rw [hoi, hri] at hs
+    · exact h s r hs ho
+    · simp only [ProfileSystem.slots, slots_setSlot_ne _ _ _ _ hne.symm] at hs
+      exact h s r hs ho
+    · exact h s r hs ho
+    · exact h s r hs ho
 
-private theorem expireIndex_noop_of_closed (m : ProfileSystem) (i : Bool)
+private theorem expireIndex_noop_of_closed (m : ProfileSystem) (i : Nat)
     (h : ∀ s r, m.slots i = some s → s.outcome = none → s.request ≠ some r) :
     expireIndexOnClockFailure m i = m := by
   unfold expireIndexOnClockFailure
@@ -525,7 +630,7 @@ private theorem expireIndex_noop_of_closed (m : ProfileSystem) (i : Bool)
       | none => rfl
       | some r => exact absurd hr (h s r hi ho)
 
-private theorem expireIndex_closes_self (m : ProfileSystem) (i : Bool) :
+private theorem expireIndex_closes_self (m : ProfileSystem) (i : Nat) :
     ∀ s r, (expireIndexOnClockFailure m i).slots i = some s → s.outcome = none →
       s.request ≠ some r := by
   intro s r hs ho
@@ -533,12 +638,109 @@ private theorem expireIndex_closes_self (m : ProfileSystem) (i : Bool) :
   cases hi : m.slots i with
   | none => simp [hi] at hs
   | some si =>
-    cases hoi : si.outcome <;> cases hri : si.request <;>
-      simp [hi, hoi, hri, expireSlotOnClockFailure] at hs
-    · subst hs; simp [hri]
-    · subst hs; simp at ho
-    · subst hs; simp [hoi] at ho
-    · subst hs; simp [hoi] at ho
+    rw [hi] at hs
+    dsimp only at hs
+    cases hoi : si.outcome <;> cases hri : si.request <;> rw [hoi, hri] at hs
+    · rw [hi] at hs; cases hs; simp [hri]
+    · simp only [ProfileSystem.slots, slots_setSlot_self, Option.some.injEq] at hs
+      subst hs; simp [expireSlotOnClockFailure, hoi, hri] at ho
+    · rw [hi] at hs; cases hs; simp [hoi] at ho
+    · rw [hi] at hs; cases hs; simp [hoi] at ho
+
+private theorem foldl_expireIndex_preserves_closed (idxs : List Nat) (m : ProfileSystem) (j : Nat)
+    (h : ∀ s r, m.slots j = some s → s.outcome = none → s.request ≠ some r) :
+    ∀ s r, (idxs.foldl expireIndexOnClockFailure m).slots j = some s → s.outcome = none →
+      s.request ≠ some r := by
+  induction idxs generalizing m with
+  | nil => exact h
+  | cons k ks ih =>
+    rw [List.foldl_cons]
+    apply ih
+    by_cases hkj : k = j
+    · subst hkj; exact expireIndex_closes_self m k
+    · exact expireIndex_other_closed m k j hkj h
+
+private theorem foldl_expireIndex_closes_mem (idxs : List Nat) (m : ProfileSystem) (j : Nat)
+    (hmem : j ∈ idxs) :
+    ∀ s r, (idxs.foldl expireIndexOnClockFailure m).slots j = some s → s.outcome = none →
+      s.request ≠ some r := by
+  induction idxs generalizing m with
+  | nil => cases hmem
+  | cons k ks ih =>
+    rw [List.foldl_cons]
+    rcases List.mem_cons.mp hmem with rfl | htail
+    · exact foldl_expireIndex_preserves_closed ks _ j (expireIndex_closes_self m j)
+    · exact ih _ htail
+
+private theorem expireAll_closes_all (m : ProfileSystem) :
+    ∀ i s r, (expireAllOnClockFailure m).slots i = some s → s.outcome = none →
+      s.request ≠ some r := by
+  intro i s r hs ho
+  by_cases hlt : i < m.slotTable.length
+  · exact foldl_expireIndex_closes_mem (List.range m.slotTable.length) m i
+      (List.mem_range.mpr hlt) s r hs ho
+  · have hlen : (expireAllOnClockFailure m).slotTable.length = m.slotTable.length :=
+      foldl_expireIndex_slotTable_length _ m
+    have hnone : (expireAllOnClockFailure m).slotTable[i]? = none :=
+      List.getElem?_eq_none (by omega)
+    simp [ProfileSystem.slots, hnone] at hs
+
+private theorem foldl_expireIndex_noop_of_all_closed (idxs : List Nat) (m : ProfileSystem)
+    (h : ∀ i s r, m.slots i = some s → s.outcome = none → s.request ≠ some r) :
+    idxs.foldl expireIndexOnClockFailure m = m := by
+  induction idxs with
+  | nil => rfl
+  | cons k ks ih =>
+    rw [List.foldl_cons, expireIndex_noop_of_closed m k (h k)]
+    exact ih
+
+private theorem expireAll_noop_of_all_closed (m : ProfileSystem)
+    (h : ∀ i s r, m.slots i = some s → s.outcome = none → s.request ≠ some r) :
+    expireAllOnClockFailure m = m :=
+  foldl_expireIndex_noop_of_all_closed (List.range m.slotTable.length) m h
+
+private theorem foldl_expireIndex_single_pending (idxs : List Nat) (hnd : idxs.Nodup)
+    (m : ProfileSystem) (i : Nat) (hmem : i ∈ idxs)
+    (hOther : ∀ j, j ≠ i → ∀ s r, m.slots j = some s → s.outcome = none → s.request ≠ some r) :
+    idxs.foldl expireIndexOnClockFailure m = expireIndexOnClockFailure m i := by
+  induction idxs generalizing m with
+  | nil => cases hmem
+  | cons k ks ih =>
+    rw [List.foldl_cons]
+    rcases List.nodup_cons.mp hnd with ⟨hnotmem, hnd'⟩
+    rcases List.mem_cons.mp hmem with rfl | hmem'
+    · apply foldl_expireIndex_noop_of_all_closed
+      intro j s r hs ho
+      by_cases hj : j = i
+      · subst hj; exact expireIndex_closes_self m j s r hs ho
+      · exact expireIndex_other_closed m i j (Ne.symm hj) (hOther j hj) s r hs ho
+    · have hki : k ≠ i := fun h => hnotmem (h ▸ hmem')
+      rw [expireIndex_noop_of_closed m k (hOther k hki)]
+      exact ih hnd' m hmem' hOther
+
+private theorem expireAll_single_pending (m : ProfileSystem) (i : Nat) (s : ProfileSlot)
+    (hSlot : m.slots i = some s)
+    (hOther : ∀ j, j ≠ i → m.slots j = none) :
+    expireAllOnClockFailure m = expireIndexOnClockFailure m i := by
+  apply foldl_expireIndex_single_pending (List.range m.slotTable.length) List.nodup_range m i
+    (List.mem_range.mpr (slots_lt_length m i s hSlot))
+  intro j hne sj r hsj _
+  rw [hOther j hne] at hsj
+  cases hsj
+
+private theorem closeAllDue_none_single_pending (m : ProfileSystem) (clk : ClockSample)
+    (hWall : clk.wall = none) (i : Nat) (s : ProfileSlot)
+    (hSlot : m.slots i = some s) (hOther : ∀ j, j ≠ i → m.slots j = none) :
+    closeAllDue m clk =
+      expireIndexOnClockFailure
+        { m with
+          monoNow := match clk.mono with
+            | some mn => max m.monoNow mn
+            | none => m.monoNow
+          wallNow := none } i := by
+  unfold closeAllDue
+  rw [hWall]
+  exact expireAll_single_pending _ i s hSlot hOther
 
 /-- Repeated closure under the same clock sample is idempotent on slots, dual clocks,
 failure counters, and route ledgers. -/
@@ -552,21 +754,23 @@ theorem closeAllDue_idem (m : ProfileSystem) (clk : ClockSample) :
   | some w =>
     have hw1 : (clk.normalize m.monoNow).wall = some w := hw
     have hw2 : (clk.normalize t.monoNow).wall = some w := hw
-    have hSlots : (fun i => (t.slots i).map (fun s => closeSlotIfDue s w)) = t.slots := by
-      funext i
+    have hSlots : t.slotTable.map (Option.map fun s => closeSlotIfDue s w) = t.slotTable := by
       dsimp only [t, closeAllDue]
       rw [hw1]
       dsimp only
-      cases m.slots i with
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro os _
+      cases os with
       | none => rfl
       | some s => simp [closeSlotIfDue_idem]
     have hWall : t.wallNow = some w := by
       dsimp only [t, closeAllDue]; rw [hw1]
     have hBase : ∀ (x : ProfileSystem) (n : Nat), n = x.monoNow → x.wallNow = some w →
-        (fun i => (x.slots i).map (fun s => closeSlotIfDue s w)) = x.slots →
+        x.slotTable.map (Option.map fun s => closeSlotIfDue s w) = x.slotTable →
         { x with
           monoNow := n, wallNow := some w,
-          slots := fun i => (x.slots i).map (fun s => closeSlotIfDue s w) } = x := by
+          slotTable := x.slotTable.map (Option.map fun s => closeSlotIfDue s w) } = x := by
       intro x n hn hwx hsx
       cases x
       simp only at hn hwx hsx ⊢
@@ -588,16 +792,12 @@ theorem closeAllDue_idem (m : ProfileSystem) (clk : ClockSample) :
     have hWall : t.wallNow = none := by
       dsimp only [t, closeAllDue]
       rw [hw1]
-      dsimp only
-      rw [expireIndex_wallNow, expireIndex_wallNow]
-    have hF : ∀ s r, t.slots false = some s → s.outcome = none → s.request ≠ some r := by
+      dsimp only [expireAllOnClockFailure]
+      rw [foldl_expireIndex_wallNow]
+    have hAll : ∀ i s r, t.slots i = some s → s.outcome = none → s.request ≠ some r := by
       dsimp only [t, closeAllDue]
       rw [hw1]
-      exact expireIndex_other_closed _ true false (by decide) (expireIndex_closes_self _ false)
-    have hT : ∀ s r, t.slots true = some s → s.outcome = none → s.request ≠ some r := by
-      dsimp only [t, closeAllDue]
-      rw [hw1]
-      exact expireIndex_closes_self _ true
+      exact expireAll_closes_all _
     have hBase : ∀ (x : ProfileSystem) (n : Nat), n = x.monoNow → x.wallNow = none →
         { x with monoNow := n, wallNow := none } = x := by
       intro x n hn hwx; cases x; simp only at hn hwx ⊢; simp [hn, hwx]
@@ -606,15 +806,13 @@ theorem closeAllDue_idem (m : ProfileSystem) (clk : ClockSample) :
     dsimp only
     cases hm : (clk.normalize t.monoNow).mono with
     | none =>
-      rw [hBase t _ rfl hWall, expireIndex_noop_of_closed t false hF,
-        expireIndex_noop_of_closed t true hT]
+      rw [hBase t _ rfl hWall, expireAll_noop_of_all_closed t hAll]
     | some mn =>
       have hM : max t.monoNow mn = t.monoNow := by
         change (match (clk.normalize t.monoNow).mono with
           | some mn => max t.monoNow mn | none => t.monoNow) = t.monoNow at hMono
         rw [hm] at hMono; exact hMono
-      rw [hBase t _ hM hWall, expireIndex_noop_of_closed t false hF,
-        expireIndex_noop_of_closed t true hT]
+      rw [hBase t _ hM hWall, expireAll_noop_of_all_closed t hAll]
 
 private theorem stepProfile_closeDue_left (m : ProfileSystem) (clk : ClockSample)
     (e : ProfileEvent) :
@@ -840,7 +1038,7 @@ private theorem serverComplete_preserves_clock_slots (m : ProfileSystem) (res : 
   · dsimp only
     split <;> exact ⟨rfl,rfl,rfl⟩
 
-private theorem deliverIngress_preserves_clock (m : ProfileSystem) (i : Bool) (gen : Nat)
+private theorem deliverIngress_preserves_clock (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) :
     (deliverIngress m i gen ev).monoNow = m.monoNow ∧
     (deliverIngress m i gen ev).wallNow = m.wallNow := by
@@ -870,11 +1068,18 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
     cases hw : clk.wall with
     | some w =>
       have hw2 : (clk.normalize m1.monoNow).wall = some w := hw
-      have hSlots : (fun i => (m1.slots i).map (fun s => closeSlotIfDue s w)) = m1.slots := by
-        funext i
-        cases hs : m1.slots i with
+      have hSlots : m1.slotTable.map (Option.map fun s => closeSlotIfDue s w) = m1.slotTable := by
+        apply List.ext_getElem?
+        intro i
+        rw [List.getElem?_map]
+        cases hget : m1.slotTable[i]? with
         | none => rfl
-        | some s => simp [hSW w hw i s hs]
+        | some os =>
+          cases os with
+          | none => rfl
+          | some s =>
+            have hslot : m1.slots i = some s := by simp [ProfileSystem.slots, hget]
+            simp [hSW w hw i s hslot]
       unfold closeAllDue
       rw [hw2]
       cases m1
@@ -890,32 +1095,22 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
       dsimp only
       cases hm : (clk.normalize m1.monoNow).mono with
       | none =>
-        rw [hBase _ rfl,
-          expireIndex_noop_of_closed m1 false (hSN hw false),
-          expireIndex_noop_of_closed m1 true (hSN hw true)]
+        rw [hBase _ rfl, expireAll_noop_of_all_closed m1 (hSN hw)]
       | some mn =>
         simp only [hm] at hM'
-        rw [hBase _ hM',
-          expireIndex_noop_of_closed m1 false (hSN hw false),
-          expireIndex_noop_of_closed m1 true (hSN hw true)]
+        rw [hBase _ hM', expireAll_noop_of_all_closed m1 (hSN hw)]
   have hTW : t.wallNow = clk.wall := by
     dsimp only [t, closeAllDue]
     cases hw : clk.wall with
     | some w => simp [ClockSample.normalize, hw]
     | none =>
-      simp only [ClockSample.normalize, hw]
-      have hExpW : ∀ (x : ProfileSystem) (i : Bool),
-          (expireIndexOnClockFailure x i).wallNow = x.wallNow := by
-        intro x i; unfold expireIndexOnClockFailure
-        cases x.slots i with
-        | none => rfl
-        | some s => dsimp only; cases s.outcome <;> cases s.request <;> rfl
-      rw [hExpW, hExpW]
+      simp only [ClockSample.normalize, hw, expireAllOnClockFailure]
+      rw [foldl_expireIndex_wallNow]
   have hTSW : ∀ w, clk.wall = some w → ∀ i s, t.slots i = some s → closeSlotIfDue s w = s := by
     intro w hw i s hs
     dsimp only [t, closeAllDue] at hs
-    simp only [ClockSample.normalize, hw] at hs
-    cases hm : m.slots i with
+    simp only [ClockSample.normalize, hw, ProfileSystem.slots, slots_map] at hs
+    cases hm : (m.slotTable[i]?).join with
     | none => simp [hm] at hs
     | some s0 =>
       simp only [hm, Option.map_some, Option.some.injEq] at hs
@@ -926,10 +1121,7 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
     intro hw i s r hs ho
     dsimp only [t, closeAllDue] at hs
     simp only [ClockSample.normalize, hw] at hs
-    cases i
-    · exact expireIndex_other_closed _ true false (by decide)
-        (expireIndex_closes_self _ false) s r hs ho
-    · exact expireIndex_closes_self _ true s r hs ho
+    exact expireAll_closes_all _ i s r hs ho
   apply hRes
   · cases e with
     | invoke i args expPeer binding =>
@@ -978,10 +1170,10 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
       split at hs
       · by_cases hij : i = j
         · subst hij
-          simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hs
+          simp only [ProfileSystem.slots, slots_setSlot_self, Option.some.injEq] at hs
           subst hs
           exact beginProfileCall_closed _ _ w args expPeer binding
-        · simp only [beq_iff_eq, hij, ↓reduceIte] at hs
+        · simp only [ProfileSystem.slots, slots_setSlot_ne _ _ _ _ hij] at hs
           exact hTSW w hw i s hs
       · exact hTSW w hw i s hs
     | act j gen a =>
@@ -996,14 +1188,14 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
         dsimp only at hs
         by_cases hij : i = j
         · subst hij
-          simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hs
+          simp only [ProfileSystem.slots, slots_setSlot_self, Option.some.injEq] at hs
           subst hs
           have hsc := hTSW w hw i sj hj
           unfold driveProfile
           split
           · exact hsc
           · rw [hsc]; exact driveSettled_preserves_closed_wall sj w a hsc
-        · simp only [beq_iff_eq, hij, ↓reduceIte] at hs
+        · simp only [ProfileSystem.slots, slots_setSlot_ne _ _ _ _ hij] at hs
           exact hTSW w hw i s hs
     | returnFrame _ | closeDue => exact hTSW w hw i s hs
     | register u k =>
@@ -1033,19 +1225,19 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
         | some sj =>
           rw [hj] at hs
           dsimp only at hs
-          have hs' : (if i == j then
-              some (settleClaim (applyTiedResponse sj r ev (some w)).1 ev (some w))
-              else t.slots i) = some s := by
+          have hs' : ((setSlot t.slotTable j
+              (settleClaim (applyTiedResponse sj r ev (some w)).1 ev (some w)))[i]?).join =
+              some s := by
             cases h2 : (applyTiedResponse sj r ev (some w)).2 with
             | none => rw [h2] at hs; exact hs
             | some cause => rw [h2] at hs; exact hs
           by_cases hij : i = j
           · subst hij
-            simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hs'
+            simp only [slots_setSlot_self, Option.some.injEq] at hs'
             subst hs'
             apply settled_preserves_closed_wall
             exact applyTiedResponse_preserves_closed_wall sj r ev w (hTSW w hw i sj hj)
-          · simp only [beq_iff_eq, hij, ↓reduceIte] at hs'
+          · simp only [slots_setSlot_ne _ _ _ _ hij] at hs'
             exact hTSW w hw i s hs'
   · intro hw i s r hs ho
     have htw : t.wallNow = none := hTW.trans hw
@@ -1066,7 +1258,7 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
         dsimp only at hs
         by_cases hij : i = j
         · subst hij
-          simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hs
+          simp only [ProfileSystem.slots, slots_setSlot_self, Option.some.injEq] at hs
           subst hs
           unfold driveProfileUnclocked at ho ⊢
           by_cases hg : gen != sj.tenure
@@ -1083,7 +1275,7 @@ private theorem stepProfile_closeDue_right (m : ProfileSystem) (clk : ClockSampl
                 | some r0 => exact absurd hrs (hTSN hw i sj r0 hj hos)
             rw [hEx] at ho ⊢
             exact driveSettled_preserves_unclocked sj a (fun r0 h0 => hTSN hw i sj r0 hj h0) r ho
-        · simp only [beq_iff_eq, hij, ↓reduceIte] at hs
+        · simp only [ProfileSystem.slots, slots_setSlot_ne _ _ _ _ hij] at hs
           exact hTSN hw i s r hs ho
     | returnFrame _ | closeDue => exact hTSN hw i s r hs ho
     | register u k =>
@@ -1152,7 +1344,7 @@ theorem stepInstant_append (m : ProfileSystem) (clk : ClockSample)
       simp only [List.cons_append, stepInstant, List.foldl_cons, List.foldl_append]
 
 /-- One still-pending no-peer call with an admitted terminal at D wins over timers. -/
-theorem equal_time_success_at_deadline_wins (m : ProfileSystem) (i : Bool)
+theorem equal_time_success_at_deadline_wins (m : ProfileSystem) (i : Nat)
     (s : ProfileSlot) (r : Request) (ev : ArrivalEvidence)
     (hSlot : m.slots i = some s) (hReq : s.request = some r) (hOpen : s.outcome = none)
     (hSent : s.sent = true) (hNoPeer : s.expectedPeer = none)
@@ -1183,8 +1375,9 @@ theorem equal_time_success_at_deadline_wins (m : ProfileSystem) (i : Bool)
     · unfold applyReport
       dsimp only
       split <;> simp [done]
+  simp only [ProfileSystem.slots] at hSlot
   simp [stepInstant, stepProfile, ClockSample.both, ClockSample.normalize, closeAllDue,
-      hSlot, hClose, deliverIngress, tie, applyTiedResponse, ha, hv, hc]
+      ProfileSystem.slots, hSlot, hClose, deliverIngress, tie, applyTiedResponse, ha, hv, hc]
 
 /-! ## Clock samples -/
 
@@ -1212,50 +1405,56 @@ theorem normalize_of_wellFormed (n : Nat) (clk : ClockSample)
       simp [ClockSample.normalize, h]
 
 /-- On a failed required wall read, whatever the monotonic reading (including one that steps
-back), a single pending call in the false slot with the other slot empty expires with cause
+back), a single pending call in slot `i` with every other slot empty expires with cause
 `clockReadFailed`. Its refusal diagnostic is
 `timeoutDiagnostic`, and exactly one deadline-clock failure is counted for it. -/
-theorem failed_wall_read_expires_pending (m : ProfileSystem) (s : ProfileSlot) (r : Request)
-    (raw : ClockSample) (hWall : raw.wall = none)
-    (hSlot : m.slots false = some s) (hReq : s.request = some r) (hOpen : s.outcome = none)
-    (hOther : m.slots true = none) :
+theorem failed_wall_read_expires_pending (m : ProfileSystem) (i : Nat) (s : ProfileSlot)
+    (r : Request) (raw : ClockSample) (hWall : raw.wall = none)
+    (hSlot : m.slots i = some s) (hReq : s.request = some r) (hOpen : s.outcome = none)
+    (hOther : ∀ j, j ≠ i → m.slots j = none) :
     let m' := stepProfile m raw .closeDue
-    (m'.slots false).bind ProfileSlot.outcome =
+    (m'.slots i).bind ProfileSlot.outcome =
       some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded)) ∧
-    (m'.slots false).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
-    (m'.slots false).bind ProfileSlot.timeoutDiag = some (timeoutDiagnostic s) ∧
+    (m'.slots i).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
+    (m'.slots i).bind ProfileSlot.timeoutDiag = some (timeoutDiagnostic s) ∧
     m'.ingress.deadlineClockFailures = m.ingress.deadlineClockFailures + 1 ∧
     m'.ingress.totalClientRefusals = m.ingress.totalClientRefusals := by
-  simp [stepProfile, closeAllDue, ClockSample.normalize, hWall, expireIndexOnClockFailure,
-    hSlot, hOpen, hReq, hOther, expireSlotOnClockFailure, IngressCounters.totalClientRefusals]
+  have hNormWall : (raw.normalize m.monoNow).wall = none := hWall
+  have hSlot' : m.slotTable[i]?.join = some s := hSlot
+  dsimp only
+  simp only [stepProfile]
+  rw [closeAllDue_none_single_pending m (raw.normalize m.monoNow) hNormWall i s hSlot hOther]
+  simp [expireIndexOnClockFailure, ProfileSystem.slots, hSlot', hOpen, hReq,
+    expireSlotOnClockFailure, IngressCounters.totalClientRefusals]
 
-/-- An empty instant observes its clock sample: strictly past `D` a pending call expires with
-`deadlinePassed` at `D`, and on a failed required wall-clock read it expires with
-`clockReadFailed`. The exact single-failure count assumes the other slot is empty. -/
-theorem empty_instant_closes (m : ProfileSystem) (s : ProfileSlot) (r : Request)
-    (hSlot : m.slots false = some s) (hReq : s.request = some r) (hOpen : s.outcome = none) :
+/-- An empty instant observes its clock sample: strictly past `D` a pending call in slot `i`
+expires with `deadlinePassed` at `D`, and on a failed required wall-clock read it expires with
+`clockReadFailed`. The exact single-failure count assumes every other slot is empty. -/
+theorem empty_instant_closes (m : ProfileSystem) (i : Nat) (s : ProfileSlot) (r : Request)
+    (hSlot : m.slots i = some s) (hReq : s.request = some r) (hOpen : s.outcome = none) :
     (∀ clk w, clk.wall = some w → callDeadline r < w →
       let m' := stepInstant m clk []
-      (m'.slots false).bind ProfileSlot.outcome =
+      (m'.slots i).bind ProfileSlot.outcome =
         some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded)) ∧
-      (m'.slots false).bind ProfileSlot.logicalClosedAt = some (callDeadline r) ∧
-      (m'.slots false).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
-      (m'.slots false).bind ProfileSlot.timeoutDiag = some (timeoutDiagnostic s)) ∧
-    (∀ clk, clk.wall = none → m.slots true = none →
+      (m'.slots i).bind ProfileSlot.logicalClosedAt = some (callDeadline r) ∧
+      (m'.slots i).bind ProfileSlot.expiryCause = some .deadlinePassed ∧
+      (m'.slots i).bind ProfileSlot.timeoutDiag = some (timeoutDiagnostic s)) ∧
+    (∀ clk, clk.wall = none → (∀ j, j ≠ i → m.slots j = none) →
       let m' := stepInstant m clk []
-      (m'.slots false).bind ProfileSlot.outcome =
+      (m'.slots i).bind ProfileSlot.outcome =
         some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded)) ∧
-      (m'.slots false).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
-      (m'.slots false).bind ProfileSlot.timeoutDiag = some (timeoutDiagnostic s) ∧
+      (m'.slots i).bind ProfileSlot.expiryCause = some .clockReadFailed ∧
+      (m'.slots i).bind ProfileSlot.timeoutDiag = some (timeoutDiagnostic s) ∧
       m'.ingress.deadlineClockFailures = m.ingress.deadlineClockFailures + 1 ∧
       m'.ingress.totalClientRefusals = m.ingress.totalClientRefusals) := by
   refine ⟨?_, ?_⟩
   · intro clk w hWall hPast
-    simp [stepInstant, stepProfile, closeAllDue, ClockSample.normalize, hWall, hSlot,
-      closeSlotIfDue, hReq, hOpen, hPast]
+    have hSlot' : (m.slotTable[i]?).join = some s := hSlot
+    simp [stepInstant, stepProfile, closeAllDue, ClockSample.normalize, hWall,
+      ProfileSystem.slots, hSlot', closeSlotIfDue, hReq, hOpen, hPast]
   · intro clk hWall hOther
     simpa [stepInstant] using
-      failed_wall_read_expires_pending m s r clk hWall hSlot hReq hOpen hOther
+      failed_wall_read_expires_pending m i s r clk hWall hSlot hReq hOpen hOther
 
 /-- Actions on a committed outcome need no wall value: with the wall clock unreadable, observe
 serves the committed result, a lease drop frees the lease, a timer wakeup is delivered, and a
@@ -1316,7 +1515,7 @@ theorem dropped_lease_allows_reuse (s : ProfileSlot)
 /-- A failed peer identity or incarnation tie refuses OUTSIDE the call slot, leaves ALL slots
 unchanged (including `lastOrdinary` and `timeoutDiag`), and increments `peerTieMismatch` by
 exactly 1. -/
-theorem peer_tie_mismatch_leaves_slot_untouched (m : ProfileSystem) (i : Bool)
+theorem peer_tie_mismatch_leaves_slot_untouched (m : ProfileSystem) (i : Nat)
     (s : ProfileSlot) (r : Request) (ev : ArrivalEvidence)
     (hSlot : m.slots i = some s) (hOpen : s.outcome = none)
     (hSent : s.sent = true) (hReq : s.request = some r)
@@ -1330,7 +1529,7 @@ theorem peer_tie_mismatch_leaves_slot_untouched (m : ProfileSystem) (i : Bool)
     Option.isSome_none, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hSent, Bool.not_true,
     hReq, hSource, hMismatch, recordClient, IngressCounters.recordClientRefusal,
     IngressCounters.totalClientRefusals]
-  exact ⟨trivial, trivial, by omega⟩
+  exact ⟨rfl, trivial, by omega⟩
 
 /-- On every E2E route with empty raw source authority, declared-sender
 membership runs BEFORE any response-age read and returns `.membership` even when the wall clock
@@ -1440,7 +1639,7 @@ theorem applyTiedResponse_refuse (s : ProfileSlot) (r : Request) (ev : ArrivalEv
 /-- Exact flat-ledger effect of an arrival: unchanged on acceptance, otherwise exactly one
 increment under the deciding cause `arrivalCause` (all other buckets stable by
 `recordClientRefusal_exact`). -/
-theorem deliverIngress_ledger_exact (m : ProfileSystem) (i : Bool) (gen : Nat)
+theorem deliverIngress_ledger_exact (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) :
     (deliverIngress m i gen ev).ingress =
       match arrivalCause m i gen ev with
@@ -1547,7 +1746,7 @@ theorem tied_route_present (slot : Option ProfileSlot) (g : Nat) (ev : ArrivalEv
 
 /-- Exact method totals. A tie selects the saved method. Untied failures retain the
 presented address. Acceptance leaves every total alone. -/
-theorem deliverIngress_route_ledger_exact (m : ProfileSystem) (i : Bool) (gen : Nat)
+theorem deliverIngress_route_ledger_exact (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) :
     (deliverIngress m i gen ev).routeFaults =
       match arrivalCause m i gen ev with
@@ -1567,7 +1766,7 @@ theorem deliverIngress_route_ledger_exact (m : ProfileSystem) (i : Bool) (gen : 
 
 /-- The finer ledger changes only at the exact tied route and deciding cause. In
 particular an untied refusal never increments a receiving plan's own counters. -/
-theorem deliverIngress_response_ledger_exact (m : ProfileSystem) (i : Bool) (g : Nat)
+theorem deliverIngress_response_ledger_exact (m : ProfileSystem) (i : Nat) (g : Nat)
     (ev : ArrivalEvidence) (q : ResponseRoute) (why : ClientRefusalCause) :
     (deliverIngress m i g ev).responseFaults q why = m.responseFaults q why +
       if arrivalRoute (m.slots i) (checkTenureTie (m.slots i) g ev) = some q ∧
@@ -1584,7 +1783,7 @@ theorem deliverIngress_response_ledger_exact (m : ProfileSystem) (i : Bool) (g :
 
 /-- A refused tie increments exactly one plan and method cell, one corresponding method
 total, and no others. The packet's source and ID alone determine the return owner. -/
-theorem tied_route_fault (m : ProfileSystem) (i : Bool) (g : Nat) (ev : ArrivalEvidence)
+theorem tied_route_fault (m : ProfileSystem) (i : Nat) (g : Nat) (ev : ArrivalEvidence)
     (r : Request) (c : ClientRefusalCause) (route q : ResponseRoute) (why : ClientRefusalCause)
     (tie : checkTenureTie (m.slots i) g ev = .tied r)
     (saved : (m.slots i).bind ProfileSlot.responseRoute = some route)
@@ -1616,7 +1815,7 @@ open UPProtocol.Wires.Rpc UPProtocol.Wires.E2E in
 /-- For the membership and allocation bins the bounded execution projection agrees with
 one wire posting on every plan, even where distinct declarations have the same key.
 The wire ledger is a comparison model. Execution never posts the frame twice. -/
-theorem tied_route_postTo (m : ProfileSystem) (i : Bool) (g : Nat) (ev : ArrivalEvidence)
+theorem tied_route_postTo (m : ProfileSystem) (i : Nat) (g : Nat) (ev : ArrivalEvidence)
     (r : Request) (u : Uri) (p q : Plan) (allocation : Bool)
     (tie : checkTenureTie (m.slots i) g ev = .tied r)
     (saved : (m.slots i).bind ProfileSlot.responseRoute = some ⟨u, some p⟩)
@@ -1639,7 +1838,7 @@ theorem tied_route_postTo (m : ProfileSystem) (i : Bool) (g : Nat) (ev : Arrival
   · simp [arrivalRoute, saved, postTo, debit, same, Ne.symm same]
 
 /-- Aggregate corollary: every arrival changes `totalClientRefusals` by 0 (acceptance) or 1. -/
-theorem deliverIngress_refusal_conservation (m : ProfileSystem) (i : Bool) (gen : Nat)
+theorem deliverIngress_refusal_conservation (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) :
     let m' := deliverIngress m i gen ev
     m'.ingress.totalClientRefusals = m.ingress.totalClientRefusals ∨
@@ -1651,7 +1850,7 @@ theorem deliverIngress_refusal_conservation (m : ProfileSystem) (i : Bool) (gen 
 
 /-- A late response for a completed or old-tenure slot increments `lateResponses` by exactly 1
 and leaves ALL slots unchanged (`req~ssr-peer-rpc-late-counted~1`). -/
-theorem late_response_counts_once_and_preserves_slots (m : ProfileSystem) (i : Bool)
+theorem late_response_counts_once_and_preserves_slots (m : ProfileSystem) (i : Nat)
     (gen : Nat) (ev : ArrivalEvidence) (s : ProfileSlot)
     (hSlot : m.slots i = some s)
     (hLate : s.tenure ≠ gen ∨ s.outcome.isSome = true) :
@@ -1662,7 +1861,10 @@ theorem late_response_counts_once_and_preserves_slots (m : ProfileSystem) (i : B
     rcases hLate with hNe | hDone
     · simp [bne_iff_ne.mpr hNe]
     · simp [hDone]
-  simp [deliverIngress, hTie, recordClient, IngressCounters.recordClientRefusal]
+  dsimp only
+  unfold deliverIngress
+  rw [hTie]
+  exact ⟨by simp [recordClient, IngressCounters.recordClientRefusal], rfl⟩
 
 /-! ## Saturating fault observation -/
 
@@ -1697,7 +1899,7 @@ open UPProtocol.Wires.Serialized
 /-- Old or closed generation is one execution debit. Neither transport reopens the
 call, touches payload data, or supplies an additional frame charge. If the wire call is itself
 due at that instant it expires by the timer alone; otherwise it is left exactly as it was. -/
-theorem late_dispositions_agree {α : Type} (m : ProfileSystem) (i : Bool) (gen : Nat)
+theorem late_dispositions_agree {α : Type} (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) (s : ProfileSlot) (c : UPProtocol.Wires.Rpc.Client) (tie : ResponseTie)
     (d : UPProtocol.Wires.Serialized.Composition α) (p : UPProtocol.Wires.Rpc.Packet)
     (k : UPProtocol.Wires.Rpc.Clocks)
@@ -1721,7 +1923,9 @@ theorem late_dispositions_agree {α : Type} (m : ProfileSystem) (i : Bool) (gen 
     · simp [done]
   have counted : (deliverIngress m i gen ev).ingress.lateResponses =
       m.ingress.lateResponses + 1 ∧ (deliverIngress m i gen ev).slots = m.slots := by
-    simp [deliverIngress, ex, recordClient, IngressCounters.recordClientRefusal]
+    unfold deliverIngress
+    rw [ex]
+    exact ⟨by simp [recordClient, IngressCounters.recordClientRefusal], rfl⟩
   cases due : callDue c k.wall with
   | true =>
     simp only [receiveReplyArbitrated, assessCopy, assessRoute, transition, due, ↓reduceIte]
@@ -1761,25 +1965,25 @@ open UPProtocol.Wires.Serialized
 layer, whoever sent the arriving frame. At an instant strictly after `D`, or with a failed wall
 read, the call expires first; the frame is then one `late` debit, with no membership count, no
 frame debit and no change to the cause the wire call names. The execution statement is for a
-single pending call in the false slot with the other slot empty. -/
-theorem due_dispositions_agree {α : Type} (m : ProfileSystem) (gen : Nat)
+single pending call in slot `i` with every other slot empty. -/
+theorem due_dispositions_agree {α : Type} (m : ProfileSystem) (i : Nat) (gen : Nat)
     (ev : ArrivalEvidence) (s : ProfileSlot) (r : Request) (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (d : UPProtocol.Wires.Serialized.Composition α)
     (p : UPProtocol.Wires.Rpc.Packet) (k : UPProtocol.Wires.Rpc.Clocks)
     (ctx : ProfileContext) (a : Agreement) (f : Frame) (raw : ClockSample)
-    (slot : m.slots false = some s) (other : m.slots true = none)
+    (slot : m.slots i = some s) (other : ∀ j, j ≠ i → m.slots j = none)
     (request : s.request = some r) (pendingSlot : s.outcome = none)
     (open_ : c.openCall = true) (deadline : c.deadline = callDeadline r)
     (instant : raw.wall = k.wall) (due : ∀ t, k.wall = some t → callDeadline r < t) :
     let sr := receiveReplyArbitrated c tie d p k true
     let nr := (assessCopy ctx (.reply c tie) a f k.wall).1
-    let h := stepProfile m raw (.deliver false gen ev)
+    let h := stepProfile m raw (.deliver i gen ev)
     sr.tieDebit = some .late ∧ sr.charge = none ∧ sr.gates = [] ∧
     sr.update.call.openCall = false ∧ sr.update.call.last = c.last ∧
     nr.tieDebit = some .late ∧ nr.charge = none ∧ nr.gates = [] ∧
     h.ingress.lateResponses = m.ingress.lateResponses + 1 ∧
     h.ingress.undeclaredSource = m.ingress.undeclaredSource ∧
-    (h.slots false).bind ProfileSlot.outcome =
+    (h.slots i).bind ProfileSlot.outcome =
       some (.delivered (ProfileDelivery.ofUCode .deadlineExceeded)) := by
   have wireDue : callDue c k.wall = true := by
     rw [call_due_iff]
@@ -1791,21 +1995,25 @@ theorem due_dispositions_agree {α : Type} (m : ProfileSystem) (gen : Nat)
     nr.2.2.2.2.2.1, ?_⟩
   cases wall : k.wall with
   | none =>
-    have failed : raw.wall = none := instant.trans wall
-    simp [stepProfile, closeAllDue, ClockSample.normalize, failed, expireIndexOnClockFailure,
-      slot, other, request, pendingSlot, expireSlotOnClockFailure, deliverIngress,
-      checkTenureTie, recordClient, IngressCounters.recordClientRefusal]
+    have failed : (raw.normalize m.monoNow).wall = none := instant.trans wall
+    have slot' : m.slotTable[i]?.join = some s := slot
+    simp only [stepProfile]
+    rw [closeAllDue_none_single_pending m (raw.normalize m.monoNow) failed i s slot other]
+    simp [expireIndexOnClockFailure, ProfileSystem.slots, slot', request, pendingSlot,
+      expireSlotOnClockFailure, deliverIngress, checkTenureTie, recordClient,
+      IngressCounters.recordClientRefusal]
   | some t =>
     have read : raw.wall = some t := instant.trans wall
     have late := due t wall
-    simp [stepProfile, closeAllDue, ClockSample.normalize, read, slot, closeSlotIfDue, request,
-      pendingSlot, late, deliverIngress, checkTenureTie, recordClient,
+    have slot' : (m.slotTable[i]?).join = some s := slot
+    simp [stepProfile, closeAllDue, ClockSample.normalize, read, ProfileSystem.slots, slot',
+      closeSlotIfDue, request, pendingSlot, late, deliverIngress, checkTenureTie, recordClient,
       IngressCounters.recordClientRefusal]
 
 end DueBridge
 
 /-- End-to-end zero TTL exclusion, independent of protection, later checks or a lost peer. -/
-theorem zero_ttl_never_debited (m : ProfileSystem) (i : Bool) (g : Nat)
+theorem zero_ttl_never_debited (m : ProfileSystem) (i : Nat) (g : Nat)
     (ev : ArrivalEvidence) (zero : ev.response.ttl = 0) (route : Uri) :
     let t := deliverIngress m i g ev
     t.ingress.wireExpired = m.ingress.wireExpired ∧
@@ -1838,9 +2046,12 @@ theorem zero_ttl_never_debited (m : ProfileSystem) (i : Bool) (g : Nat)
       by simp [bumpFault, ne]⟩
 
 /-- Even a failed peer tie leaves every call record intact. -/
-theorem peer_mismatch_inert (m : ProfileSystem) (i : Bool) (g : Nat) (ev : ArrivalEvidence)
+theorem peer_mismatch_inert (m : ProfileSystem) (i : Nat) (g : Nat) (ev : ArrivalEvidence)
     (h : checkTenureTie (m.slots i) g ev = .peerMismatch) :
-    (deliverIngress m i g ev).slots = m.slots := by simp [deliverIngress, h, recordClient]
+    (deliverIngress m i g ev).slots = m.slots := by
+  unfold deliverIngress
+  rw [h]
+  rfl
 
 /-- A failed check with an already detected failure of this peer commits immediately. -/
 theorem refused_with_peer_loss (s : ProfileSlot) (ev : ArrivalEvidence) (w : Option Nat)
@@ -2504,13 +2715,24 @@ theorem serverComplete_step (m : ProfileSystem) (result : Finish) (send : Bool) 
     · exact AnswerStep.of_same ⟨rfl, rfl⟩ (addAnswer_step _ _)
 
 /-- Clock-failure expiry leaves the answer history alone. -/
-theorem expireIndex_same (m : ProfileSystem) (i : Bool) :
+theorem expireIndex_same (m : ProfileSystem) (i : Nat) :
     (expireIndexOnClockFailure m i).serverAnswers = m.serverAnswers ∧
       (expireIndexOnClockFailure m i).answerNext = m.answerNext := by
   unfold expireIndexOnClockFailure
   split
   · exact ⟨rfl, rfl⟩
   · split <;> exact ⟨rfl, rfl⟩
+
+private theorem foldl_expireIndex_same (idxs : List Nat) (m : ProfileSystem) :
+    (idxs.foldl expireIndexOnClockFailure m).serverAnswers = m.serverAnswers ∧
+      (idxs.foldl expireIndexOnClockFailure m).answerNext = m.answerNext := by
+  induction idxs generalizing m with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons k ks ih =>
+    rw [List.foldl_cons]
+    have h1 := expireIndex_same m k
+    have h2 := ih (expireIndexOnClockFailure m k)
+    exact ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
 
 /-- Applying the step's clock sample leaves the answer history alone. -/
 theorem closeAllDue_same (m : ProfileSystem) (clk : ClockSample) :
@@ -2519,12 +2741,10 @@ theorem closeAllDue_same (m : ProfileSystem) (clk : ClockSample) :
   unfold closeAllDue
   cases clk.wall with
   | some w => exact ⟨rfl, rfl⟩
-  | none =>
-    exact ⟨(expireIndex_same _ true).1.trans (expireIndex_same _ false).1,
-      (expireIndex_same _ true).2.trans (expireIndex_same _ false).2⟩
+  | none => exact foldl_expireIndex_same _ _
 
 /-- Client arrivals leave the server answer history alone. -/
-theorem deliverIngress_same (m : ProfileSystem) (i : Bool) (g : Nat) (ev : ArrivalEvidence) :
+theorem deliverIngress_same (m : ProfileSystem) (i : Nat) (g : Nat) (ev : ArrivalEvidence) :
     (deliverIngress m i g ev).serverAnswers = m.serverAnswers ∧
       (deliverIngress m i g ev).answerNext = m.answerNext := by
   simp only [deliverIngress]
@@ -2855,7 +3075,7 @@ theorem checkPlain_wide_encoding_refused (binding : Binding) (e : UPProtocol.Bas
 /-- A failed required clock read on a pending call keys the expiry by the retained
 response route's method, else by the requested method, exactly as `recordClient` keys refusals
 (`req~ssr-clock-failure-counted~1`, `req~ssr-rpc-refused-counted~1`). -/
-theorem expireIndexOnClockFailure_routeFaults (m : ProfileSystem) (i : Bool) (s : ProfileSlot)
+theorem expireIndexOnClockFailure_routeFaults (m : ProfileSystem) (i : Nat) (s : ProfileSlot)
     (r : Request) (hs : m.slots i = some s) (pending : s.outcome = none)
     (req : s.request = some r) :
     (expireIndexOnClockFailure m i).routeFaults =
@@ -2864,7 +3084,7 @@ theorem expireIndexOnClockFailure_routeFaults (m : ProfileSystem) (i : Bool) (s 
   simp [expireIndexOnClockFailure, hs, pending, req]
 
 /-- With no retained route: the requested method keys the expiry. -/
-theorem expireIndexOnClockFailure_no_route (m : ProfileSystem) (i : Bool) (s : ProfileSlot)
+theorem expireIndexOnClockFailure_no_route (m : ProfileSystem) (i : Nat) (s : ProfileSlot)
     (r : Request) (hs : m.slots i = some s) (pending : s.outcome = none)
     (req : s.request = some r) (none_route : s.responseRoute = none) :
     (expireIndexOnClockFailure m i).routeFaults =
@@ -3103,7 +3323,7 @@ theorem timely_lease_drop_abandons (s : ProfileSlot) (r : Request) (wall : Nat)
 /-- A response that arrives after a pending call's lease was dropped is refused as late: it is
 counted once and no slot changes, so it can never complete the cancelled call
 (`req~ssr-peer-rpc-tenure-ended-cancellation~1`). -/
-theorem late_response_after_lease_drop (m : ProfileSystem) (i : Bool) (s : ProfileSlot)
+theorem late_response_after_lease_drop (m : ProfileSystem) (i : Nat) (s : ProfileSlot)
     (r : Request) (wall gen : Nat) (ev : ArrivalEvidence) (request : s.request = some r)
     (pending : s.outcome = none) (timely : wall ≤ callDeadline r)
     (slot : m.slots i = some (driveProfile s s.tenure wall .dropLease)) :

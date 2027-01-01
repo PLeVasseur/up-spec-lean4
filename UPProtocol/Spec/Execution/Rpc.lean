@@ -731,14 +731,14 @@ structure HandlerReply where
   status : UCode
   deriving DecidableEq, Repr
 
-/-- One method handler can run concurrently with two caller slots. -/
+/-- One method handler can run concurrently with arbitrary indexed caller slots. -/
 structure System where
   /-- Runtime sample. -/
   now : Nat := 0
   /-- Fresh generation, also unique across slots. -/
   next : Nat := 0
-  /-- Two independent registrations. -/
-  slots : Bool → Option Slot := fun _ => none
+  /-- Independent caller registrations indexed by slot key. -/
+  slots : Nat → Option Slot := fun _ => none
   /-- Registered handler. -/
   method : Option (Uri × ResultType) := none
   /-- Already dispatched work. -/
@@ -760,9 +760,9 @@ structure System where
 /-- One runtime operation at a monotonic clock sample. -/
 inductive Event where
   /-- Allocate an unused or released slot. -/
-  | invoke (index : Bool) (i : Invocation)
+  | invoke (index : Nat) (i : Invocation)
   /-- Tagged caller event. -/
-  | act (index : Bool) (generation : Nat) (a : Action)
+  | act (index : Nat) (generation : Nat) (a : Action)
   /-- Attach handler. -/
   | register (u : Uri) (kind : ResultType)
   /-- Block future dispatch. -/
@@ -774,7 +774,7 @@ inductive Event where
   /-- Complete with the creation timestamp from the emitted response ID. -/
   | complete (result : Finish) (handoff : UCode) (createdAt : Nat)
   /-- Route a server answer to the caller. -/
-  | deliver (index : Bool) (generation id : Nat) (arrival : Arrival)
+  | deliver (index : Nat) (generation id : Nat) (arrival : Arrival)
 
 /-- Close every pending slot strictly past its deadline across the whole system. -/
 def closeAllDue (m : System) (now : Nat) : System :=
@@ -783,7 +783,7 @@ def closeAllDue (m : System) (now : Nat) : System :=
     slots := fun i => (m.slots i).map (fun s => closeIfExpired s now) }
 
 /-- Update only the addressed slot. Append a handoff exactly on the unsent-to-sent edge. -/
-def put (m : System) (i : Bool) (s : Slot) (transmit : Bool) : System :=
+def put (m : System) (i : Nat) (s : Slot) (transmit : Bool) : System :=
   { m with
     slots := fun k => if k == i then some s else m.slots k,
     traffic := m.traffic ++ (if transmit then s.request.toList else []) }
@@ -839,7 +839,7 @@ def bindAction (m : System) : Action → Option Action
   | a => some a
 
 /-- Bind any local reply before driving the addressed slot. -/
-def act (m : System) (i : Bool) (n : Nat) (a : Action) : System :=
+def act (m : System) (i : Nat) (n : Nat) (a : Action) : System :=
   match m.slots i, bindAction m a with
   | none, _ => m
   | some _, none => refuse m .failedPrecondition

@@ -43,7 +43,7 @@ theorem cycle_counterexample :
     let first := issue {} request 1000 .accepted
     let bs := answerBytes 1
     let claimed := answer first 1050 bs
-    let released := (endOffer method claimed 0 1051 .accepted .accepted).2
+    let released := (endOffer claimed 0 1051 .accepted .accepted).2
     let after := restart method released 1099 false
     let later := issue after renewed 1100 .accepted
     request.id ≠ renewed.id ∧ correlation claimed 0 = some request.id ∧
@@ -57,7 +57,7 @@ theorem late_settlement :
     let b := (sendRequest (rpc 0) (runtime 1000) request .accepted 1501).2
     a.classic.fifo.length = 1 ∧ a.cache.outcomes = [(0,.accepted)] ∧
     b.cache.counts = [.timeoutFailed] ∧ b.cache.outcomes = [(0,.refused)] ∧
-    tick method a 0 1502 = a ∧ tick method b 0 1502 = b := by decide +kernel
+    tick a 0 1502 = a ∧ tick b 0 1502 = b := by decide +kernel
 
 /-- The original deadline remains eligible across a connection change. -/
 theorem reconnect_claim_tie :
@@ -289,17 +289,17 @@ theorem ingest_tick_reoffers :
     let openC := issue {} request 1000 .accepted
     let s0 : Service := { (rpc 0 openC).service with offerSchedule := { interval := 10 } }
     let s1460 := ingest method s0 (runtime 1460) (answerBytes 1)
-    let sEarly := tick method { s1460 with bound := 1 } 0 1469
-    let s1470 := tick method s1460 0 1470
-    let s1470Dup := tick method { s1470 with bound := 1 } 0 1470
-    let sSkip := tick method s1460 0 1485
-    let s1480 := tick method s1470 0 1480
-    let sFreed1489 := tick method { s1480 with bound := 1 } 0 1489
-    let s1490Ok := tick method sFreed1489 0 1490
-    let s1490Full := tick method s1480 0 1490
-    let s1500Ok := tick method { s1490Full with bound := 1 } 0 1500
-    let s1500Full := tick method s1490Full 0 1500
-    let s1501 := tick method s1500Full 0 1501
+    let sEarly := tick { s1460 with bound := 1 } 0 1469
+    let s1470 := tick s1460 0 1470
+    let s1470Dup := tick { s1470 with bound := 1 } 0 1470
+    let sSkip := tick s1460 0 1485
+    let s1480 := tick s1470 0 1480
+    let sFreed1489 := tick { s1480 with bound := 1 } 0 1489
+    let s1490Ok := tick sFreed1489 0 1490
+    let s1490Full := tick s1480 0 1490
+    let s1500Ok := tick { s1490Full with bound := 1 } 0 1500
+    let s1500Full := tick s1490Full 0 1500
+    let s1501 := tick s1500Full 0 1501
     let sIndet := ingest method { s0 with mechanism := .leg .indeterminate }
       (runtime 1460) (answerBytes 1)
     let afterRestart := restart method s1460.cache 1465 false
@@ -316,14 +316,14 @@ theorem ingest_tick_reoffers :
     sFreed1489.classic.fifo.length = 0 ∧
       s1490Ok.classic.fifo.length = 1 ∧ byTenure s1490Ok.cache 0 = none ∧
       s1490Ok.cache.reoffers.lookup 0 = none ∧ s1490Ok.cache.counts = [] ∧
-      tick method s1490Ok 0 1500 = s1490Ok ∧ tick method s1490Ok 0 1501 = s1490Ok ∧
+      tick s1490Ok 0 1500 = s1490Ok ∧ tick s1490Ok 0 1501 = s1490Ok ∧
     -- Last due attempt at deadline equality (1500) succeeds when capacity frees at 1500.
     s1500Ok.classic.fifo.length = 1 ∧ byTenure s1500Ok.cache 0 = none ∧
       s1500Ok.cache.reoffers.lookup 0 = none ∧ s1500Ok.cache.counts = [] ∧
     -- Permanent refusal past D (1501) counts exactly one loss and clears reoffers.
     s1500Full.cache.counts = [] ∧ byTenure s1501.cache 0 = none ∧
       s1501.cache.reoffers.lookup 0 = none ∧ s1501.cache.counts = [.answerNotDelivered] ∧
-      tick method s1501 0 1502 = s1501 ∧
+      tick s1501 0 1502 = s1501 ∧
     -- FW9 indeterminate and restart both clear reoffers.
     sIndet.cache.reoffers = [] ∧ sIndet.cache.counts = [.uncertain] ∧
       afterRestart.reoffers = [] := by
@@ -461,20 +461,20 @@ theorem drive_forward_answer_service_schedule :
     let d5 := driveForwardAnswer method s5 (runtime 1470) ansWire free
     -- Default 10 ms: the stored due time is 1480 and `tick` makes no offer at 1475.
     s10.offerSchedule.interval = 10 ∧ held10.cache.reoffers.lookup 0 = some 1480 ∧
-      (tick method { held10 with bound := 1 } 0 1475).classic.fifo.length = 0 ∧
+      (tick { held10 with bound := 1 } 0 1475).classic.fifo.length = 0 ∧
     -- The replay agrees: 1475 is skipped, FW8 retries run to 1500 and FW10 counts once at 1501.
     d10.2 = [1470, 1480, 1490, 1500, 1501] ∧ d10.1.classic.fifo.length = 0 ∧
       byTenure d10.1.cache 0 = none ∧ d10.1.cache.counts = [.answerNotDelivered] ∧
     -- Documented 5 ms: the stored due time is 1475 and `tick` delivers there.
     held5.cache.reoffers.lookup 0 = some 1475 ∧
-      (tick method { held5 with bound := 1 } 0 1475).classic.fifo.length = 1 ∧
+      (tick { held5 with bound := 1 } 0 1475).classic.fifo.length = 1 ∧
     -- The replay agrees and delivers exactly the retained answer at 1475 without a count.
     d5.2 = [1470, 1475] ∧ byTenure d5.1.cache 0 = none ∧ d5.1.cache.counts = [] ∧
       correlation held5.cache 0 = some request.id ∧
       d5.1.classic.fifo.map (·.map Phase.forwardOffer) =
         [(byTenure held5.cache 0).map (·.phase)] ∧
     -- A refused re-offer keeps the whole entry: same answer, same original deadline.
-    byTenure (offer method held10 0 1480).cache 0 = byTenure held10.cache 0 ∧
+    byTenure (offer held10 0 1480).cache 0 = byTenure held10.cache 0 ∧
       (byTenure held10.cache 0).map (·.deadline) = some 1500 := by
   decide +kernel
 
@@ -709,7 +709,7 @@ private def lateTrace (c : Contract) (keep : Bool) (result : Transfer) : Bool :=
   let .error .resourceExhausted := prepare retry (runtime 1104) renewed | return false
   let .error .unavailable := prepare retry { runtime 1104 with offered := false } renewed
     | return false
-  let (code,b) := settle c a q.tenure 1105 result .accepted
+  let (code,b) := settle a q.tenure 1105 result .accepted
   let .ok after := deploy c (rpc 4 b).service (declaredFor c) | return false
   let .ok (next,u) := prepare after (runtime 1106) renewed | return false
   let sc := scope c (runtime 1000).ctx 17
@@ -720,7 +720,7 @@ private def lateTrace (c : Contract) (keep : Bool) (result : Transfer) : Bool :=
     code == result.code && b.assignments.isEmpty && b.cursor == [(sc,1)] &&
     b.releases == s.releases && b.journal.isEmpty && b.due.isEmpty &&
     next.key == .outgoing sc 2 && next.tenure != q.tenure &&
-    (settle c u q.tenure 1107 .accepted .accepted).2 == u
+    (settle u q.tenure 1107 .accepted .accepted).2 == u
 
 /-- FW7 release before settlement survives both sequence choices. After the actual release
 window passes, assignment alone bars reuse. Each consuming result advances exactly once. -/
@@ -738,14 +738,14 @@ private def privateTrace (keep : Bool) : Bool := Id.run do
   let a := restart bounded p 1010 keep
   let .ok retry := deploy bounded (rpc 4 a).service (declaredFor bounded) | return false
   let .error .resourceExhausted := prepare retry (runtime 1011) request | return false
-  let (_,b) := settle bounded a q.tenure 1011 .refused .accepted
+  let (_,b) := settle a q.tenure 1011 .refused .accepted
   let .ok after := deploy bounded (rpc 4 b).service (declaredFor bounded) | return false
   let .ok (x,_) := prepare after (runtime 1011) request | return false
   let .ok (y,_) := prepare after (runtime 1110) renewed | return false
   return a.assignments == [q] && a.pending == [q] && !row6Blocked bounded a q.key 1011 &&
     a.quarantine.isEmpty && b.quarantine.isEmpty && b.releases.isEmpty &&
     b.assignments.isEmpty && b.pending.isEmpty && b.cursor.isEmpty && b.journal.isEmpty &&
-    b.due.isEmpty && (settle bounded b q.tenure 1501 .accepted .accepted).2 == b &&
+    b.due.isEmpty && (settle b q.tenure 1501 .accepted .accepted).2 == b &&
     x.key == q.key && x.tenure != q.tenure && y.key == q.key && y.tenure != q.tenure
 
 /-- A private preparation serializes assignment until refusal without starting any timer. -/
@@ -760,7 +760,7 @@ private def privateCompletion (keep : Bool) (result : Transfer) : Bool := Id.run
   let sc := scope bounded (runtime 1000).ctx 17
   let a := restart bounded p 1010 keep
   let service := { d.service with cache := a }
-  let (code,b) := settleRequest bounded service q.tenure 1011 result .accepted
+  let (code,b) := settleRequest service q.tenure 1011 result .accepted
   let delivered := ingest bounded b (runtime 1012) (answerBytes 1)
   -- Independent branch from the same settlement, with no reply until after state loss.
   let c := restart bounded b.cache 1099 false
@@ -778,10 +778,10 @@ private def privateCompletion (keep : Bool) (result : Transfer) : Bool := Id.run
     code == result.code && b.cache.assignments.isEmpty && b.cache.pending.isEmpty &&
     b.cache.cursor == [(sc,1)] && b.cache.releases.isEmpty && b.cache.quarantine.isEmpty &&
     byTenure b.cache q.tenure == some ⟨q,1500,.openCall⟩ &&
-    (settleRequest bounded b q.tenure 1012 .indeterminate .accepted).2 == b &&
+    (settleRequest b q.tenure 1012 .indeterminate .accepted).2 == b &&
     delivered.classic.fifo.map (fun i => i.bind Message.requestId) == [some request.id] &&
     delivered.cache.releases == [(q.key,1012,.bound 100)] && delivered.cache.counts.isEmpty &&
-    (settleRequest bounded delivered q.tenure 1013 .accepted .accepted).2 == delivered &&
+    (settleRequest delivered q.tenure 1013 .accepted .accepted).2 == delivered &&
     candidate c sc == 1 && c.quarantine == [(sc,1199)] && refused.cache == c &&
     stale.classic.fifo.isEmpty && stale.cache.counts == [.unmatched] &&
     request.id != renewed.id && z.key == q.key && z.wire == q.wire && z.tenure != q.tenure
@@ -798,7 +798,7 @@ private def overduePrivate (keep : Bool) (result : Transfer) : Bool := Id.run do
   let .ok (q,p) := prepare d (runtime 1000) request | return false
   let a := restart bounded p 1010 keep
   let active := activate a q.tenure true
-  let finish := fun s => settleRequest bounded { d.service with cache := s }
+  let finish := fun s => settleRequest { d.service with cache := s }
     q.tenure 1501 result .accepted
   let expiresOnce := fun start =>
     let (code,b) := finish start
@@ -807,10 +807,10 @@ private def overduePrivate (keep : Bool) (result : Transfer) : Bool := Id.run do
     b.cache.assignments.isEmpty && b.cache.due.isEmpty &&
     b.cache.timeouts.map (·.requestId) == [some request.id] &&
     b.cache.outcomes == [(q.tenure,.accepted)] && b.classic.fifo == b.cache.timeouts.map some &&
-    (settleRequest bounded b q.tenure 1502 .accepted .accepted).2 == b &&
-    tick bounded b q.tenure 1503 == b
+    (settleRequest b q.tenure 1502 .accepted .accepted).2 == b &&
+    tick b q.tenure 1503 == b
   return byTenure active q.tenure == some ⟨q,1500,.transferring true⟩ &&
-    tick bounded { d.service with cache := a } q.tenure 1501 == { d.service with cache := a } &&
+    tick { d.service with cache := a } q.tenure 1501 == { d.service with cache := a } &&
     finish a == finish p && expiresOnce a && expiresOnce active
 
 /-- With explicit or automatic activation after restart, a late consuming outcome immediately
@@ -850,7 +850,7 @@ theorem private_peer_precedence :
   let .ok (q,s) := prepare d (connected timed 5 1000) request | return false
   let claimed := forward timed (activate s q.tenure) (connected timed 5 1002) ansWire
   let a := restart method claimed 1010 false
-  let b := (settle timed a q.tenure 1112 .indeterminate .accepted).2
+  let b := (settle a q.tenure 1112 .indeterminate .accepted).2
   return correlation claimed q.tenure == some request.id &&
     quarantined a q.key 1110 && !quarantined a q.key 1111 &&
     (sendOn timed a 5 1110).map Prod.fst == some .resourceExhausted &&
@@ -865,8 +865,8 @@ theorem private_peer_precedence :
   let sc := scope method (runtime 1100).ctx 17
   let a := restart method (restart method p 1101 false) 1102 false
   let .error .resourceExhausted := prepare (rpc 4 a) (runtime 1103) request | return false
-  let refused := (settle method a q.tenure 1104 .refused .accepted).2
-  let accepted := (settle method a q.tenure 1104 .accepted .accepted).2
+  let refused := (settle a q.tenure 1104 .refused .accepted).2
+  let accepted := (settle a q.tenure 1104 .accepted .accepted).2
   return q.key == .outgoing sc 2 && candidate a sc == 2 && candidate refused sc == 2 &&
     candidate accepted sc == 3 && accepted.pending.isEmpty && accepted.assignments.isEmpty &&
     byTenure accepted q.tenure == some ⟨q,1600,.openCall⟩
@@ -1355,7 +1355,7 @@ theorem h3_06a_quarantine_regression :
        (prepare dep1 (rt 1000) req1).toOption.any fun (d1, cPre) =>
          let cRestart := restart boundContract cPre 1010 false
          let (settleCode, cFenced) :=
-           settle boundContract cRestart d1.tenure 1011 .accepted .accepted
+           settle cRestart d1.tenure 1011 .accepted .accepted
          let ansWire : Wire :=
            { service := d1.wire.service, resource := d1.wire.resource,
              client := d1.wire.client, session := d1.wire.session,
@@ -1376,9 +1376,9 @@ theorem h3_06b_late_offer_regression :
       { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 128
         code := 0 }
     let claimed := forward boundContract svc1.cache (rt 1100) ansWire
-    let (retCode, afterEnd) := endOffer boundContract claimed 0 1501 .accepted .accepted
+    let (retCode, afterEnd) := endOffer claimed 0 1501 .accepted .accepted
     retCode = .deadlineExceeded ∧ afterEnd.counts = [.answerNotDelivered] ∧
-      (endOffer boundContract claimed 0 1500 .accepted .accepted).1 = .ok := by
+      (endOffer claimed 0 1500 .accepted .accepted).1 = .ok := by
   decide
 
 end HammerFixA1
@@ -1648,7 +1648,7 @@ private def failOutput : Sum UCode Wire :=
       | .error .outOfRange => true | _ => false
     -- Complete RPC on conn 1, lose conn 1, reconnect on conn 2 (fresh session = 1).
     let (_, sc2) := reverseClaim aff srv1.cache (runAt 1 1000) okResp
-    let sc3 := (endOffer aff sc2 0 1000 .accepted .accepted).2
+    let sc3 := (endOffer sc2 0 1000 .accepted .accepted).2
     let scLost := connect (compactReleases (restart aff (lose sc3 1) 1000 true) 2000) 2
     let dCli2 ← setup (connect (lose (release c1 0 1000) 1) 2)
     let dSrv2 ← setup scLost
@@ -1710,7 +1710,7 @@ private def failOutput : Sum UCode Wire :=
   let check : Option Bool := do
     let d ← setup { capacity := 1 }
     let (.ok (w, b)) := beginRpc .direct d (runAt 5 1000) request table online 1 | none
-    let (.ok, opened) := settle aff b 0 1000 .accepted .accepted | none
+    let (.ok, opened) := settle b 0 1000 .accepted .accepted | none
     let replyWire ← parse (answerBytes 1)
     let a ← setup opened
     let z ← dispatchUnit a table (runAt 5 1001) online .canonical 0 none replyWire false .accepted

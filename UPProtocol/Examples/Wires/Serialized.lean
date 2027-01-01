@@ -506,7 +506,8 @@ theorem h2_07a_predecode_boundary_regression :
   refine ⟨hmax, ?_, ?_⟩
   · intro dec₁ dec₂ t a outer present available j hc hr hl
     have hb : a.payload.length > comp.branchMax comp.inner.effectiveMaxInput := by omega
-    have hc' : (receiveValue comp t a outer present available).receipt.stage = .committed j := hc
+    have hc' : (receiveValueChecked comp t a outer present available).receipt.stage = .committed j :=
+      hc
     refine ⟨receiveValueCheckedWith_over_decoder_independent dec₁ dec₂ comp t a outer present j
         hc hr hb,
       receiveValueChecked_over_decoder_free dec₁ comp t a outer present available j hc' hr hb,

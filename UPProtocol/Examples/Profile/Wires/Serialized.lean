@@ -196,7 +196,7 @@ private def topicArrival (counter : Nat) : Arrival :=
   ⟨pub, (finish sender false (some (evolved.bytes.drop 48))).2.toOption.getD [],true,true⟩
 
 private def receiveTopic (t : RustTable) (n : Nat) :=
-  receiveValueBounded pEvolComp t (topicArrival n) 0xf007 true true
+  receiveValueBoundedChecked pEvolComp t (topicArrival n) 0xf007 true true
 
 #guard (rustTable topicPlan (fun _ => .nonIncreasing) ⟨.qm,.e2e,.off⟩
     (fun _ => ⟨2,by decide,by decide⟩)).toOption.any fun t =>

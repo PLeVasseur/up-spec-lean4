@@ -8,7 +8,7 @@ import UPProtocol.Thm.Wires.Xcdr
 # Checked formats, storage and protected delivery
 
 ## Main definitions
-send and read use fixed formats. receiveValue commits replay before inner decode.
+send and read use fixed formats. receiveValueChecked commits replay before inner decode.
 
 ## Main theorems
 read_counted and committed_on_failure separate complete input from storage and replay.
@@ -272,35 +272,38 @@ theorem reply_stops_late (c : Rpc.Client) (tie : Rpc.Tenure) (d : Composition α
 /-- Missing raw membership precludes time, format, payload, slot and codec checks. -/
 theorem ingress_stops (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
     (present available : Bool) (missing : member t.plan a.sender = false) :
-    receiveValue d t a outer present available =
+    receiveValueChecked d t a outer present available =
       ⟨⟨t,.membership⟩,none,some (Rpc.debit t.plan.key .membership),[.membership]⟩ := by
-  simp [receiveValue,ingress,Rpc.screen,missing,receiptOf,stopped,Rpc.Screen.trace]
+  simp [receiveValueChecked,receiveValueCheckedWith,ingress,Rpc.screen,missing,receiptOf,stopped,
+    Rpc.Screen.trace]
 
 /-- Missing protection on an on-time frame leaves sender state unchanged.
 For expired arrivals (`a.onTime = false`), see `expired_before_unprotected`. -/
 theorem unprotected (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
     (present available : Bool) (known : member t.plan a.sender = true) (time : a.onTime = true)
     (bad : present = false ∨ outer ≠ d.outer) :
-    receiveValue d t a outer present available =
+    receiveValueChecked d t a outer present available =
       ⟨⟨t,.unprotected⟩,none,some (Rpc.debit t.plan.key .unprotected),
         [.membership,.time,.protection]⟩ := by
   rcases bad with h | h <;>
-    simp [receiveValue,ingress,Rpc.screen,known,time,h,receiptOf,stopped,Rpc.Screen.trace]
+    simp [receiveValueChecked,receiveValueCheckedWith,ingress,Rpc.screen,known,time,h,receiptOf,
+      stopped,Rpc.Screen.trace]
 
 /-- An expired arrival (`a.onTime = false`) stops at the time gate with `.ttl`
 before protection or replay checks, leaving sender state unchanged. -/
 theorem expired_before_unprotected (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
     (present available : Bool) (known : member t.plan a.sender = true) (late : a.onTime = false) :
-    receiveValue d t a outer present available =
+    receiveValueChecked d t a outer present available =
       ⟨⟨t,.ttl⟩,none,some (Rpc.debit t.plan.key .ttl),[.membership,.time]⟩ := by
-  simp [receiveValue,ingress,Rpc.screen,known,late,receiptOf,stopped,Rpc.Screen.trace]
+  simp [receiveValueChecked,receiveValueCheckedWith,ingress,Rpc.screen,known,late,receiptOf,
+    stopped,Rpc.Screen.trace]
 
-/-- Projection lemma: `receiveValue`'s receipt is definitionally the ingress
+/-- Projection lemma: `receiveValueChecked`'s receipt is definitionally the ingress
 receipt, independent of `available` and inner decode outcome. For substantive replay-window
 advancement on inner decode failure, see `committed_window`. -/
 theorem committed_on_failure (d : Composition α) (t : Table) (a : Arrival) (outer : Nat)
     (present available : Bool) :
-    (receiveValue d t a outer present available).receipt =
+    (receiveValueChecked d t a outer present available).receipt =
       receiptOf t (ingress d t a outer present) := rfl
 
 /-- A failed correlation cannot change a new call's record or run membership. -/
@@ -318,7 +321,7 @@ theorem committed_window (d : Composition α) (t : Table) (a : Arrival) (availab
     (here : reference (t.cells i).state = some r)
     (same : (stamp a.payload).incarnation = r.incarnation)
     (legal : (judge (t.policy i).route r.window (stamp a.payload).counter).refusal = none) :
-    let after := (receiveValue d t a d.outer true available).receipt.table
+    let after := (receiveValueChecked d t a d.outer true available).receipt.table
     ∃ next, reference (after.cells i).state = some next ∧
       next.window.high = max r.window.high (stamp a.payload).counter ∧
       Remembered next.window (stamp a.payload).counter := by
@@ -368,10 +371,11 @@ theorem oversize_not_committed (d : Composition α) (t : Table) (a : Arrival) (a
     (memberOK : member t.plan a.sender = true) (time : a.onTime = true)
     (valid : setup d = true) (kind : d.kind = incoming t.plan.key)
     (big : d.maxExtent < a.payload.length) :
-    let r := receiveValue d t a d.outer true available
+    let r := receiveValueChecked d t a d.outer true available
     r.receipt = ⟨t,.encoding⟩ ∧ r.readback = none := by
   have hceil : d.outerCeiling < a.payload.length := by unfold Composition.outerCeiling; omega
-  simp [receiveValue,ingress,Rpc.screen,memberOK,time,valid,kind,hceil,receiptOf]
+  simp [receiveValueChecked,receiveValueCheckedWith,ingress,Rpc.screen,memberOK,time,valid,kind,
+    hceil,receiptOf]
 
 /-- A request frame longer than the route payload bound `B` stops at the encoding stage before
 replay commit even when within composition `P_max`. -/
@@ -379,10 +383,11 @@ theorem over_route_bound_not_committed (d : Composition α) (t : Table) (a : Arr
     (available : Bool) (memberOK : member t.plan a.sender = true) (time : a.onTime = true)
     (valid : setup d = true) (kind : d.kind = incoming t.plan.key)
     (big : d.routeBound < a.payload.length) :
-    let r := receiveValue d t a d.outer true available
+    let r := receiveValueChecked d t a d.outer true available
     r.receipt = ⟨t,.encoding⟩ ∧ r.readback = none := by
   have hceil : d.outerCeiling < a.payload.length := by unfold Composition.outerCeiling; omega
-  simp [receiveValue,ingress,Rpc.screen,memberOK,time,valid,kind,hceil,receiptOf]
+  simp [receiveValueChecked,receiveValueCheckedWith,ingress,Rpc.screen,memberOK,time,valid,kind,
+    hceil,receiptOf]
 
 /-- Setup binds the outer identifier to this composition's exact description. -/
 theorem setup_assigns (d : Composition α) (ok : setup d = true) :
@@ -950,13 +955,13 @@ theorem receiveValueChecked_eq_with {α : Type} (d : Composition α) (t : Replay
       receiveValueCheckedWith (fun bs => decodeBody d.inner bs available) d t a outer present :=
   rfl
 
-/-- Whatever the decoder, the checked receipt is the ingress receipt of `receiveValue`. -/
+/-- Whatever the decoder, the checked receipt is the ingress receipt. -/
 theorem receiveValueCheckedWith_receipt {α : Type} (dec : Bytes → Except Rpc.Failure α)
     (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool) :
     (receiveValueCheckedWith dec d t a outer present).receipt =
       receiptOf t (ingress d t a outer present) := rfl
 
-/-- Whatever the decoder, the checked gates are the ingress trace of `receiveValue`. -/
+/-- Whatever the decoder, the checked gates are the ingress trace. -/
 theorem receiveValueCheckedWith_gates {α : Type} (dec : Bytes → Except Rpc.Failure α)
     (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat) (present : Bool) :
     (receiveValueCheckedWith dec d t a outer present).gates = (ingress d t a outer present).trace :=
@@ -1020,25 +1025,24 @@ theorem receiveValueCheckedWith_uncommitted {α : Type} (dec : Bytes → Except 
   · rfl
 
 /-- A committed frame beyond the inner input bound is refused as `.invalidInput` and charged to
-the element before any decode, with the receipt of `receiveValue`. -/
+the element before any decode, keeping the ingress receipt. -/
 theorem receiveValueChecked_over {α : Type} (d : Composition α) (t : Replay.Table)
     (a : Replay.Arrival) (outer : Nat) (present available : Bool) (j : Replay.Result)
-    (hc : (receiveValue d t a outer present available).receipt.stage = .committed j)
+    (hc : (receiveValueChecked d t a outer present available).receipt.stage = .committed j)
     (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
     let v := receiveValueChecked d t a outer present available
-    v.receipt = (receiveValue d t a outer present available).receipt ∧
+    v.receipt = receiptOf t (ingress d t a outer present) ∧
       v.readback = some (.error .invalidInput) ∧
       v.charge = some (Rpc.debit t.plan.key .invalidInput) := by
   rw [committed_on_failure] at hc
-  simp [receiveValueChecked, receiveValueCheckedWith_over _ d t a outer present j hc hr hb,
-    committed_on_failure]
+  simp [receiveValueChecked, receiveValueCheckedWith_over _ d t a outer present j hc hr hb]
 
 /-- Over the inner input bound the checked receive equals the decoder-parametric core at every
 decoder `dec`, so `decodeBody` cannot affect the over-limit result. -/
 theorem receiveValueChecked_over_decoder_free {α : Type} (dec : Bytes → Except Rpc.Failure α)
     (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat)
     (present available : Bool) (j : Replay.Result)
-    (hc : (receiveValue d t a outer present available).receipt.stage = .committed j)
+    (hc : (receiveValueChecked d t a outer present available).receipt.stage = .committed j)
     (hr : j.refusal = none) (hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput) :
     receiveValueChecked d t a outer present available =
       receiveValueCheckedWith dec d t a outer present := by
@@ -1051,7 +1055,7 @@ decoder. -/
 theorem receiveValueChecked_over_header {α : Type} (dec : Bytes → Except Rpc.Failure α)
     (d : Composition α) (t : Replay.Table) (a : Replay.Arrival) (outer : Nat)
     (present available : Bool) (j : Replay.Result) (lim : Nat)
-    (hc : (receiveValue d t a outer present available).receipt.stage = .committed j)
+    (hc : (receiveValueChecked d t a outer present available).receipt.stage = .committed j)
     (hr : j.refusal = none) (hl : d.inner.effectiveMaxInput = some lim)
     (hb : a.payload.length > headerSize d.kind + lim) :
     receiveValueChecked d t a outer present available =
@@ -1066,36 +1070,6 @@ theorem receiveValueChecked_over_header {α : Type} (dec : Bytes → Except Rpc.
   obtain ⟨_, hrb, hch⟩ := receiveValueChecked_over d t a outer present available j hc hr hb'
   exact ⟨receiveValueChecked_over_decoder_free dec d t a outer present available j hc hr hb',
     hrb, hch⟩
-
-/-- The pre-decode refactor is extensionally the earlier checked receive: `receiveValue`
-everywhere except the committed refusal-free over-bound case, which overrides only the readback
-and charge. -/
-theorem receiveValueChecked_spec {α : Type} (d : Composition α) (t : Replay.Table)
-    (a : Replay.Arrival) (outer : Nat) (present available : Bool) :
-    receiveValueChecked d t a outer present available =
-      match (receiveValue d t a outer present available).receipt.stage with
-      | .committed j =>
-        if j.refusal.isNone && decide (a.payload.length > d.branchMax d.inner.effectiveMaxInput)
-        then { receiveValue d t a outer present available with
-               readback := some (.error .invalidInput)
-               charge := some (Rpc.debit t.plan.key .invalidInput) }
-        else receiveValue d t a outer present available
-      | _ => receiveValue d t a outer present available := by
-  simp only [receiveValueChecked, receiveValueCheckedWith, receiveValue]
-  cases hs : (receiptOf t (ingress d t a outer present)).stage with
-  | committed j =>
-    cases hr : j.refusal <;>
-      by_cases hb : a.payload.length > d.branchMax d.inner.effectiveMaxInput <;> simp [hr, hb]
-  | _ => rfl
-
-/-- Within the inner input bound, the checked receive is `receiveValue` itself. -/
-theorem receiveValueChecked_within {α : Type} (d : Composition α) (t : Replay.Table)
-    (a : Replay.Arrival) (outer : Nat) (present available : Bool)
-    (hb : a.payload.length ≤ d.branchMax d.inner.effectiveMaxInput) :
-    receiveValueChecked d t a outer present available =
-      receiveValue d t a outer present available := by
-  rw [receiveValueChecked_spec]
-  split <;> simp [Nat.not_lt.mpr hb]
 
 namespace HammerFixA1
 

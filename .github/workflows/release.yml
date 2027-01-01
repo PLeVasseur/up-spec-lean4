@@ -20,7 +20,7 @@ env:
   # Pinned to hardened stock UpLeanCheck commit.
   # Switch UP_HARNESS_REPO to eclipse-uprotocol/up-verify-harness for upstream PRs.
   UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
-  UP_HARNESS_REF: "ad770347f787d953c022ef660fbef0dfca4170c2"
+  UP_HARNESS_REF: "092ed517a756de10c146439758690a7c5bbf8f5f"
   # Pinned nanoda_bin 0.4.31 (PR #78 stack_size_bytes support; Lean 4.36.0 bundles
   # nanoda_bin 0.4.17 which ignores stack_size_bytes and overflows on module-wide replay).
   NANODA_REPO: "ammkrn/nanoda_lib"
@@ -275,8 +275,7 @@ jobs:
             UPProtocol.Safety.consumed_token_never_admitted \
             UPProtocol.Platform.primary_torn \
             UPProtocol.Platform.installed_refuses_unlocked_on_locked \
-            UPProtocol.Proof.Platform.AeneasBridge.tierA_equal \
-            UPProtocol.Proof.Platform.AeneasBridge.tierB_result \
+            UPProtocol.Proof.Platform.AeneasBridge.tierATotal_equal \
             UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result \
             >"$tmp/scoped.ndjson"
           # GitHub ubuntu-24.04 AppArmor blocks unprivileged bwrap network loopback

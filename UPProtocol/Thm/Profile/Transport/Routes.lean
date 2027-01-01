@@ -73,7 +73,7 @@ refused on a nonzero-only binding (`c.zeroLength = false`) with `.receiveMinimum
 theorem unstated_serialized_min_is_zero (r : Route) (c : Capability)
     (hSer : r.wire = .serialized) (hExt : r.extents = none)
     (hNoZero : c.zeroLength = false) :
-    wireMinimum .serialized .sendOnly r.zeroLength none = 0 ∧
+    wireMinimum .serialized .sendOnly none = 0 ∧
     prepareProfile .sendOnly r c none = some ⟨r.number, .invalidArgument, .receiveMinimum 0⟩ ∧
     setupProfile .sendOnly r c none = some ⟨r.number, .invalidArgument, .receiveMinimum 0⟩ := by
   simp [wireMinimum, sendMinimum, Direction.hasReceiver, Direction.hasSender, prepareProfile,
@@ -89,7 +89,7 @@ theorem send_only_pa4_preserved (r : Route) (c : Capability) (n : Nat)
     (hSer : r.wire = .serialized) (hExt : r.extents = none) (hC : c.zeroLength = false)
     (hPos : 1 ≤ n) (hRM : n ≤ r.maxBytes) (hCM : n ≤ c.maxBytes) :
     minimumSupported .sendOnly r c (some n) (some 1) = true ∧
-    wireMinimum r.wire .sendOnly r.zeroLength (some n) = n ∧
+    wireMinimum r.wire .sendOnly (some n) = n ∧
     setupProfile .receive r c (some n) (some 1) =
       some ⟨r.number, .invalidArgument, .receiveMinimum 0⟩ := by
   have h1 : ¬ (n > r.maxBytes) := Nat.not_lt.mpr hRM
