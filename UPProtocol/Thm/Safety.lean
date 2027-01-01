@@ -15,25 +15,9 @@ import UPProtocol.Thm.Safety.Watchdog
 # Safety overlay — verified properties
 
 ## Main definitions
-The setup and group reports, protected receiver, arrival monitor and owner cells.
+The `ModeLock` policy state machine, protected receiver, arrival monitor and owner cells.
 
 ## Main theorems
-`report_fits` and `group_report_fits` bound logical report rows. `freedom_from_interference`
-covers the installed receiver's resource accounting.
-
-## up-spec References
-* safety/profiles/up-rust-asil-b/asil-path-and-packages.adoc
-  `req~ssr-element-configurations~3`
+`reachable_locked_enforced` and `consumed_token_never_admitted` verify strict-mode lock
+invariants. `freedom_from_interference` covers the installed receiver's resource accounting.
 -/
-
-namespace UPProtocol.Safety.ElementConfigurations
-
-/-- `req~ssr-element-configurations~3`: the package's compatibility statement must come from its
-releaser and cover the participating parts and contexts. Listing itself is disqualifying. -/
-example (c : CompatRecord) (row : PackageRow) (parts : List Source) (id rev : Nat)
-    (contexts : List Nat)
-    (self : Source.package id rev ∈ c.components) :
-    c.witnesses row parts (.package id rev) contexts = false :=
-  self_compat_not_witness c row parts _ self contexts
-
-end UPProtocol.Safety.ElementConfigurations

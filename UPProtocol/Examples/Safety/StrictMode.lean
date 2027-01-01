@@ -2,38 +2,26 @@
 import UPProtocol.Thm.Safety.StrictMode
 
 /-!
-# Executable ground tests and concrete regressions for `UPProtocol.Thm.Safety.StrictMode`
-
-Relocated from `UPProtocol.Thm.Safety.StrictMode` so `UPProtocol/Thm/` holds strictly symbolic parameterized theorems.
+# Executable ground tests for `UPProtocol.Thm.Safety.StrictMode`
 -/
 
-namespace UPProtocol
+namespace UPProtocol.Safety.Examples.StrictMode
 
-namespace Safety
+#guard selectMode true none == some .locked
+#guard selectMode true (some .locked) == some .locked
+#guard (selectMode true (some .off)).isNone
+#guard (selectMode true (some .report)).isNone
+#guard (selectMode true (some .enforce)).isNone
 
-/-- The empty string names nothing. -/
-@[simp] theorem nonBlank_empty : nonBlank "" = false := rfl
+#guard selectMode false none == some .off
+#guard selectMode false (some .off) == some .off
+#guard selectMode false (some .report) == some .report
+#guard selectMode false (some .enforce) == some .enforce
+#guard (selectMode false (some .locked)).isNone
 
--- Boundary guards: empty, spaces, tabs/line breaks and mixed whitespace name nothing; a valid
--- name, and a valid name with surrounding whitespace, name something.
-#guard !nonBlank "" && !nonBlank "   " && !nonBlank "\t\n" && !nonBlank " \t \r\n "
+#guard compatible true .locked && !compatible true .enforce &&
+  !compatible true .report && !compatible true .off
+#guard !compatible false .locked && compatible false .enforce &&
+  compatible false .report && compatible false .off
 
-#guard nonBlank "plat-contract-v1" && nonBlank "  plat-contract-v1\t"
-
-#guard !(Authority.extension "").valid && !(Authority.extension "   ").valid &&
-  !(Authority.extension "\t\n").valid && (Authority.extension "composer-a").valid &&
-  Authority.supported.valid && !Authority.gap.valid
-
-/-- Fully named acknowledgement for the whitespace boundary guards. -/
-private def namedAck : Ack :=
-  { source := .part 8 3, id := 42, revision := 2, reference := "DEC-7",
-    approver := "A. Approver", date := "2026-12-21" }
-
-#guard namedAck.complete && !Ack.complete { namedAck with reference := " " } &&
-  !Ack.complete { namedAck with approver := "\t" } &&
-  !Ack.complete { namedAck with date := "\n" } &&
-  !Ack.complete { namedAck with reference := "", approver := "", date := "" }
-
-end Safety
-
-end UPProtocol
+end UPProtocol.Safety.Examples.StrictMode

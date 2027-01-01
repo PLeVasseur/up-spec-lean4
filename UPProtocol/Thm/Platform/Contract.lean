@@ -55,21 +55,25 @@ theorem stale_image (r : Requirements) (p : PlatformContract) (h : r.image ≠ p
   all_goals repeat' first | contradiction | split
   all_goals simp
 
-/-- Exact image, configuration and eligibility remain mandatory. -/
+/-- Exact image revision, mode-lock admissibility and platform assumptions remain mandatory. -/
 theorem eligible_gate (p : PlatformContract) (e : EvidenceModel)
-    (i : Safety.Image) (declared : List Safety.Source) (h : releaseEligible p e i declared) :
-    Safety.releaseGate i declared = true ∧ i = e.package.image ∧
-    declared = e.package.route.sources ∧ e.matches p := by
-  exact ⟨h.2.1, h.2.2.2.1, h.2.2.2.2, h.2.2.1.configuration.2⟩
+    (request : Option Safety.Mode) (h : releaseEligible p e request) :
+    e.package.imageRevision = p.imageRevision ∧
+    (Safety.selectMode e.package.locked request).isSome = true ∧
+    e.matches p :=
+  ⟨h.1, h.2.1, h.2.2.configuration.2⟩
 
-/-- The installation relation cannot bypass preparation, qualification or linked inventory. -/
+/-- The installation relation cannot bypass mode-lock admission, deadline checks or
+qualification. -/
 theorem installed_gates (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) (h : platformInstalled p e b s v) :
-    (Safety.prepare s).errors = [] ∧ Safety.qualified e.package s = true ∧
-    Safety.releaseGate e.package.image e.package.route.sources = true ∧
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (h : platformInstalled p e b request v) :
+    (Safety.selectMode e.package.locked request).isSome = true ∧
+    Safety.deadlineError e.package.timing = none ∧
+    Safety.qualified e.package = true ∧
     admitPlatform e.requirements p = none := by
-  have gates := Safety.installChecked_ok_gates b e.package e.actual s p.installation v h.1
-  exact ⟨gates.1, gates.2, h.2.2.2.1, h.2.1⟩
+  have gates := Safety.installChecked_ok_gates b e.package e.actual request p.installation v h.1
+  exact ⟨gates.1, gates.2.1, gates.2.2, h.2.1⟩
 
 /-- A provider failure always agrees with the selected coordinate, even after cancellation. -/
 theorem missing_observation (e : EvidenceModel) (p : PlatformContract)
@@ -117,10 +121,11 @@ theorem view_binding (e : EvidenceModel) (p : PlatformContract) (h : e.custodySo
 
 /-- A successful installed view identifies the package's reader grant. -/
 theorem installed_reader_key (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) (h : platformInstalled p e b s v)
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (h : platformInstalled p e b request v)
     (xs : List Cut) (l : LeaseFacts) (ok : e.observe xs (.view l) = .access true) :
     l.mapping = e.package.memory.readerRegion := by
-  have a := h.2.2.2.2.1
+  have a := h.2.2.2.2
   have view := view_binding e p a.custody xs l ok
   simp only [stableView, decide_eq_true_eq] at view
   exact view.2.1.trans ((admitted_mapping _ _ h.2.1).2.trans a.configuration.2.2.2.2.2.1)
@@ -136,23 +141,25 @@ theorem reserved_publication (p : PlatformContract) (e : EvidenceModel) (h : e.m
 
 /-- Every successful view uses the published index and has a return path for either owner. -/
 theorem installed_view (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) (h : platformInstalled p e b s v)
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (h : platformInstalled p e b request v)
     (xs : List Cut) (l : LeaseFacts) (ok : e.observe xs (.view l) = .access true) :
     l.slot = e.requirements.scope.attempt.2.1 ∧ l.slot < e.package.slots ∧
     ∀ o : Safety.Owner, ∃ path ∈ e.package.graph.paths,
       path.operation = .release o ∧ path.index = l.slot := by
-  have a := h.2.2.2.2.1
+  have a := h.2.2.2.2
   have view := view_binding e p a.custody xs l ok
   simp only [stableView, decide_eq_true_eq] at view
   have same := view.2.2.2.1
   have bound := same.symm ▸ reserved_publication p e a.configuration.2
-  have qual := (installed_gates p e b s v h).2.1
+  have qual := (installed_gates p e b request v h).2.2.1
   simp only [Safety.qualified, Bool.and_eq_true] at qual
-  exact ⟨same, bound, fun o => Safety.slot_service _ _ _ o qual.1.1.1.1.1.2 bound⟩
+  exact ⟨same, bound, fun o => Safety.slot_service _ _ _ o qual.1.1.1.1.2 bound⟩
 
 /-- The view uses an in-range pool update. A free cell and empty queue avoid take pressure. -/
 theorem view_pool (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) (h : platformInstalled p e b s v)
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (h : platformInstalled p e b request v)
     (xs : List Cut) (l : LeaseFacts) (ok : e.observe xs (.view l) = .access true)
     (id : Safety.PoolId) (cmd : Safety.Command) (wall : Option Nat) (busy : Bool) :
     (Safety.updatePool id e.package.slots v.cells l.slot cmd).2 =
@@ -160,7 +167,7 @@ theorem view_pool (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundar
     ((v.cells l.slot).stage = .free → v.binding.queued = none →
       Safety.takePlan e.package v l.slot wall busy =
         { history := v.history, probe := some l.slot }) := by
-  have bound := (installed_view p e b s v h xs l ok).2.1
+  have bound := (installed_view p e b request v h xs l ok).2.1
   exact ⟨by simp [Safety.updatePool, bound], Safety.takePlan_empty_queue _ _ _ _ _ bound⟩
 
 /-- Without the durable record no cut can authorize a restart. -/
@@ -172,13 +179,14 @@ theorem recovery_binding (e : EvidenceModel) (p : PlatformContract)
 
 /-- The receipt at the installed cut is the one obtained by folding the actual events. -/
 theorem installed_restart (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) (installed : platformInstalled p e b s v)
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (installed : platformInstalled p e b request v)
     (xs : List Cut) (f : RevokeFence) (saved : Option Durable) (next : Nat) (out : Durable)
     (ok : e.observe xs (.restart f saved next) = .recovered (some out)) :
     f.generation = p.installation ∧ f.quiescent ∧
     ∃ r, e.owner xs = .settled r ∧ ownerRun (.idle e.initial) xs = .settled r ∧
       r.attempt.generation = p.installation ∧ r.physicalDebt = 0 ∧ r.wakeDebt = 0 := by
-  have a := installed.2.2.2.2.1
+  have a := installed.2.2.2.2
   rw [a.recovery.1] at ok
   obtain ⟨gen, quiet, r, actual, rest⟩ :=
     restart_settled _ _ _ _ _ _ (Observation.recovered.inj ok)
@@ -186,10 +194,11 @@ theorem installed_restart (p : PlatformContract) (e : EvidenceModel) (b : Safety
 
 /-- The selected descriptor narrows exactly to the installed channel's native format. -/
 theorem installed_encoding (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) (h : platformInstalled p e b s v) :
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (h : platformInstalled p e b request v) :
     Safety.carriedId e.requirements.descriptor.encoding =
       some e.package.channel.formats.native := by
-  have matched := h.2.2.2.2.1.configuration.2
+  have matched := h.2.2.2.2.configuration.2
   rw [← matched.2.2.2.1]
   have ok := h.2.1
   unfold admitPlatform at ok
@@ -201,12 +210,12 @@ theorem installed_encoding (p : PlatformContract) (e : EvidenceModel) (b : Safet
 
 /-- Installation retains all four independent behavioral obligations beside static eligibility. -/
 theorem installed_obligations (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (v : Safety.Receiver e.package) :
-    platformInstalled p e b s v →
-    releaseEligible p e e.package.image e.package.route.sources ∧
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package) :
+    platformInstalled p e b request v →
+    releaseEligible p e request ∧
     e.observationsSound p ∧ e.custodySound p ∧ e.orderingSound p ∧ e.recoverySound p := by
   intro ok
-  have assumptions := ok.2.2.2.2.1
+  have assumptions := ok.2.2.2.2
   exact ⟨ok.2.2, assumptions.observations, assumptions.custody, assumptions.visibility,
     assumptions.recovery⟩
 

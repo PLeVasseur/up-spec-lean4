@@ -171,6 +171,8 @@ jobs:
               UPProtocol.Execution.Subscription.aggregate_covers \
               UPProtocol.Profile.Execution.Rpc.live_snapshot_independent \
               UPProtocol.Safety.freedom_from_interference \
+              UPProtocol.Safety.reachable_locked_enforced \
+              UPProtocol.Safety.consumed_token_never_admitted \
               UPProtocol.Platform.primary_torn \
               UPProtocol.Proof.Platform.AeneasBridge.tierA_equal \
               UPProtocol.Proof.Platform.AeneasBridge.tierB_result \

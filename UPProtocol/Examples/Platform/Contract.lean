@@ -163,10 +163,10 @@ theorem model_assumptions (id : ProfileId) (t : TargetParams) (h : admissible id
       ⟨owing ++ [.returned], ⟨1, true, 0⟩, some ⟨1, 43, 0⟩, 2, ⟨2, 43, 0⟩, rfl⟩,
       ⟨owing ++ [.returned], ⟨1, true, 0⟩, 2, rfl, rfl⟩⟩
 
-/-- The original linked-image gate is inhabited by the existing example inventory. -/
+/-- Eligibility holds for the locked package revision under the platform assumptions. -/
 theorem example_release (id : ProfileId) (t : TargetParams) (h : admissible id t) :
-    releaseEligible (site id t) (model id t) image parts :=
-  ⟨rfl, rfl, model_assumptions id t h, rfl, rfl⟩
+    releaseEligible (site id t) (model id t) (some .locked) :=
+  ⟨rfl, rfl, model_assumptions id t h⟩
 
 /-- Canonical route input bytes for the existing package. -/
 def vector : Wires.Bytes :=
@@ -204,26 +204,26 @@ theorem route_exact :
 
 /-- The fixture reaches the original installer, with no new boundary override. -/
 theorem example_install (id : ProfileId) (t : TargetParams) (h : admissible id t) :
-    platformInstalled (site id t) (model id t) platform setup rx0 := by
+    platformInstalled (site id t) (model id t) platform (some .locked) rx0 := by
   refine ⟨?_, h.2, example_release id t h⟩
-  change Safety.installChecked platform pkg pkg setup 1 = .ok rx0
-  have equality := Safety.install_checked_to_option platform pkg pkg setup 1
-  have result : Safety.install platform pkg pkg setup 1 = some rx0 := by
-    have prep : (Safety.prepare setup).errors = [] := by decide +kernel
+  change Safety.installChecked platform pkg pkg (some .locked) 1 = .ok rx0
+  have equality := Safety.install_checked_to_option platform pkg pkg (some .locked) 1
+  have result : Safety.install platform pkg pkg (some .locked) 1 = some rx0 := by
     have valid : Safety.channelReady pkg.channel = true := by
       rw [Safety.channel_ready_iff_ok]
       refine ⟨by decide +kernel, ?_, ?_, by decide, by decide, by decide, rfl⟩
       · cbv
       · exact route_exact
-    have qual : Safety.qualified pkg setup = true := by
+    have qual : Safety.qualified pkg = true := by
       unfold Safety.qualified
       rw [valid]
       decide +kernel
     have fresh : platform.fresh pkg.memory.readerRegion 1 = true := by rfl
     have checks : Safety.boundaryChecks pkg platform = true := by rfl
-    simp [Safety.install, prep, qual, fresh, checks, rx0]
+    have sel : (Safety.selectMode pkg.locked (some .locked)).isSome = true := by rfl
+    simp [Safety.install, qual, fresh, checks, sel, rx0]
   rw [result] at equality
-  cases step : Safety.installChecked platform pkg pkg setup 1 <;>
+  cases step : Safety.installChecked platform pkg pkg (some .locked) 1 <;>
     rw [step] at equality <;> simp_all [Except.toOption]
 
 /-- A canonical little-endian endpoint. -/
@@ -308,9 +308,10 @@ def spare : LeaseFacts := { loan with slot := 2, initialized := 192 }
 #guard (Safety.takePlan pkg rx0 2 none false).error == some .pressure
 
 /-- The second reserved slot is usable all the way through the checked installer. -/
-theorem arena_installs : platformInstalled arenaSite (arenaModel 1) platform setup rx0 := by
+theorem arena_installs :
+    platformInstalled arenaSite (arenaModel 1) platform (some .locked) rx0 := by
   have base := model_assumptions _ _ cortex_admitted
-  refine ⟨(example_install _ _ cortex_admitted).1, rfl, rfl, rfl, ?_, rfl, rfl⟩
+  refine ⟨(example_install _ _ cortex_admitted).1, rfl, rfl, rfl, ?_⟩
   refine ⟨?_, base.observations, ?_, ?_, base.recovery⟩
   · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, by change 2 ≤ 3; decide, by change 1 < 2; decide,
       by change 32 + 8 ≤ 64; decide, ⟨ticks, List.Mem.head _, rfl, rfl⟩, rfl⟩
@@ -329,9 +330,9 @@ theorem arena_installs : platformInstalled arenaSite (arenaModel 1) platform set
 
 /-- The spare publication cannot be installed, independently of the trial handler. -/
 theorem arena_spare_rejected :
-    ¬ platformInstalled arenaSite (arenaModel 2) platform setup rx0 := by
+    ¬ platformInstalled arenaSite (arenaModel 2) platform (some .locked) rx0 := by
   intro h
-  have bad := reserved_publication _ _ h.2.2.2.2.1.configuration.2
+  have bad := reserved_publication _ _ h.2.2.2.2.configuration.2
   exact Nat.lt_irrefl 2 bad
 
 /-- The exact durable projection and fence for the example's attempt. -/
@@ -518,8 +519,9 @@ theorem snapshot_assumptions : PlatformAssumptions snapshotSite snapshot := by
     exact ⟨fun _ _ _ => rfl, rfl, rfl⟩
 
 /-- This receiver passes the original installer with both optional branches enabled. -/
-theorem snapshot_installs : platformInstalled snapshotSite snapshot platform setup rx0 :=
-  ⟨(example_install _ _ cortex_admitted).1, rfl, rfl, rfl, snapshot_assumptions, rfl, rfl⟩
+theorem snapshot_installs :
+    platformInstalled snapshotSite snapshot platform (some .locked) rx0 :=
+  ⟨(example_install _ _ cortex_admitted).1, rfl, rfl, rfl, snapshot_assumptions⟩
 
 /-- The installed device accepts preparation and refuses premature access. -/
 theorem snapshot_trials :
@@ -618,7 +620,8 @@ theorem foreign_descriptor :
 
 /-- Match the six concrete deployment fixtures to the actual, unchanged installer. -/
 theorem every_family_installs :
-    ∀ id : ProfileId, ∃ t, platformInstalled (site id t) (model id t) platform setup rx0 := by
+    ∀ id : ProfileId,
+      ∃ t, platformInstalled (site id t) (model id t) platform (some .locked) rx0 := by
   intro id
   cases id with
   | cortexMR32 => exact ⟨demo32, example_install _ _ cortex_admitted⟩
@@ -629,7 +632,8 @@ theorem every_family_installs :
 
 /-- The additional 64-bit big-endian variant also installs. -/
 theorem s390x_installs :
-    platformInstalled (site .bigEndian s390x) (model .bigEndian s390x) platform setup rx0 :=
+    platformInstalled (site .bigEndian s390x) (model .bigEndian s390x) platform (some .locked)
+      rx0 :=
   example_install _ _ big_admitted.2
 
 private def observed : InstallEvidence :=

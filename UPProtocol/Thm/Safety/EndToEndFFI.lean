@@ -339,73 +339,26 @@ theorem service_completion (p : Package) (s : Receiver p) (j : Nat)
   exact ⟨result.2.1, result.2.2.1⟩
 
 /-- The actual package must match, entry must succeed and the entire receiver starts fresh. -/
-theorem installed_evidence (b : Boundaries) (p actual : Package) (s : Setup)
+theorem installed_evidence (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat} (r : Receiver p)
-    (ok : install b p actual s serial = some r) :
+    (ok : install b p actual request serial = some r) :
     p = actual ∧ b.fresh p.memory.readerRegion serial = true ∧
-    boundaryChecks p b = true ∧ qualified p s = true ∧
-    (prepare s).errors = [] ∧ r = { instanceId := serial } := by
+    boundaryChecks p b = true ∧ (selectMode p.locked request).isSome = true ∧
+    qualified p = true ∧ r = { instanceId := serial } := by
   unfold install at ok
   split at ok
   · cases ok
     grind
   · contradiction
-/-- Every installed receiver has an independently declared ending path in its report. -/
-theorem installed_owned_check (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat} (r : Receiver p) (ok : install b p actual s serial = some r) :
-    ∃ id, (effectiveRoute p.route s.evidence).endingPath = .given (.declared id) ∧
-      (p.route.routeId, .given (.declared id)) ∈ (reportFor s).endingPaths := by
-  obtain ⟨_, _, _, ready, _, _⟩ := installed_evidence _ _ _ _ _ ok
-  simp [qualified] at ready
-  have routes : s.routes = [p.route] := by grind
-  have own : receiverReady s p.route p.memory = true := by grind
-  simp only [receiverReady, Bool.and_eq_true] at own
-  obtain ⟨id, _, _, _, h⟩ := owned_path_reported (effectiveRoute p.route s.evidence)
-    own.1.2 own.2
-  exact ⟨id, h, by simp [reportFor, routes, h]⟩
-
-/-- A successful take on an installed package has a held cell and an applicable path. -/
-theorem installed_delivery_path (b : Boundaries) (p actual : Package) (cfg : Setup)
-    {serial : Nat} (initial : Receiver p) (ok : install b p actual cfg serial = some initial)
-    (s : Receiver p) (i : Nat) (q : QueuedSample)
-    (wall : Option Nat) (busy : Bool) (v : UInt8) (slot : i < p.slots)
-    (free : (s.cells i).stage = .free) (queued : s.binding.queued = some q)
-    (size : q.envelope.outer.size ≤ 32 + p.channel.maxInner)
-    (metaB : q.envelope.metadataWorkBytes ≤ p.channel.maxMetadataBytes)
-    (good : (match q with
-      | .validatedPush e => takeSample p.channel s.history e wall busy
-      | .rawPull e => receive p.channel s.history e wall busy).value = some v) :
-    ((step p s (.take i wall busy)).next.cells i).stage = .held ∧
-    ∃ id, (effectiveRoute p.route cfg.evidence).endingPath = .given (.declared id) ∧
-      (p.route.routeId, .given (.declared id)) ∈ (reportFor cfg).endingPaths := by
-  exact ⟨(enabled_delivery p s i q wall busy v slot free queued size metaB good).2.2.1,
-    installed_owned_check b p actual cfg initial ok⟩
-
-/-- Physical budget under the installed clock convention. -/
-theorem installed_duration_check (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat} (r : Receiver p) (ok : install b p actual s serial = some r) :
-    p.route.budgetNs = some (p.budget.routeLimit * p.timing.clock.nsPerTick) := by
-  obtain ⟨_, _, _, ready, _, _⟩ := installed_evidence _ _ _ _ _ ok
-  simp [qualified] at ready
-  have budget : p.route.budget = some p.budget.routeLimit := by grind
-  have timing : p.route.requested.timing = some p.timing := by grind
-  simp [Route.budgetNs, budget, timing]
 
 /-- No policy or apparently fitting budget can override D below L at installation. -/
-theorem installation_refuses_short (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat}
-    (bad : p.timing.deadline < p.timing.latency) : install b p actual s serial = none := by
-  cases ok : install b p actual s serial with
-  | none => rfl
-  | some r =>
-    obtain ⟨_, _, _, ready, clear, _⟩ := installed_evidence _ _ _ _ _ ok
-    simp [qualified] at ready
-    have routes : s.routes = [p.route] := by grind
-    have timing : p.route.requested.timing = some p.timing := by grind
-    have pass := entry_admits_all s clear p.route (by simp [routes])
-    simp only [Setup.resolvedRoutes, routes, List.map_cons, List.map_nil] at pass
-    rw [below_latency_all_modes s.mode (s.resolve p.route) s.evidence p.timing timing bad] at pass
-    contradiction
+theorem installation_refuses_short (b : Boundaries) (p actual : Package)
+    (request : Option Mode) {serial : Nat}
+    (bad : p.timing.deadline < p.timing.latency) :
+    install b p actual request serial = none := by
+  have hde : deadlineError p.timing = some .belowLatency := by simp [deadlineError, bad]
+  have hq : qualified p = false := by simp [qualified, hde]
+  simp [install, hq]
 
 private theorem take_history_bounded (p : Package) (s : Receiver p) (i : Nat)
     (wall : Option Nat) (busy : Bool) (h : s.history.bounded) :
@@ -441,16 +394,13 @@ theorem run_history_bounded (p : Package) (s : Receiver p) (xs : List Input)
   | cons x xs ih => exact ih _ (step_history_bounded p s x h)
 
 /-- Operational invariants under the stated platform contracts. -/
-structure Guarantee (p : Package) (s : Setup) (state : Receiver p) (x : Input) : Prop where
-  /-- Final binary passed both review phases. -/
-  released : releaseGate p.image p.route.sources = true
-  /-- The named route passed admission. -/
-  admitted : (buildRoute s.mode (s.resolve p.route) s.evidence s.resolvedRoutes).error = none
-  /-- The owned receiver has an applicable path from independent setup evidence. -/
-  ending : ∃ id, (effectiveRoute p.route s.evidence).endingPath = .given (.declared id) ∧
-    (p.route.routeId, .given (.declared id)) ∈ (reportFor s).endingPaths
-  /-- Every required resource guarantee is established against this setup. -/
-  resources : ∀ sc g, requiredFor s sc g = true → establishedFor s sc g = true
+structure Guarantee (p : Package) (request : Option Mode) (state : Receiver p)
+    (x : Input) : Prop where
+  /-- Requested policy mode is admitted by the build-time lock flag. -/
+  modeAdmitted : ∃ sel : Selection p.locked,
+    selectMode p.locked request = some sel ∧ compatible p.locked sel.mode = true
+  /-- Mandatory deadline and clock settings passed validation. -/
+  deadlineValid : deadlineError p.timing = none
   /-- Deferred return paths are disjoint. -/
   isolation : ∀ path ∈ p.graph.paths, ∀ other ∈ p.graph.paths, ∀ o,
     path.operation = .release o → path ≠ other →
@@ -467,21 +417,25 @@ structure Guarantee (p : Package) (s : Setup) (state : Receiver p) (x : Input) :
   reaction : reactionFits p.timing p.budget = true
 
 /-- Any mixed trace from installation preserves accounting and bounds the next operation. -/
-theorem freedom_from_interference (b : Boundaries) (p actual : Package) (s : Setup)
+theorem freedom_from_interference (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat}
-    (r : Receiver p) (xs : List Input) (x : Input) (ok : install b p actual s serial = some r) :
-    Guarantee p s (run p r xs) x := by
-  obtain ⟨_, _, _, ready, clear, rfl⟩ := installed_evidence _ _ _ _ _ ok
-  simp [qualified] at ready
-  have routes : s.routes = [p.route] := by grind
-  have iso : servicesReady p.graph = true := by grind
-  have fit : reactionFits p.timing p.budget = true := by grind
-  have limit : worst p ≤ p.budget.routeLimit := by grind
+    (r : Receiver p) (xs : List Input) (x : Input)
+    (ok : install b p actual request serial = some r) :
+    Guarantee p request (run p r xs) x := by
+  obtain ⟨_, _, _, hSel, ready, rfl⟩ := installed_evidence _ _ _ _ _ ok
+  simp only [qualified, Bool.and_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at ready
+  have hMode : ∃ sel : Selection p.locked,
+      selectMode p.locked request = some sel ∧ compatible p.locked sel.mode = true := by
+    cases hs : selectMode p.locked request with
+    | none => simp [hs] at hSel
+    | some sel => exact ⟨sel, rfl, selectMode_compatible p.locked request sel hs⟩
+  have hDead : deadlineError p.timing = none := ready.1.1.1.1.1.2
+  have iso : servicesReady p.graph = true := ready.1.2
+  have fit : reactionFits p.timing p.budget = true := ready.2
+  have limit : worst p ≤ p.budget.routeLimit := ready.1.1.1.1.1.1.2.2.2.2.2.2.2.1
   constructor
-  · grind
-  · exact entry_admits_all s clear p.route (by simp [routes])
-  · exact installed_owned_check b p actual s _ ok
-  · exact fun sc g req => (entry_guarantees_established s clear sc g req).2
+  · exact hMode
+  · exact hDead
   · intro path hp other hq o rel ne resource occupied
     exact release_disjoint _ _ _ _ iso hp hq rel ne _ occupied
   · exact step_history_bounded p _ x
@@ -497,54 +451,46 @@ theorem freedom_from_interference (b : Boundaries) (p actual : Package) (s : Set
     split at fit <;> simp_all
   · exact fit
 
-/-- A matching setup has actual dispatch reservations for every owner at every slot. -/
-theorem installed_service (b : Boundaries) (p actual : Package) (s : Setup)
+/-- A matching installation has actual dispatch reservations for every owner at every slot. -/
+theorem installed_service (b : Boundaries) (p actual : Package) (request : Option Mode)
     {serial : Nat}
-    (r : Receiver p) (j : Nat) (o : Owner) (ok : install b p actual s serial = some r)
+    (r : Receiver p) (j : Nat) (o : Owner) (ok : install b p actual request serial = some r)
     (bound : j < p.slots) :
     ∃ path ∈ p.graph.paths, path.operation = .release o ∧ path.index = j := by
-  obtain ⟨_, _, _, ready, _, _⟩ := installed_evidence _ _ _ _ _ ok
-  simp [qualified] at ready
-  exact slot_service p.graph p.slots j o (by grind) bound
+  obtain ⟨_, _, _, _, ready, _⟩ := installed_evidence _ _ _ _ _ ok
+  simp only [qualified, Bool.and_eq_true] at ready
+  exact slot_service p.graph p.slots j o ready.1.1.1.1.2 bound
 
-/-- From entry through every subsequent operation, the offered QoS remains unchanged. -/
-theorem installed_settings (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat}
-    (r : Receiver p) (ok : install b p actual s serial = some r) (xs : List Action) :
-    let started := (advance (.init 0) (.enter 0 s)).1
-    frozen (xs.foldl (fun state a => (advance state a).1) started) = some [p.route] ∧
-      p.route.requested = p.route.offered := by
-  obtain ⟨_, _, _, ready, pass, _⟩ := installed_evidence _ _ _ _ _ ok
-  simp [qualified] at ready
-  have routes : s.routes = [p.route] := by grind
-  constructor
-  · apply runtime_frozen
-    simp [enter_success s 0 pass, frozen, routes]
-  · exact no_downgrade s.mode (s.resolve p.route) s.evidence
-      (by simpa only [Setup.resolvedRoutes, routes, List.map_cons, List.map_nil] using
-        entry_admits_all s pass p.route (by simp [routes]))
+/-- Entering a `ModeLock` for an installed package freezes the accepted `(mode, p)` across
+every subsequent action trace. -/
+theorem installed_mode_locked (b : Boundaries) (p actual : Package) (request : Option Mode)
+    {serial : Nat} (r : Receiver p) (ok : install b p actual request serial = some r)
+    (xs : List (Action Package)) :
+    ∃ sel : Selection p.locked,
+      let started :=
+        (ModeLock.step (fun _ q => qualified q) (ModeLock.initial Package p.locked)
+          (.enter 0 request p)).1
+      let final := ModeLock.run (fun _ q => qualified q) started xs
+      final.phase = .running sel.mode p ∨ final.phase = .stopped sel.mode p := by
+  obtain ⟨_, _, _, hSel, hQual, _⟩ := installed_evidence _ _ _ _ _ ok
+  cases hs : selectMode p.locked request with
+  | none => simp [hs] at hSel
+  | some sel =>
+    refine ⟨sel, ?_⟩
+    apply run_running_immutable (fun _ q => qualified q) _ xs sel.mode p
+    simp [ModeLock.step, ModeLock.initial, hs, hQual]
 
-/-- Neither `install` nor `installChecked` admits a setup with a non-`Locked` mode when either
-the binary image or the setup carries the strict-build lock
-(`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`,
-`req~ssr-strict-default-state-locked~1`). -/
-theorem strict_lock_no_install (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat)
-    (locked : p.image.locked = true ∨ s.locked = true) (nonLocked : s.mode ≠ .locked) :
-    install b p actual s serial = none ∧
-    ∀ r, installChecked b p actual s serial ≠ .ok r := by
-  have hEither : qualified p s = false ∨ (prepare s).errors ≠ [] := by
-    rcases locked with hImg | hSetup
-    · left
-      have hIm : imageMode p.image s.mode = false := by
-        cases hm : s.mode <;> simp_all [imageMode, selectMode]
-      simp [qualified, hIm]
-    · right
-      exact (strict_lock_refuses_prepare s hSetup nonLocked).1
-  refine ⟨?_, ?_⟩
-  · unfold install
-    rcases hEither with hQ | hPrep
-    · simp [hQ]
-    · simp [hPrep]
+/-- Neither `install` nor `installChecked` admits a non-`Locked` request on a locked package,
+and `installChecked` refuses it explicitly rather than masking it as `.notQualified`. -/
+theorem strict_lock_no_install (b : Boundaries) (p actual : Package) (m : Mode) (serial : Nat)
+    (locked : p.locked = true) (nonLocked : m ≠ .locked) :
+    install b p actual (some m) serial = none ∧
+    (∀ r, installChecked b p actual (some m) serial ≠ .ok r) ∧
+    installChecked b p actual (some m) serial ≠ .error .notQualified := by
+  have hNone : selectMode p.locked (some m) = none := by
+    rw [locked]
+    exact selectMode_locked_rejects_weaker m nonLocked
+  refine ⟨by simp [install, hNone], ?_, ?_⟩
   · intro r hOk
     unfold installChecked at hOk
     split at hOk
@@ -559,16 +505,21 @@ theorem strict_lock_no_install (b : Boundaries) (p actual : Package) (s : Setup)
       simp only [hCh] at hOk
       split at hOk
       · contradiction
-      split at hOk
-      · contradiction
-      · rename_i hEmpty
-        split at hOk
-        · contradiction
-        · rename_i hQual
-          rcases hEither with hQ | hPrep
-          · simp [hQ] at hQual
-          · simp at hEmpty
-            exact hPrep hEmpty
+      · simp [hNone] at hOk
+  · unfold installChecked
+    split
+    · simp
+    split
+    · simp
+    split
+    · simp
+    cases hCh : checkChannel p.channel with
+    | error ce => simp
+    | ok _ =>
+      simp only
+      split
+      · simp
+      · simp [hNone]
 
 private theorem take_refines (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
     (busy : Bool) :
@@ -614,10 +565,10 @@ theorem work_refinement (p : Package) (s : Receiver p) (x : Input) :
       | none =>
         by_cases hRep : boundaryOK s a = true
         · simp only [hRep, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-          by_cases hDrop : s.binding.sample.isSome = true ∧ p.route.requested.dropOldest = false
+          by_cases hDrop : s.binding.sample.isSome = true ∧ p.dropOldest = false
           · simp [Plan.work, commit, lossEvent, hDrop.1, hDrop.2]
-          · have hCond : (s.binding.sample.isSome && !p.route.requested.dropOldest) = false := by
-              cases hs : s.binding.sample.isSome <;> cases hd : p.route.requested.dropOldest <;>
+          · have hCond : (s.binding.sample.isSome && !p.dropOldest) = false := by
+              cases hs : s.binding.sample.isSome <;> cases hd : p.dropOldest <;>
                 simp_all
             simp only [hCond, Bool.false_eq_true, ↓reduceIte]
             cases p.timing.binding <;> cases hq : s.binding.queued <;>
@@ -641,9 +592,9 @@ theorem observed_cost (p : Package) (s : Receiver p) (x : Input) :
   rfl
 
 /-- Typed installation preserves the success projection of `install`. -/
-theorem install_checked_to_option (b : Boundaries) (p actual : Package) (s : Setup)
+theorem install_checked_to_option (b : Boundaries) (p actual : Package) (request : Option Mode)
     (serial : Nat) :
-    (installChecked b p actual s serial).toOption = install b p actual s serial := by
+    (installChecked b p actual request serial).toOption = install b p actual request serial := by
   unfold installChecked install
   by_cases hp : p = actual
   · subst hp
@@ -656,77 +607,42 @@ theorem install_checked_to_option (b : Boundaries) (p actual : Package) (s : Set
         | error ce =>
           have hCh : channelReady p.channel = false := by
             simp [channelReady, hc, Except.isOk, Except.toBool]
-          have hQ : qualified p s = false := by simp [qualified, hCh]
+          have hQ : qualified p = false := by simp [qualified, hCh]
           simp [hQ, Except.toOption]
         | ok vp =>
           by_cases ha : access p.memory p.writer = true
           · simp only [ha, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-            by_cases he : (prepare s).errors = []
-            · simp only [he, List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                and_true]
-              by_cases hq : qualified p s = true
-              · simp [hq, Except.toOption]
-              · simp [hq, Except.toOption]
-            · have hne : (prepare s).errors.isEmpty = false := by
-                cases h : (prepare s).errors <;> simp_all
-              simp [hne, he, Except.toOption]
-          · have hQ : qualified p s = false := by simp [qualified, ha]
+            cases hs : selectMode p.locked request with
+            | none => simp [Except.toOption]
+            | some sel =>
+              simp only [Option.isSome_some, true_and]
+              cases hd : deadlineError p.timing with
+              | some de =>
+                have hQ : qualified p = false := by simp [qualified, hd]
+                simp [hQ, Except.toOption]
+              | none =>
+                by_cases hq : qualified p = true
+                · simp [hq, Except.toOption]
+                · simp [hq, Except.toOption]
+          · have hQ : qualified p = false := by simp [qualified, ha]
             simp [ha, hQ, Except.toOption]
       · simp [hb, Except.toOption]
     · simp [hf, Except.toOption]
   · simp [hp, Except.toOption]
 
-/-- A successful checked installation in any reporting mode has an actual stored entry
-with an independent execution context and the setup path's exact identifier. -/
-theorem checked_path_stored (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat} (r : Receiver p) (ok : installChecked b p actual s serial = .ok r)
-    (active : s.mode ≠ .off) :
-    ∃ rep id ctx, (prepare s).stored = some rep ∧ p.route.endingContext = some (id, ctx) ∧
-      independentEnding ctx = true ∧ (p.route.routeId, .given (.declared id)) ∈ rep.endingPaths ∧
-      ReportObligation s rep := by
-  have installed : install b p actual s serial = some r := by
-    rw [← install_checked_to_option, ok]; rfl
-  obtain ⟨_, _, _, ready, clear, _⟩ := installed_evidence _ _ _ _ _ installed
-  have stored : (prepare s).stored = some (reportFor s) := by
-    unfold prepare at clear ⊢
-    simp only [active, ↓reduceIte] at clear ⊢
-    split at clear <;> rename_i h
-    · contradiction
-    · rw [ite_eq_right h]
-  simp [qualified] at ready
-  have routes : s.routes = [p.route] := by grind
-  obtain ⟨id, ctx, origin, independent, path⟩ := receiver_path_stored s p.route p.memory _
-    (by grind) (by simp [routes]) stored
-  exact ⟨_, id, ctx, stored, origin, independent, path, stored_obligation s _ stored⟩
-
-/-- Neither installation API can enable the owned-value receiver on a non-owning route
-or with only a reporting fallback in place of an independent setup declaration. -/
-theorem install_requires_ending (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat)
-    (bad : (effectiveRoute p.route s.evidence).owns = false ∨
-      p.route.hasIndependentEnding = false) :
-    install b p actual s serial = none ∧ (installChecked b p actual s serial).isOk = false := by
-  have rejected : receiverReady s p.route p.memory = false := by
-    rcases bad with h | h <;> simp [receiverReady, h]
-  have absent : install b p actual s serial = none := by simp [install, qualified, rejected]
-  refine ⟨absent, ?_⟩
-  rw [← install_checked_to_option] at absent
-  cases result : installChecked b p actual s serial with
-  | error _ => rfl
-  | ok _ => simp [result, Except.toOption] at absent
-
 /-- Channel failures propagate their typed `ChannelError` (including
 `ReceivingIssue`) out of `installChecked`. -/
-theorem install_checked_preserves_channel_error (b : Boundaries) (p : Package) (s : Setup)
-    (serial : Nat) (ce : ChannelError)
+theorem install_checked_preserves_channel_error (b : Boundaries) (p : Package)
+    (request : Option Mode) (serial : Nat) (ce : ChannelError)
     (hf : b.fresh p.memory.readerRegion serial = true)
     (hb : boundaryChecks p b = true)
     (hce : checkChannel p.channel = .error ce) :
-    installChecked b p p s serial = .error (.channelRefused ce) := by
+    installChecked b p p request serial = .error (.channelRefused ce) := by
   simp [installChecked, hf, hb, hce]
 
 /-- The checked API propagates the whole tagged error, including all affected senders
 and the exact receiving role, without selecting just its first relation. -/
-theorem install_checked_shared_senders (b : Boundaries) (p : Package) (s : Setup)
+theorem install_checked_shared_senders (b : Boundaries) (p : Package) (request : Option Mode)
     (serial : Nat) (hf : b.fresh p.memory.readerRegion serial) (hb : boundaryChecks p b)
     (rs : List Wires.E2E.Relation) (perm : (channelPlan p.channel).senders.Perm rs)
     (bad : (Wires.E2E.context p.channel.locality).isNone) (fmt : originatable p.channel.formats)
@@ -734,51 +650,20 @@ theorem install_checked_shared_senders (b : Boundaries) (p : Package) (s : Setup
     (iss : Profile.Wires.Identity.ReceivingIssue)
     (fail : Profile.Wires.Identity.validateReceiving (channelReceivingPlan p.channel) =
       .error iss) :
-    installChecked b p p s serial = .error (.channelRefused (.receivingPlanRefused iss)) ∧
+    installChecked b p p request serial = .error (.channelRefused (.receivingPlanRefused iss)) ∧
     iss.receivingRole = "protected-topic-receiver" ∧ iss.origin = .receiver ∧
     iss.sendingRole = none ∧
     ∀ u, u ∈ iss.affectedSenders ↔ ∃ r ∈ rs, r.sender = u := by
   have keep := shared_channel_coverage p.channel rs perm bad fmt endpoint iss fail
-  exact ⟨install_checked_preserves_channel_error b p s serial _ hf hb keep.1, keep.2⟩
+  exact ⟨install_checked_preserves_channel_error b p request serial _ hf hb keep.1, keep.2⟩
 
-/-- (`req~ssr-element-configurations~3`): a package mismatch between declared and actual
-composition package is refused by both `installChecked` and `install`. -/
-theorem install_refuses_package_mismatch (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (hNe : p ≠ actual) :
-    installChecked b p actual s serial = .error .packageMismatch ∧
-    install b p actual s serial = none := by
+/-- A package mismatch between declared and actual composition package is refused by both
+`installChecked` and `install`. -/
+theorem install_refuses_package_mismatch (b : Boundaries) (p actual : Package)
+    (request : Option Mode) (serial : Nat) (hNe : p ≠ actual) :
+    installChecked b p actual request serial = .error .packageMismatch ∧
+    install b p actual request serial = none := by
   simp [installChecked, install, hNe]
-
-/-- (`req~ssr-guarantee-unestablished-refused~1`, `req~sdk-guarantee-setup-refusal-status~4`):
-in every strict-mode state, any required unestablished (including unconfigured orphan) guarantee
-refuses both `install` and `installChecked`. -/
-theorem install_refuses_unestablished_guarantee (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (sc : GuaranteeScope) (g : ResourceGuarantee)
-    (req : requiredFor s sc g = true) (unest : establishedFor s sc g = false) :
-    install b p actual s serial = none ∧ (installChecked b p actual s serial).isOk = false := by
-  have hErr : (prepare s).errors ≠ [] := required_unestablished_refused s sc g req unest
-  have hNone : install b p actual s serial = none := by
-    simp [install, hErr]
-  refine ⟨hNone, ?_⟩
-  have hOpt := install_checked_to_option b p actual s serial
-  rw [hNone] at hOpt
-  cases hc : installChecked b p actual s serial with
-  | error _ => rfl
-  | ok _ => simp [hc, Except.toOption] at hOpt
-
-/-- A missing transitive binding for a required guarantee prevents either installation
-even if the declaration, message and scope fields are otherwise unchanged. -/
-theorem install_requires_operation (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (sc : GuaranteeScope) (g : ResourceGuarantee) (d : GuaranteeDecl)
-    (x : Reachability) (op : Nat) (req : requiredFor s sc g)
-    (unique : resolveDecl s.guarantees sc g = .unique d)
-    (analysis : s.reachability.filter (fun y =>
-      y.scope == d.scope && y.guarantee == d.guarantee) = [x])
-    (mem : op ∈ x.reached) (missing : operationBound s d x.message op = false) :
-    install b p actual s serial = none ∧ (installChecked b p actual s serial).isOk = false := by
-  apply install_refuses_unestablished_guarantee b p actual s serial sc g req
-  simp [establishedFor, unique, DeclResolution.decl,
-    missing_operation_not_established s d x op analysis mem missing]
 
 /-- (`req~ssr-qos-ttl-checked-at-arrival~1`, `req~ssr-qos-ttl-one-cause~1`,
 `req~ssr-qos-ttl-refused-no-e2e-header-check~1`): a push offer refused by expiry
@@ -910,59 +795,6 @@ theorem push_take_passing_stages_once (p : Package) (s : Receiver p) (i : Nat) (
     takeSampleTrace, takeSampleCore, stagesOfCounts, hExp, hProt, commit, Plan.work,
     pushIdWork]
 
-
-/-! ## Image-bound strict-lock qualification and installation -/
-
-/-- Image-bound qualification requires the setup lock to equal the image lock, on top of every
-governed `qualified` gate (`req~ssr-strict-lock~1`). -/
-theorem qualifiedLocked_spec (p : Package) (s : Setup) :
-    qualifiedLocked p s = true ↔ s.locked = p.image.locked ∧ qualified p s = true := by
-  simp [qualifiedLocked]
-
-/-- A setup whose lock differs from the package image's lock is never image-bound qualified, even
-though the governed `qualified` is invariant to `Setup.locked`. -/
-theorem qualifiedLocked_rejects_drift (p : Package) (s : Setup)
-    (drift : s.locked ≠ p.image.locked) :
-    qualifiedLocked p s = false := by
-  simp [qualifiedLocked, drift]
-
-/-- When the setup already carries the image lock, image-bound installation is exactly the
-governed `installChecked`. -/
-theorem installImageBound_eq (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat)
-    (bound : s.locked = p.image.locked) :
-    installImageBound b p actual s serial = installChecked b p actual s serial := by
-  have : ({ s with locked := p.image.locked } : Setup) = s := by
-    cases s; simp only at bound; simp [bound]
-  simp [installImageBound, this]
-
-/-- On a locked image, a non-`Locked` deployment state is never installed and never masked as
-`.notQualified`: once the preceding package, serial, boundary, channel and access gates pass, the
-refusal is the named setup refusal carrying the strict-lock finding
-(`req~ssr-strict-lock-deployment-data-refused~1`). -/
-theorem installImageBound_lock_refused (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (lockedImage : p.image.locked = true) (nonLocked : s.mode ≠ .locked) :
-    (∀ r, installImageBound b p actual s serial ≠ .ok r) ∧
-    installImageBound b p actual s serial ≠ .error .notQualified := by
-  have hc : strictLockConflict { s with locked := p.image.locked } = true := by
-    cases hm : s.mode <;> simp_all [strictLockConflict, selectMode]
-  have hne := prepare_lock_refused _ hc
-  have hErr : (prepare { s with locked := p.image.locked }).errors.isEmpty = false := by
-    cases h : (prepare { s with locked := p.image.locked }).errors with
-    | nil => exact absurd h hne
-    | cons _ _ => rfl
-  unfold installImageBound installChecked
-  refine ⟨fun r => ?_, ?_⟩ <;>
-  · split
-    · simp
-    · split
-      · simp
-      · split
-        · simp
-        · split
-          · simp
-          · split
-            · simp
-            · simp [hErr]
 
 /-! ## Timely pull reports are never blocked
 
@@ -1103,17 +935,16 @@ theorem stepTimely_eq_step (p : Package) (s : Receiver p) (x : Input)
 
 /-- (deadlock freedom): from a state whose queue is empty, whose owner
 cells are free and which still owes exactly one report, any accepted report makes same-backing
-reinstallation exactly a fresh installation at the next serial. The typed reinstallation is the
-image-bound installation. -/
-theorem stepTimely_report_reinstall (b : Boundaries) (p actual : Package) (cfg : Setup)
-    (s : Receiver p) (a : QueueReport) (ok : reportAccepted p s a = true)
+reinstallation exactly a fresh installation at the next serial. -/
+theorem stepTimely_report_reinstall (b : Boundaries) (p actual : Package)
+    (request : Option Mode) (s : Receiver p) (a : QueueReport) (ok : reportAccepted p s a = true)
     (empty : s.binding.queued = none)
     (free : (List.range p.slots).all (fun i => (s.cells i).stage == .free) = true)
     (owed : s.monitor.serial + 1 = s.binding.acquired) :
-    reinstall b p actual cfg (stepTimely p s (.report a)).next =
-      install b p actual cfg (s.instanceId + 1) ∧
-    reinstallChecked b p actual cfg (stepTimely p s (.report a)).next =
-      installImageBound b p actual cfg (s.instanceId + 1) := by
+    reinstall b p actual request (stepTimely p s (.report a)).next =
+      install b p actual request (s.instanceId + 1) ∧
+    reinstallChecked b p actual request (stepTimely p s (.report a)).next =
+      installChecked b p actual request (s.instanceId + 1) := by
   obtain ⟨_, _, _, serial, _, _, _, _, binding, cells, _, _, inst⟩ :=
     stepTimely_report_accepted p s a ok
   constructor
@@ -1146,78 +977,44 @@ theorem hammer_b_h3_01_blocked (p : Package) (pull : p.timing.binding = .pull tr
 `installChecked`, `pushCheck`, `arrivalCheckTrace`, `offerPlan`, `takePlan`,
 `commit`, `commitTimely`, `runTimely`, and `observedWork` -/
 
-/-- `qualified` is `false` whenever the route does not request `some .asilB` assurance. -/
-theorem qualified_false_of_assurance_ne_asilB (p : Package) (s : Setup)
-    (h : p.route.assurance ≠ some .asilB) :
-    qualified p s = false := by
-  unfold qualified
-  have hd : ¬(s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
-      s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
-      s.evidence.members = some p.image.linked ∧
-      s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
-      s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
-      p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
-      p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
-      Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
-      reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
-      0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
-      0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
-      worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) :=
-    fun hc => h hc.2.2.2.2.2.2.2.2.2.1
-  simp [decide_eq_false hd]
+/-- `qualified` is `false` whenever deadline timing validation fails. -/
+theorem qualified_false_of_deadline_error (p : Package) (de : DeadlineError)
+    (h : deadlineError p.timing = some de) :
+    qualified p = false := by
+  simp [qualified, h]
 
-/-- Every `qualified` package pins `assurance = some .asilB`, depth `1`, positive slots,
+/-- Every `qualified` package pins ASIL-B reader level, positive slots, valid deadline timing,
 `worst p ≤ routeLimit`, and `epoch < 2^80`. -/
-theorem qualified_implies_assurance_asilB_and_bounds (p : Package) (s : Setup)
-    (h : qualified p s = true) :
-    p.route.assurance = some .asilB ∧ p.route.requested.depth = 1 ∧ 0 < p.slots ∧
+theorem qualified_implies_bounds (p : Package) (h : qualified p = true) :
+    reader p.memory = .b ∧ 0 < p.slots ∧ deadlineError p.timing = none ∧
       worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80 := by
   unfold qualified at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h.1.1.1.1.1.1.1.1 with
-    ⟨_, _, _, _, _, _, _, _, hdepth, hasil, _, _, _, _, _, _, _, _, hslots,
-     _, _, _, _, _, hbudget, hepoch⟩
-  exact ⟨hasil, hdepth, hslots, hbudget, hepoch⟩
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at h
+  rcases h.1.1.1.1.1.1 with ⟨hreader, hslots, _, _, _, _, _, hbudget, hepoch⟩
+  exact ⟨hreader, hslots, h.1.1.1.1.1.2, hbudget, hepoch⟩
 
 /-- `qualified` is `false` whenever `worst p` exceeds `p.budget.routeLimit` (`limit + 1`). -/
-theorem qualified_false_of_budget_exceeded (p : Package) (s : Setup)
-    (h : p.budget.routeLimit < worst p) :
-    qualified p s = false := by
+theorem qualified_false_of_budget_exceeded (p : Package) (h : p.budget.routeLimit < worst p) :
+    qualified p = false := by
   have hnot : ¬(worst p ≤ p.budget.routeLimit) := Nat.not_le.mpr h
   unfold qualified
-  have hd : ¬(s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
-      s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
-      s.evidence.members = some p.image.linked ∧
-      s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
-      s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
-      p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
-      p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
-      Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
-      reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
-      0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
+  have hd : ¬(reader p.memory = .b ∧ 0 < p.slots ∧
+      0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
       0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
       worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) :=
-    fun hc => hnot hc.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    fun hc => hnot hc.2.2.2.2.2.2.2.1
   simp [decide_eq_false hd]
 
 /-- `qualified` is `false` at or above the `2^80` epoch boundary. -/
-theorem qualified_false_of_epoch_at_limit (p : Package) (s : Setup) (h : 2^80 ≤ p.epoch) :
-    qualified p s = false := by
+theorem qualified_false_of_epoch_at_limit (p : Package) (h : 2^80 ≤ p.epoch) :
+    qualified p = false := by
   have hnot : ¬(p.epoch < 2^80) := Nat.not_lt.mpr h
   unfold qualified
-  have hd : ¬(s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
-      s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
-      s.evidence.members = some p.image.linked ∧
-      s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
-      s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
-      p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
-      p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
-      Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
-      reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
-      0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
+  have hd : ¬(reader p.memory = .b ∧ 0 < p.slots ∧
+      0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
       0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
       worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) :=
-    fun hc => hnot hc.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    fun hc => hnot hc.2.2.2.2.2.2.2.2
   simp [decide_eq_false hd]
 
 /-- Exact characterization of faults that map to `refusalLoss = none`. -/
@@ -1274,36 +1071,37 @@ theorem lossEvent_take (q : BindingQueue) (why : Option Fault) :
     lossEvent q .take why = why.bind refusalLoss := rfl
 
 /-- `installChecked` refuses mismatched binary packages with `.error .packageMismatch`. -/
-theorem installChecked_packageMismatch (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (hne : p ≠ actual) :
-    installChecked b p actual s serial = .error .packageMismatch := by
+theorem installChecked_packageMismatch (b : Boundaries) (p actual : Package)
+    (request : Option Mode) (serial : Nat) (hne : p ≠ actual) :
+    installChecked b p actual request serial = .error .packageMismatch := by
   simp [installChecked, hne]
 
 /-- `installChecked` refuses non-fresh installation serials with `.error (.staleSerial ...)`. -/
-theorem installChecked_staleSerial (b : Boundaries) (p : Package) (s : Setup) (serial : Nat)
-    (hstale : b.fresh p.memory.readerRegion serial = false) :
-    installChecked b p p s serial = .error (.staleSerial p.memory.readerRegion serial) := by
+theorem installChecked_staleSerial (b : Boundaries) (p : Package) (request : Option Mode)
+    (serial : Nat) (hstale : b.fresh p.memory.readerRegion serial = false) :
+    installChecked b p p request serial = .error (.staleSerial p.memory.readerRegion serial) := by
   simp [installChecked, hstale]
 
 /-- `installChecked` refuses failed platform boundaries with `.error .boundaryFailed`. -/
-theorem installChecked_boundaryFailed (b : Boundaries) (p : Package) (s : Setup) (serial : Nat)
-    (hfresh : b.fresh p.memory.readerRegion serial = true)
+theorem installChecked_boundaryFailed (b : Boundaries) (p : Package) (request : Option Mode)
+    (serial : Nat) (hfresh : b.fresh p.memory.readerRegion serial = true)
     (hbd : boundaryChecks p b = false) :
-    installChecked b p p s serial = .error .boundaryFailed := by
+    installChecked b p p request serial = .error .boundaryFailed := by
   simp [installChecked, hfresh, hbd]
 
 /-- When every installation gate succeeds, `installChecked` returns
 `.ok { instanceId := serial }`. -/
-theorem installChecked_ok_of_all_gates (b : Boundaries) (p : Package) (s : Setup) (serial : Nat)
-    (hfresh : b.fresh p.memory.readerRegion serial = true)
+theorem installChecked_ok_of_all_gates (b : Boundaries) (p : Package) (request : Option Mode)
+    (serial : Nat) (hfresh : b.fresh p.memory.readerRegion serial = true)
     (hbd : boundaryChecks p b = true)
     (vp : Profile.Wires.Identity.ValidatedPlan (channelReceivingPlan p.channel))
     (hch : checkChannel p.channel = .ok vp)
     (hacc : access p.memory p.writer = true)
-    (hprep : (prepare s).errors = [])
-    (hqual : qualified p s = true) :
-    installChecked b p p s serial = .ok { instanceId := serial } := by
-  simp [installChecked, hfresh, hbd, hch, hacc, hprep, hqual]
+    (sel : Selection p.locked) (hsel : selectMode p.locked request = some sel)
+    (hdead : deadlineError p.timing = none)
+    (hqual : qualified p = true) :
+    installChecked b p p request serial = .ok { instanceId := serial } := by
+  simp [installChecked, hfresh, hbd, hch, hacc, hsel, hdead, hqual]
 
 /-- `pushCheck` stops at `preflight` whenever `preflight` returns `some why`. -/
 theorem pushCheck_preflight_refused (c : Channel) (e : Envelope) (wall : Option Nat)
@@ -1408,7 +1206,7 @@ sample (`.drop a.actual`) with no error. -/
 theorem offerPlan_drop_newest_when_full (p : Package) (s : Receiver p) (e : Envelope)
     (wall : Option Nat) (a : QueueArrival) (prev : QueuedSample) (stages : List AdmissionStage)
     (hchk : arrivalCheckTrace p e wall = (none, stages)) (hbd : boundaryOK s a = true)
-    (hfull : s.binding.queued = some prev) (hdrop : p.route.requested.dropOldest = false) :
+    (hfull : s.binding.queued = some prev) (hdrop : p.dropOldest = false) :
     (offerPlan p s p.writer e wall a).movement = .drop a.actual ∧
       (offerPlan p s p.writer e wall a).error = none := by
   simp [offerPlan, hchk, hbd, BindingQueue.sample, hfull, hdrop]
@@ -1608,122 +1406,45 @@ theorem observedWork_take_empty_and_service (p : Package) (s : Receiver p) (i : 
       observedWork p s (.service i) out = ⟨1, 0, 0⟩ := by
   simp [observedWork, hempty]
 
-/-! ## Every installer is closed against the image lock
+/-! ## Mode-locked installation and reinstallation gates -/
 
-`install` and `installChecked` keep their governed source. After the capacity correction
-(`requiredCapacity_lock_drift`) neither can succeed outside the image binding: a successful
-governed installation is exactly a successful image-bound installation of the same receiver.
-`reinstallChecked` now installs through `installImageBound`, and a successful `reinstall` is a
-successful image-bound reinstallation. -/
+/-- A successful checked installation on a locked package with an explicit mode request ran
+`.locked`. -/
+theorem installChecked_locked_image_mode (b : Boundaries) (p actual : Package) (m : Mode)
+    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual (some m) serial = .ok r)
+    (lockedImage : p.locked = true) : m = .locked := by
+  cases hm : m with
+  | locked => rfl
+  | off | report | enforce =>
+    rw [hm] at ok
+    exact absurd ok ((strict_lock_no_install b p actual _ serial lockedImage (by decide)).2.1 r)
 
-/-- The governed qualification never reads the setup's own lock flag. -/
-theorem qualified_lock_irrelevant (p : Package) (s : Setup) (b : Bool) :
-    qualified p { s with locked := b } = qualified p s := rfl
-
-/-- A qualified setup runs a state that its package image offers. -/
-theorem qualified_image_mode (p : Package) (s : Setup) (ok : qualified p s = true) :
-    imageMode p.image s.mode = true := by
-  simp only [qualified, Bool.and_eq_true] at ok
-  exact ok.1.1.1.1.1.1.2
-
-/-- A successful governed installation on a locked image
-ran the `Locked` state. -/
-theorem installChecked_locked_image_mode (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r)
-    (lockedImage : p.image.locked = true) : s.mode = .locked := by
-  apply Classical.byContradiction
-  intro nonLocked
-  exact (strict_lock_no_install b p actual s serial (.inl lockedImage) nonLocked).2 r ok
-
-/-- A successful governed installation was prepared without refusal and qualified. -/
-theorem installChecked_ok_gates (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r) :
-    (prepare s).errors = [] ∧ qualified p s = true := by
-  unfold installChecked at ok
-  split at ok
-  · contradiction
-  split at ok
-  · contradiction
-  split at ok
-  · contradiction
-  cases hCh : checkChannel p.channel with
-  | error ce => simp [hCh] at ok
-  | ok _ =>
-    simp only [hCh] at ok
-    split at ok
-    · contradiction
-    split at ok
-    · contradiction
-    · rename_i hEmpty
-      split at ok
-      · contradiction
-      · rename_i hQual
-        exact ⟨by simpa using hEmpty, by simpa using hQual⟩
-
-/-- (governed installer closed): every successful `installChecked` is a successful
-image-bound installation of the same receiver. A setup whose lock flag drifted from its image
-is prepared, sized and qualified exactly as the image-bound setup, so no success escapes the
-binding (`req~ssr-strict-lock~1`). -/
-theorem installChecked_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual s serial = .ok r) :
-    installImageBound b p actual s serial = .ok r := by
-  obtain ⟨prepared, qual⟩ := installChecked_ok_gates b p actual s serial r ok
-  have allowed := qualified_image_mode p s qual
-  have honest : p.image.locked = false → s.locked = false := by
-    intro unlockedImage
-    cases hl : s.locked with
-    | false => rfl
-    | true =>
-      have nonLocked : s.mode ≠ .locked := by
-        intro m
-        rw [m] at allowed
-        simp [imageMode, selectMode, unlockedImage] at allowed
-      exact absurd prepared (strict_lock_refuses_prepare s hl nonLocked).1
-  have same := (prepare_image_bound s p.image allowed honest).1
-  unfold installImageBound
-  unfold installChecked at ok ⊢
-  simp only [same, qualified_lock_irrelevant]
-  exact ok
-
-/-- Every successful `install` is a successful image-bound installation. -/
-theorem install_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
-    (serial : Nat) (r : Receiver p) (ok : install b p actual s serial = some r) :
-    installImageBound b p actual s serial = .ok r := by
-  have opt := install_checked_to_option b p actual s serial
-  rw [ok] at opt
-  cases h : installChecked b p actual s serial with
-  | error e => simp [h, Except.toOption] at opt
-  | ok r' =>
-    have same : r' = r := by simpa [h, Except.toOption] using opt
-    exact installChecked_success_image_bound b p actual s serial r (same ▸ h)
+/-- A successful checked installation passed mode selection, deadline validation and
+qualification. -/
+theorem installChecked_ok_gates (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual request serial = .ok r) :
+    (selectMode p.locked request).isSome = true ∧ deadlineError p.timing = none ∧
+      qualified p = true := by
+  have hInst : install b p actual request serial = some r := by
+    rw [← install_checked_to_option, ok]; rfl
+  obtain ⟨_, _, _, hSel, hQual, _⟩ := installed_evidence b p actual request r hInst
+  exact ⟨hSel, (qualified_implies_bounds p hQual).2.2.1, hQual⟩
 
 /-- A non-quiescent prior installation refuses typed reinstallation by name. -/
-theorem reinstallChecked_not_quiescent (b : Boundaries) (p actual : Package) (s : Setup)
-    (prior : Receiver p)
+theorem reinstallChecked_not_quiescent (b : Boundaries) (p actual : Package)
+    (request : Option Mode) (prior : Receiver p)
     (busy : (prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
       !(List.range p.slots).all (fun i => (prior.cells i).stage == .free)) = true) :
-    reinstallChecked b p actual s prior =
+    reinstallChecked b p actual request prior =
       .error (.reinstallNotQuiescent prior.binding.queued.isSome) := by
   simp only [reinstallChecked, busy, ite_true]
 
-/-- (`reinstallChecked` closed): on a quiescent prior installation, typed
-reinstallation is exactly the image-bound installation at the next serial. -/
-theorem reinstallChecked_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
-    (prior : Receiver p)
-    (quiet : (prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
-      !(List.range p.slots).all (fun i => (prior.cells i).stage == .free)) = false) :
-    reinstallChecked b p actual s prior =
-      installImageBound b p actual s (prior.instanceId + 1) := by
-  simp [reinstallChecked, quiet]
-
-/-- A successful typed reinstallation followed a quiescent prior installation and is
-an image-bound installation whose setup carried the image's own lock. -/
-theorem reinstallChecked_ok (b : Boundaries) (p actual : Package) (s : Setup)
-    (prior r : Receiver p) (ok : reinstallChecked b p actual s prior = .ok r) :
+/-- A successful typed reinstallation followed a quiescent prior installation and passed
+`installChecked` at the next serial. -/
+theorem reinstallChecked_ok (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior r : Receiver p) (ok : reinstallChecked b p actual request prior = .ok r) :
     prior.binding.queued = none ∧ prior.monitor.serial = prior.binding.acquired ∧
-      installChecked b p actual { s with locked := p.image.locked } (prior.instanceId + 1) =
-        .ok r ∧
-      (p.image.locked = true → s.mode = .locked) := by
+      installChecked b p actual request (prior.instanceId + 1) = .ok r := by
   unfold reinstallChecked at ok
   split at ok
   · contradiction
@@ -1731,41 +1452,42 @@ theorem reinstallChecked_ok (b : Boundaries) (p actual : Package) (s : Setup)
     simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, Bool.not_eq_true', not_or,
       Bool.not_eq_true, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none,
       Decidable.not_not] at quiet
-    refine ⟨quiet.1.1, quiet.1.2, ok, fun lockedImage => ?_⟩
-    exact installChecked_locked_image_mode b p actual { s with locked := p.image.locked }
-      (prior.instanceId + 1) r ok lockedImage
+    exact ⟨quiet.1.1, quiet.1.2, ok⟩
 
-/-- (named refusal): on a locked image, typed reinstallation with a non-`Locked`
-deployment state never installs and is never masked as `.notQualified`
-(`req~ssr-strict-lock-deployment-data-refused~1`). -/
-theorem reinstallChecked_lock_refused (b : Boundaries) (p actual : Package) (s : Setup)
-    (prior : Receiver p) (lockedImage : p.image.locked = true) (nonLocked : s.mode ≠ .locked) :
-    (∀ r, reinstallChecked b p actual s prior ≠ .ok r) ∧
-      reinstallChecked b p actual s prior ≠ .error .notQualified := by
-  have bound := installImageBound_lock_refused b p actual s (prior.instanceId + 1) lockedImage
-    nonLocked
+/-- On a locked package, typed reinstallation with a non-`Locked` mode request never installs
+and is never masked as `.notQualified`. -/
+theorem reinstallChecked_lock_refused (b : Boundaries) (p actual : Package) (m : Mode)
+    (prior : Receiver p) (lockedImage : p.locked = true) (nonLocked : m ≠ .locked) :
+    (∀ r, reinstallChecked b p actual (some m) prior ≠ .ok r) ∧
+      reinstallChecked b p actual (some m) prior ≠ .error .notQualified := by
+  have bound := (strict_lock_no_install b p actual m (prior.instanceId + 1) lockedImage nonLocked).2
   unfold reinstallChecked
   split
   · exact ⟨fun r h => (by cases h), fun h => (by cases h)⟩
   · exact bound
 
-/-- (`reinstall` closed): every successful `reinstall` is a successful image-bound
-typed reinstallation of the same receiver. -/
-theorem reinstall_success_image_bound (b : Boundaries) (p actual : Package) (s : Setup)
-    (prior r : Receiver p) (ok : reinstall b p actual s prior = some r) :
-    reinstallChecked b p actual s prior = .ok r := by
+/-- Every successful `reinstall` agrees with `reinstallChecked`. -/
+theorem reinstall_to_checked (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior r : Receiver p) (ok : reinstall b p actual request prior = some r) :
+    reinstallChecked b p actual request prior = .ok r := by
   unfold reinstall at ok
   split at ok
   · rename_i quiet
-    have bound := install_success_image_bound b p actual s (prior.instanceId + 1) r ok
+    have opt := install_checked_to_option b p actual request (prior.instanceId + 1)
+    rw [ok] at opt
     simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none, BindingQueue.sample,
       Option.map_eq_none_iff] at quiet
     have idle : (prior.binding.queued.isSome ||
         prior.monitor.serial != prior.binding.acquired ||
         !(List.range p.slots).all (fun i => (prior.cells i).stage == .free)) = false := by
       simp [quiet.1.1, quiet.1.2, quiet.2]
-    rw [reinstallChecked_image_bound b p actual s prior idle]
-    exact bound
+    unfold reinstallChecked
+    simp only [idle, Bool.false_eq_true, ite_false]
+    cases h : installChecked b p actual request (prior.instanceId + 1) with
+    | error e => simp [h, Except.toOption] at opt
+    | ok r' =>
+      have same : r' = r := by simpa [h, Except.toOption] using opt
+      exact same ▸ rfl
   · contradiction
 
 /-! ## Reports drained before a gap check -/
@@ -1918,7 +1640,7 @@ the monitor clock), while `reportAccepted` accepts both because each emission is
 last recorded emission. The second report is ordered after the first at its own emission tick,
 the gap serial reaches the acquisition count, the single published miss is charged once, and
 same-backing reinstallation is exactly a fresh image-bound installation (quiescence). -/
-theorem p4x10_two_report_quiescence (b : Boundaries) (p actual : Package) (cfg : Setup)
+theorem p4x10_two_report_quiescence (b : Boundaries) (p actual : Package) (request : Option Mode)
     (pull : p.timing.binding = .pull true) (band : p.timing.bandEnd = 1050)
     (inBand : p.timing.deadline + p.timing.latency = 1048) :
     let s0 : Receiver p :=
@@ -1936,7 +1658,7 @@ theorem p4x10_two_report_quiescence (b : Boundaries) (p actual : Package) (cfg :
       reportAccepted p o2.next a1 = true ∧ o3.refusal = none ∧ o3.next.monitor.origin = 20 ∧
       o3.next.monitor.serial = o3.next.binding.acquired ∧ o3.next.monitor.count.value = 1 ∧
       o3.next.monitor.credited = true ∧
-      reinstallChecked b p actual cfg o3.next = installImageBound b p actual cfg 2 := by
+      reinstallChecked b p actual request o3.next = installChecked b p actual request 2 := by
   intro s0 s1 a0 a1 o2 o3
   have overdue : missed p.timing 2000 false = true := by simp [missed, band]
   have quiet0 : missed p.timing 10 true = false := by simp [missed, band, inBand]

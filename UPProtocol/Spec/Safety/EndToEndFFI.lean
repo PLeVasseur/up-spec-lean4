@@ -1,6 +1,7 @@
 import UPProtocol.Spec.Safety.PendingCleanup
 import UPProtocol.Spec.Safety.ProtectedTopic
 import UPProtocol.Spec.Safety.Startup
+import UPProtocol.Spec.Safety.Timing
 
 /-!
 # Freedom from interference for a dedicated Publish endpoint
@@ -19,10 +20,6 @@ See `Thm.Safety.EndToEndFFI` for the installation and scoped isolation results.
   `req~ssr-qos-deadline~4`, `req~ssr-qos-arrival-pull~2`
 * safety/requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc
   `req~ssr-binding-arrival-reports~1`, `req~ssr-binding-arrival-evidence~2`
-* safety/elements/up-rust/strict-mode/report-routes-and-deployment.adoc
-  `req~ssr-strict-report-routes-ending-paths~2`
-* safety/elements/up-rust/strict-mode/report-findings-and-acks.adoc
-  `req~ssr-strict-report-inapplicable-field~1`
 * safety/requirements/up-rust/up-l1/payload-paths/ending-paths-and-serialized-exclusions.adoc
   `req~ssr-heap-ending-path~1`
 * safety/requirements/up-rust/up-l1/route-observation/loss-counting-and-reports.adoc
@@ -63,6 +60,10 @@ structure Package where
   id : Nat
   /-- Assessment version. -/
   revision : Nat
+  /-- Linked binary image revision. -/
+  imageRevision : Nat
+  /-- Build-time strict-mode lock flag. -/
+  locked : Bool
   /-- Approved clock provider. -/
   provider : Nat
   /-- Local sender incarnation, independent of the receiver installation. -/
@@ -71,14 +72,12 @@ structure Package where
   writer : Nat
   /-- Execution configuration. -/
   context : Nat
-  /-- Exact binary and producer inventories. -/
-  image : Image
-  /-- Approved qualification records and configuration-specific acknowledgements. -/
-  records : Evidence
+  /-- Unique endpoint key within the partition. -/
+  routeKey : Nat
+  /-- Queue overflow policy: evict oldest when `true`, drop newest when `false`. -/
+  dropOldest : Bool := false
   /-- Wire and sender declaration. -/
   channel : Channel
-  /-- One configured endpoint. -/
-  route : Route
   /-- Monitored settings. -/
   timing : Timing
   /-- Independent reaction allowance. -/
@@ -95,7 +94,7 @@ structure Package where
 
 /-- All cells are indexed within the same partition, route and instance. -/
 def poolId (p : Package) (instanceId : Nat) : PoolId :=
-  { partition := p.memory.readerRegion, route := p.route.key, instanceId
+  { partition := p.memory.readerRegion, route := p.routeKey, instanceId
     approved := approvedWaits p.graph }
 
 /-- Named platform obligations for interpreting the executable model against other domains. -/
@@ -135,27 +134,16 @@ metadata validation. -/
 def worst (p : Package) : Nat :=
   charge p.costs ⟨2, 32 + p.channel.maxInner, p.channel.maxMetadataBytes⟩
 
-/-- Mandatory settings, reaction fit, named evidence, context coverage, image and cleanup
-gates (`req~ssr-package-compatibility-contexts~1`,
-`req~ssr-guarantee-when-established-context~1`). -/
-def qualified (p : Package) (s : Setup) : Bool :=
-  decide (s.provider = p.provider ∧ s.contract = Source.package p.id p.revision ∧
-    s.evidence.asil = true ∧ s.evidence.unwinding = !p.image.abort ∧
-    s.evidence.members = some p.image.linked ∧
-    s.routes = [p.route] ∧ p.route.requested.timing = some p.timing ∧
-    s.evidence = p.records ∧ p.route.requested.depth = 1 ∧ p.route.assurance = some .asilB ∧
-    p.route.budget = some p.budget.routeLimit ∧ p.route.responseBound = some (worst p) ∧
-    p.route.finite = some (.response (worst p)) ∧ p.route.sources = s.evidence.declared ∧
-    Source.package p.id p.revision ∈ p.route.sources ∧ p.context ∈ p.route.contexts ∧
-    reader p.memory = .b ∧ receiverReady s p.route p.memory = true ∧
-    0 < p.slots ∧ 0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
+/-- Mandatory settings, deadline validation, reaction fit, channel, access and cleanup gates. -/
+def qualified (p : Package) : Bool :=
+  decide (reader p.memory = .b ∧ 0 < p.slots ∧
+    0 < p.costs.dispatch ∧ 0 < p.costs.fixed ∧ 0 < p.costs.slot ∧
     0 < p.costs.perByte ∧ 0 < p.costs.perMetaByte ∧
     worst p ≤ p.budget.routeLimit ∧ p.epoch < 2^80) &&
-  packageCompatCovered s.evidence (.package p.id p.revision)
-    (participatingParts (s.resolve p.route) s.evidence) (s.resolve p.route).contexts &&
-  imageMode p.image s.mode && coversSlots p.graph p.slots &&
-  releaseGate p.image p.route.sources && channelReady p.channel &&
-  access p.memory p.writer && servicesReady p.graph && reactionFits p.timing p.budget
+  (deadlineError p.timing).isNone &&
+  coversSlots p.graph p.slots && channelReady p.channel &&
+  access p.memory p.writer && servicesReady p.graph &&
+  reactionFits p.timing p.budget
 
 /-- Typed queue stage separating a pre-validated push snapshot from a raw pull sample so
 push take skips common preflight while still bounding the decode inputs. -/
@@ -294,8 +282,8 @@ structure Receiver (p : Package) where
   lastActual : Nat := 0
 
 /-- Typed installation refusal preserving channel receiving-plan diagnostics (role, sender,
-context cause), writer/reader access levels, setup errors and restart recovery cause
--/
+context cause), writer/reader access levels, mode-lock conflict, deadline error and restart
+recovery cause. -/
 inductive InstallError where
   /-- Declared package differs from actual binary package. -/
   | packageMismatch
@@ -307,8 +295,10 @@ inductive InstallError where
   | channelRefused (error : ChannelError)
   /-- Physical writer/reader access levels or isolation checks failed. -/
   | accessRefused (writer : Nat) (writerLevel readerLevel : Option Level)
-  /-- Startup mode/route preparation failed with named errors. -/
-  | setupRefused (errors : List (Subject × Cause))
+  /-- Build-time strict-mode lock rejected the requested policy mode. -/
+  | modeRefused (refusal : Refusal)
+  /-- Deadline timing configuration failed mandatory validation. -/
+  | deadlineRefused (error : DeadlineError)
   /-- Remaining package qualification criteria failed. -/
   | notQualified
   /-- Reinstall requires a quiescent queue, report ledger and owner slots. -/
@@ -317,8 +307,8 @@ inductive InstallError where
 
 /-- Typed checked installation returning exact `InstallError` diagnostics instead of
 erasing refusals to `none`. -/
-def installChecked (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
-    Except InstallError (Receiver p) :=
+def installChecked (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (serial : Nat) : Except InstallError (Receiver p) :=
   if p ≠ actual then .error .packageMismatch
   else if !b.fresh p.memory.readerRegion serial then
     .error (.staleSerial p.memory.readerRegion serial)
@@ -328,54 +318,39 @@ def installChecked (b : Boundaries) (p actual : Package) (s : Setup) (serial : N
     | .ok _ =>
       if !access p.memory p.writer then
         .error (.accessRefused p.writer p.memory.writer p.memory.level)
-      else
-        let prep := prepare s
-        if !prep.errors.isEmpty then .error (.setupRefused prep.errors)
-        else if !qualified p s then .error .notQualified
-        else .ok { instanceId := serial }
+      else match selectMode p.locked request with
+        | none => .error (.modeRefused .lockConflict)
+        | some _ =>
+          match deadlineError p.timing with
+          | some de => .error (.deadlineRefused de)
+          | none =>
+            if !qualified p then .error .notQualified
+            else .ok { instanceId := serial }
 
 /-- Initialization consumes an externally fresh serial for this pool (Boolean/Option
 projection of `installChecked`). -/
-def install (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
+def install (b : Boundaries) (p actual : Package) (request : Option Mode) (serial : Nat) :
     Option (Receiver p) :=
   if p = actual ∧ b.fresh p.memory.readerRegion serial ∧ boundaryChecks p b ∧
-      qualified p s ∧ (prepare s).errors = [] then some { instanceId := serial } else none
+      (selectMode p.locked request).isSome ∧ qualified p then
+    some { instanceId := serial }
+  else none
 
-/-- Image-bound qualification wrapped around the governed `qualified` (whose source stays
-byte-identical): the setup's strict-build lock must equal the package image's immutable lock, so a
-setup can never be qualified against an image whose lock it does not carry
-(`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`). -/
-def qualifiedLocked (p : Package) (s : Setup) : Bool :=
-  s.locked == p.image.locked && qualified p s
-
-/-- Image-bound checked installation wrapped around the governed `installChecked` (whose source
-stays byte-identical): the setup's strict-build lock is taken from the package image before
-installation runs, so a non-`Locked` deployment state on a locked image is refused by `prepare`
-with the named strict-lock refusal (`.setupRefused`), never masked as `.notQualified`
-(`req~ssr-strict-lock~1`, `req~ssr-strict-lock-deployment-data-refused~1`). -/
-def installImageBound (b : Boundaries) (p actual : Package) (s : Setup) (serial : Nat) :
-    Except InstallError (Receiver p) :=
-  installChecked b p actual { s with locked := p.image.locked } serial
-
-/-- Typed checked reinstallation preserving non-quiescent recovery causes. The new installation
-is image-bound: the setup's strict-build lock is taken from the package image before setup
-preparation runs, so a non-`Locked` deployment state on a locked image is refused by name and
-no route build runs under it (`req~ssr-strict-lock~1`,
-`req~ssr-strict-lock-deployment-data-refused~1`). -/
-def reinstallChecked (b : Boundaries) (p actual : Package) (s : Setup) (prior : Receiver p) :
-    Except InstallError (Receiver p) :=
+/-- Typed checked reinstallation preserving non-quiescent recovery causes. -/
+def reinstallChecked (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior : Receiver p) : Except InstallError (Receiver p) :=
   if prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
       !(List.range p.slots).all (fun i => (prior.cells i).stage == .free) then
     .error (.reinstallNotQuiescent prior.binding.queued.isSome)
-  else installImageBound b p actual s (prior.instanceId + 1)
+  else installChecked b p actual request (prior.instanceId + 1)
 
 /-- Same-backing restart waits for the queue, owners and all reports. Each queue
 acquisition must have advanced the monitor once before the new installation starts. -/
-def reinstall (b : Boundaries) (p actual : Package) (s : Setup) (prior : Receiver p) :
-    Option (Receiver p) :=
+def reinstall (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior : Receiver p) : Option (Receiver p) :=
   if prior.binding.sample.isNone && prior.monitor.serial == prior.binding.acquired &&
       (List.range p.slots).all (fun i => (prior.cells i).stage == .free) then
-    install b p actual s (prior.instanceId + 1)
+    install b p actual request (prior.instanceId + 1)
   else none
 
 /-- Evidence supplied when a frame actually reaches this queue. -/
@@ -546,7 +521,7 @@ def offerPlan (p : Package) (s : Receiver p) (writer : Nat) (e : Envelope)
   | none =>
     if !boundaryOK s a then
       { checkedBase with error := some (if nextCredit s a then .arrivalReport else .staleReport) }
-    else if s.binding.sample.isSome && !p.route.requested.dropOldest then
+    else if s.binding.sample.isSome && !p.dropOldest then
       { checkedBase with movement := .drop a.actual }
     else
       let staged := match p.timing.binding with

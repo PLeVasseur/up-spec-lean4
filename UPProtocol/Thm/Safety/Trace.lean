@@ -102,8 +102,8 @@ theorem queued_origin (p : Package) (s : Receiver p) (xs : List Input) (q : Queu
 
 /-- Every reachable queued source fits the setup bound before the take reads its text.
 Includes frames kept across multiple polls and rejected offers. -/
-theorem queued_id_bounded (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
-    (r : Receiver p) (installed : install b p actual s serial = some r)
+theorem queued_id_bounded (b : Boundaries) (p actual : Package) (request : Option Mode)
+    {serial : Nat} (r : Receiver p) (installed : install b p actual request serial = some r)
     (xs : List Input) (q : QueuedSample) (queued : (run p r xs).binding.queued = some q) :
     q.envelope.idBytes ≤ q.envelope.metadataWorkBytes ∧
     q.envelope.metadataWorkBytes ≤ p.channel.maxMetadataBytes := by
@@ -150,8 +150,8 @@ theorem take_source (p : Package) (s : Receiver p) (i : Nat) (wall : Option Nat)
             Nat.le_of_not_lt hBounds.2, by simpa using delivered⟩
 
 /-- Installation through take, including actual origin, per-frame binding and owner transfer. -/
-theorem delivery_provenance (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
-    (r : Receiver p) (installed : install b p actual s serial = some r)
+theorem delivery_provenance (b : Boundaries) (p actual : Package) (request : Option Mode)
+    {serial : Nat} (r : Receiver p) (installed : install b p actual request serial = some r)
     (xs : List Input) (i : Nat) (wall : Option Nat) (busy : Bool) (v : UInt8)
     (delivered : (step p (run p r xs) (.take i wall busy)).delivered = some v) :
     let state := run p r xs
@@ -373,9 +373,9 @@ theorem pending_origin (p : Package) (s : Receiver p) (xs : List Input) (i t : N
       exact .inr ⟨x :: pre, post, e, wall, a, rfl, pass, ok, credit, tick⟩
 
 /-- Every accepted report on an installation has an actual offer in its trace prefix. -/
-theorem report_provenance (b : Boundaries) (p actual : Package) (cfg : Setup) {serial : Nat}
-    (r : Receiver p) (ok : install b p actual cfg serial = some r) (xs : List Input)
-    (a : QueueReport) (valid : reportOK p (run p r xs) a) :
+theorem report_provenance (b : Boundaries) (p actual : Package) (request : Option Mode)
+    {serial : Nat} (r : Receiver p) (ok : install b p actual request serial = some r)
+    (xs : List Input) (a : QueueReport) (valid : reportOK p (run p r xs) a) :
     ∃ pre post e wall, xs = pre ++
       .offer p.writer e wall ⟨a.actual, a.instanceId, a.occurrence⟩ :: post ∧
       arrivalCheck p e wall = none ∧
@@ -542,9 +542,10 @@ theorem service_agrees (p : Package) (s : Receiver p) (xs : List Probe) (path : 
 
 /-- FTTI from true arrival requires the binding latency promise as well as fair service.
 Recording a valid report alone establishes neither premise. -/
-theorem installed_reaction (b : Boundaries) (p actual : Package) (s : Setup) {serial : Nat}
-    (r : Receiver p) (ok : install b p actual s serial = some r) (xs : List Input)
-    (x : Input) (a : Arrival) (emitted : (planStep p (run p r xs) x).emitted p = some a)
+theorem installed_reaction (b : Boundaries) (p actual : Package) (request : Option Mode)
+    {serial : Nat} (r : Receiver p) (ok : install b p actual request serial = some r)
+    (xs : List Input) (x : Input) (a : Arrival)
+    (emitted : (planStep p (run p r xs) x).emitted p = some a)
     (latency : a.recorded ≤ a.actual + p.timing.latency) (j : Nat)
     (finite : p.timing.publication = some j)
     (checks : List Probe) (paths : Service → Prop) (path : Service)
@@ -557,7 +558,7 @@ theorem installed_reaction (b : Boundaries) (p actual : Package) (s : Setup) {se
       some done ∧ done ≤ a.actual + p.budget.ftti := by
   let state := run p r xs
   let after := (step p state x).next
-  have fit := (freedom_from_interference b p actual s r xs (.service 0) ok).reaction
+  have fit := (freedom_from_interference b p actual request r xs (.service 0) ok).reaction
   obtain ⟨origin, _, _, fresh⟩ := arrival_recorded p state x a emitted
   have start : after.monitor.origin = a.recorded := origin
   have timely : after.monitor.origin ≤ a.actual + p.timing.latency := by
@@ -569,57 +570,9 @@ theorem installed_reaction (b : Boundaries) (p actual : Package) (s : Setup) {se
   exact silence_progress p.timing p.budget ceiling j a.actual after.monitor checks paths
     path finite fit timely fresh contract selected ordered
 
-/-- Checked provider and versioned contract belong to this installed package. -/
-theorem installed_clock (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat} (r : Receiver p) (ok : install b p actual s serial = some r) :
-    s.check = ⟨p.provider, .package p.id p.revision, true⟩ := by
-  obtain ⟨_, _, _, qualifiedSetup, clear, _⟩ := installed_evidence _ _ _ _ _ ok
-  rw [(entry_clock s clear).2]
-  simp [qualified] at qualifiedSetup
-  grind
-
-/-- Installation via either `install` or `installChecked` entails that `p.context` is a runnable
-context of `p.route` and is covered (together with every runnable context and used part of
-`p.route`) by a revision-bound compatibility statement from the uniquely resolved validated
-releaser of `Source.package p.id p.revision` (`req~ssr-package-compatibility-contexts~1`,
-`req~ssr-guarantee-when-established-context~1`). -/
-theorem installed_context_covered (b : Boundaries) (p actual : Package) (s : Setup)
-    {serial : Nat} (r : Receiver p)
-    (ok : install b p actual s serial = some r ∨
-      installChecked b p actual s serial = .ok r) :
-    p.context ∈ p.route.contexts ∧
-    ∃ row c,
-      resolvePackage s.evidence p.id p.revision = .unique row ∧
-      c ∈ s.evidence.compatRecords ∧
-      c.witnesses row (participatingParts (s.resolve p.route) s.evidence)
-        (.package p.id p.revision) (s.resolve p.route).contexts = true ∧
-      p.context ∈ c.contexts ∧ p.context ∉ row.uncovered := by
-  have hInst : install b p actual s serial = some r := by
-    rcases ok with h | h
-    · exact h
-    · rw [← install_checked_to_option, h]; rfl
-  obtain ⟨_, _, _, hQual, _, _⟩ := installed_evidence _ _ _ _ _ hInst
-  simp only [qualified, Bool.and_eq_true, decide_eq_true_eq] at hQual
-  have hCtxMem : p.context ∈ p.route.contexts := by grind
-  have hCov : packageCompatCovered s.evidence (.package p.id p.revision)
-      (participatingParts (s.resolve p.route) s.evidence)
-      (s.resolve p.route).contexts = true := by grind
-  unfold packageCompatCovered at hCov
-  cases hRes : resolvePackage s.evidence p.id p.revision with
-  | missing => simp [hRes] at hCov
-  | ambiguous => simp [hRes] at hCov
-  | unique row =>
-    simp only [hRes, Bool.and_eq_true, List.any_eq_true] at hCov
-    obtain ⟨⟨_, _⟩, c, hcMem, hcWit⟩ := hCov
-    have hIn : p.context ∈ c.contexts ∧ p.context ∉ row.uncovered := by
-      simp only [CompatRecord.witnesses, Bool.and_eq_true, List.all_eq_true,
-        decide_eq_true_eq] at hcWit
-      exact hcWit.2 p.context (List.mem_eraseDups.mpr (List.mem_append_left _ hCtxMem))
-    exact ⟨hCtxMem, row, c, rfl, hcMem, hcWit, hIn.1, hIn.2⟩
-
 /-- Reinstallation checks quiescence and changes the serial independently of the sender. -/
-theorem reinstall_fresh (b : Boundaries) (p actual : Package) (s : Setup)
-    (prior next : Receiver p) (ok : reinstall b p actual s prior = some next) :
+theorem reinstall_fresh (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior next : Receiver p) (ok : reinstall b p actual request prior = some next) :
     prior.binding.sample = none ∧ (∀ i < p.slots, (prior.cells i).stage = .free) ∧
     next.instanceId = prior.instanceId + 1 := by
   unfold reinstall at ok
@@ -719,14 +672,5 @@ theorem fair_release (p : Package) (s : Receiver p) (j : Nat) (xs : List Input)
   unfold run at serial kept
   rw [← serial, ← kept]
   exact result.2
-
-/-! ## Installed receiver controls
-
-The single-publisher installation uses the published ID01 tuple, a separate setup path
-and the versioned compatibility and timing records. Vary one obligation at a time. -/
-
-namespace ReceiverChecks
-
-end ReceiverChecks
 
 end UPProtocol.Safety

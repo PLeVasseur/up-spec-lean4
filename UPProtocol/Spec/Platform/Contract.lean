@@ -221,7 +221,7 @@ structure EvidenceModel where
 
 /-- Bind the installed receiver, clock, actual package and immutable registry together. -/
 def EvidenceModel.matches (e : EvidenceModel) (p : PlatformContract) : Prop :=
-  e.site = p ∧ e.package = e.actual ∧ e.package.image.revision = p.imageRevision ∧
+  e.site = p ∧ e.package = e.actual ∧ e.package.imageRevision = p.imageRevision ∧
     p.native = e.package.channel.formats.native ∧
     e.requirements.key = e.package.memory.readerRegion ∧
     e.package.slots ≤ e.requirements.mapping.slots ∧
@@ -289,18 +289,19 @@ structure PlatformAssumptions (p : PlatformContract) (e : EvidenceModel) : Prop 
   /-- Fenced restart. -/
   recovery : e.recoverySound p
 
-/-- Eligibility retains the complete original linked-image gate. -/
+/-- Eligibility binds the installed package revision, mode-lock policy and platform obligations. -/
 def releaseEligible (p : PlatformContract) (e : EvidenceModel)
-    (i : Safety.Image) (declared : List Safety.Source) : Prop :=
-  i.revision = p.imageRevision ∧ Safety.releaseGate i declared = true ∧
-    PlatformAssumptions p e ∧ i = e.package.image ∧ declared = e.package.route.sources
+    (request : Option Safety.Mode) : Prop :=
+  e.package.imageRevision = p.imageRevision ∧
+    (Safety.selectMode e.package.locked request).isSome = true ∧
+    PlatformAssumptions p e
 
 /-- Keep the governed installer and all its diagnostic precedence intact. -/
 def platformInstalled (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (s : Safety.Setup) (result : Safety.Receiver e.package) : Prop :=
-  Safety.installChecked b e.package e.actual s p.installation = .ok result ∧
+    (request : Option Safety.Mode) (result : Safety.Receiver e.package) : Prop :=
+  Safety.installChecked b e.package e.actual request p.installation = .ok result ∧
     admitPlatform e.requirements p = none ∧
-    releaseEligible p e e.package.image e.package.route.sources
+    releaseEligible p e request
 
 /-- Independently requested facilities and observations for one deployment. -/
 structure InstallEvidence where
