@@ -12,3 +12,18 @@ linter.checkUnivs = true
 [[lean_lib]]
 name = "UPProtocol"
 globs = ["UPProtocol", "UPProtocol.Proof.Platform.AeneasBridge"]
+
+[[lean_lib]]
+name = "UPProtocolSpec"
+roots = []
+globs = ["UPProtocol.Spec.+", "UPProtocol.Proof.Platform.AeneasBridge"]
+
+[[lean_lib]]
+name = "UPProtocolTheorems"
+roots = []
+globs = ["UPProtocol.Thm.+"]
+
+[[lean_lib]]
+name = "UPProtocolExamples"
+roots = []
+globs = ["UPProtocol.Examples.+"]
