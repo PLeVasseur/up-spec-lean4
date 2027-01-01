@@ -46,14 +46,6 @@ theorem RawCode.toUCode?_nonneg (c : RawCode) (hNonneg : 0 ≤ c.toInt) :
     RawCode.toUCode? c = UCode.ofNat? c.toInt.toNat := by
   simp only [RawCode.toUCode?, hNonneg, ↓reduceIte]
 
-/-- Exact lower and upper boundary pairs (`-1` vs `0`, `16` vs `17`) for `RawCode.toUCode?`. -/
-theorem RawCode.toUCode?_boundaries :
-    RawCode.toUCode? (-1) = none ∧
-    RawCode.toUCode? 0 = some .ok ∧
-    RawCode.toUCode? 16 = some .unauthenticated ∧
-    RawCode.toUCode? 17 = none :=
-  ⟨rfl, rfl, rfl, rfl⟩
-
 /-- Complete iff characterization: `RawCode.toUCode? c = some u` iff `c = RawCode.ofUCode u`. -/
 theorem RawCode.toUCode?_eq_some_iff (c : RawCode) (u : UCode) :
     RawCode.toUCode? c = some u ↔ c = RawCode.ofUCode u := by

@@ -1,5 +1,12 @@
 import UPProtocol.Spec.Transport
 import UPProtocol.Thm.Transport
+import UPProtocol.Examples.Transport.Classic
+import UPProtocol.Examples.Transport.Custody
+import UPProtocol.Examples.Transport.Iceoryx2
+import UPProtocol.Examples.Transport.LoLa
+import UPProtocol.Examples.Transport.Message
+import UPProtocol.Examples.Transport.SomeIp
+import UPProtocol.Examples.Transport.ZeroCopy
 
 /-!
 # Executable transport scenarios

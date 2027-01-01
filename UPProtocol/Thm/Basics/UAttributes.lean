@@ -83,10 +83,6 @@ theorem unknown_type (a : Raw) (h : a.kind < 0 ∨ 4 < a.kind) : decode? a = non
     all_goals rename_i he; rw [he] at h; revert h; decide
   simp [decode?, k]
 
-/-- A binary API cannot recover the presence of explicit zero. -/
-theorem ttl_presence_loss : (none : Option Scalar32) ≠ some 0 ∧
-    wireTtl none = wireTtl (some 0) := by decide
-
 /-- Normalization preserves the duration and expiry for every richer representation. -/
 theorem ttl_semantics (t : Option Scalar32) (id : UUID) (now : Nat) :
     (wireTtl t).getD 0 = t.getD 0 ∧ id.expired (wireTtl t) now = id.expired t now := by
@@ -94,11 +90,6 @@ theorem ttl_semantics (t : Option Scalar32) (id : UUID) (now : Nat) :
   | none => simp [wireTtl]
   | some n =>
     by_cases h : n = 0 <;> simp [wireTtl, Option.filter, h, UUID.expired]
-
-/-- `originatePriority` and `rpcPriority` distinguish API omission, explicit zero and an
-out-of-domain priority. -/
-theorem priority_edges : (5 : Int32) ≤ 8 ∧ rpcPriority 8 = false ∧
-    originatePriority none = 5 ∧ originatePriority (some .unspecified) = 0 := by decide
 
 /-- Recognized API choices pass exactly when they satisfy the declared RPC floor. -/
 theorem no_repair (p : UPriority) :
@@ -400,58 +391,6 @@ theorem runtime_ambiguous_exposure (m : UMessage) (hvalid : canSend m = true)
   · simp [executeSend, executeSendWith, hcan]
   · simp [executeSend, executeSendWith, hcan]; decide
   · simp [executeSend, executeSendWith, hcan]; decide
-
--- Check the canonical traceparent parser and distinguish lost acknowledgements from
--- pre-handover failures on valid input. The byte round-trip and checked
--- submission vectors live with each serialized wire format under `UPProtocol.Thm.Wires`.
-private def samplePub (tr : Option String) : UMessage :=
-  { attributes := some {
-      kind := .publish
-      id := some ⟨0x03E87000, 0x8000000000000001⟩
-      source := some ⟨"device1", 1, 1, 1, 0x8001⟩
-      traceparent := tr } }
-
-private def sampleDown : RefusalCode := ⟨.unavailable, by decide⟩
-
-private def preHandoverTrace : SendTrace :=
-  executeSend (samplePub none) none true (some (sampleDown, 1)) .preHandover
-
-private def lostAckTrace : SendTrace :=
-  executeSend (samplePub none) none true (some (sampleDown, 1)) .postHandover
-
-#guard canSend (samplePub none) = true
-#guard preHandoverTrace.handedOver = false && lostAckTrace.handedOver = true
-#guard preHandoverTrace.decision == send (samplePub none) none true (some (sampleDown, 1))
-#guard lostAckTrace.decision == send (samplePub none) none true (some (sampleDown, 1))
-#guard lostAckTrace.decision == .runtime sampleDown 1
-#guard executeSend ⟨none, none⟩ none true (some (sampleDown, 1)) .postHandover == ⟨.invalid, false⟩
-
-#guard traceValueWithPolicy (fun _ ext => ext.isNone)
-  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
-#guard traceValueWithPolicy (fun _ ext => ext.isNone)
-  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = false
-#guard traceValueWith (fun cs => cs.isEmpty)
-  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" = true
-#guard traceValueWith (fun cs => cs.isEmpty)
-  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" = true
-#guard traceValueWith (fun cs => cs == ['a', '-', 'b'])
-  "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a-b" = true
-#guard traceValue "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext" = false
-#guard traceValue "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\nb" = false
-#guard traceValue "00-00000000000000000000000000000000-00f067aa0ba902b7-01" = false
-#guard traceValue "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01" = false
-#guard (sendWith (fun _ ext => ext.isNone)
-  (samplePub (some "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
-  none true none).code = .ok
-#guard (sendWith (fun _ ext => ext.isNone)
-  (samplePub (some "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-"))
-  none true none).code = .invalidArgument
-#guard (send (samplePub (some "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext"))
-  none true none).code = .invalidArgument
-#guard (send (samplePub (some "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a\nb"))
-  none true none).code = .invalidArgument
-#guard (send (samplePub (some "00-00000000000000000000000000000000-00f067aa0ba902b7-01"))
-  none true none).code = .invalidArgument
 
 
 /-! ## Later-version empty extension is a policy decision

@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import UPProtocol.Spec.Wires.XcdrInterop
+import UPProtocol.Thm.Prelude
+import UPProtocol.Thm.Wires.Profile
 import UPProtocol.Thm.Wires.Xcdr
 import UPProtocol.Thm.Wires.Serialized
 
@@ -40,21 +42,12 @@ theorem read_writeWord (e : Endian) (w n : Nat) (fits : n < 256 ^ w) :
   | big => exact read_write_be w n fits
   | little => exact read_write_le w n fits
 
-/-- `readLE` of any byte list of length `w` is strictly less than `256 ^ w`. -/
-theorem readLE_lt (bs : Bytes) : readLE bs < 256 ^ bs.length := by
-  induction bs with
-  | nil => simp [readLE]
-  | cons b rest ih =>
-    simp only [readLE, List.length_cons, Nat.pow_succ]
-    have hb : b.toNat < 256 := b.isLt
-    omega
-
 /-- `readWord` of any `w`-octet slice is strictly less than `256 ^ w`. -/
 theorem readWord_lt (e : Endian) (bs : Bytes) : readWord e bs < 256 ^ bs.length := by
   cases e with
-  | little => exact readLE_lt bs
+  | little => exact UPProtocol.Wires.E2E.read_bound bs
   | big =>
-    simpa [readWord, readBE] using readLE_lt bs.reverse
+    simpa [readWord, readBE] using UPProtocol.Wires.E2E.read_bound bs.reverse
 
 /-- `writeI32` always emits exactly four octets. -/
 @[simp] theorem length_writeI32 (e : Endian) (v : Int32) : (writeI32 e v).length = 4 :=
@@ -87,37 +80,6 @@ theorem octetsToUInt8_uint8ToOctets (xs : List UInt8) :
         simp [UInt8.ofNat, UInt8.toNat, BitVec.ofNat_toNat]
     rw [hx]
     exact congrArg (x :: ·) ih
-
-/-- Loop characterization of `ByteArray.toList`. -/
-private theorem byteArray_toList_loop (b : ByteArray) (i : Nat) (r : List UInt8)
-    (hi : i ≤ b.size) :
-    ByteArray.toList.loop b i r = r.reverse ++ b.data.toList.drop i := by
-  induction hn : b.size - i generalizing i r with
-  | zero =>
-    rw [ByteArray.toList.loop.eq_def]
-    have hge : ¬ (i < b.size) := by omega
-    simp only [hge, ↓reduceIte]
-    have hlen : b.data.toList.length ≤ i := by
-      have : b.size = b.data.toList.length := by cases b; simp [ByteArray.size]
-      omega
-    rw [List.drop_eq_nil_of_le hlen, List.append_nil]
-  | succ k ih =>
-    rw [ByteArray.toList.loop.eq_def]
-    have hlt : i < b.size := by omega
-    simp only [hlt, ↓reduceIte]
-    rw [ih (i + 1) (b.get! i :: r) (by omega) (by omega)]
-    rw [List.reverse_cons, List.append_assoc, List.singleton_append]
-    have hlen : i < b.data.toList.length := by cases b; simpa [ByteArray.size] using hlt
-    have hget : b.get! i = b.data.toList[i]'hlen := by
-      cases b with | mk a =>
-      have ha : i < a.size := by simpa [ByteArray.size] using hlt
-      simp [ByteArray.get!, ha]
-    rw [hget, ← List.drop_eq_getElem_cons hlen]
-
-/-- `ByteArray.toList` equals the underlying array's list. -/
-private theorem byteArray_toList_eq (b : ByteArray) : b.toList = b.data.toList := by
-  unfold ByteArray.toList
-  simpa using byteArray_toList_loop b 0 [] (Nat.zero_le _)
 
 /-- Strict UTF-8 decoding inverts `stringToUtf8` for every Lean `String`. -/
 theorem utf8ToString_stringToUtf8 (s : String) : utf8ToString? (stringToUtf8 s) = some s := by
@@ -2701,12 +2663,5 @@ theorem interop_all_accepted_fit_composition (e : InteropEndpoint) (id : Nat) (w
     (hInMax (interopMaxInput e) (by simp [hInner, interopPayloadContract])).2
   have hBsLe := (interop_max_input_sound e bs v hAcc).1
   omega
-
-/-- `DecodeError.stringTooLong` maps to `UCode.resourceExhausted`, matching
-`frameTooLarge` and `allocationFailed` for configured size-bound rejections. -/
-theorem stringTooLong_status_resourceExhausted :
-    DecodeError.stringTooLong.status = .resourceExhausted := rfl
-
-#guard DecodeError.stringTooLong.status == .resourceExhausted
 
 end UPProtocol.Wires.XcdrInterop

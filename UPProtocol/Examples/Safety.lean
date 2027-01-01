@@ -1,6 +1,19 @@
 import UPProtocol.Spec.Safety
 import UPProtocol.Spec.Wires.Window
 import UPProtocol.Thm.Safety
+import UPProtocol.Examples.Safety.Checksum
+import UPProtocol.Examples.Safety.Custody
+import UPProtocol.Examples.Safety.Deadlines
+import UPProtocol.Examples.Safety.EndToEndFFI
+import UPProtocol.Examples.Safety.PendingCleanup
+import UPProtocol.Examples.Safety.ProtectedTopic
+import UPProtocol.Examples.Safety.Publication
+import UPProtocol.Examples.Safety.Replay
+import UPProtocol.Examples.Safety.Startup
+import UPProtocol.Examples.Safety.StrictMode
+import UPProtocol.Examples.Safety.Timing
+import UPProtocol.Examples.Safety.Trace
+import UPProtocol.Examples.Safety.UUID
 
 /-!
 # Executable safety walkthrough
@@ -2167,3 +2180,33 @@ private def adoptionSid : String := "req~ssr-strict-report-status-words-adoption
 end HammerFixB
 
 end UPProtocol.Safety
+
+/-! ## Relocated ground tests from `UPProtocol.Thm.Safety` -/
+
+namespace UPProtocol
+
+namespace Safety
+
+namespace ElementConfigurations
+
+/-- Supplier statement for part 8 revision 3 in context 1. -/
+private def supplierStatement : CompatRecord :=
+  { package := .package 7 2, releaser := .supported, components := [.part 8 3], contexts := [1] }
+
+private def coveredBySupplier (a : Authority) (revision context : Nat) : Bool :=
+  supplierStatement.witnesses { id := 7, revision := 2, authority := some a }
+    [.package 7 2, .part 8 revision] (.package 7 2) [context]
+
+#guard coveredBySupplier .supported 3 1
+
+#guard !coveredBySupplier (.extension "x") 3 1
+
+#guard !coveredBySupplier .supported 4 1
+
+#guard !coveredBySupplier .supported 3 2
+
+end ElementConfigurations
+
+end Safety
+
+end UPProtocol

@@ -121,11 +121,6 @@ theorem fresh (a b : V7) (run : Advances a b) : a.pack.key < b.pack.key := by
 
 end V7
 
-/-- Independent histories with different predecessors can collide on their next sample. -/
-theorem issuer_collision :
-    issue? [⟨1, 0, 0⟩] 1 3 42 = some ⟨3, 0, 42⟩ ∧
-    issue? [⟨2, 7, 2⟩] 1 3 42 = some ⟨3, 0, 42⟩ := by decide
-
 /-- A mismatched revision or out-of-range sample is refused before narrowing. -/
 theorem sample_rejected (log : History) (r t b : Nat)
     (h : r ≠ log.length ∨ t ≥ 2^48 ∨ b ≥ 2^62) : issue? log r t b = none := by

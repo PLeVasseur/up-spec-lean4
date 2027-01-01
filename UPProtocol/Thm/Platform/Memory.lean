@@ -125,9 +125,4 @@ theorem published_snapshot (n : Nat) (xs : List (Nat × Nat)) (pos : n ≠ 0)
   intro x y hp
   simpa using agree (x, y) hp
 
-#guard !stableSnapshot 0 0 []
-#guard !stableSnapshot 2 4 []
-#guard !stableSnapshot 2 2 [(2, 4)]
-#guard stableSnapshot 2 2 [(2, 2)]
-
 end UPProtocol.Platform

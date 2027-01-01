@@ -624,3 +624,24 @@ private def sampleEnvIds : EnvelopeIds :=
   !interopDeploymentValid e2eDep [] { sampleEnvIds with uuidBe := 0xF0E2 }
 
 end UPProtocol.Wires.XcdrInterop.Examples
+
+/-! ## Relocated ground tests from `UPProtocol.Thm.Wires.XcdrInterop` -/
+
+namespace UPProtocol
+
+namespace Wires
+
+namespace XcdrInterop
+
+/-- `DecodeError.stringTooLong` maps to `UCode.resourceExhausted`, matching
+`frameTooLarge` and `allocationFailed` for configured size-bound rejections. -/
+theorem stringTooLong_status_resourceExhausted :
+    DecodeError.stringTooLong.status = .resourceExhausted := rfl
+
+#guard DecodeError.stringTooLong.status == .resourceExhausted
+
+end XcdrInterop
+
+end Wires
+
+end UPProtocol

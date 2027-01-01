@@ -37,4 +37,34 @@ theorem bytes_append_length (a b : Basics.Bytes) :
     (a ++ b : Basics.Bytes).length = a.length + b.length := by
   simp
 
+/-- Loop characterization of `ByteArray.toList`. -/
+theorem byteArray_toList_loop (b : ByteArray) (i : Nat) (r : List UInt8) (hi : i ≤ b.size) :
+    ByteArray.toList.loop b i r = r.reverse ++ b.data.toList.drop i := by
+  induction hn : b.size - i generalizing i r with
+  | zero =>
+    rw [ByteArray.toList.loop.eq_def]
+    have hge : ¬ (i < b.size) := by omega
+    simp only [hge, ↓reduceIte]
+    have hlen : b.data.toList.length ≤ i := by
+      have : b.size = b.data.toList.length := by cases b; simp [ByteArray.size]
+      omega
+    rw [List.drop_eq_nil_of_le hlen, List.append_nil]
+  | succ k ih =>
+    rw [ByteArray.toList.loop.eq_def]
+    have hlt : i < b.size := by omega
+    simp only [hlt, ↓reduceIte]
+    rw [ih (i + 1) (b.get! i :: r) (by omega) (by omega)]
+    rw [List.reverse_cons, List.append_assoc, List.singleton_append]
+    have hlen : i < b.data.toList.length := by cases b; simpa [ByteArray.size] using hlt
+    have hget : b.get! i = b.data.toList[i]'hlen := by
+      cases b with | mk a =>
+      have ha : i < a.size := by simpa [ByteArray.size] using hlt
+      simp [ByteArray.get!, ha]
+    rw [hget, ← List.drop_eq_getElem_cons hlen]
+
+/-- `ByteArray.toList` equals the underlying array's list. -/
+theorem byteArray_toList_eq (b : ByteArray) : b.toList = b.data.toList := by
+  unfold ByteArray.toList
+  simpa using byteArray_toList_loop b 0 [] (Nat.zero_le _)
+
 end UPProtocol

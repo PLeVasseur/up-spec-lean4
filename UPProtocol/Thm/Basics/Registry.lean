@@ -46,19 +46,6 @@ theorem core_exact_lowercase_prefix (name : String) (ok : nameValid .core name =
   simp only [nameValid, Bool.and_eq_true, beq_iff_eq] at ok
   exact ok.2
 
--- Concrete Stage 5 checks for `req~up-l3-core-uentity-name-prefix~2` and
--- `req~up-l3-vendor-uentity-name-core-prohibited~2` (basics/name_number_registry.adoc:132–136).
-#guard nameValid .core "core.udiscovery"
-#guard !nameValid .core "Core.udiscovery"
-#guard !nameValid .core "corex.udiscovery"
-#guard !nameValid .vendor "core.climate"
-#guard !nameValid .vendor "Core.climate"
-#guard !nameValid .vendor "CoRe.climate"
-#guard nameValid .vendor "corex.climate"
-#guard !nameValid .covesa "Core.vss"
-#guard !nameValid .vendor "acme..climate"
-#guard !nameValid .vendor "acme.climate."
-
 /-- The functional classifier realizes exactly the four stated numeric domains. -/
 theorem class_iff (n : Id16) (c : EncodingClass) :
     encodingClass n = c ↔

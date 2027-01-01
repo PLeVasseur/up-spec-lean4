@@ -1,5 +1,17 @@
 import UPProtocol.Spec.Profile
 import UPProtocol.Thm.Profile
+import UPProtocol.Examples.Profile.Execution.Protobuf
+import UPProtocol.Examples.Profile.Execution.Rpc
+import UPProtocol.Examples.Profile.Transport.Iceoryx2
+import UPProtocol.Examples.Profile.Transport.LoLa
+import UPProtocol.Examples.Profile.Transport.Owned
+import UPProtocol.Examples.Profile.Transport.ReturnBank
+import UPProtocol.Examples.Profile.Transport.Routes
+import UPProtocol.Examples.Profile.Wires.Identity
+import UPProtocol.Examples.Profile.Wires.Native
+import UPProtocol.Examples.Profile.Wires.Rpc
+import UPProtocol.Examples.Profile.Wires.Sender
+import UPProtocol.Examples.Profile.Wires.Serialized
 
 /-!
 # Executable Profile Layer walkthrough (L1 Step 2)

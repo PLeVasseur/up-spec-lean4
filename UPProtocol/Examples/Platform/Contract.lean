@@ -646,3 +646,21 @@ private def observed : InstallEvidence :=
            some .pathExclusion
 
 end UPProtocol.Platform.Examples
+
+/-! ## Relocated ground tests from `UPProtocol.Thm.Platform.Memory` -/
+
+namespace UPProtocol
+
+namespace Platform
+
+#guard !stableSnapshot 0 0 []
+
+#guard !stableSnapshot 2 4 []
+
+#guard !stableSnapshot 2 2 [(2, 4)]
+
+#guard stableSnapshot 2 2 [(2, 2)]
+
+end Platform
+
+end UPProtocol

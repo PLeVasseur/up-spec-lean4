@@ -47,9 +47,6 @@ namespace UPProtocol.Safety
 
 /-! ## Non-blank provenance and evidence names -/
 
-/-- The empty string names nothing. -/
-@[simp] theorem nonBlank_empty : nonBlank "" = false := rfl
-
 /-- A string names something exactly when it contains a non-whitespace character
 (`req~ssr-strict-rule-custom-platform~1`, `aou~seooc-custom-evidence-named~1`). -/
 theorem nonBlank_iff (s : String) :
@@ -97,23 +94,6 @@ theorem blank_extension_invalid (composer : String)
     (ws : ∀ c ∈ composer.toList, c.isWhitespace = true) :
     (Authority.extension composer).valid = false :=
   whitespace_not_nonBlank composer ws
-
--- Boundary guards: empty, spaces, tabs/line breaks and mixed whitespace name nothing; a valid
--- name, and a valid name with surrounding whitespace, name something.
-#guard !nonBlank "" && !nonBlank "   " && !nonBlank "\t\n" && !nonBlank " \t \r\n "
-#guard nonBlank "plat-contract-v1" && nonBlank "  plat-contract-v1\t"
-#guard !(Authority.extension "").valid && !(Authority.extension "   ").valid &&
-  !(Authority.extension "\t\n").valid && (Authority.extension "composer-a").valid &&
-  Authority.supported.valid && !Authority.gap.valid
-/-- Fully named acknowledgement for the whitespace boundary guards. -/
-private def namedAck : Ack :=
-  { source := .part 8 3, id := 42, revision := 2, reference := "DEC-7",
-    approver := "A. Approver", date := "2026-12-21" }
-
-#guard namedAck.complete && !Ack.complete { namedAck with reference := " " } &&
-  !Ack.complete { namedAck with approver := "\t" } &&
-  !Ack.complete { namedAck with date := "\n" } &&
-  !Ack.complete { namedAck with reference := "", approver := "", date := "" }
 
 /-- The build index rules out all weaker constructors. -/
 theorem locked_only (s : Selection true) : s.mode = .locked := by
@@ -1319,7 +1299,7 @@ theorem blank_extension_refused (m : Mode) (r : Route) (e : Evidence) (id rev : 
     have some' : r.assurance.isNone = false := by simpa using claimed
     simp only [packageTriggers, some', Bool.false_and, Bool.false_eq_true, ite_false, hNeEmpty]
     refine List.mem_flatMap.mpr ⟨(id, rev), hMemPkgs, ?_⟩
-    simp [found, blank, Authority.valid, t]
+    simp [found, blank, Authority.valid, nonBlank, t]
   have fm : t.place (.route r.routeId) ∈ inspectRoute m r e := by
     simp only [inspectRoute, active, ite_false, assurancePeers_self]
     have inner : t.place (.route r.routeId) ∈

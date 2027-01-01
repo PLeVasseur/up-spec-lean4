@@ -3,6 +3,16 @@ import UPProtocol.Spec.Wires.Native
 import UPProtocol.Spec.Wires.Serialized
 import UPProtocol.Thm.Wires.Protobuf
 import UPProtocol.Examples.Wires.XcdrInterop
+import UPProtocol.Examples.Wires.Epoch
+import UPProtocol.Examples.Wires.Identity
+import UPProtocol.Examples.Wires.Lease
+import UPProtocol.Examples.Wires.Native
+import UPProtocol.Examples.Wires.Profile
+import UPProtocol.Examples.Wires.Protobuf
+import UPProtocol.Examples.Wires.Rpc
+import UPProtocol.Examples.Wires.Serialized
+import UPProtocol.Examples.Wires.Slots
+import UPProtocol.Examples.Wires.Xcdr
 
 /-!
 # Wire examples and frozen vector checks

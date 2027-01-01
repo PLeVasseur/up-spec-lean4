@@ -36,17 +36,4 @@ example (c : CompatRecord) (row : PackageRow) (parts : List Source) (id rev : Na
     c.witnesses row parts (.package id rev) contexts = false :=
   self_compat_not_witness c row parts _ self contexts
 
-/-- Supplier statement for part 8 revision 3 in context 1. -/
-private def supplierStatement : CompatRecord :=
-  { package := .package 7 2, releaser := .supported, components := [.part 8 3], contexts := [1] }
-
-private def coveredBySupplier (a : Authority) (revision context : Nat) : Bool :=
-  supplierStatement.witnesses { id := 7, revision := 2, authority := some a }
-    [.package 7 2, .part 8 revision] (.package 7 2) [context]
-
-#guard coveredBySupplier .supported 3 1
-#guard !coveredBySupplier (.extension "x") 3 1
-#guard !coveredBySupplier .supported 4 1
-#guard !coveredBySupplier .supported 3 2
-
 end UPProtocol.Safety.ElementConfigurations

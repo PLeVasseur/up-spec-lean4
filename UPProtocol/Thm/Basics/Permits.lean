@@ -45,10 +45,6 @@ theorem unknown_keeps_deadline (d : Option Nat) (b : Bool) :
     (Wait.unknown d (some b)).canWait = .unknown ∧
       (Wait.unknown d (some b)).deadline = .established b := ⟨rfl, rfl⟩
 
-/-- Without an independent answer every dependent point of an unknown wait stays unknown. -/
-theorem silent_dependents :
-    Wait.silent.deadline = .unknown ∧ Wait.silent.dependency = .unknown := ⟨rfl, rfl⟩
-
 /-- An unsupported operation is never an established non-waiting operation, and it is always
 distinguishable from an unknown one. -/
 theorem unsupported_not_no (w : Wait) (h : w = .unsupported) :
@@ -107,20 +103,11 @@ theorem partial_record_unreconciled (sh : Shared) (a b : Scope)
   have := h.length_eq
   simp at this
 
-/-- The example's two numeric bounds are derived from parameters, independent of measurement. -/
-theorem peer_bounds :
-    peers.active * peers.unitBytes = 1024 ∧ peers.limit * peers.unitBytes = 1280 ∧
-    peers.reconnects = some 2 := by decide
-
 -- ============================================================================
 -- Universal case partition for Wait.dependency
 -- ============================================================================
 
-/-- An established non-waiting operation has `.notApplicable` dependency evidence. -/
-theorem wait_dependency_immediate : Wait.dependency .immediate = .notApplicable := rfl
 
-/-- An unsupported operation has `.notApplicable` dependency evidence. -/
-theorem wait_dependency_unsupported : Wait.dependency .unsupported = .notApplicable := rfl
 
 /-- A waiting operation naming dependency `d` yields `.established d`, independent of `f`. -/
 theorem wait_dependency_waits_some (d : Nat) (f : Option Bool) :

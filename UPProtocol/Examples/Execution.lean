@@ -1,4 +1,11 @@
 import UPProtocol.Spec.Execution
+import UPProtocol.Examples.Execution.Discovery
+import UPProtocol.Examples.Execution.Rpc
+import UPProtocol.Examples.Execution.Service
+import UPProtocol.Examples.Execution.Streamer
+import UPProtocol.Examples.Execution.Subscription
+import UPProtocol.Examples.Execution.Twin
+import UPProtocol.Examples.Execution.Wire
 
 /-!
 # Walk the execution traces

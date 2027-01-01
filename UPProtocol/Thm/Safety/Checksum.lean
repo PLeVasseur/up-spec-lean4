@@ -76,9 +76,4 @@ theorem single_octet_detected (before after : List UInt8) (fault : OctetFault be
   exact Wires.E2E.single_byte_detected (pre.map UInt8.toBitVec) (post.map UInt8.toBitVec)
     (fun h => ne (uint8_toBitVec_inj h)) hbv
 
--- Standard CRC-64/XZ check value `"123456789"` = `0x995DC9BBDF1939FA` agrees with Layer 2.
-#guard crc ("123456789".toUTF8.toList) == 0x995DC9BBDF1939FA
-#guard bigEndian 4 0x75B13AE9 == [0x75, 0xB1, 0x3A, 0xE9]
-#guard number [0x75, 0xB1, 0x3A, 0xE9] == 0x75B13AE9
-
 end UPProtocol.Safety

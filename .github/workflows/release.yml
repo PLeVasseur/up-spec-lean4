@@ -17,10 +17,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Pinned to published v2.0.2 SHA.
+  # Pinned to published v2.0.3 SHA.
   UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
-  UP_HARNESS_REF: "45709413e8ddb6e131b64d80794d24c775280d67"
-  UP_RELEASE_TAG: "v2.0.2"
+  UP_HARNESS_REF: "81c914ac1707234fd2ada3609d833b7740e245e1"
+  UP_RELEASE_TAG: "v2.0.3"
   UP_DISCLOSURES: >-
     PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
     QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
@@ -28,11 +28,11 @@ env:
 jobs:
   verify:
     # Reusable workflow `uses:`/`with:` cannot read workflow `env:`; keep literals in sync.
-    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@45709413e8ddb6e131b64d80794d24c775280d67 # v2.0.2
+    uses: PLeVasseur/up-verify-harness/.github/workflows/verify-lean.yml@81c914ac1707234fd2ada3609d833b7740e245e1 # v2.0.3
     with:
       harness-repo: "PLeVasseur/up-verify-harness"
-      harness-ref: "45709413e8ddb6e131b64d80794d24c775280d67"
-      release-tag: "v2.0.2"
+      harness-ref: "81c914ac1707234fd2ada3609d833b7740e245e1"
+      release-tag: "v2.0.3"
 
   release:
     needs: verify
@@ -103,7 +103,7 @@ jobs:
           lane: lean
           install-mise: "false"
           build-up: "false"
-          require-nanoda: "false"
+          require-nanoda: "true"
 
       - name: Pack and verify relocatable Lean RO store
         shell: bash
@@ -117,6 +117,69 @@ jobs:
           ./harness/scripts/pack-lean-spec.sh repo "$archive"
           zstd -tq -- "$archive"
           (cd dist && sha256sum -c --strict SHA256SUMS)
+
+      - name: Module-wide nanoda_bin kernel replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          threads="${LEAN_NUM_THREADS:-4}"
+          cat >"$tmp/nanoda.json" <<JSON
+          {
+            "use_stdin": true,
+            "num_threads": ${threads},
+            "stack_size_bytes": 134217728,
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "unpermitted_axiom_hard_error": false,
+            "nat_extension": true,
+            "string_extension": true,
+            "print_success_message": true
+          }
+          JSON
+          cd repo
+          env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+            -u LAKE_OVERRIDE_LEAN -u LEAN \
+            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+            LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+            lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge \
+            | nanoda_bin "$tmp/nanoda.json"
+
+      - name: Theorem-scoped paranoid multi-kernel replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd repo
+          env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+            -u LAKE_OVERRIDE_LEAN -u LEAN \
+            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+            LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+            lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
+              UPProtocol.ucode_of_nat_to_nat \
+              UPProtocol.Basics.validation_iff \
+              UPProtocol.Basics.Ownership.revoked_forever \
+              UPProtocol.Transport.past_ttl \
+              UPProtocol.Wires.E2E.bit_step_injective \
+              UPProtocol.Wires.Native.span_correspondence \
+              UPProtocol.Execution.Rpc.strict_past_deadline_always_expires \
+              UPProtocol.Execution.Subscription.aggregate_covers \
+              UPProtocol.Profile.Execution.Rpc.live_snapshot_independent \
+              UPProtocol.Safety.freedom_from_interference \
+              UPProtocol.Platform.primary_torn \
+              UPProtocol.Proof.Platform.AeneasBridge.tierA_equal \
+              UPProtocol.Proof.Platform.AeneasBridge.tierB_result \
+              >"$tmp/scoped.ndjson"
+          env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+            -u LAKE_OVERRIDE_LEAN -u LEAN \
+            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+            LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+            lake check --from-export "$tmp/scoped.ndjson" --paranoid
 
       - name: Attest build provenance
         if: steps.meta.outputs.publish == 'true'

@@ -22,12 +22,6 @@ theorem ucode?_ofUCode (c : UCode) (m : Option String) (d : List Bytes) :
     (UStatus.mk (ofUCode c) m d).ucode? = some c := by
   cases c <;> rfl
 
-/-- Unrecognized signed numbers, including negative ones, are never a canonical code
-(`req~ustatus-data-model-impl~4`). -/
-theorem ucode?_unrecognized :
-    (UStatus.mk 17 none []).ucode? = none ∧ (UStatus.mk (-1) none []).ucode? = none := by
-  decide
-
 /-- Distinct canonical codes have distinct numbers. -/
 theorem ofUCode_injective (a b : UCode) (h : ofUCode a = ofUCode b) : a = b := by
   have ha := ucode?_ofUCode a none []

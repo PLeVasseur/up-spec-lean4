@@ -321,18 +321,6 @@ theorem literal_ipvfuture_reject_bad_rest (s : String)
 
 /-! ### `priorityOfRaw?` complete 8-constructor and boundary theorems -/
 
-/-- Exact constructor table pinning all eight `UPriority` tags (`0..7`). -/
-theorem priorityOfRaw?_table :
-    priorityOfRaw? 0 = some .unspecified ∧
-    priorityOfRaw? 1 = some .cs0 ∧
-    priorityOfRaw? 2 = some .cs1 ∧
-    priorityOfRaw? 3 = some .cs2 ∧
-    priorityOfRaw? 4 = some .cs3 ∧
-    priorityOfRaw? 5 = some .cs4 ∧
-    priorityOfRaw? 6 = some .cs5 ∧
-    priorityOfRaw? 7 = some .cs6 :=
-  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-
 /-- Every `UPriority` round-trips through its numeric rank via `priorityOfRaw?`. -/
 theorem priorityOfRaw?_round_trip (p : UPriority) :
     priorityOfRaw? (Int32.ofNat p.rank) = some p := by

@@ -1,5 +1,19 @@
 import UPProtocol.Spec.Basics
 import UPProtocol.Thm.Basics.UAttributes
+import UPProtocol.Examples.Basics.Envelope
+import UPProtocol.Examples.Basics.Fields
+import UPProtocol.Examples.Basics.HeapClasses
+import UPProtocol.Examples.Basics.Ledger
+import UPProtocol.Examples.Basics.Ownership
+import UPProtocol.Examples.Basics.Permits
+import UPProtocol.Examples.Basics.Registry
+import UPProtocol.Examples.Basics.Rpc
+import UPProtocol.Examples.Basics.Startup
+import UPProtocol.Examples.Basics.Status
+import UPProtocol.Examples.Basics.Transition
+import UPProtocol.Examples.Basics.UAttributes
+import UPProtocol.Examples.Basics.UUID
+import UPProtocol.Examples.Basics.UUri
 
 /-!
 # Executable Basics walkthrough

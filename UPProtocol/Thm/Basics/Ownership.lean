@@ -154,20 +154,6 @@ theorem failed_reuse (k : Key) (s : Slot) (c : RefusalCode) (a : Nat)
     (run k s [.finish s.generation c.val, .grant a]).isSome ↔ s.live = [] ∧ s.pending = [] := by
   simp [run, List.foldlM_cons, apply?, pub, reusable, drained, apply_ite Option.isSome]
 
-/-- After failure no lease or return exists yet, but a queued frame still blocks reuse
-(`req~utransport-zerocopy-send-failure-no-early-regrant~1`). -/
-theorem queued_after_failure :
-    let key : Key := ⟨1, 2⟩
-    let msg : UMessage := ⟨some {
-      kind := .publish, id := some ⟨28672, 2^63⟩,
-      source := some ⟨"", 1, 1, 1, 32768⟩, encoding := some 0 }, some [42]⟩
-    let visible := [Event.grant 2, .write 2 1 msg, .expose 2 1 1, .finish 1 .unavailable]
-    canSend msg ∧
-    (run key {} visible).any (fun s => s.live.isEmpty && s.pending.isEmpty && !reusable s) ∧
-    (run key {} (visible ++ [.deliver 9])).any
-      (fun s => decide (read? s 9 ⟨key, 1, 0, 9⟩ = some msg)) ∧
-    (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
-
 /-- Pending returns preserve key/generation provenance, strict serial ordering, uniqueness and
 serial disjointness from live receiver leases across deferred releases and queue evictions. -/
 def pendingSafe (k : Key) (s : Slot) : Prop :=
@@ -237,24 +223,6 @@ theorem evict_complete_unblocks (k : Key) (s : Slot) (a : Nat)
     (run k s [.evict, .complete tok, .grant a]).isSome := by
   simp [run, List.foldlM_cons, apply?, reusable, evictionToken, idle, hq, hl, hp]
 
-/-- After send failure with one queued frame and no lease, asynchronous
-`.evict` transfers the queued hold to a unique pending return without any fictitious delivery,
-rejects early `.grant`, and enables `.grant` once `.complete` finishes; synchronous `.discard`
-still enables `.grant` immediately. -/
-theorem evict_after_failure_regression :
-    let key : Key := ⟨1, 2⟩
-    let msg : UMessage := ⟨some {
-      kind := .publish, id := some ⟨28672, 2^63⟩,
-      source := some ⟨"", 1, 1, 1, 32768⟩, encoding := some 0 }, some [42]⟩
-    let visible := [Event.grant 2, .write 2 1 msg, .expose 2 1 1, .finish 1 .unavailable]
-    let tok : Token := ⟨key, 1, 0, 0⟩
-    (run key {} (visible ++ [.evict])).any
-      (fun s => s.queued == 0 && s.live.isEmpty && s.pending == [tok] &&
-        !reusable s && (read? s 0 tok).isNone) ∧
-    (run key {} (visible ++ [.evict, .grant 5])).isNone ∧
-    (run key {} (visible ++ [.evict, .complete tok, .grant 5])).isSome ∧
-    (run key {} (visible ++ [.discard, .grant 5])).isSome := by decide
-
 -- ============================================================================
 -- Universal branch and boundary theorems for decoded? and step
 -- ============================================================================
@@ -285,11 +253,6 @@ theorem decoded?_owner_cons_head (s : Slot) (t : Token) (bs : Bytes)
 theorem decoded?_eq_some_iff (s : Slot) (caller : Nat) (t : Token) (bs : Bytes) :
     decoded? s caller t = some bs ↔ caller = t.receiver ∧ s.decoded.lookup t = some bs := by
   by_cases h : caller = t.receiver <;> simp [decoded?, h]
-
-/-- `step` addressed to key `k` leaves every other key `j ≠ k` unchanged. -/
-theorem step_other_key_unchanged (store : Store) (k j : Key) (e : Event) (h : j ≠ k) :
-    step store k e j = store j := by
-  simp [step, h]
 
 /-- A refused action (`apply? = none`) leaves the targeted key `k` unchanged. -/
 theorem step_refused_preserves_target (store : Store) (k : Key) (e : Event)
