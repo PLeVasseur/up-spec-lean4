@@ -52,7 +52,7 @@ authoritative profile bin, bound to plan and route, at most once per frame.
 `assessCopy`, `acquireCopy`, `ImageView`, `validateImage`, `installed`, `readImageIn`,
 `receiveCopy`, `publishProfileValue`, `transitionCharge`, `ProfileCustodyHistory`.
 Checked entry points against the live destination ledger and the peer ABI:
-`transitionChecked`, `acquireCopyChecked`, `installAcquired`, `receiveCopyChecked` and the
+`transition`, `acquireCopyChecked`, `installAcquired`, `receiveCopyChecked` and the
 lease-issuing `acquiredLease` / `receiveCopyIssued`.
 
 ## Main theorems
@@ -654,7 +654,8 @@ equal-extent Value selected from the private header) the comparison runs here, o
 only the given bytes, never the shared source. -/
 def judge (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (x : AdmittedExtent)
     (control : UPProtocol.Wires.Rpc.Packet) (bytes : Bytes) (address : Nat)
-    (writer : Option Writer) (carried : Bool := false) : ProfileReport :=
+    (writer : Option Writer) (carried : Bool := false) (peerCarried : Bool := false) :
+    ProfileReport :=
   let h := header m.core
   let ev2 : ValueEvidence := { accessChecked := true, pathChecked := true, extentChecked := true }
   match x.branch bytes with
@@ -663,7 +664,7 @@ def judge (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (x : Admitted
     let compared := if carried then 0 else 1
     if !(carried || writer.any (matchesWriter a)) then
       { profileReject a.route .writer ev2 with probes := {writerComparisons := compared} }
-    else if !ctx.peerWriter.any (matchesWriter a) then
+    else if !(peerCarried || ctx.peerWriter.any (matchesWriter a)) then
       { profileReject a.route .writer ev2 with
         probes := {writerComparisons := compared, peerComparisons := 1} }
     else
@@ -711,10 +712,11 @@ def privateAccessOK (a : Agreement) (dest : Nat) (image : Bytes) (n : Nat)
 the distinct post-copy unstable-access outcome, then the judgement of the private image. -/
 def admitCopy (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (x : AdmittedExtent)
     (control : UPProtocol.Wires.Rpc.Packet) (image : Bytes) (dest : Nat) (writer : Option Writer)
-    (copy : CopyObservation) (n : Nat) (carried : Bool := false) : ProfileReport :=
+    (copy : CopyObservation) (n : Nat) (carried : Bool := false) (peerCarried : Bool := false) :
+    ProfileReport :=
   if !privateAccessOK a dest image n copy then
     profileReject a.route .storage { pathChecked := true, extentChecked := true }
-  else gate a.route (judge ctx m a x control image dest writer carried)
+  else gate a.route (judge ctx m a x control image dest writer carried peerCarried)
 
 /-- The private image made by the single copy pass of an admitted copy-route frame, with the
 acquired control data, the checked destination, the carried extent classification and writer
@@ -768,81 +770,6 @@ def mergeProbes (m : ProfileMode) (x : AdmittedExtent) (copyRoute : Bool) (p : A
     headerStaging := if copyRoute && x == .tie then 1 else 0
     valuePayloadCopies := if copyRoute && x == .value then 1 else 0 }
 
-/-- Admission body after the common gates, as one transition record. The direct route reads in
-place and makes no copy; the copy route makes one bounded pass after the pre-acquisition
-admission (definite-Value writer identity included) and judges only the private image, carrying
-the definite-Value writer evidence into check 4. -/
-def admitFrame (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
-    (copy : CopyObservation := .stable) : Transition :=
-  match precheck ctx m a f with
-  | .error rej => { report := rej }
-  | .ok x =>
-    let carried := x == .value
-    match a.path with
-    | .direct _ =>
-      let r := gate a.route (judge ctx m a x f.packet f.packet.bytes f.base f.writer carried)
-      { report := { r with probes := mergeProbes m x false r.probes } }
-    | .copy dest _ _ _ =>
-      let img : Image := ⟨{ f.packet with bytes := [] }, f.packet.bytes, dest,
-        f.packet.bytes.length, x, f.writer, carried, f.base, f.generation, copy⟩
-      let r := admitCopy ctx m a x img.control img.image dest f.writer copy img.outer carried
-      { report := { r with probes := mergeProbes m x true r.probes }, trace := [img.image.length],
-        image := some img }
-
-/-! ### Checked admission: peer ABI and copy destination before the copy
-
-`admitFrame` copies a definite Value before `judge` compares the independent peer fingerprint,
-so a frame refused for a missing or mismatched peer ABI still costs one private copy pass. The
-checked chain compares the peer fingerprint on acquired metadata, right after the carried
-definite-Value writer comparison and before any payload byte is read or copied, and carries the
-verdict into judgement so the comparison runs once. On a copy route it also refuses, before the
-copy, a frame whose setup-fixed destination overlaps a live (held or deferred) copy lease.
-The pre-copy peer refusal is scoped to a definite Value (`precheck … = .ok .value`). An
-equal-extent response (`P = E = H = 48`, classification `.tie`) is a Value only once its private
-header selects the Value branch, so on a copy route it stages that `H`-byte header in one pass
-before judgement compares the peer fingerprint; such a refusal records that single header pass
-and exposes no view. -/
-
-/-- `judge` with the definite-Value peer comparison optionally carried from acquired metadata:
-with `peerCarried` the comparison already passed before the copy and is not repeated (the one
-carried comparison is still recorded). Without it this is exactly `judge`. -/
-def judgeChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (x : AdmittedExtent)
-    (control : UPProtocol.Wires.Rpc.Packet) (bytes : Bytes) (address : Nat)
-    (writer : Option Writer) (carried peerCarried : Bool) : ProfileReport :=
-  let h := header m.core
-  let ev2 : ValueEvidence := { accessChecked := true, pathChecked := true, extentChecked := true }
-  match x.branch bytes with
-  | .headerOnly => wireStage m a {control with bytes} ev2 a.route
-  | .value =>
-    let compared := if carried then 0 else 1
-    if !(carried || writer.any (matchesWriter a)) then
-      { profileReject a.route .writer ev2 with probes := {writerComparisons := compared} }
-    else if !(peerCarried || ctx.peerWriter.any (matchesWriter a)) then
-      { profileReject a.route .writer ev2 with
-        probes := {writerComparisons := compared, peerComparisons := 1} }
-    else
-      let ev3 := { ev2 with writerChecked := true }
-      if address % a.expected.alignment ≠ 0 then
-        { profileReject a.route .storage ev3 with
-           probes := {writerComparisons := compared, peerComparisons := 1} }
-      else if decide (address = 0) || decide ((address + offset a h) % a.expected.alignment ≠ 0) ||
-          decide (ctx.addressLimit ≤ address + offset a h) ||
-          decide (ctx.addressLimit < address + extent a h) then
-        { profileReject a.route .storage ev3 with
-           probes := {writerComparisons := compared, peerComparisons := 1} }
-      else
-        let r := wireStage m a {control with bytes}
-          { ev3 with addressChecked := true, alignmentChecked := true } a.route
-        { r with probes := { r.probes with writerComparisons := compared, peerComparisons := 1 } }
-
-/-- `admitCopy` over `judgeChecked`. -/
-def admitCopyChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (x : AdmittedExtent)
-    (control : UPProtocol.Wires.Rpc.Packet) (image : Bytes) (dest : Nat) (writer : Option Writer)
-    (copy : CopyObservation) (n : Nat) (carried peerCarried : Bool) : ProfileReport :=
-  if !privateAccessOK a dest image n copy then
-    profileReject a.route .storage { pathChecked := true, extentChecked := true }
-  else gate a.route (judgeChecked ctx m a x control image dest writer carried peerCarried)
-
 /-- The pre-copy refusal of a definite Value whose independent peer fingerprint is missing or
 mismatched: one `.writer` refusal on acquired metadata, with no payload read, copy or view. -/
 def peerRefusal (m : ProfileMode) (a : Agreement) : ProfileReport :=
@@ -862,12 +789,14 @@ def destinationRefusal (m : ProfileMode) (a : Agreement) (x : AdmittedExtent) : 
         writerComparisons := if x = .value then 1 else 0
         peerComparisons := if x = .value then 1 else 0 } }
 
-/-- Checked admission body: `admitFrame` with the definite-Value peer comparison and the copy
-destination exclusion moved before the copy pass. A refusal at either reads, copies and exposes
-no payload byte (zero copy passes, no private image). Otherwise the frame is judged with both
-definite-Value comparisons carried, so each runs once. `live` is the ledger of live copy
-destinations (empty when the caller holds no live lease). -/
-def admitFrameChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
+/-- Admission body after the common gates, as one transition record. Definite-Value peer ABI
+and copy-destination exclusion against the live destination ledger `live` are checked before
+any payload byte is read or copied. A refusal at either reads, copies and exposes no payload
+byte (zero copy passes, no private image). Otherwise the frame is judged with both
+definite-Value comparisons carried so each runs once. An equal-extent response
+(`P = E = H = 48`, classification `.tie`) stages its `H`-byte private header in one pass
+before judgement compares the peer fingerprint. -/
+def admitFrame (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (copy : CopyObservation := .stable) (live : DestinationLedger := []) : Transition :=
   match precheck ctx m a f with
   | .error rej => { report := rej }
@@ -877,14 +806,14 @@ def admitFrameChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (
     else match a.path with
     | .direct _ =>
       let r := gate a.route
-        (judgeChecked ctx m a x f.packet f.packet.bytes f.base f.writer carried carried)
+        (judge ctx m a x f.packet f.packet.bytes f.base f.writer carried carried)
       { report := { r with probes := mergeProbes m x false r.probes } }
     | .copy dest cap _ _ =>
       if !destinationFree live (dest, cap) then { report := destinationRefusal m a x }
       else
         let img : Image := ⟨{ f.packet with bytes := [] }, f.packet.bytes, dest,
           f.packet.bytes.length, x, f.writer, carried, f.base, f.generation, copy⟩
-        let r := admitCopyChecked ctx m a x img.control img.image dest f.writer copy img.outer
+        let r := admitCopy ctx m a x img.control img.image dest f.writer copy img.outer
           carried carried
         { report := { r with probes := mergeProbes m x true r.probes },
           trace := [img.image.length], image := some img }
@@ -892,8 +821,9 @@ def admitFrameChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (
 /-- Admission body after the common gates, returning the report and the explicit trace of
 shared-source copy passes of `admitFrame`. -/
 def admitted (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
-    (copy : CopyObservation := .stable) : ProfileReport × List Nat :=
-  let t := admitFrame ctx m a f copy
+    (copy : CopyObservation := .stable) (live : DestinationLedger := []) :
+    ProfileReport × List Nat :=
+  let t := admitFrame ctx m a f copy live
   (t.report, t.trace)
 
 /-- Late refusal for a time verdict. A failed call-clock read ends the call but is not a
@@ -909,80 +839,27 @@ def responseDecision (rep : ProfileReport) :
   | .ok shape, some p => .ok (UPProtocol.Wires.Rpc.outcome p shape none)
   | .ok _, none => .error (callCause .storage)
 
-/-- The one profile native transition for every mode and both paths. Responses: a due call
-(`callDue`: strictly after `D`, or a failed wall read) ends with expiry first and the frame is
-the one execution debit `late`, with no membership check, no frame debit and no access to the
-frame. Otherwise tie first, then membership, then the separately judged wall reading, response
-age and operation bound (a delayed `Rpc.timeVerdict`, never evaluated for a nonmember), then
-protection, then admission; the call is arbitrated with `arbitrateStep` from the verified row, so
-frame-only expiry leaves it pending (`req~ssr-rpc-ttl-end-names-last-refusal~3`,
-`req~ssr-clock-failure-no-frame-refusal~1`). -/
+/-- The one checked profile native transition for every mode and both paths. Responses: a due
+call (`callDue`: strictly after `D`, or a failed wall read) ends with expiry first and the frame
+is the one execution debit `late`, with no membership check, no frame debit and no access to the
+frame. Otherwise tie first (publishing the arrival reservation via `UPProtocol.Wires.Rpc.claimed`),
+then membership, then the separately judged wall reading, response age and operation bound (a
+delayed `Rpc.timeVerdict`, never evaluated for a nonmember), then protection, then checked
+admission against `live` (definite-Value peer ABI and copy-destination exclusion before any copy
+pass); the due-first commit (`UPProtocol.Wires.Rpc.commitHeldDueFirst`) consumes the held token on
+the claimed state, releasing the reservation on every exit
+(`req~ssr-rpc-ttl-end-names-last-refusal~3`, `req~ssr-clock-failure-no-frame-refusal~1`). -/
 def transition (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
-    (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none)
-    (copy : CopyObservation := .stable) : Transition :=
-  let protectedID := fun (_ : Unit) => encodingExit a f.packet == .matched
-  match m with
-  | .plain =>
-    if operation () then admitFrame ctx m a f copy
-    else { report := profileReject a.route .deadline }
-  | .ingress t =>
-    let q := UPProtocol.Wires.Rpc.screen t.table.plan f.packet.sender operation protectedID
-      (fun _ => admitFrame ctx m a f copy)
-    let r : Transition := match q with
-      | .missing => { report := profileReject a.route .membership }
-      | .expired => { report := profileReject a.route .deadline }
-      | .unprotected => { report := profileReject a.route .unprotected }
-      | .checked r => r
-    { r with report := { r.report with gates := q.trace } }
-  | .reply c tie =>
-    if callDue c now then
-      { report :=
-          { outcome := .error .tie
-            tieDebit := some .late
-            client := some (UPProtocol.Wires.Rpc.step (α := Unit) c now .timer) } }
-    else match decideTenure c tie with
-    | .error why =>
-      { report := { outcome := .error .tie, tieDebit := some why, client := some {call := c} } }
-    | .ok token =>
-      let v := fun (_ : Unit) =>
-        profileTime c.deadline ⟨now, created, ttl, operation ()⟩
-      let q := UPProtocol.Wires.Rpc.screen c.plan f.packet.sender (fun _ => v () == .onTime)
-        protectedID (fun _ => admitFrame ctx m a f copy)
-      let r : Transition := match q with
-        | .missing => { report := profileReject a.route .membership }
-        | .expired => { report := lateReport a.route (v ()) }
-        | .unprotected => { report := profileReject a.route .unprotected }
-        | .checked r => r
-      let decision := responseDecision r.report
-      { r with report := { r.report with
-          gates := q.trace
-          client := some (arbitrateStep c now (.arrival token decision))
-          completion := decision.toOption } }
-
-/-- The report and copy trace of the one `transition`. -/
-def assessRoute (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
-    (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none)
-    (copy : CopyObservation := .stable) : ProfileReport × List Nat :=
-  let t := transition ctx m a f now operation created ttl copy
-  (t.report, t.trace)
-
-/-- The checked profile native transition: `transition` with `admitFrameChecked` (definite-Value
-peer ABI and copy-destination exclusion before the copy pass) and, on a response, the arrival
-claim threaded through. The tie decided by `decideTenure` publishes the reservation
-(`UPProtocol.Wires.Rpc.claimed`); membership, clocks, protection and admission run under that
-held claim; and the due-first commit (`UPProtocol.Wires.Rpc.commitHeldDueFirst`) consumes the held
-token on the claimed state, releasing the reservation on every exit. -/
-def transitionChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none)
     (copy : CopyObservation := .stable) (live : DestinationLedger := []) : Transition :=
   let protectedID := fun (_ : Unit) => encodingExit a f.packet == .matched
   match m with
   | .plain =>
-    if operation () then admitFrameChecked ctx m a f copy live
+    if operation () then admitFrame ctx m a f copy live
     else { report := profileReject a.route .deadline }
   | .ingress t =>
     let q := UPProtocol.Wires.Rpc.screen t.table.plan f.packet.sender operation protectedID
-      (fun _ => admitFrameChecked ctx m a f copy live)
+      (fun _ => admitFrame ctx m a f copy live)
     let r : Transition := match q with
       | .missing => { report := profileReject a.route .membership }
       | .expired => { report := profileReject a.route .deadline }
@@ -1003,7 +880,7 @@ def transitionChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (
       let v := fun (_ : Unit) =>
         profileTime held.deadline ⟨now, created, ttl, operation ()⟩
       let q := UPProtocol.Wires.Rpc.screen held.plan f.packet.sender (fun _ => v () == .onTime)
-        protectedID (fun _ => admitFrameChecked ctx m a f copy live)
+        protectedID (fun _ => admitFrame ctx m a f copy live)
       let r : Transition := match q with
         | .missing => { report := profileReject a.route .membership }
         | .expired => { report := lateReport a.route (v ()) }
@@ -1016,12 +893,12 @@ def transitionChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (
             (.arrival token.held decision))
           completion := decision.toOption } }
 
-/-- The report and copy trace of the one `transitionChecked`. -/
-def assessRouteChecked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
+/-- The report and copy trace of the one `transition`. -/
+def assessRoute (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (now : Option Nat) (operation : Unit → Bool) (created ttl : Option Nat := none)
     (copy : CopyObservation := .stable) (live : DestinationLedger := []) :
     ProfileReport × List Nat :=
-  let t := transitionChecked ctx m a f now operation created ttl copy live
+  let t := transition ctx m a f now operation created ttl copy live
   (t.report, t.trace)
 
 /-- Profile native assessment on either path (the report of `assessRoute`). -/
@@ -1223,7 +1100,7 @@ def publishProfileValue (route : String) (c : Option UPProtocol.Wires.Rpc.Client
 /-- A binding identifies each frame by its allocation and storage generation. -/
 abbrev FrameId := Nat × Nat
 
-/-- Only the actual transition can authorize posting. Diagnostic details alone cannot. -/
+/-- Only the actual checked transition can authorize posting. Diagnostic details alone cannot. -/
 structure ProfileCharge extends ChargeDetail where
   private mk ::
   /-- Allocation and generation of this arrival. -/
@@ -1231,8 +1108,8 @@ structure ProfileCharge extends ChargeDetail where
   /-- Full governing plan, absent on an unprotected route. -/
   plan : Option Plan
   /-- Evidence of the originating refusal at this frame, route and plan. -/
-  issued : ∃ ctx m a f now op created ttl copy,
-    (transition ctx m a f now op created ttl copy).report.charge = some toChargeDetail ∧
+  issued : ∃ ctx m a f now op created ttl copy live,
+    (transition ctx m a f now op created ttl copy live).report.charge = some toChargeDetail ∧
     frame = (f.base, f.generation) ∧ plan = m.plan ∧ route = a.route
 
 /-- Project a postable charge from a single transition without running admission again. -/
@@ -1245,7 +1122,7 @@ def transitionCharge (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f
   | some d =>
     if hr : d.route = a.route then
       some ⟨d, (f.base, f.generation), m.plan,
-        ⟨ctx, m, a, f, now, op, created, ttl, copy, same ▸ h, rfl, rfl, hr⟩⟩
+        ⟨ctx, m, a, f, now, op, created, ttl, copy, [], same ▸ h, rfl, rfl, hr⟩⟩
     else none
 
 /-- One posted profile debit: the refused frame identity, the tied plan and the profile charge
@@ -1319,25 +1196,24 @@ inductive CustodyReachable : ProfileCustodyHistory → ProfileCustodyHistory →
 
 /-! ### Checked end-to-end acquisition, view and custody
 
-`transitionChecked` judges the definite-Value peer ABI and the copy-destination exclusion before
-the copy pass, but only `assessRouteChecked` used it. The entry points below carry the live
-destination ledger of the custody history into the acquisition, so no copy pass, image,
-installation or view of a copy-route frame happens while its setup-fixed destination overlaps a
-held or deferred copy lease, or when the peer ABI of a definite Value (`precheck … = .ok .value`)
-is refused. An equal-extent response (`P = E = H = 48`) that reaches selection on a copy route is
-outside that premise: it stages its `H`-byte private header in one pass before judgement refuses
-the peer, and still exposes no installation or view. The governed `acquireCopy` and
-`receiveCopy` stay as compatibility projections; whenever the checked transition admits, it is
-exactly the governed one (`transitionChecked_eq_transition`). -/
+`transition` judges the definite-Value peer ABI and the copy-destination exclusion before the
+copy pass. The entry points below carry the live destination ledger of the custody history into
+the acquisition, so no copy pass, image, installation or view of a copy-route frame happens while
+its setup-fixed destination overlaps a held or deferred copy lease, or when the peer ABI of a
+definite Value (`precheck … = .ok .value`) is refused. An equal-extent response (`P = E = H = 48`)
+that reaches selection on a copy route is outside that premise: it stages its `H`-byte private
+header in one pass before judgement refuses the peer, and still exposes no installation or view.
+Whenever `transition` admits against `live`, it is identical to `transition` at the empty ledger
+(`transition_image_live_eq`). -/
 
 /-- Checked copy-route acquisition against the live destination ledger `live`: an image exists
-only when the checked transition made the copy pass. The acquisition is then the governed
-projection of that same, identical transition record. -/
+only when `transition` made the copy pass. The acquisition is then the projection of that same,
+identical transition record. -/
 def acquireCopyChecked (live : DestinationLedger) (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (now : Option Nat := none)
     (operation : Unit → Bool := fun _ => true) (created ttl : Option Nat := none)
     (copy : CopyObservation := .stable) : Option (Acquired ctx m a) :=
-  match (transitionChecked ctx m a f now operation created ttl copy live).image with
+  match (transition ctx m a f now operation created ttl copy live).image with
   | none => none
   | some _ => acquireCopy ctx m a f now operation created ttl copy
 
@@ -1352,16 +1228,16 @@ def installAcquired (hist : ProfileCustodyHistory) {ctx : ProfileContext} {m : P
                      liveDest := addLive hist.leases hist.liveDest l }
   else none
 
-/-- The checked end-to-end copy-route receive, tied to the custody history: the checked
-transition runs against the history's live destination ledger before any copy pass; an
-acquisition's lease is installed by the exclusive custody step; the view is validated on the
-installed store. Returns the checked report, its copy trace and, when every step passed, the
-next custody history with the view. -/
+/-- The checked end-to-end copy-route receive, tied to the custody history: `transition` runs
+against the history's live destination ledger before any copy pass; an acquisition's lease is
+installed by the exclusive custody step; the view is validated on the installed store. Returns
+the checked report, its copy trace and, when every step passed, the next custody history with
+the view. -/
 def receiveCopyChecked (hist : ProfileCustodyHistory) (l : Lease) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (operation : Unit → Bool)
     (created ttl : Option Nat := none) (copy : CopyObservation := .stable) :
     ProfileReport × List Nat × Option (ProfileCustodyHistory × ImageView ctx m a) :=
-  let t := transitionChecked ctx m a f now operation created ttl copy hist.liveDest
+  let t := transition ctx m a f now operation created ttl copy hist.liveDest
   (t.report, t.trace,
     (acquireCopyChecked hist.liveDest ctx m a f now operation created ttl copy).bind fun x =>
       (installAcquired hist x l).bind fun next =>
@@ -1381,20 +1257,19 @@ def acquiredLease {ctx : ProfileContext} {m : ProfileMode} {a : Agreement}
   | .error _ => none
 
 /-- The checked end-to-end copy-route receive including lease issuance, starting from no
-pre-borrowed lease. The checked transition runs against the history's live destination ledger
-before any copy pass, and against the peer ABI before the copy of a definite Value
-(`precheck … = .ok .value`); an equal-extent response (`P = E = H = 48`) first stages its
-`H`-byte private header, so its peer refusal comes after that one header pass. Only an
-acquisition of that transition's own image with an accepted Value verdict issues its held lease
-(`acquiredLease`), which is installed by the exclusive custody step and validated on the
-installed store. The returned trace is the checked transition's own trace and nothing else
-copies: one pass on a copy-route frame that passed the pre-copy checks, none on a pre-copy
-refusal. -/
+pre-borrowed lease. `transition` runs against the history's live destination ledger before any
+copy pass, and against the peer ABI before the copy of a definite Value (`precheck … = .ok .value`);
+an equal-extent response (`P = E = H = 48`) first stages its `H`-byte private header, so its peer
+refusal comes after that one header pass. Only an acquisition of that transition's own image with
+an accepted Value verdict issues its held lease (`acquiredLease`), which is installed by the
+exclusive custody step and validated on the installed store. The returned trace is the transition's
+own trace and nothing else copies: one pass on a copy-route frame that passed the pre-copy checks,
+none on a pre-copy refusal. -/
 def receiveCopyIssued (hist : ProfileCustodyHistory) (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (now : Option Nat) (operation : Unit → Bool)
     (created ttl : Option Nat := none) (copy : CopyObservation := .stable) :
     ProfileReport × List Nat × Option (ProfileCustodyHistory × ImageView ctx m a) :=
-  let t := transitionChecked ctx m a f now operation created ttl copy hist.liveDest
+  let t := transition ctx m a f now operation created ttl copy hist.liveDest
   (t.report, t.trace,
     (acquireCopyChecked hist.liveDest ctx m a f now operation created ttl copy).bind fun x =>
       (acquiredLease x).bind fun l =>
@@ -1436,7 +1311,7 @@ structure Arrival where
 
 /-- Exactly one route transition supplies the report and any debit. -/
 def Arrival.run (x : Arrival) : Transition :=
-  transitionChecked x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
+  transition x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
     x.created x.ttl x.copy x.before.liveDest
 
 /-- The index is the full invocation, never just an allocation address. -/

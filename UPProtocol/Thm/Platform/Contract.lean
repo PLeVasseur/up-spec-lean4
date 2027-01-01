@@ -64,16 +64,46 @@ theorem eligible_gate (p : PlatformContract) (e : EvidenceModel)
   ⟨h.1, h.2.1, h.2.2.configuration.2⟩
 
 /-- The installation relation cannot bypass mode-lock admission, deadline checks or
-qualification. -/
+qualification, at any startup `entryTick`. -/
 theorem installed_gates (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (request : Option Safety.Mode) (v : Safety.Receiver e.package)
-    (h : platformInstalled p e b request v) :
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package) {entryTick : Nat}
+    (h : platformInstalled p e b request v entryTick) :
     (Safety.selectMode e.package.locked request).isSome = true ∧
     Safety.deadlineError e.package.timing = none ∧
     Safety.qualified e.package = true ∧
     admitPlatform e.requirements p = none := by
   have gates := Safety.installChecked_ok_gates b e.package e.actual request p.installation v h.1
   exact ⟨gates.1, gates.2.1, gates.2.2, h.2.1⟩
+
+/-- Any request rejected by `selectMode` (including any non-`.locked` mode on a locked
+package) is refused by `platformInstalled`, even if all other platform and qualification
+gates pass. -/
+theorem installed_refuses_lock_conflict (p : PlatformContract) (e : EvidenceModel)
+    (b : Safety.Boundaries) (request : Option Safety.Mode) (v : Safety.Receiver e.package)
+    (entryTick : Nat := 0) (conflict : Safety.selectMode e.package.locked request = none) :
+    ¬ platformInstalled p e b request v entryTick := by
+  intro h
+  have hSel := (installed_gates p e b request v h).1
+  simp [conflict] at hSel
+
+/-- A locked package refuses every non-`.locked` mode request through `platformInstalled`. -/
+theorem installed_refuses_unlocked_on_locked (p : PlatformContract) (e : EvidenceModel)
+    (b : Safety.Boundaries) (m : Safety.Mode) (v : Safety.Receiver e.package)
+    (entryTick : Nat := 0) (hLocked : e.package.locked = true) (hWeaker : m ≠ .locked) :
+    ¬ platformInstalled p e b (some m) v entryTick := by
+  apply installed_refuses_lock_conflict
+  rw [hLocked]
+  exact Safety.selectMode_locked_rejects_weaker m hWeaker
+
+/-- `platformInstalled` initializes the receiver's monitor and boundary clocks to `entryTick`. -/
+theorem installed_entryTick (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
+    (request : Option Safety.Mode) (v : Safety.Receiver e.package) (entryTick : Nat)
+    (h : platformInstalled p e b request v entryTick) :
+    v.instanceId = p.installation ∧ v.monitor = Safety.enterMonitor entryTick ∧
+    v.lastBoundary = entryTick ∧ v.lastActual = entryTick := by
+  have ht := Safety.installChecked_entryTick b e.package e.actual request p.installation entryTick
+    v h.1
+  exact ⟨ht.1, ht.2.1, ht.2.2.2.2.1, ht.2.2.2.2.2⟩
 
 /-- A provider failure always agrees with the selected coordinate, even after cancellation. -/
 theorem missing_observation (e : EvidenceModel) (p : PlatformContract)

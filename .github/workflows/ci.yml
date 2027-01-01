@@ -108,12 +108,19 @@ jobs:
               UPProtocol.Execution.Rpc.strict_past_deadline_always_expires \
               UPProtocol.Execution.Subscription.aggregate_covers \
               UPProtocol.Profile.Execution.Rpc.live_snapshot_independent \
+              UPProtocol.Profile.Transport.ReturnBank.propose_valid \
+              UPProtocol.Profile.Transport.ReturnBank.step_valid \
+              UPProtocol.Profile.Transport.Owned.budget_invariant_send \
+              UPProtocol.Profile.Transport.Owned.budget_invariant_receive \
               UPProtocol.Safety.freedom_from_interference \
+              UPProtocol.Safety.nonzero_entryTick_no_spurious_miss \
               UPProtocol.Safety.reachable_locked_enforced \
               UPProtocol.Safety.consumed_token_never_admitted \
               UPProtocol.Platform.primary_torn \
+              UPProtocol.Platform.installed_refuses_unlocked_on_locked \
               UPProtocol.Proof.Platform.AeneasBridge.tierA_equal \
               UPProtocol.Proof.Platform.AeneasBridge.tierB_result \
+              UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result \
               >"$tmp/scoped.ndjson"
           env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
             -u LAKE_OVERRIDE_LEAN -u LEAN \

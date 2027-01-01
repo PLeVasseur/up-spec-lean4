@@ -142,7 +142,14 @@ abbrev withinBudget (s : BudgetedArena) : Prop :=
     chargedReceivers s ≤ s.budget.receiverLimit ∧
     s.pendingReturns.length ≤ s.budget.returnLimit ∧
     transportSlots s ≤ s.handle.core.route.slots ∧
-    reservedSlots s ≤ s.handle.core.route.slots ∧ (middlewareIds s).Nodup
+    reservedSlots s ≤ s.handle.core.route.slots ∧
+    (middlewareIds s).Nodup ∧ ∀ x ∈ middlewareIds s, x < s.arena.next
+
+/-- Queued ticket count that one publication on `r` would leave in `p`. -/
+def plannedQueued (r : Route) (p : Port) : Nat :=
+  let targets := plan r p
+  let dropped := droppedOnEnqueue r p targets
+  (p.queued.filter (!dropped.contains ·)).length + targets.length
 
 /-- Reserve both partitions before the first transfer. The arena is bound to the admitted
 route at setup, so a receive-only profile (which never allocates a sender) still reads,
@@ -165,22 +172,27 @@ def allocateBudgeted (s : BudgetedArena) (m : Message) :
   else if !s.handle.acceptsSend m then .error (.transportError .invalidArgument)
   else match Owned.allocate s.handle.core s.arena m with
     | none => .error (.transportError .invalidArgument)
-    | some (id, a') =>
-      let next := { s with arena := a' }
-      if withinBudget next then .ok (id, next) else .error .senderBudgetExhausted
+    | some (id, a') => .ok (id, { s with arena := a' })
 
-/-- Revalidate the live sender at the linearization point. Plan the neutral transition
-purely so capacity failure cannot expose a copy. Keep any committed error state. -/
+/-- Revalidate the live sender at the linearization point and check transport-slot room before
+invoking the neutral transfer, so capacity failure cannot expose a copy. Keep any committed
+error state. -/
 def sendBudgeted (s : BudgetedArena) (id : Nat) (ev : Signal) : UCode × BudgetedArena :=
   if !s.handle.direction.hasSender then (.failedPrecondition, s)
-  else if !Owned.routeKnown s.handle.core s.arena then (.notFound, s)
+  else if !Owned.routeKnown s.handle.core s.arena || s.arena.bound != some s.handle.core.route then
+    (.notFound, s)
   else match s.arena.live.lookup id with
     | some (.sender block) =>
-      if !s.handle.acceptsSend block.message then (.invalidArgument, s)
+      if !s.handle.acceptsSend block.message || id ≥ s.arena.next ||
+          !s.handle.core.route.accepts block.message ||
+          (consume s.handle.core block .send).isNone then (.invalidArgument, s)
+      else if ev != .linkDown && ev != .overrun &&
+          !(plan s.handle.core.route s.arena.port).isEmpty &&
+          plannedQueued s.handle.core.route s.arena.port + chargedReceivers s >
+            s.handle.core.route.slots then (.resourceExhausted, s)
       else
         let result := Owned.send s.handle.core s.arena id ev
-        let next := { s with arena := result.2 }
-        if withinBudget next then (result.1, next) else (.resourceExhausted, s)
+        (result.1, { s with arena := result.2 })
     | _ => (.failedPrecondition, s)
 
 /-- Reserve an Owned sender for opaque forwarding. Forwarding preserves the original serialized
@@ -194,24 +206,28 @@ def allocateForwardBudgeted (s : BudgetedArena) (m : Message) :
   else if !s.handle.acceptsForward m then .error (.transportError .invalidArgument)
   else match Owned.allocate s.handle.core s.arena m with
     | none => .error (.transportError .invalidArgument)
-    | some (id, a') =>
-      let next := { s with arena := a' }
-      if withinBudget next then .ok (id, next) else .error .senderBudgetExhausted
+    | some (id, a') => .ok (id, { s with arena := a' })
 
 /-- Direct-span forwarding send. It admits foreign serialized IDs under `acceptsForward`,
-performs the Owned binding transfer once, and leaves the sender available when the binding
-reports an error so the caller may retry or abandon it. -/
+checks transport-slot room before performing the Owned binding transfer once, and leaves the
+sender available when the binding reports an error so the caller may retry or abandon it. -/
 def sendForwardSpanBudgeted (s : BudgetedArena) (id : Nat) (ev : Signal) :
     UCode × BudgetedArena :=
   if !s.handle.direction.hasSender then (.failedPrecondition, s)
-  else if !Owned.routeKnown s.handle.core s.arena then (.notFound, s)
+  else if !Owned.routeKnown s.handle.core s.arena || s.arena.bound != some s.handle.core.route then
+    (.notFound, s)
   else match s.arena.live.lookup id with
     | some (.sender block) =>
-      if !s.handle.acceptsForward block.message then (.invalidArgument, s)
+      if !s.handle.acceptsForward block.message || id ≥ s.arena.next ||
+          !s.handle.core.route.accepts block.message ||
+          (consume s.handle.core block .send).isNone then (.invalidArgument, s)
+      else if ev != .linkDown && ev != .overrun &&
+          !(plan s.handle.core.route s.arena.port).isEmpty &&
+          plannedQueued s.handle.core.route s.arena.port + chargedReceivers s >
+            s.handle.core.route.slots then (.resourceExhausted, s)
       else
         let result := Owned.send s.handle.core s.arena id ev
-        let next := { s with arena := result.2 }
-        if withinBudget next then (result.1, next) else (.resourceExhausted, s)
+        (result.1, { s with arena := result.2 })
     | _ => (.failedPrecondition, s)
 
 /-- Resolve storage, route and method before touching the queue. An arena that is not bound
@@ -233,9 +249,7 @@ def receiveStep (s : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal) :
   else if chargedReceivers s ≥ s.budget.receiverLimit then (0, .error .receiverBudgetExhausted)
   else (1, match Owned.receive s.handle.core s.arena i push ev with
     | .error err => .error (.transportError err)
-    | .ok (id, a') =>
-      let next := { s with arena := a' }
-      if withinBudget next then .ok (id, next) else .error .receiverBudgetExhausted)
+    | .ok (id, a') => .ok (id, { s with arena := a' }))
 
 /-- Reserve credit before acquiring a received block. -/
 def receiveBudgeted (s : BudgetedArena) (i : Nat) (push : Bool) (ev := Signal.normal) :
@@ -311,9 +325,7 @@ def takeBudgeted (s : BudgetedArena) (i : Nat) (push : Bool) (ev := Signal.norma
   else if chargedReceivers s ≥ s.budget.receiverLimit then (0, .error .receiverBudgetExhausted)
   else (1, match Owned.receiveChecked s.handle.core s.arena i push ev with
     | .error err => .error (.transportError err)
-    | .ok (id, a') =>
-      let next := { s with arena := a' }
-      if withinBudget next then .ok (id, next) else .error .receiverBudgetExhausted)
+    | .ok (id, a') => .ok (id, { s with arena := a' }))
 
 /-- Teardown does not release a foreign charge. Binding survives route closure. -/
 def returnBound (s : BudgetedArena) (id : Nat) (complete : Bool) :

@@ -226,6 +226,12 @@ theorem example_install (id : ProfileId) (t : TargetParams) (h : admissible id t
   cases step : Safety.installChecked platform pkg pkg (some .locked) 1 <;>
     rw [step] at equality <;> simp_all [Except.toOption]
 
+/-- Any non-`.locked` mode request is rejected against the locked package. -/
+theorem example_install_rejects_unlocked (id : ProfileId) (t : TargetParams)
+    (m : Safety.Mode) (hm : m ≠ .locked) :
+    ¬ platformInstalled (site id t) (model id t) platform (some m) rx0 :=
+  installed_refuses_unlocked_on_locked _ _ _ m _ 0 rfl hm
+
 /-- A canonical little-endian endpoint. -/
 def mcu : PlatformContract := site .cortexMR32 demo32
 

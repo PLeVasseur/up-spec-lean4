@@ -710,9 +710,9 @@ def commit (b : Bank) (i j id : Nat) (c : Owner) (e : Endpoint) : Bank :=
   setEndpoint (setOwner b i { c with phase := .committed, custody := none }) j
     { e with returned := e.returned ++ [id] }
 
-/-- Whether a new fault observation is coherent with a tenure's existing fault evidence
-Mixing `.uncommittedQuiescent` and `.uncertain` on one tenure is contradictory. -/
-def faultCoherent (existing : List Fault) (_why : Fault) : Bool :=
+/-- Whether a tenure has no prior fault evidence. Once a tenure records a fault, any
+second fault observation is rejected. -/
+def noPriorFault (existing : List Fault) : Bool :=
   existing.isEmpty
 
 /-- SeqCst request operations and Acquire/Release producer-word handoff are atomic here.
@@ -751,10 +751,10 @@ def workerStep (b : Bank) (v : Event) (c : Owner) (e : Endpoint) : Option Bank :
   | .decrement, .inert =>
     return setOwner b i { c with phase := .decremented, pin := none }
   | .fault why, .committed =>
-    guard (e.producer == .granted i && faultCoherent c.faults why && why == .uncertain)
+    guard (e.producer == .granted i && noPriorFault c.faults && why == .uncertain)
     return put { c with phase := .fault, faults := [why] } e
   | .fault why, .producing =>
-    guard (e.producer == .granted i && faultCoherent c.faults why)
+    guard (e.producer == .granted i && noPriorFault c.faults)
     let p := if why == .uncommittedQuiescent then Producer.free else e.producer
     return put { c with phase := .fault, faults := [why] } { e with producer := p }
   | .fault _, .fault =>
@@ -872,6 +872,22 @@ def disciplined (b : Bank) : Bool :=
 def within (q : Bounds) (e : Endpoint) : Bool :=
   e.incoming.length ≤ q.submission && e.returned.length ≤ q.completion
 
+/-- Every populated cell without exclusive custody is backed by an archived or returned entry. -/
+def custodyBacked (b : Bank) (c : Owner) : Bool :=
+  c.custody.isSome || c.identity.all fun (id, l, _) =>
+    b.archived.contains id || b.endpoints[l.endpoint]?.any (·.returned.contains id)
+
+/-- Inductive ledger closure: fresh `next` supply, empty queues on closed/vacant endpoints,
+custody backing for every populated cell, and refused sample IDs disjoint from queued arrivals. -/
+def ledgerClosed (b : Bank) : Bool :=
+  b.arrivals.all (· < b.next) && b.origins.all (·.1 < b.next) &&
+    b.repayments.all (· < b.next) && b.refusals.all (·.1 < b.next) &&
+    b.cells.all (custodyBacked b) &&
+    (b.endpoints.all fun e =>
+      ((e.membership == .active || e.membership == .retiredOpen) || e.incoming.isEmpty) &&
+      ((e.membership != .vacant && e.membership != .acknowledged) || e.returned.isEmpty)) &&
+    (b.refusals.all fun (id, _, _) => b.endpoints.all fun e => e.incoming.all (·.1 != id))
+
 /-- Global checks at the commit point, including active ceiling `A`, retired capacity `E`,
 per-route budgets with exact route attribution, and per-incarnation occupancy ≤ N. -/
 def valid (b : Bank) : Bool :=
@@ -880,13 +896,12 @@ def valid (b : Bank) : Bool :=
     retiredCount b ≤ b.extraLimit &&
     routeBudgetOk b && routeAttributed b &&
     used b ≤ b.capacity && decide (owners b).Nodup && decide b.repayments.Nodup &&
-    (disciplined b && b.endpoints.all (within b.bounds) && occupancyBound b)
+    ((disciplined b && b.endpoints.all (within b.bounds)) && (occupancyBound b && ledgerClosed b))
 
-/-- A refused step cannot affect an unrelated endpoint or fabricate a completion. -/
+/-- A refused step cannot affect an unrelated endpoint or fabricate a completion.
+`propose_valid` proves every enabled proposal preserves `valid`. -/
 def step (b : Bank) (v : Event) : Bank :=
-  match propose b v with
-  | none => b
-  | some q => if valid q then q else b
+  (propose b v).getD b
 
 /-- Observers distinguish disabled actions, ledger violations and actual changes. -/
 inductive Outcome where
@@ -898,11 +913,11 @@ inductive Outcome where
   | applied
   deriving DecidableEq
 
-/-- Observable result of the exact proposal and ledger checks used by step. -/
+/-- Observable result of the proposal transition used by `step`. -/
 def outcome (b : Bank) (v : Event) : Outcome :=
   match propose b v with
   | none => .disabled
-  | some q => if valid q then .applied else .rejected
+  | some _ => .applied
 
 /-- Call-level result of one bounded receive call. Exhaustion is an error that carries a
 `UCode`, never an empty, Busy or other fabricated result
@@ -945,11 +960,9 @@ def freeCell (b : Bank) : Option Nat := b.cells.findIdx? (·.phase == .free)
 /-- First physically DONE owner cell eligible for transport reclamation (`DONE -> FREE`). -/
 def doneCell (b : Bank) : Option Nat := b.cells.findIdx? (·.phase == .done)
 
-/-- One transition through the same checked commit boundary as `step`, failing closed. -/
+/-- One transition through the proposal boundary used by `step`, failing closed. -/
 def commitStep (b : Bank) (v : Event) : Option Bank :=
-  match propose b v with
-  | some q => if valid q then some q else none
-  | none => none
+  propose b v
 
 /-- Prepare an owner cell for acquisition on a bank with remaining `H` credit: reuse an
 existing `FREE` cell directly, or else scan bounded cells for the first eligible `DONE`
@@ -1062,12 +1075,10 @@ def receiveHead (b : Bank) (i : Nat) (l : Lease) (route : Nat)
   let id ← cell.custody
   match Iceoryx2.receive ticket.entry (fetch id) with
   | .ok m =>
-    guard (valid a)
     return (some m, a)
   | .error why =>
     let q := setOwner a i { cell with phase := .ready }
     let refused := { q with refusals := (id, r, why) :: q.refusals }
-    guard (valid refused)
     return (none, refused)
 
 /-- Internal audit result. A selected head attempt consumes at most one work unit. -/

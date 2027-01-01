@@ -1045,7 +1045,7 @@ private theorem native_ok :
   have ok : (match screenRequest activeNative.current input with
       | some (bs,none) => bs == p.bytes
       | _ => false) = true := by
-    simp only [input,screenRequest,transitionChecked,admitFrameChecked,precheck,ProfileMode.core,
+    simp only [input,screenRequest,transition,admitFrame,precheck,ProfileMode.core,
       UPProtocol.Wires.Native.header,kind,ite_true,enabled]
     decide +kernel
   split at ok

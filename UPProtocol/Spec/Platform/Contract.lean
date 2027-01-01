@@ -296,10 +296,13 @@ def releaseEligible (p : PlatformContract) (e : EvidenceModel)
     (Safety.selectMode e.package.locked request).isSome = true ∧
     PlatformAssumptions p e
 
-/-- Keep the governed installer and all its diagnostic precedence intact. -/
+/-- Enforce mode-locked checked installation (`selectMode e.package.locked request`),
+platform admission, and release eligibility. Optional `entryTick` initializes the receiver's
+monotonic monitor and boundary clocks at nonzero startup epochs (default `0`). -/
 def platformInstalled (p : PlatformContract) (e : EvidenceModel) (b : Safety.Boundaries)
-    (request : Option Safety.Mode) (result : Safety.Receiver e.package) : Prop :=
-  Safety.installChecked b e.package e.actual request p.installation = .ok result ∧
+    (request : Option Safety.Mode) (result : Safety.Receiver e.package)
+    (entryTick : Nat := 0) : Prop :=
+  Safety.installChecked b e.package e.actual request p.installation entryTick = .ok result ∧
     admitPlatform e.requirements p = none ∧
     releaseEligible p e request
 

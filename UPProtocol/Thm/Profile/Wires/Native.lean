@@ -327,9 +327,9 @@ theorem gate_update (route : String) (r : ProfileReport) : (gate route r).update
 receipt) or returns the neutral ingress receipt on the same bytes. -/
 theorem judge_ingress_receipt (ctx : ProfileContext) (t : RustTable) (a : Agreement)
     (x : AdmittedExtent) (c : UPProtocol.Wires.Rpc.Packet) (bs : Bytes) (addr : Nat)
-    (w : Option Writer) (carried : Bool := false) :
-    (judge ctx (.ingress t) a x c bs addr w carried).update = none ∨
-      (judge ctx (.ingress t) a x c bs addr w carried).update =
+    (w : Option Writer) (carried : Bool := false) (peerCarried : Bool := false) :
+    (judge ctx (.ingress t) a x c bs addr w carried peerCarried).update = none ∨
+      (judge ctx (.ingress t) a x c bs addr w carried peerCarried).update =
         (Native.ingress t.table a {c with bytes := bs}).update := by
   unfold judge
   repeat' (first
@@ -342,14 +342,15 @@ theorem judge_ingress_receipt (ctx : ProfileContext) (t : RustTable) (a : Agreem
 receipt. -/
 theorem admit_copy_ingress_receipt (ctx : ProfileContext) (t : RustTable) (a : Agreement)
     (x : AdmittedExtent) (c : UPProtocol.Wires.Rpc.Packet) (bs : Bytes) (dest : Nat)
-    (w : Option Writer) (copy : CopyObservation) (n : Nat) (carried : Bool := false) :
-    (admitCopy ctx (.ingress t) a x c bs dest w copy n carried).update = none ∨
-      (admitCopy ctx (.ingress t) a x c bs dest w copy n carried).update =
+    (w : Option Writer) (copy : CopyObservation) (n : Nat) (carried : Bool := false)
+    (peerCarried : Bool := false) :
+    (admitCopy ctx (.ingress t) a x c bs dest w copy n carried peerCarried).update = none ∨
+      (admitCopy ctx (.ingress t) a x c bs dest w copy n carried peerCarried).update =
         (Native.ingress t.table a {c with bytes := bs}).update := by
   unfold admitCopy
   split
   · exact .inl rfl
-  · rw [gate_update]; exact judge_ingress_receipt ctx t a x c bs dest w carried
+  · rw [gate_update]; exact judge_ingress_receipt ctx t a x c bs dest w carried peerCarried
 
 /-- Every pre-acquisition refusal carries no replay receipt. -/
 theorem precheck_no_receipt (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
@@ -371,14 +372,18 @@ theorem admitted_ingress_receipt (ctx : ProfileContext) (t : RustTable) (a : Agr
   · rename_i r hp
     exact .inl (precheck_no_receipt ctx _ a f r hp)
   · rename_i x _
-    cases hpath : a.path with
-    | direct tr =>
-      simp only [gate_update]
-      simpa using judge_ingress_receipt ctx t a x f.packet f.packet.bytes f.base f.writer
-        (x == .value)
-    | copy dest cap res st =>
-      simpa using admit_copy_ingress_receipt ctx t a x {f.packet with bytes := []}
-        f.packet.bytes dest f.writer copy f.packet.bytes.length (x == .value)
+    dsimp only
+    split
+    · exact .inl rfl
+    · cases hpath : a.path with
+      | direct tr =>
+        simp only [gate_update]
+        simpa using judge_ingress_receipt ctx t a x f.packet f.packet.bytes f.base f.writer
+          (x == .value) (x == .value)
+      | copy dest cap res st =>
+        simp only [destinationFree, List.all_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        simpa using admit_copy_ingress_receipt ctx t a x {f.packet with bytes := []}
+          f.packet.bytes dest f.writer copy f.packet.bytes.length (x == .value) (x == .value)
 
 /-! ## Reads, extent classification and acquisition -/
 
@@ -451,18 +456,28 @@ theorem admitted_reads_at_most_one (ctx : ProfileContext) (m : ProfileMode) (a :
   unfold admitted admitFrame
   split
   · simp
-  · split <;> simp
+  · dsimp only
+    split
+    · simp
+    · split
+      · simp
+      · split <;> simp
 
-/-- On an admitted copy route the single pass reads the whole frame, bounded by the reserved
-capacity, and its image is exactly the source's admitted bytes. -/
+/-- On an admitted copy route whose definite-Value peer ABI matches, the single pass reads the
+whole frame, bounded by the reserved capacity, and its image is exactly the source's admitted
+bytes. -/
 theorem copy_single_pass (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (copy : CopyObservation) (dest cap : Nat) (res st : Bool)
     (path : a.path = .copy dest cap res st) (x : AdmittedExtent)
-    (ok : precheck ctx m a f = .ok x) :
+    (ok : precheck ctx m a f = .ok x)
+    (peer : x = .value → ctx.peerWriter.any (matchesWriter a) = true) :
     (admitted ctx m a f copy).2 = [f.packet.bytes.length] ∧ f.packet.bytes.length ≤ cap ∧
       (admitFrame ctx m a f copy).image = some ⟨{ f.packet with bytes := [] }, f.packet.bytes, dest,
         f.packet.bytes.length, x, f.writer, x == .value, f.base, f.generation, copy⟩ := by
-  refine ⟨by simp [admitted, admitFrame, ok, path], ?_, by simp [admitFrame, ok, path]⟩
+  have hPeer : ((x == .value) && !ctx.peerWriter.any (matchesWriter a)) = false := by
+    cases x <;> simp_all
+  refine ⟨by simp [admitted, admitFrame, ok, hPeer, path, destinationFree], ?_,
+    by simp [admitFrame, ok, hPeer, path, destinationFree]⟩
   have acc := precheck_access ctx m a f x ok
   simp [legalAccessOK, path] at acc
   omega
@@ -474,7 +489,10 @@ theorem direct_no_copy (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) 
   unfold admitted admitFrame
   split
   · exact ⟨rfl, rfl⟩
-  · simp [path]
+  · dsimp only
+    split
+    · exact ⟨rfl, rfl⟩
+    · simp [path]
 
 /-- A copy pass happens only after a pre-acquisition pass on a copy path. -/
 theorem admitted_reads_ne_nil (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
@@ -484,9 +502,12 @@ theorem admitted_reads_ne_nil (ctx : ProfileContext) (m : ProfileMode) (a : Agre
   split at h
   · simp at h
   · rename_i x hx
-    cases hp : a.path with
-    | direct t => simp [hp] at h
-    | copy dest cap res st => exact ⟨x, hx, dest, cap, res, st, rfl⟩
+    dsimp only at h
+    split at h
+    · simp at h
+    · cases hp : a.path with
+      | direct t => simp [hp] at h
+      | copy dest cap res st => exact ⟨x, hx, dest, cap, res, st, rfl⟩
 
 /-- An image of `admitFrame` exists only after a pre-acquisition pass on a copy path, and it is the
 source's admitted bytes under the carried classification. -/
@@ -500,24 +521,34 @@ theorem admit_image (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f 
   split at h
   · simp at h
   · rename_i x hx
-    cases hp : a.path with
-    | direct t => simp [hp] at h
-    | copy dest cap res st =>
-      simp only [hp, Option.some.injEq] at h
-      subst h
-      simp [hx]
+    dsimp only at h ⊢
+    split at h
+    · simp at h
+    · rename_i hPeer
+      simp only [hPeer]
+      cases hp : a.path with
+      | direct t => simp [hp] at h
+      | copy dest cap res st =>
+        simp only [hp, destinationFree, List.all_nil, Bool.not_true, Bool.false_eq_true,
+          ↓reduceIte, Option.some.injEq] at h ⊢
+        subst h
+        simp [hx]
 
-/-- Post-copy check 1 is its own outcome: on an admitted copy route an unstable copy is refused
-as `.storage` (`.nativeShape`) AFTER the one copy pass, with one check-1 evaluation. -/
+/-- Post-copy check 1 is its own outcome: on an admitted copy route whose definite-Value peer ABI
+matches, an unstable copy is refused as `.storage` (`.nativeShape`) AFTER the one copy pass,
+with one check-1 evaluation. -/
 theorem unstable_copy_refused (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (dest cap : Nat) (res st : Bool) (path : a.path = .copy dest cap res st) (x : AdmittedExtent)
-    (ok : precheck ctx m a f = .ok x) :
+    (ok : precheck ctx m a f = .ok x)
+    (peer : x = .value → ctx.peerWriter.any (matchesWriter a) = true) :
     let r := admitted ctx m a f .unstable
     r.1.outcome = .error .storage ∧ r.2 = [f.packet.bytes.length] ∧
       r.1.probes.privateAccessChecks = 1 ∧
       r.1.charge = some ⟨a.route, .storage, .nativeShape, 1, .deferred⟩ := by
-  simp [admitted, admitFrame, ok, path, admitCopy, privateAccessOK, profileReject,
-    profileCounterFor, mergeProbes]
+  have hPeer : ((x == .value) && !ctx.peerWriter.any (matchesWriter a)) = false := by
+    cases x <;> simp_all
+  simp [admitted, admitFrame, ok, hPeer, path, destinationFree, admitCopy, privateAccessOK,
+    profileReject, profileCounterFor, mergeProbes]
 
 /-- `assessCopy` and `assessProfile` are the same transition. -/
 theorem assess_copy_is_assess_profile (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
@@ -586,8 +617,9 @@ theorem transition_from_admit (ctx : ProfileContext) (m : ProfileMode) (a : Agre
       cases hc : decideTenure c tie with
       | error why => simp [transition, hd, hc] at h
       | ok token =>
-        by_cases hm : member c.plan f.packet.sender = true <;>
-        cases hv : profileTime c.deadline ⟨now, created, ttl, op ()⟩ <;>
+        by_cases hm : member (UPProtocol.Wires.Rpc.claimed token).plan f.packet.sender = true <;>
+        cases hv : profileTime (UPProtocol.Wires.Rpc.claimed token).deadline
+          ⟨now, created, ttl, op ()⟩ <;>
         by_cases hp : encodingExit a f.packet = .matched <;>
         simp_all [transition, UPProtocol.Wires.Rpc.screen, profileReject, lateReport]
 
@@ -736,35 +768,38 @@ theorem uncontained_no_exposure (store : LeaseStore) (ctx : ProfileContext) (m :
           cases hc : decideTenure c tie with
           | error why => simp [transition, hd, hc]
           | ok token =>
-            cases hm : member c.plan f.packet.sender <;>
-            cases hv : profileTime c.deadline ⟨now, created, ttl, op ()⟩ <;>
+            cases hm : member (UPProtocol.Wires.Rpc.claimed token).plan f.packet.sender <;>
+            cases hv : profileTime (UPProtocol.Wires.Rpc.claimed token).deadline
+              ⟨now, created, ttl, op ()⟩ <;>
             cases he : encodingExit a f.packet <;>
               simp [transition, hd, hc, UPProtocol.Wires.Rpc.screen, hm, hv, he, admitFrame,
                 hp, lateReport, profileReject, early]
 
 /-! ## Probes of one copy-route admission -/
 
-/-- `admit_copy_probes`: an admitted copy-route frame makes exactly one shared-source
-pass, one extent comparison, one identifier comparison when the route is unprotected (none on a
-protected route, which carries the protection gate's verdict), one check-1 evaluation, and logs
-the pass as header staging on an equal-extent response or as one Value payload copy on a
-definite Value. -/
+/-- `admit_copy_probes`: an admitted copy-route frame whose definite-Value peer ABI matches
+makes exactly one shared-source pass, one extent comparison, one identifier comparison when the
+route is unprotected (none on a protected route, which carries the protection gate's verdict),
+one check-1 evaluation, and logs the pass as header staging on an equal-extent response or as
+one Value payload copy on a definite Value. -/
 theorem admit_copy_probes (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame)
     (copy : CopyObservation) (dest cap : Nat) (res st : Bool)
     (path : a.path = .copy dest cap res st) (x : AdmittedExtent)
-    (ok : precheck ctx m a f = .ok x) :
+    (ok : precheck ctx m a f = .ok x)
+    (peer : x = .value → ctx.peerWriter.any (matchesWriter a) = true) :
     let p := (admitFrame ctx m a f copy).report.probes
     (admitFrame ctx m a f copy).trace = [f.packet.bytes.length] ∧
       p.encodingComparisons = (if header m.core = 0 then 1 else 0) ∧ p.extentComparisons = 1 ∧
       p.privateAccessChecks = 1 ∧ p.headerStaging = (if x = .tie then 1 else 0) ∧
       p.valuePayloadCopies = (if x = .value then 1 else 0) := by
-  cases x <;> simp [admitFrame, ok, path, mergeProbes, admissionProbes]
+  cases x <;> simp [admitFrame, ok, peer, path, destinationFree, mergeProbes, admissionProbes]
 
 /-- A header-only judgement makes no writer comparison. -/
 theorem judge_header_no_writer_probe (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (x : AdmittedExtent) (c : UPProtocol.Wires.Rpc.Packet) (bs : Bytes) (addr : Nat)
-    (w : Option Writer) (carried : Bool) (hBr : x.branch bs = .headerOnly) :
-    (judge ctx m a x c bs addr w carried).probes.writerComparisons = 0 := by
+    (w : Option Writer) (carried : Bool) (peerCarried : Bool := false)
+    (hBr : x.branch bs = .headerOnly) :
+    (judge ctx m a x c bs addr w carried peerCarried).probes.writerComparisons = 0 := by
   simp only [judge, hBr]
   unfold wireStage
   split
@@ -776,10 +811,11 @@ response makes no writer layout or ABI comparison on either path, whatever its w
 theorem admit_header_no_writer_probe (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (copy : CopyObservation) (ok : precheck ctx m a f = .ok .header) :
     (admitFrame ctx m a f copy).report.probes.writerComparisons = 0 := by
-  have hj := fun c bs addr w carried =>
-    judge_header_no_writer_probe ctx m a .header c bs addr w carried rfl
+  have hj := fun c bs addr w carried peerCarried =>
+    judge_header_no_writer_probe ctx m a .header c bs addr w carried peerCarried rfl
+  have hne : (AdmittedExtent.header == AdmittedExtent.value) = false := rfl
   unfold admitFrame
-  simp only [ok]
+  simp only [ok, hne, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   cases a.path with
   | direct t =>
     simp only [mergeProbes]
@@ -788,7 +824,8 @@ theorem admit_header_no_writer_probe (ctx : ProfileContext) (m : ProfileMode) (a
     · split <;> simp [hj]
     · simp [hj]
   | copy dest cap res st =>
-    simp only [mergeProbes, admitCopy]
+    simp only [destinationFree, List.all_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      mergeProbes, admitCopy]
     split
     · simp [profileReject]
     · unfold gate
@@ -812,8 +849,8 @@ theorem admit_tie_identity_refused (ctx : ProfileContext) (m : ProfileMode) (a :
       r.probes.writerComparisons = 1 ∧ r.probes.headerStaging = 1 ∧
       r.probes.valuePayloadCopies = 0 ∧
       (admitFrame ctx m a f .stable).trace = [f.packet.bytes.length] := by
-  simp [admitFrame, ok, path, admitCopy, acc, judge, sel, noWriter, gate, profileReject,
-    profileCounterFor, mergeProbes]
+  simp [admitFrame, ok, path, destinationFree, admitCopy, acc, judge, sel, noWriter, gate,
+    profileReject, profileCounterFor, mergeProbes]
 
 /-! ## Validated images -/
 
@@ -904,8 +941,8 @@ theorem complete_iff (ev : ValueEvidence) :
 evidence from acquired metadata or compared matching writer evidence at check 4. -/
 theorem judge_writer_checked (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (x : AdmittedExtent) (c : UPProtocol.Wires.Rpc.Packet) (bs : Bytes) (addr : Nat)
-    (w : Option Writer) (carried : Bool)
-    (hw : (judge ctx m a x c bs addr w carried).evidence.writerChecked = true) :
+    (w : Option Writer) (carried : Bool) (peerCarried : Bool := false)
+    (hw : (judge ctx m a x c bs addr w carried peerCarried).evidence.writerChecked = true) :
     carried = true ∨ w.any (matchesWriter a) = true := by
   unfold judge at hw
   split at hw
@@ -967,16 +1004,21 @@ theorem admit_value_writer (ctx : ProfileContext) (m : ProfileMode) (a : Agreeme
     (s : Shape) (ok : (admitFrame ctx m a f copy).report.outcome = .ok s) (val : s.value = true) :
     img.writer.any (matchesWriter a) = true := by
   obtain ⟨hp, _, hw, _, hwc, ⟨cap, res, st, hpath⟩, _⟩ := admit_image ctx m a f copy img hi
+  have hPeer : ((img.extent == .value) && !ctx.peerWriter.any (matchesWriter a)) = false := by
+    cases h : ((img.extent == .value) && !ctx.peerWriter.any (matchesWriter a))
+    · rfl
+    · simp [admitFrame, hp, h] at hi
   have hout : (admitCopy ctx m a img.extent { f.packet with bytes := [] } f.packet.bytes
-      img.address f.writer copy f.packet.bytes.length (img.extent == .value)).outcome = .ok s := by
-    simpa [admitFrame, hp, hpath] using ok
+      img.address f.writer copy f.packet.bytes.length (img.extent == .value)
+      (img.extent == .value)).outcome = .ok s := by
+    simpa [admitFrame, hp, hPeer, hpath, destinationFree] using ok
   unfold admitCopy at hout
   split at hout
   · simp [profileReject] at hout
   · have hc := gate_value_complete _ _ _ hout val
     rw [gate_ok_eq _ _ _ hout] at hc
     have hwc' := ((complete_iff _).mp hc).2.2.2.1
-    rcases judge_writer_checked ctx m a _ _ _ _ _ _ hwc' with hcar | hmatch
+    rcases judge_writer_checked ctx m a _ _ _ _ _ _ _ hwc' with hcar | hmatch
     · have hv : img.extent = .value := by simpa using hcar
       rw [hv] at hp
       rw [hw]; exact precheck_value_writer ctx m a f hp
@@ -1102,24 +1144,29 @@ theorem admitted_value_complete (ctx : ProfileContext) (m : ProfileMode) (a : Ag
     simp [admitted, admitFrame, hp, hw] at ok
   | ok x =>
     simp only [admitted, admitFrame, hp] at ok ⊢
-    cases hpath : a.path with
-    | direct t =>
-      simp only [hpath] at ok ⊢
-      exact gate_value_complete _ _ s ok val
-    | copy dest cap res st =>
-      simp only [hpath, admitCopy] at ok ⊢
-      split at ok
-      · simp [profileReject] at ok
-      · rename_i hacc
-        simp only [hacc]
+    split at ok
+    · simp [peerRefusal, profileReject] at ok
+    · rename_i hPeer
+      simp only [hPeer]
+      cases hpath : a.path with
+      | direct t =>
+        simp only [hpath] at ok ⊢
         exact gate_value_complete _ _ s ok val
+      | copy dest cap res st =>
+        simp only [hpath, destinationFree, List.all_nil, Bool.not_true, Bool.false_eq_true,
+          ↓reduceIte, admitCopy] at ok ⊢
+        split at ok
+        · simp [profileReject] at ok
+        · rename_i hacc
+          simp only [hacc]
+          exact gate_value_complete _ _ s ok val
 
 /-- The judged packet of a judgement is the given control data with exactly the judged bytes. -/
 theorem judge_verified (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (x : AdmittedExtent)
     (c : UPProtocol.Wires.Rpc.Packet) (bs : Bytes) (addr : Nat) (w : Option Writer)
-    (carried : Bool := false) :
-    (judge ctx m a x c bs addr w carried).verified = none ∨
-      (judge ctx m a x c bs addr w carried).verified = some {c with bytes := bs} := by
+    (carried : Bool := false) (peerCarried : Bool := false) :
+    (judge ctx m a x c bs addr w carried peerCarried).verified = none ∨
+      (judge ctx m a x c bs addr w carried peerCarried).verified = some {c with bytes := bs} := by
   have ws : ∀ ev, (wireStage m a {c with bytes := bs} ev a.route).verified = none ∨
       (wireStage m a {c with bytes := bs} ev a.route).verified = some {c with bytes := bs} := by
     intro ev
@@ -1142,17 +1189,21 @@ theorem copy_verified_is_image (ctx : ProfileContext) (m : ProfileMode) (a : Agr
     (ok : precheck ctx m a f = .ok x) :
     (admitted ctx m a f copy).1.verified = none ∨
       (admitted ctx m a f copy).1.verified = some f.packet := by
-  simp only [admitted, admitFrame, ok, path, admitCopy]
+  simp only [admitted, admitFrame, ok]
   split
   · exact .inl rfl
-  · unfold gate
+  · simp only [path, destinationFree, List.all_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      admitCopy]
     split
-    · split
-      · exact .inl rfl
+    · exact .inl rfl
+    · unfold gate
+      split
+      · split
+        · exact .inl rfl
+        · simpa using judge_verified ctx m a x {f.packet with bytes := []}
+            f.packet.bytes dest f.writer (x == .value) (x == .value)
       · simpa using judge_verified ctx m a x {f.packet with bytes := []}
-          f.packet.bytes dest f.writer (x == .value)
-    · simpa using judge_verified ctx m a x {f.packet with bytes := []}
-          f.packet.bytes dest f.writer (x == .value)
+          f.packet.bytes dest f.writer (x == .value) (x == .value)
 
 /-- A decided completion comes from a verified row. -/
 theorem response_decision_verified (r : ProfileReport) (o : UPProtocol.Wires.Rpc.Outcome Shape)
@@ -1249,8 +1300,8 @@ theorem reply_nonmember_skips_time (ctx : ProfileContext) (c : UPProtocol.Wires.
     let r := assessRoute ctx (.reply c tie) a f now op created ttl copy
     r.1.gates = [.membership] ∧ r.1.outcome = .error .membership ∧ r.2 = [] ∧
       r = assessRoute ctx (.reply c tie) a f now op' created' ttl' copy := by
-  simp [assessRoute, transition, timely, ok, UPProtocol.Wires.Rpc.screen, missing,
-    UPProtocol.Wires.Rpc.Screen.trace, profileReject]
+  simp [assessRoute, transition, timely, ok, UPProtocol.Wires.Rpc.claimed,
+    UPProtocol.Wires.Rpc.screen, missing, UPProtocol.Wires.Rpc.Screen.trace, profileReject]
 
 /-! ## Custody and profile accounting -/
 
@@ -1447,8 +1498,8 @@ theorem native_age_required (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Cli
       t.report.completion = none ∧ t.report.probes.wireInvocations = 0 := by
   have no : profileTime c.deadline ⟨now,created,ttl,op ()⟩ ≠ .onTime := by
     simp [profile_time_checked, missing]
-  simp only [transition, timely, ok, UPProtocol.Wires.Rpc.screen, mem, Bool.not_false,
-    beq_eq_false_iff_ne.mpr no,
+  simp only [transition, timely, ok, UPProtocol.Wires.Rpc.claimed, UPProtocol.Wires.Rpc.screen,
+    mem, Bool.not_false, beq_eq_false_iff_ne.mpr no,
     Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   unfold lateReport
   split <;> simp [UPProtocol.Wires.Rpc.Screen.trace, responseDecision, profileReject,
@@ -1562,95 +1613,82 @@ private def agreed (align : Nat) (path : Path) : Agreement :=
 
 /-! ## Peer ABI judged before the copy, carried into judgement -/
 
-/-- Without a carried peer comparison `judgeChecked` is `judge`; with one it is `judge` whenever
-the carried comparison passed, so the comparison runs once. -/
-theorem judgeChecked_eq_judge (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- With a passed carried peer comparison, `judge` agrees with re-evaluating the peer comparison. -/
+theorem judge_peerCarried_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (x : AdmittedExtent) (control : UPProtocol.Wires.Rpc.Packet) (bytes : Bytes) (address : Nat)
     (writer : Option Writer) (carried peerCarried : Bool)
     (peerOK : peerCarried = true → ctx.peerWriter.any (matchesWriter a) = true) :
-    judgeChecked ctx m a x control bytes address writer carried peerCarried =
-      judge ctx m a x control bytes address writer carried := by
+    judge ctx m a x control bytes address writer carried peerCarried =
+      judge ctx m a x control bytes address writer carried false := by
   cases peerCarried with
   | false => rfl
   | true =>
     have hp := peerOK rfl
-    simp only [judgeChecked, judge, hp, Bool.true_or, Bool.not_true, Bool.false_eq_true,
+    simp only [judge, hp, Bool.true_or, Bool.false_or, Bool.not_true, Bool.false_eq_true,
       ↓reduceIte]
 
-/-- `admitCopyChecked` is `admitCopy` under the same carried-peer condition. -/
-theorem admitCopyChecked_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- `admitCopy` with a passed carried peer comparison agrees with re-evaluating it. -/
+theorem admitCopy_peerCarried_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (x : AdmittedExtent) (control : UPProtocol.Wires.Rpc.Packet) (image : Bytes) (dest : Nat)
     (writer : Option Writer) (copy : CopyObservation) (n : Nat) (carried peerCarried : Bool)
     (peerOK : peerCarried = true → ctx.peerWriter.any (matchesWriter a) = true) :
-    admitCopyChecked ctx m a x control image dest writer copy n carried peerCarried =
-      admitCopy ctx m a x control image dest writer copy n carried := by
-  simp only [admitCopyChecked, admitCopy,
-    judgeChecked_eq_judge ctx m a x control image dest writer carried peerCarried peerOK]
+    admitCopy ctx m a x control image dest writer copy n carried peerCarried =
+      admitCopy ctx m a x control image dest writer copy n carried false := by
+  simp only [admitCopy,
+    judge_peerCarried_eq ctx m a x control image dest writer carried peerCarried peerOK]
 
 /-- A definite Value whose independent peer fingerprint is missing or mismatched is
 refused on acquired metadata with zero copy passes, no private image, no payload copy and one
 peer comparison. The zero-pass claim needs the definite-Value premise `precheck … = .ok .value`:
 an equal-extent response (`.tie`) is compared with its peer only after its private header
 selected the Value branch (`issued_tie_peer_header_pass`). -/
-theorem admitFrameChecked_peer_zero_copy (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+theorem admitFrame_peer_zero_copy (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (copy : CopyObservation) (live : DestinationLedger)
     (value : precheck ctx m a f = .ok .value)
     (peer : ctx.peerWriter.any (matchesWriter a) = false) :
-    let t := admitFrameChecked ctx m a f copy live
+    let t := admitFrame ctx m a f copy live
     t.trace = [] ∧ t.image = none ∧ t.report.outcome = .error .writer ∧
       t.report.probes.payloadCopies = 0 ∧ t.report.probes.peerComparisons = 1 := by
-  simp [admitFrameChecked, value, peer, peerRefusal, profileReject]
-
-/-- On a copy route, `admitFrame` copies a
-definite Value before `judge` refuses its missing or mismatched peer fingerprint. -/
-theorem admitFrame_peer_copies_first (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
-    (f : Frame) (copy : CopyObservation) {d cap : Nat} {res st : Bool}
-    (path : a.path = .copy d cap res st) (value : precheck ctx m a f = .ok .value) :
-    (admitFrame ctx m a f copy).trace = [f.packet.bytes.length] := by
-  simp [admitFrame, value, path]
+  simp [admitFrame, value, peer, peerRefusal, profileReject]
 
 /-- Pre-copy refusal: a copy-route frame whose setup-fixed destination overlaps a live copy
 lease is refused before the copy, with zero copy passes and no private image. -/
-theorem admitFrameChecked_destination_held (ctx : ProfileContext) (m : ProfileMode)
+theorem admitFrame_destination_held (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (copy : CopyObservation) (live : DestinationLedger)
     (x : AdmittedExtent) {d cap : Nat} {res st : Bool}
     (path : a.path = .copy d cap res st) (pre : precheck ctx m a f = .ok x)
     (peer : x = .value → ctx.peerWriter.any (matchesWriter a) = true)
     (held : destinationFree live (d, cap) = false) :
-    let t := admitFrameChecked ctx m a f copy live
+    let t := admitFrame ctx m a f copy live
     t.trace = [] ∧ t.image = none ∧ t.report.outcome = .error .storage ∧
       t.report.probes.payloadCopies = 0 := by
   by_cases hx : x = .value
   · subst hx
-    simp [admitFrameChecked, pre, peer rfl, path, held, destinationRefusal, profileReject]
+    simp [admitFrame, pre, peer rfl, path, held, destinationRefusal, profileReject]
   · have hb : (x == .value) = false := by simp [hx]
-    simp [admitFrameChecked, pre, hb, path, held, destinationRefusal, profileReject]
+    simp [admitFrame, pre, hb, path, held, destinationRefusal, profileReject]
 
-/-- Whenever the peer fingerprint of a definite Value matches and the copy destination is free,
-the checked admission is exactly the held `admitFrame` (same report, trace and image). -/
-theorem admitFrameChecked_eq_admitFrame (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- Whenever the copy destination is free in `live`, `admitFrame` against `live` is identical
+to `admitFrame` against the empty ledger. -/
+theorem admitFrame_live_eq_nil (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (copy : CopyObservation) (live : DestinationLedger)
-    (peer : precheck ctx m a f = .ok .value → ctx.peerWriter.any (matchesWriter a) = true)
     (free : ∀ d cap res st, a.path = .copy d cap res st → destinationFree live (d, cap) = true) :
-    admitFrameChecked ctx m a f copy live = admitFrame ctx m a f copy := by
-  unfold admitFrameChecked admitFrame
+    admitFrame ctx m a f copy live = admitFrame ctx m a f copy [] := by
+  unfold admitFrame
   cases hp : precheck ctx m a f with
   | error rej => rfl
   | ok x =>
-    have pc : (x == .value) = true → ctx.peerWriter.any (matchesWriter a) = true := by
-      intro hv; exact peer (by rw [hp, eq_of_beq hv])
-    have gate0 : ((x == .value) && !ctx.peerWriter.any (matchesWriter a)) = false := by
-      cases hv : (x == .value) <;> simp_all
-    simp only [gate0, Bool.false_eq_true, ↓reduceIte]
-    cases hpath : a.path with
-    | direct t =>
-      simp only [judgeChecked_eq_judge ctx m a x _ _ _ _ _ _ pc]
-    | copy d cap res st =>
-      have hf := free d cap res st hpath
-      simp only [hf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        admitCopyChecked_eq ctx m a x _ _ _ _ _ _ _ _ pc]
+    dsimp only
+    split
+    · rfl
+    · cases hpath : a.path with
+      | direct t => rfl
+      | copy d cap res st =>
+        have hf := free d cap res st hpath
+        have hnil : destinationFree [] (d, cap) = true := rfl
+        simp only [hf, hnil, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
 
-/-! ## The claim-threaded checked transition -/
+/-! ## The claim-threaded transition -/
 
 /-- The due-first commit of the held claim is the profile arbitration of the free state. -/
 theorem arbitrateStep_eq_commitHeldDueFirst {α : Type} (c : UPProtocol.Wires.Rpc.Client)
@@ -1661,44 +1699,29 @@ theorem arbitrateStep_eq_commitHeldDueFirst {α : Type} (c : UPProtocol.Wires.Rp
   rw [UPProtocol.Wires.Rpc.commitHeldDueFirst_refines]
   rfl
 
-/-- With an admission body equal to the held one, the checked transition (claim threaded through
-the response path) is exactly the held `transition`. -/
-theorem transitionChecked_eq_transition (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- With equal admission bodies, `transition` against `live` equals `transition` against the
+empty ledger. -/
+theorem transition_live_eq_nil (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (copy : CopyObservation) (live : DestinationLedger)
-    (same : admitFrameChecked ctx m a f copy live = admitFrame ctx m a f copy) :
-    transitionChecked ctx m a f now op created ttl copy live =
-      transition ctx m a f now op created ttl copy := by
+    (same : admitFrame ctx m a f copy live = admitFrame ctx m a f copy []) :
+    transition ctx m a f now op created ttl copy live =
+      transition ctx m a f now op created ttl copy [] := by
   cases m with
-  | plain => simp only [transitionChecked, transition, same]
-  | ingress t => simp only [transitionChecked, transition, same]
+  | plain => simp only [transition, same]
+  | ingress t => simp only [transition, same]
   | reply c tie =>
-    simp only [transitionChecked, transition, same]
-    split
-    · rfl
-    · cases decideTenure c tie with
-      | error why => rfl
-      | ok token =>
-        simp only [arbitrateStep_eq_commitHeldDueFirst]
-        rfl
+    simp only [transition, same]
 
-/-- The checked assessment reads the one checked transition record. -/
-theorem assessRouteChecked_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
-    (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
-    (copy : CopyObservation) (live : DestinationLedger) :
-    assessRouteChecked ctx m a f now op created ttl copy live =
-      ((transitionChecked ctx m a f now op created ttl copy live).report,
-        (transitionChecked ctx m a f now op created ttl copy live).trace) := rfl
-
-/-- A due call ends with expiry first on the checked transition too: the frame is the one
+/-- A due call ends with expiry first on the transition too: the frame is the one
 execution debit `.late`, refused as `.tie`, with no copy pass. -/
-theorem transitionChecked_due (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
+theorem transition_due (ctx : ProfileContext) (c : UPProtocol.Wires.Rpc.Client)
     (tie : ResponseTie) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation) (live : DestinationLedger)
     (due : callDue c now = true) :
-    let t := transitionChecked ctx (.reply c tie) a f now op created ttl copy live
+    let t := transition ctx (.reply c tie) a f now op created ttl copy live
     t.report.outcome = .error .tie ∧ t.report.tieDebit = some .late ∧ t.trace = [] := by
-  simp [transitionChecked, due]
+  simp [transition, due]
 
 /-! ## No two live copy leases alias one destination -/
 
@@ -1844,164 +1867,166 @@ theorem copy_route_second_install_refused (h : ProfileCustodyHistory) {l₁ l₂
 /-! ## Checked end-to-end acquisition, view and custody
 
 The checked transition is wired into acquisition, view and custody: `acquireCopyChecked` and
-`receiveCopyChecked` run `transitionChecked` against the live destination ledger of the custody
+`receiveCopyChecked` run `transition` against the live destination ledger of the custody
 history, and the installation of the acquired lease is the exclusive custody step. -/
 
-/-- A checked admission that made its copy pass is exactly the governed admission. -/
-theorem admitFrameChecked_image_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- A copy-route admission that made its copy pass against `live` is identical to admission
+against the empty ledger. -/
+theorem admitFrame_image_live_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (copy : CopyObservation) (live : DestinationLedger) (img : Image)
-    (h : (admitFrameChecked ctx m a f copy live).image = some img) :
-    admitFrameChecked ctx m a f copy live = admitFrame ctx m a f copy := by
+    (h : (admitFrame ctx m a f copy live).image = some img) :
+    admitFrame ctx m a f copy live = admitFrame ctx m a f copy [] := by
   have peer : precheck ctx m a f = .ok .value → ctx.peerWriter.any (matchesWriter a) = true := by
     intro value
     cases hp : ctx.peerWriter.any (matchesWriter a)
-    · have none_ := (admitFrameChecked_peer_zero_copy ctx m a f copy live value hp).2.1
+    · have none_ := (admitFrame_peer_zero_copy ctx m a f copy live value hp).2.1
       rw [h] at none_
       cases none_
     · rfl
-  apply admitFrameChecked_eq_admitFrame ctx m a f copy live peer
+  apply admitFrame_live_eq_nil ctx m a f copy live
   intro d cap res st path
   cases hf : destinationFree live (d, cap)
   · cases pre : precheck ctx m a f with
-    | error rej => simp [admitFrameChecked, pre] at h
+    | error rej => simp [admitFrame, pre] at h
     | ok x =>
       have peer' : x = .value → ctx.peerWriter.any (matchesWriter a) = true := by
         intro hx
         subst hx
         exact peer pre
       have none_ :=
-        (admitFrameChecked_destination_held ctx m a f copy live x path pre peer' hf).2.1
+        (admitFrame_destination_held ctx m a f copy live x path pre peer' hf).2.1
       rw [h] at none_
       cases none_
   · rfl
 
-/-- A checked copy-route admission whose setup-fixed destination overlaps a live copy lease makes
+/-- A copy-route admission whose setup-fixed destination overlaps a live copy lease makes
 no copy pass and holds no image, whatever the frame and peer evidence. -/
-theorem admitFrameChecked_destination_held_any (ctx : ProfileContext) (m : ProfileMode)
+theorem admitFrame_destination_held_any (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (copy : CopyObservation) (live : DestinationLedger)
     {d cap : Nat} {res st : Bool} (path : a.path = .copy d cap res st)
     (held : destinationFree live (d, cap) = false) :
-    (admitFrameChecked ctx m a f copy live).image = none ∧
-      (admitFrameChecked ctx m a f copy live).trace = [] := by
+    (admitFrame ctx m a f copy live).image = none ∧
+      (admitFrame ctx m a f copy live).trace = [] := by
   cases pre : precheck ctx m a f with
-  | error rej => simp [admitFrameChecked, pre]
+  | error rej => simp [admitFrame, pre]
   | ok x =>
     by_cases hx : x = .value ∧ ctx.peerWriter.any (matchesWriter a) = false
     · obtain ⟨rfl, hp⟩ := hx
-      have z := admitFrameChecked_peer_zero_copy ctx m a f copy live pre hp
+      have z := admitFrame_peer_zero_copy ctx m a f copy live pre hp
       exact ⟨z.2.1, z.1⟩
     · have peer : x = .value → ctx.peerWriter.any (matchesWriter a) = true := by
         intro hv
         cases hp : ctx.peerWriter.any (matchesWriter a)
         · exact absurd ⟨hv, hp⟩ hx
         · rfl
-      have z := admitFrameChecked_destination_held ctx m a f copy live x path pre peer held
+      have z := admitFrame_destination_held ctx m a f copy live x path pre peer held
       exact ⟨z.2.1, z.1⟩
 
-/-- The checked transition either refuses with no copy pass and no image, or carries exactly the
-image and copy trace of its checked admission body. -/
-theorem transitionChecked_body (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- The transition either refuses with no copy pass and no image, or carries exactly the
+image and copy trace of its admission body. -/
+theorem transition_body (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (copy : CopyObservation) (live : DestinationLedger) :
-    ((transitionChecked ctx m a f now op created ttl copy live).image = none ∧
-      (transitionChecked ctx m a f now op created ttl copy live).trace = []) ∨
-    ((transitionChecked ctx m a f now op created ttl copy live).image =
-        (admitFrameChecked ctx m a f copy live).image ∧
-      (transitionChecked ctx m a f now op created ttl copy live).trace =
-        (admitFrameChecked ctx m a f copy live).trace) := by
+    ((transition ctx m a f now op created ttl copy live).image = none ∧
+      (transition ctx m a f now op created ttl copy live).trace = []) ∨
+    ((transition ctx m a f now op created ttl copy live).image =
+        (admitFrame ctx m a f copy live).image ∧
+      (transition ctx m a f now op created ttl copy live).trace =
+        (admitFrame ctx m a f copy live).trace) := by
   cases m with
   | plain =>
-    by_cases hop : op () = true <;> simp_all [transitionChecked, profileReject]
+    by_cases hop : op () = true <;> simp_all [transition, profileReject]
   | ingress t =>
     by_cases hm : member t.table.plan f.packet.sender = true <;>
     by_cases ht : op () = true <;>
     by_cases hp : encodingExit a f.packet = .matched <;>
-    simp_all [transitionChecked, UPProtocol.Wires.Rpc.screen, profileReject]
+    simp_all [transition, UPProtocol.Wires.Rpc.screen, profileReject]
   | reply c tie =>
     cases hd : callDue c now with
-    | true => simp [transitionChecked, hd]
+    | true => simp [transition, hd]
     | false =>
       cases hc : decideTenure c tie with
-      | error why => simp [transitionChecked, hd, hc]
+      | error why => simp [transition, hd, hc]
       | ok token =>
         by_cases hm : member (UPProtocol.Wires.Rpc.claimed token).plan f.packet.sender = true <;>
         cases hv : profileTime (UPProtocol.Wires.Rpc.claimed token).deadline
           ⟨now, created, ttl, op ()⟩ <;>
         by_cases hp : encodingExit a f.packet = .matched <;>
-        simp_all [transitionChecked, UPProtocol.Wires.Rpc.screen, profileReject, lateReport]
+        simp_all [transition, UPProtocol.Wires.Rpc.screen, profileReject, lateReport]
 
-/-- A checked transition that made its copy pass is exactly the governed transition. -/
-theorem transitionChecked_image_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+/-- A transition that made its copy pass against `live` is identical to `transition` against
+the empty ledger. -/
+theorem transition_image_live_eq (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (copy : CopyObservation) (live : DestinationLedger) (img : Image)
-    (h : (transitionChecked ctx m a f now op created ttl copy live).image = some img) :
-    transitionChecked ctx m a f now op created ttl copy live =
-      transition ctx m a f now op created ttl copy := by
-  apply transitionChecked_eq_transition
-  rcases transitionChecked_body ctx m a f now op created ttl copy live with ⟨hn, _⟩ | ⟨hi, _⟩
+    (h : (transition ctx m a f now op created ttl copy live).image = some img) :
+    transition ctx m a f now op created ttl copy live =
+      transition ctx m a f now op created ttl copy [] := by
+  apply transition_live_eq_nil
+  rcases transition_body ctx m a f now op created ttl copy live with ⟨hn, _⟩ | ⟨hi, _⟩
   · rw [h] at hn
     cases hn
   · rw [h] at hi
-    exact admitFrameChecked_image_eq ctx m a f copy live img hi.symm
+    exact admitFrame_image_live_eq ctx m a f copy live img hi.symm
 
 /-- (`B2`) A copy-route frame whose destination overlaps a live copy lease makes no copy pass and
-holds no image on the checked transition, in every mode. -/
-theorem transitionChecked_destination_held (ctx : ProfileContext) (m : ProfileMode)
+holds no image on the transition, in every mode. -/
+theorem transition_destination_held (ctx : ProfileContext) (m : ProfileMode)
     (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (copy : CopyObservation) (live : DestinationLedger) {d cap : Nat} {res st : Bool}
     (path : a.path = .copy d cap res st) (held : destinationFree live (d, cap) = false) :
-    (transitionChecked ctx m a f now op created ttl copy live).image = none ∧
-      (transitionChecked ctx m a f now op created ttl copy live).trace = [] := by
-  have body := admitFrameChecked_destination_held_any ctx m a f copy live path held
-  rcases transitionChecked_body ctx m a f now op created ttl copy live with h | ⟨hi, ht⟩
+    (transition ctx m a f now op created ttl copy live).image = none ∧
+      (transition ctx m a f now op created ttl copy live).trace = [] := by
+  have body := admitFrame_destination_held_any ctx m a f copy live path held
+  rcases transition_body ctx m a f now op created ttl copy live with h | ⟨hi, ht⟩
   · exact h
   · exact ⟨hi.trans body.1, ht.trans body.2⟩
 
 /-- (`B2`) A definite Value whose peer ABI is missing or mismatched makes no copy pass and holds
-no image on the checked transition, in every mode. The premise `precheck … = .ok .value` is
+no image on the transition, in every mode. The premise `precheck … = .ok .value` is
 essential: on a copy route an equal-extent response (`P = E = H = 48`) stages its `H`-byte header
 in one pass before judgement refuses the peer (`issued_tie_peer_header_pass`). -/
-theorem transitionChecked_peer_refused (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
+theorem transition_peer_refused (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (f : Frame) (now : Option Nat) (op : Unit → Bool) (created ttl : Option Nat)
     (copy : CopyObservation) (live : DestinationLedger)
     (value : precheck ctx m a f = .ok .value)
     (peer : ctx.peerWriter.any (matchesWriter a) = false) :
-    (transitionChecked ctx m a f now op created ttl copy live).image = none ∧
-      (transitionChecked ctx m a f now op created ttl copy live).trace = [] := by
-  have z := admitFrameChecked_peer_zero_copy ctx m a f copy live value peer
-  rcases transitionChecked_body ctx m a f now op created ttl copy live with h | ⟨hi, ht⟩
+    (transition ctx m a f now op created ttl copy live).image = none ∧
+      (transition ctx m a f now op created ttl copy live).trace = [] := by
+  have z := admitFrame_peer_zero_copy ctx m a f copy live value peer
+  rcases transition_body ctx m a f now op created ttl copy live with h | ⟨hi, ht⟩
   · exact h
   · exact ⟨hi.trans z.2.1, ht.trans z.1⟩
 
-/-- (`B2`) A checked acquisition holds exactly the checked transition's own image and verdict. -/
+/-- (`B2`) A checked acquisition holds exactly the transition's own image and verdict. -/
 theorem acquireCopyChecked_some (live : DestinationLedger) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation) (x : Acquired ctx m a)
     (h : acquireCopyChecked live ctx m a f now op created ttl copy = some x) :
-    (transitionChecked ctx m a f now op created ttl copy live).image = some x.data ∧
-      x.verdict = (transitionChecked ctx m a f now op created ttl copy live).report.outcome := by
+    (transition ctx m a f now op created ttl copy live).image = some x.data ∧
+      x.verdict = (transition ctx m a f now op created ttl copy live).report.outcome := by
   unfold acquireCopyChecked at h
   split at h
   · cases h
   · rename_i img hi
-    have same := transitionChecked_image_eq ctx m a f now op created ttl copy live img hi
+    have same := transition_image_live_eq ctx m a f now op created ttl copy live img hi
     rw [same]
     exact acquire_of_some ctx m a f now op created ttl copy _ rfl x h
 
-/-- (`B2`) No checked acquisition exists without the checked transition's copy pass. -/
+/-- (`B2`) No checked acquisition exists without the transition's copy pass. -/
 theorem acquireCopyChecked_none (live : DestinationLedger) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation)
-    (hi : (transitionChecked ctx m a f now op created ttl copy live).image = none) :
+    (hi : (transition ctx m a f now op created ttl copy live).image = none) :
     acquireCopyChecked live ctx m a f now op created ttl copy = none := by
   simp [acquireCopyChecked, hi]
 
-/-- (`B2`) A checked receive refused by the checked transition (no copy pass) yields no
+/-- (`B2`) A checked receive refused by the transition (no copy pass) yields no
 installation and no view. -/
 theorem receiveCopyChecked_refused (hist : ProfileCustodyHistory) (l : Lease)
     (ctx : ProfileContext) (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat)
     (op : Unit → Bool) (created ttl : Option Nat) (copy : CopyObservation)
-    (hi : (transitionChecked ctx m a f now op created ttl copy hist.liveDest).image = none) :
+    (hi : (transition ctx m a f now op created ttl copy hist.liveDest).image = none) :
     (receiveCopyChecked hist l ctx m a f now op created ttl copy).2.2 = none := by
   simp [receiveCopyChecked, acquireCopyChecked_none _ _ _ _ _ _ _ _ _ _ hi]
 
@@ -2015,7 +2040,7 @@ theorem receiveCopyChecked_destination_held (hist : ProfileCustodyHistory) (l : 
     (held : destinationFree hist.liveDest (d, cap) = false) :
     (receiveCopyChecked hist l ctx m a f now op created ttl copy).2.1 = [] ∧
       (receiveCopyChecked hist l ctx m a f now op created ttl copy).2.2 = none := by
-  have z := transitionChecked_destination_held ctx m a f now op created ttl copy hist.liveDest
+  have z := transition_destination_held ctx m a f now op created ttl copy hist.liveDest
     path held
   exact ⟨z.2, receiveCopyChecked_refused hist l ctx m a f now op created ttl copy z.1⟩
 
@@ -2031,7 +2056,7 @@ theorem receiveCopyChecked_peer_refused (hist : ProfileCustodyHistory) (l : Leas
     (peer : ctx.peerWriter.any (matchesWriter a) = false) :
     (receiveCopyChecked hist l ctx m a f now op created ttl copy).2.1 = [] ∧
       (receiveCopyChecked hist l ctx m a f now op created ttl copy).2.2 = none := by
-  have z := transitionChecked_peer_refused ctx m a f now op created ttl copy hist.liveDest value
+  have z := transition_peer_refused ctx m a f now op created ttl copy hist.liveDest value
     peer
   exact ⟨z.2, receiveCopyChecked_refused hist l ctx m a f now op created ttl copy z.1⟩
 
@@ -2051,7 +2076,7 @@ theorem installAcquired_refused (hist : ProfileCustodyHistory) {ctx : ProfileCon
   · rfl
 
 /-- (`B2`, custody) Every view of a checked receive rests on a legal exclusive custody step from
-the given history, on the checked transition's own copy pass and verdict, and on the installed
+the given history, on the transition's own copy pass and verdict, and on the installed
 lease of its own storage identity. -/
 theorem receiveCopyChecked_view (hist : ProfileCustodyHistory) (l : Lease) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
@@ -2060,9 +2085,9 @@ theorem receiveCopyChecked_view (hist : ProfileCustodyHistory) (l : Lease) (ctx 
     (h : (receiveCopyChecked hist l ctx m a f now op created ttl copy).2.2 = some (next, v)) :
     CustodyStep hist next ∧ l.identity = v.acquired.key ∧
       installed next.leases v.acquired = true ∧
-      (transitionChecked ctx m a f now op created ttl copy hist.liveDest).image =
+      (transition ctx m a f now op created ttl copy hist.liveDest).image =
         some v.acquired.data ∧
-      (transitionChecked ctx m a f now op created ttl copy hist.liveDest).report.outcome =
+      (transition ctx m a f now op created ttl copy hist.liveDest).report.outcome =
         .ok v.shape := by
   simp only [receiveCopyChecked, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
   obtain ⟨x, hx, n, hn, w, hw, he⟩ := h
@@ -2179,8 +2204,8 @@ comparison (carried from acquired metadata or compared here), checked an `A`-ali
 and passed the neutral wire stage of the core mode on the judged packet. -/
 theorem gate_judge_value (ctx : ProfileContext) (m : ProfileMode) (a : Agreement)
     (x : AdmittedExtent) (c : UPProtocol.Wires.Rpc.Packet) (bs : Bytes) (addr : Nat)
-    (w : Option Writer) (carried : Bool) (s : Shape)
-    (ok : (gate a.route (judge ctx m a x c bs addr w carried)).outcome = .ok s)
+    (w : Option Writer) (carried : Bool) (peerCarried : Bool := false) (s : Shape)
+    (ok : (gate a.route (judge ctx m a x c bs addr w carried peerCarried)).outcome = .ok s)
     (val : s.value = true) :
     x.branch bs = .value ∧ (carried = true ∨ w.any (matchesWriter a) = true) ∧
       (addr + offset a (header m.core)) % a.expected.alignment = 0 ∧
@@ -2262,34 +2287,40 @@ theorem admitFrame_value_judged (ctx : ProfileContext) (m : ProfileMode) (a : Ag
   cases hpre : precheck ctx m a f with
   | error r => simp [admitFrame, hpre] at hi
   | ok x =>
-    cases hp : a.path with
-    | direct t => simp [admitFrame, hpre, hp] at hi
-    | copy dest cap res st =>
-      simp only [admitFrame, hpre, hp, Option.some.injEq] at hi
-      subst hi
-      simp only [admitFrame, hpre, hp, admitCopy] at ho
-      split at ho
-      · simp [profileReject] at ho
-      · obtain ⟨br, wr, al, wc⟩ := gate_judge_value ctx m a x _ _ dest f.writer _ shape ho val
-        have su := precheck_setup ctx m a f x hpre
-        have md := precheck_plain_metadata ctx m a f x hpre
-        have acc := precheck_access ctx m a f x hpre
-        have ext := precheck_extent ctx m a f x hpre
-        have fit : f.packet.bytes.length ≤ cap := by
-          simp only [legalAccessOK, hp, Bool.and_eq_true, decide_eq_true_eq] at acc
-          omega
-        have wm : f.writer.any (matchesWriter a) = true := by
-          rcases wr with c | c
-          · have hx : x = .value := by simpa using c
-            subst hx
-            exact precheck_value_writer ctx m a f hpre
-          · exact c
-        simp only [privateValue, hp]
-        split
-        · rw [wc]
-          simp [val]
-        · rename_i cond
-          exact absurd ⟨by simp [su], md, trivial, fit, by simp [ext, br], wm, al⟩ cond
+    cases hPeer : ((x == .value) && !ctx.peerWriter.any (matchesWriter a)) with
+    | true => simp [admitFrame, hpre, hPeer] at hi
+    | false =>
+      cases hp : a.path with
+      | direct t => simp [admitFrame, hpre, hPeer, hp] at hi
+      | copy dest cap res st =>
+        simp only [admitFrame, hpre, hPeer, Bool.false_eq_true, ↓reduceIte, hp, destinationFree,
+          List.all_nil, Bool.not_true, Option.some.injEq] at hi
+        subst hi
+        simp only [admitFrame, hpre, hPeer, Bool.false_eq_true, ↓reduceIte, hp, destinationFree,
+          List.all_nil, Bool.not_true, admitCopy] at ho
+        split at ho
+        · simp [profileReject] at ho
+        · obtain ⟨br, wr, al, wc⟩ :=
+            gate_judge_value ctx m a x _ _ dest f.writer _ _ shape ho val
+          have su := precheck_setup ctx m a f x hpre
+          have md := precheck_plain_metadata ctx m a f x hpre
+          have acc := precheck_access ctx m a f x hpre
+          have ext := precheck_extent ctx m a f x hpre
+          have fit : f.packet.bytes.length ≤ cap := by
+            simp only [legalAccessOK, hp, Bool.and_eq_true, decide_eq_true_eq] at acc
+            omega
+          have wm : f.writer.any (matchesWriter a) = true := by
+            rcases wr with c | c
+            · have hx : x = .value := by simpa using c
+              subst hx
+              exact precheck_value_writer ctx m a f hpre
+            · exact c
+          simp only [privateValue, hp]
+          split
+          · rw [wc]
+            simp [val]
+          · rename_i cond
+            exact absurd ⟨by simp [su], md, trivial, fit, by simp [ext, br], wm, al⟩ cond
 
 /-- Completeness of judged issuance: every
 acquisition whose own transition accepted a Value shape issues its held lease. With
@@ -2331,14 +2362,14 @@ theorem acquiredLease_fits {ctx : ProfileContext} {m : ProfileMode} {a : Agreeme
   exact ⟨(issueJudged_destination _ _ _ _ _ _ l hj).1, issueJudged_fits _ _ _ _ _ _ l hj⟩
 
 /-- (single trace) The report and the copy trace of the lease-issuing receive are
-those of the one checked transition: lease issuance adds no copy pass. -/
+those of the one transition: lease issuance adds no copy pass. -/
 theorem receiveCopyIssued_trace (hist : ProfileCustodyHistory) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation) :
     (receiveCopyIssued hist ctx m a f now op created ttl copy).1 =
-        (transitionChecked ctx m a f now op created ttl copy hist.liveDest).report ∧
+        (transition ctx m a f now op created ttl copy hist.liveDest).report ∧
       (receiveCopyIssued hist ctx m a f now op created ttl copy).2.1 =
-        (transitionChecked ctx m a f now op created ttl copy hist.liveDest).trace :=
+        (transition ctx m a f now op created ttl copy hist.liveDest).trace :=
   ⟨rfl, rfl⟩
 
 /-- The lease-issuing receive is the checked receive under the acquisition's own issued lease. -/
@@ -2366,7 +2397,7 @@ theorem receiveCopyIssued_destination_held (hist : ProfileCustodyHistory) (ctx :
     (held : destinationFree hist.liveDest (d, cap) = false) :
     (receiveCopyIssued hist ctx m a f now op created ttl copy).2.1 = [] ∧
       (receiveCopyIssued hist ctx m a f now op created ttl copy).2.2 = none := by
-  have z := transitionChecked_destination_held ctx m a f now op created ttl copy hist.liveDest
+  have z := transition_destination_held ctx m a f now op created ttl copy hist.liveDest
     path held
   refine ⟨z.2, ?_⟩
   simp [receiveCopyIssued, acquireCopyChecked_none _ _ _ _ _ _ _ _ _ _ z.1]
@@ -2385,19 +2416,19 @@ theorem receiveCopyIssued_peer_refused (hist : ProfileCustodyHistory) (ctx : Pro
     (peer : ctx.peerWriter.any (matchesWriter a) = false) :
     (receiveCopyIssued hist ctx m a f now op created ttl copy).2.1 = [] ∧
       (receiveCopyIssued hist ctx m a f now op created ttl copy).2.2 = none := by
-  have z := transitionChecked_peer_refused ctx m a f now op created ttl copy hist.liveDest value
+  have z := transition_peer_refused ctx m a f now op created ttl copy hist.liveDest value
     peer
   refine ⟨z.2, ?_⟩
   simp [receiveCopyIssued, acquireCopyChecked_none _ _ _ _ _ _ _ _ _ _ z.1]
 
-/-- (refusal verdict) When the checked transition's own verdict is a refusal, the
+/-- (refusal verdict) When the transition's own verdict is a refusal, the
 lease-issuing receive issues, installs and exposes nothing, even after a copy pass: the
 acquisition holds the image but `acquiredLease` refuses it, so no custody history is returned. -/
 theorem receiveCopyIssued_refused_verdict (hist : ProfileCustodyHistory) (ctx : ProfileContext)
     (m : ProfileMode) (a : Agreement) (f : Frame) (now : Option Nat) (op : Unit → Bool)
     (created ttl : Option Nat) (copy : CopyObservation) {why : Refusal}
     (refused :
-      (transitionChecked ctx m a f now op created ttl copy hist.liveDest).report.outcome =
+      (transition ctx m a f now op created ttl copy hist.liveDest).report.outcome =
         .error why) :
     (receiveCopyIssued hist ctx m a f now op created ttl copy).2.2 = none ∧
       ∀ x, acquireCopyChecked hist.liveDest ctx m a f now op created ttl copy = some x →
@@ -2412,7 +2443,7 @@ theorem receiveCopyIssued_refused_verdict (hist : ProfileCustodyHistory) (ctx : 
   | none => simp [receiveCopyIssued, h]
   | some x => simp [receiveCopyIssued, h, none_of x h]
 
-/-- (custody) Every view of the lease-issuing receive rests on the checked
+/-- (custody) Every view of the lease-issuing receive rests on the
 transition's own copy pass and verdict, on the held lease issued from that acquisition's own image
 and storage identity, and on a legal exclusive custody step that installed exactly that lease. -/
 theorem receiveCopyIssued_view (hist : ProfileCustodyHistory) (ctx : ProfileContext)
@@ -2423,9 +2454,9 @@ theorem receiveCopyIssued_view (hist : ProfileCustodyHistory) (ctx : ProfileCont
     ∃ l, acquiredLease v.acquired = some l ∧ l.bytes = v.acquired.image ∧
       CustodyStep hist next ∧ l.identity = v.acquired.key ∧
       installed next.leases v.acquired = true ∧
-      (transitionChecked ctx m a f now op created ttl copy hist.liveDest).image =
+      (transition ctx m a f now op created ttl copy hist.liveDest).image =
         some v.acquired.data ∧
-      (transitionChecked ctx m a f now op created ttl copy hist.liveDest).report.outcome =
+      (transition ctx m a f now op created ttl copy hist.liveDest).report.outcome =
         .ok v.shape := by
   rw [receiveCopyIssued_eq_checked] at h
   simp only [Option.bind_eq_some_iff] at h
@@ -2503,7 +2534,7 @@ theorem zero_copy_not_crossing_one_way (ctx : ProfileContext) (a : Agreement)
   simp [recordChecks, dom, levels, eff, this, oneWay]
 
 theorem debit_exact (x : Arrival) (d : CheckedCharge x) :
-    (transitionChecked x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
+    (transition x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
       x.created x.ttl x.copy x.before.liveDest).report.charge = some d.detail :=
   d.issued
 

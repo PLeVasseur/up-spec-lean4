@@ -169,7 +169,8 @@ private def sharedAt (limit : Nat) (safe : Bool) :=
   let before := assessCopy ctx .plain copyDemo {f with writer := mismatch}
   let after := assessCopy {ctx with peerWriter := mismatch} .plain copyDemo f
   before.2 == [] && before.1.charge.map (·.counter) == some .nativeAgreement &&
-    after.2 == [8] && after.1.probes.wireInvocations == 0 && after.1.verified.isNone &&
+    after.2 == [] && after.1.probes.payloadCopies == 0 && after.1.probes.peerComparisons == 1 &&
+    after.1.probes.wireInvocations == 0 && after.1.verified.isNone &&
     after.1.charge.map (·.counter) == some .nativeAgreement
 
 namespace Enclosing
@@ -344,19 +345,19 @@ private def actualCharge : Option ProfileCharge :=
     d.count other c.route .nativeShape == 0 && d.posted.length == 1
 
 /-- Regression on the checked-in counterexample: with a valid frame writer and only the
-peer ABI changed, the held transition copies 8 bytes before refusing, while the checked
-transition refuses with zero copy passes, no payload copy and the same agreement counter. -/
+peer ABI changed, both `assessCopy` and `assessRoute` refuse before any copy with zero copy
+passes, no payload copy and the same agreement counter. -/
 theorem cp10_peer_mismatch_zero_copy_regression :
     (sharedAt 24 true).any (fun f =>
       let ctx := demoCtx 2 (some 1) 2
       let mismatch :=
         some ({identity := {demoIdent with abi := "other"}, generation := 1} : Writer)
-      let held := assessCopy {ctx with peerWriter := mismatch} .plain copyDemo f
-      let checked := assessRouteChecked {ctx with peerWriter := mismatch} .plain copyDemo f none
+      let copyRes := assessCopy {ctx with peerWriter := mismatch} .plain copyDemo f
+      let routeRes := assessRoute {ctx with peerWriter := mismatch} .plain copyDemo f none
         (fun _ => true)
-      held.2 == [8] && checked.2 == [] && checked.1.probes.payloadCopies == 0 &&
-        checked.1.probes.peerComparisons == 1 && checked.1.verified.isNone &&
-        checked.1.charge.map (·.counter) == some .nativeAgreement) = true := by
+      copyRes.2 == [] && routeRes.2 == [] && routeRes.1.probes.payloadCopies == 0 &&
+        routeRes.1.probes.peerComparisons == 1 && routeRes.1.verified.isNone &&
+        routeRes.1.charge.map (·.counter) == some .nativeAgreement) = true := by
   decide +kernel
 
 /-- A frame of the next storage generation on the same copy route. -/

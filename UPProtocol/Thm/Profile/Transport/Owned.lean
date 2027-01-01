@@ -74,26 +74,45 @@ theorem init_owned (s : BudgetedArena) : s.handle.core.route.storage = .owned :=
   simp only [budgetValid, Bool.and_eq_true, beq_iff_eq] at h
   exact h.1.1.1.1.1
 
+private theorem allocate_within_budget (s : BudgetedArena) (m : Message) (id : Nat) (a' : Arena)
+    (inv : withinBudget s) (room : liveSenders s < s.budget.senderLimit)
+    (ok : Owned.allocate s.handle.core s.arena m = some (id, a')) :
+    withinBudget { s with arena := a' } := by
+  unfold Owned.allocate at ok
+  simp only [bind, Option.bind, guard, pure] at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  dsimp only at ok
+  split at ok <;> try contradiction
+  simp only [Option.some.injEq, Prod.mk.injEq] at ok
+  obtain ⟨-, rfl⟩ := ok
+  obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique, fresh⟩ := inv
+  refine ⟨?_, hRec, hRet, hSlots, hReserved, unique, fun x hx => Nat.lt_succ_of_lt (fresh x hx)⟩
+  simp only [liveSenders, List.filter_cons, ↓reduceIte, List.length_cons] at room ⊢
+  omega
+
 /-- The write is checked against the same admitted profile retained by the successor. -/
 theorem allocated_accepted (s s' : BudgetedArena) (m : Message) (id : Nat)
-    (ok : allocateBudgeted s m = .ok (id, s')) :
+    (inv : withinBudget s) (ok : allocateBudgeted s m = .ok (id, s')) :
     s.handle.acceptsSend m ∧ s'.handle = s.handle ∧ withinBudget s' := by
   unfold allocateBudgeted at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   split at ok <;> try contradiction
+  rename_i room
   split at ok <;> try contradiction
   rename_i good
   split at ok <;> try contradiction
-  dsimp only at ok
-  split at ok <;> try contradiction
+  rename_i a' alloc
   cases ok
-  exact ⟨by simpa using good, rfl, by assumption⟩
+  exact ⟨by simpa using good, rfl,
+    allocate_within_budget s m id a' inv (Nat.lt_of_not_ge room) alloc⟩
 
 /-- Successful sender allocation preserves body and partition bounds. -/
 theorem budget_invariant_allocate (s s' : BudgetedArena) (m : Message) (id : Nat)
-    (ok : allocateBudgeted s m = .ok (id, s')) : withinBudget s' :=
-  (allocated_accepted s s' m id ok).2.2
+    (inv : withinBudget s) (ok : allocateBudgeted s m = .ok (id, s')) : withinBudget s' :=
+  (allocated_accepted s s' m id inv ok).2.2
 
 /-- Submit cannot trust a stale allocation check or substitute a different wire. -/
 theorem submitted_accepted (s : BudgetedArena) (id : Nat) (ev : Signal)
@@ -107,7 +126,135 @@ theorem submitted_accepted (s : BudgetedArena) (id : Nat) (ev : Signal)
   rename_i block found
   split at ok <;> try contradiction
   rename_i good
-  exact ⟨block, found, by simpa using good⟩
+  exact ⟨block, found, by
+    simp only [Bool.or_eq_true, Bool.not_eq_true', not_or] at good
+    cases h : s.handle.acceptsSend block.message <;> simp_all⟩
+
+private theorem send_within_budget (s : BudgetedArena) (id : Nat) (ev : Signal)
+    (inv : withinBudget s)
+    (room : ev != .linkDown && ev != .overrun &&
+      !(plan s.handle.core.route s.arena.port).isEmpty →
+      plannedQueued s.handle.core.route s.arena.port + chargedReceivers s ≤
+        s.handle.core.route.slots) :
+    withinBudget { s with arena := (Owned.send s.handle.core s.arena id ev).2 } := by
+  unfold Owned.send
+  split
+  · exact inv
+  rename_i openBound
+  split
+  · rename_i blk found
+    split
+    · exact inv
+    dsimp only
+    split
+    · exact inv
+    rename_i exposed
+    let k : Key := ⟨s.handle.core.route.number, s.arena.next, 1⟩
+    let result := publish s.handle.core.route s.arena.port k ev
+    let b := copyTo s.arena id blk.message (.middleware blk.message)
+    let after := if result.code = .ok then Owned.erase b id else b
+    let next : BudgetedArena := { s with arena := collect { after with port := result.port } }
+    obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique, fresh⟩ := inv
+    have hSub : next.arena.live.Sublist ((s.arena.next, Block.middleware blk.message) :: s.arena.live) := by
+      have h1 : (collect { after with port := result.port }).live.Sublist after.live :=
+        List.filter_sublist
+      have h2 : after.live.Sublist b.live := by
+        dsimp only [after]
+        split
+        · exact List.filter_sublist
+        · exact List.Sublist.refl _
+      exact h1.trans h2
+    have hSendLe : liveSenders next ≤ liveSenders s := by
+      unfold liveSenders
+      exact Nat.le_trans (hSub.filter _).length_le (by simp)
+    have hRecLe : chargedReceivers next ≤ chargedReceivers s := by
+      unfold chargedReceivers liveReceivers
+      have h : (next.arena.live.filter fun e => match e.2 with | .receiver _ _ => true | _ => false).length ≤
+          (s.arena.live.filter fun e => match e.2 with | .receiver _ _ => true | _ => false).length :=
+        Nat.le_trans (hSub.filter _).length_le (by simp)
+      exact Nat.add_le_add_right (Nat.add_le_add_right h _) _
+    have hMidSub : (middlewareIds next).Sublist (s.arena.next :: middlewareIds s) := by
+      unfold middlewareIds
+      have h := (hSub.filter (fun e => match e.2 with | .middleware _ => true | _ => false)).map Prod.fst
+      simp only [List.filter_cons, ↓reduceIte, List.map_cons] at h
+      exact h
+    have hNotMem : s.arena.next ∉ middlewareIds s := fun hm => Nat.lt_irrefl _ (fresh _ hm)
+    have hBigNd : (s.arena.next :: middlewareIds s).Nodup := List.nodup_cons.mpr ⟨hNotMem, unique⟩
+    have hMidNd : (middlewareIds next).Nodup := hBigNd.sublist hMidSub
+    have hMidFresh : ∀ x ∈ middlewareIds next, x < next.arena.next := by
+      have hNextEq : next.arena.next = s.arena.next + 1 := by
+        dsimp only [next, collect, after, b, copyTo, Owned.erase]
+        split <;> rfl
+      rw [hNextEq]
+      intro x hx
+      rcases List.mem_cons.mp (hMidSub.subset hx) with rfl | hold
+      · exact Nat.lt_succ_self _
+      · exact Nat.lt_succ_of_lt (fresh x hold)
+    have hCount : (middlewareIds next).length ≤ result.port.queued.length := by
+      have subset : middlewareIds next ⊆ result.port.queued.map (·.key.index) := by
+        intro j hj
+        simp only [next, collect, middlewareIds, List.mem_map, List.mem_filter] at hj
+        obtain ⟨⟨x, bl⟩, ⟨⟨_, keep⟩, role⟩, rfl⟩ := hj
+        cases bl <;> try contradiction
+        simp only [List.any_eq_true, beq_iff_eq] at keep
+        exact List.mem_map.mpr keep
+      simpa using hMidNd.length_le_of_subset subset
+    have hNotClosed : s.arena.port.closed = false := by
+      simp only [Bool.or_eq_true, bne_iff_ne, not_or] at openBound
+      cases h : s.arena.port.closed <;> simp_all
+    have hResBound : result.port.queued.length + chargedReceivers next ≤ s.handle.core.route.slots := by
+      have hExpNot : ¬ (result.code ≠ .ok ∧ result.exposed.isEmpty = true) := exposed
+      have hPub : result = publish s.handle.core.route s.arena.port k ev := rfl
+      unfold publish at hPub
+      simp only [hNotClosed, k, bne_self_eq_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte] at hPub
+      by_cases hSig : (ev == .linkDown || ev == .overrun) = true
+      · simp only [hSig, ↓reduceIte] at hPub
+        have hCode : result.code ≠ .ok := by
+          rw [hPub]
+          rcases (Bool.or_eq_true _ _).mp hSig with h1 | h2
+          · rw [beq_iff_eq.mp h1]; simp [Signal.code]
+          · rw [beq_iff_eq.mp h2]; simp [Signal.code]
+        have hExp : result.exposed.isEmpty := by rw [hPub]; rfl
+        exact absurd ⟨hCode, hExp⟩ hExpNot
+      · simp only [hSig, Bool.false_eq_true, ↓reduceIte] at hPub
+        by_cases hEmpty : ((plan s.handle.core.route s.arena.port).isEmpty &&
+            !s.handle.core.route.receivers.isEmpty) = true
+        · simp only [hEmpty, ↓reduceIte] at hPub
+          exact absurd ⟨by rw [hPub]; simp, by rw [hPub]; rfl⟩ hExpNot
+        · simp only [hEmpty, Bool.false_eq_true, ↓reduceIte] at hPub
+          have hPortEq : result.port =
+              enqueue s.handle.core.route s.arena.port k (plan s.handle.core.route s.arena.port) := by
+            rw [hPub]
+          have hQLen : result.port.queued.length =
+              plannedQueued s.handle.core.route s.arena.port := by
+            rw [hPortEq]
+            simp [enqueue, plannedQueued]
+          by_cases hT : (plan s.handle.core.route s.arena.port).isEmpty = true
+          · have hNil : plan s.handle.core.route s.arena.port = [] := List.isEmpty_iff.mp hT
+            have hKeepLe :
+                (s.arena.port.queued.filter
+                  (!(droppedOnEnqueue s.handle.core.route s.arena.port []).contains ·)).length ≤
+                  s.arena.port.queued.length := List.length_filter_le _ _
+            rw [hQLen]
+            simp only [plannedQueued, hNil, List.length_nil, Nat.add_zero]
+            unfold reservedSlots at hReserved
+            omega
+          · have hNotDown : ev != .linkDown := by
+              simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hSig
+              exact bne_iff_ne.mpr hSig.1
+            have hNotOver : ev != .overrun := by
+              simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hSig
+              exact bne_iff_ne.mpr hSig.2
+            have hRoom := room (by simp [hNotDown, hNotOver, hT])
+            rw [hQLen]
+            omega
+    change withinBudget next
+    refine ⟨Nat.le_trans hSendLe hSend, Nat.le_trans hRecLe hRec, hRet, ?_, ?_, hMidNd, hMidFresh⟩
+    · change (middlewareIds next).length + chargedReceivers next ≤ s.handle.core.route.slots
+      omega
+    · change result.port.queued.length + chargedReceivers next ≤ s.handle.core.route.slots
+      exact hResBound
+  · exact inv
 
 /-- Failed acknowledgement may leave a queued copy and a live sender. Both are charged. -/
 theorem budget_invariant_send (s : BudgetedArena) (id : Nat) (ev : Signal)
@@ -117,8 +264,17 @@ theorem budget_invariant_send (s : BudgetedArena) (id : Nat) (ev : Signal)
   split <;> try exact inv
   split <;> try exact inv
   split <;> try exact inv
-  dsimp only
-  split <;> first | exact inv | assumption
+  split
+  · exact inv
+  · rename_i noOverflow
+    refine send_within_budget s id ev inv fun hcond => ?_
+    have hgt : ¬ (plannedQueued s.handle.core.route s.arena.port + chargedReceivers s >
+        s.handle.core.route.slots) := by
+      intro h
+      apply noOverflow
+      simp only [hcond, Bool.true_and, decide_eq_true_eq]
+      exact h
+    omega
 
 /-- A receive does no work on entry failure and examines at most one head otherwise. -/
 theorem receive_work_bound (s : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal) :
@@ -133,20 +289,165 @@ theorem receive_work_bound (s : BudgetedArena) (i : Nat) (push : Bool) (ev : Sig
   · simp
   exact ⟨Nat.le_refl _, pos⟩
 
+private theorem collect_budget (s : BudgetedArena) (t : Ticket) (m : Message)
+    (call : Option Callback)
+    (inv : withinBudget s) (credit : chargedReceivers s < s.budget.receiverLimit)
+    (mem : t ∈ s.arena.port.queued) :
+    let port := { s.arena.port with
+      queued := s.arena.port.queued.erase t,
+      held := t :: s.arena.port.held, running := call }
+    let a := copyTo { s.arena with port } t.key.index m (.receiver m t)
+    withinBudget { s with arena := collect a } := by
+  intro port a
+  let next := { s with arena := collect a }
+  obtain ⟨send, _, ret, _, reserved, unique, fresh⟩ := inv
+  have sendLe : liveSenders next ≤ liveSenders s := by
+    simp only [next, collect, a, copyTo, liveSenders, List.filter_cons, ↓reduceIte,
+      Bool.false_eq_true]
+    exact filter_sublist_len_le _ _ _
+  have ownerLe : chargedReceivers next ≤ chargedReceivers s + 1 := by
+    simp only [next, collect, a, copyTo, chargedReceivers, liveReceivers, List.filter_cons,
+      ↓reduceIte, List.length_cons]
+    rw [Nat.add_right_comm _ 1, Nat.add_right_comm _ 1]
+    exact Nat.add_le_add_right (Nat.add_le_add_right
+      (Nat.add_le_add_right (filter_sublist_len_le _ _ _) _) _) _
+  have distinct : (middlewareIds next).Nodup := by
+    simp only [next, collect, a, copyTo, middlewareIds, List.filter_cons, ↓reduceIte,
+      Bool.false_eq_true]
+    exact ((List.filter_sublist.filter _).map Prod.fst).nodup unique
+  have nextFresh : ∀ x ∈ middlewareIds next, x < next.arena.next := by
+    intro x hx
+    simp only [next, collect, a, copyTo, middlewareIds, List.filter_cons, ↓reduceIte,
+      Bool.false_eq_true] at hx ⊢
+    exact Nat.lt_succ_of_lt (fresh x (((List.filter_sublist.filter _).map Prod.fst).subset hx))
+  have count : (middlewareIds next).length ≤ port.queued.length := by
+    have subset : middlewareIds next ⊆ port.queued.map (·.key.index) := by
+      intro i hi
+      simp only [next, collect, a, copyTo, middlewareIds, List.filter_cons, ↓reduceIte,
+        Bool.false_eq_true, List.mem_map, List.mem_filter] at hi
+      obtain ⟨⟨j, blk⟩, ⟨⟨_, keep⟩, role⟩, rfl⟩ := hi
+      cases blk <;> try contradiction
+      simp only [List.any_eq_true, beq_iff_eq] at keep
+      exact List.mem_map.mpr keep
+    simpa using distinct.length_le_of_subset subset
+  have len : port.queued.length + 1 = s.arena.port.queued.length := by
+    simp only [port, List.length_erase_of_mem mem]
+    have := List.length_pos_of_mem mem
+    omega
+  unfold reservedSlots at reserved
+  change withinBudget next
+  refine ⟨Nat.le_trans sendLe send, Nat.le_trans ownerLe credit, ret, ?_, ?_, distinct, nextFresh⟩
+  · change (middlewareIds next).length + chargedReceivers next ≤ s.handle.core.route.slots
+    omega
+  · change port.queued.length + chargedReceivers next ≤ s.handle.core.route.slots
+    omega
+
+private theorem takeNext_ok_shape (h : Handle) (p p' : Port) (i : Nat) (push : Bool)
+    (ev : Signal) (t : Option Ticket) (ok : takeNext h p i push ev = .ok (t, p')) :
+    (t = none ∧ p' = p) ∨
+      ∃ tk call, t = some tk ∧ tk ∈ p.queued ∧
+        p' = { p with queued := p.queued.erase tk, held := tk :: p.held, running := call } := by
+  dsimp only [takeNext] at ok
+  split at ok; · contradiction
+  split at ok; · contradiction
+  split at ok; · contradiction
+  split at ok; · contradiction
+  split at ok; · contradiction
+  split at ok; · contradiction
+  split at ok; · contradiction
+  split at ok
+  · cases ok; exact Or.inl ⟨rfl, rfl⟩
+  · rename_i tk head
+    cases ok
+    exact Or.inr ⟨tk, _, rfl, (List.mem_filter.mp (List.mem_of_mem_head? head)).1, rfl⟩
+
+private theorem takeNextChecked_ok_shape (h : Handle) (p p' : Port) (i : Nat) (push : Bool)
+    (ev : Signal) (t : Option Ticket) (ok : takeNextChecked h p i push ev = .ok (t, p')) :
+    (t = none ∧ p' = p) ∨
+      ∃ tk call, t = some tk ∧ tk ∈ p.queued ∧
+        p' = { p with queued := p.queued.erase tk, held := tk :: p.held, running := call } := by
+  unfold takeNextChecked at ok
+  split at ok
+  · exact takeNext_ok_shape h p p' i push ev t ok
+  · repeat' (split at ok <;> try contradiction)
+
+private theorem receive_within_budget (s : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal)
+    (optId : Option Nat) (a' : Arena) (inv : withinBudget s)
+    (credit : chargedReceivers s < s.budget.receiverLimit)
+    (ok : Owned.receive s.handle.core s.arena i push ev = .ok (optId, a')) :
+    withinBudget { s with arena := a' } := by
+  unfold Owned.receive at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  split at ok; · contradiction
+  cases hTake : takeNext s.handle.core s.arena.port i push ev with
+  | error e => simp [hTake] at ok
+  | ok tp =>
+    rcases tp with ⟨t, p⟩
+    simp only [hTake] at ok
+    rcases takeNext_ok_shape _ _ _ _ _ _ _ hTake with ⟨rfl, rfl⟩ | ⟨tk, call, rfl, hMem, rfl⟩
+    · simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+      obtain ⟨-, rfl⟩ := ok
+      exact inv
+    · cases hLook : s.arena.live.lookup tk.key.index with
+      | none => simp [hLook] at ok
+      | some blk =>
+        cases blk with
+        | sender _ => simp [hLook] at ok
+        | receiver _ _ => simp [hLook] at ok
+        | middleware m =>
+          simp only [hLook] at ok
+          split at ok; · contradiction
+          simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+          obtain ⟨-, rfl⟩ := ok
+          exact collect_budget s tk m call inv credit hMem
+
+private theorem receiveChecked_within_budget (s : BudgetedArena) (i : Nat) (push : Bool)
+    (ev : Signal) (optId : Option Nat) (a' : Arena) (inv : withinBudget s)
+    (credit : chargedReceivers s < s.budget.receiverLimit)
+    (ok : Owned.receiveChecked s.handle.core s.arena i push ev = .ok (optId, a')) :
+    withinBudget { s with arena := a' } := by
+  unfold Owned.receiveChecked at ok
+  simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at ok
+  split at ok; · contradiction
+  cases hTake : takeNextChecked s.handle.core s.arena.port i push ev with
+  | error e => simp [hTake] at ok
+  | ok tp =>
+    rcases tp with ⟨t, p⟩
+    simp only [hTake] at ok
+    rcases takeNextChecked_ok_shape _ _ _ _ _ _ _ hTake with
+        ⟨rfl, rfl⟩ | ⟨tk, call, rfl, hMem, rfl⟩
+    · simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+      obtain ⟨-, rfl⟩ := ok
+      exact inv
+    · cases hLook : s.arena.live.lookup tk.key.index with
+      | none => simp [hLook] at ok
+      | some blk =>
+        cases blk with
+        | sender _ => simp [hLook] at ok
+        | receiver _ _ => simp [hLook] at ok
+        | middleware m =>
+          simp only [hLook] at ok
+          split at ok; · contradiction
+          simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+          obtain ⟨-, rfl⟩ := ok
+          exact collect_budget s tk m call inv credit hMem
+
 /-- Acquisition requires checked receiver entry and covers both backing partitions. -/
 theorem budget_invariant_receive (s s' : BudgetedArena) (i : Nat) (push : Bool)
-    (ev : Signal) (optId : Option Nat)
+    (ev : Signal) (optId : Option Nat) (inv : withinBudget s)
     (ok : receiveBudgeted s i push ev = .ok (optId, s')) :
     withinBudget s' ∧ receiveStatus s push = .ok := by
   dsimp only [receiveBudgeted, receiveStep] at ok
   split at ok <;> try contradiction
   rename_i status
   split at ok <;> try contradiction
+  rename_i credit
   dsimp only at ok
   split at ok <;> try contradiction
-  split at ok <;> try contradiction
+  rename_i a' recv
   cases ok
-  exact ⟨by assumption, by simpa using status⟩
+  exact ⟨receive_within_budget s i push ev optId a' inv (Nat.lt_of_not_ge credit) recv,
+    by simpa using status⟩
 
 /-- An admitted sender on a known route cannot exceed its allocation count. -/
 theorem allocate_refused_at_sender_limit (s : BudgetedArena) (m : Message)
@@ -170,53 +471,6 @@ theorem send_reserves_copies (s : BudgetedArena) (id : Nat) (ev : Signal)
     next.arena.port.queued.length + chargedReceivers next ≤ next.handle.core.route.slots :=
   (budget_invariant_send s id ev inv).2.2.2.2.1
 
-private theorem collect_budget (s : BudgetedArena) (t : Ticket) (m : Message)
-    (inv : withinBudget s) (credit : chargedReceivers s < s.budget.receiverLimit)
-    (mem : t ∈ s.arena.port.queued) :
-    let port := { s.arena.port with
-      queued := s.arena.port.queued.erase t,
-      held := t :: s.arena.port.held, running := none }
-    let a := copyTo { s.arena with port } t.key.index m (.receiver m t)
-    withinBudget { s with arena := collect a } := by
-  intro port a
-  let next := { s with arena := collect a }
-  obtain ⟨send, _, ret, _, reserved, unique⟩ := inv
-  have sendLe : liveSenders next ≤ liveSenders s := by
-    simp only [next, collect, a, copyTo, liveSenders, List.filter_cons, ↓reduceIte,
-      Bool.false_eq_true]
-    exact filter_sublist_len_le _ _ _
-  have ownerLe : chargedReceivers next ≤ chargedReceivers s + 1 := by
-    simp only [next, collect, a, copyTo, chargedReceivers, liveReceivers, List.filter_cons,
-      ↓reduceIte, List.length_cons]
-    rw [Nat.add_right_comm _ 1, Nat.add_right_comm _ 1]
-    exact Nat.add_le_add_right (Nat.add_le_add_right
-      (Nat.add_le_add_right (filter_sublist_len_le _ _ _) _) _) _
-  have distinct : (middlewareIds next).Nodup := by
-    simp only [next, collect, a, copyTo, middlewareIds, List.filter_cons, ↓reduceIte,
-      Bool.false_eq_true]
-    exact ((List.filter_sublist.filter _).map Prod.fst).nodup unique
-  have count : (middlewareIds next).length ≤ port.queued.length := by
-    have subset : middlewareIds next ⊆ port.queued.map (·.key.index) := by
-      intro i hi
-      simp only [next, collect, a, copyTo, middlewareIds, List.filter_cons, ↓reduceIte,
-        Bool.false_eq_true, List.mem_map, List.mem_filter] at hi
-      obtain ⟨⟨j, blk⟩, ⟨⟨_, keep⟩, role⟩, rfl⟩ := hi
-      cases blk <;> try contradiction
-      simp only [List.any_eq_true, beq_iff_eq] at keep
-      exact List.mem_map.mpr keep
-    simpa using distinct.length_le_of_subset subset
-  have len : port.queued.length + 1 = s.arena.port.queued.length := by
-    simp only [port, List.length_erase_of_mem mem]
-    have := List.length_pos_of_mem mem
-    omega
-  unfold reservedSlots at reserved
-  change withinBudget next
-  refine ⟨Nat.le_trans sendLe send, Nat.le_trans ownerLe credit, ret, ?_, ?_, distinct⟩
-  · change (middlewareIds next).length + chargedReceivers next ≤ s.handle.core.route.slots
-    omega
-  · change port.queued.length + chargedReceivers next ≤ s.handle.core.route.slots
-    omega
-
 /-- A valid FIFO head and a free receiver credit suffice on every fault-free pull.
 No assumption about the capacity of the successor or the result of a receive is needed. -/
 theorem queued_pull_progress (s : BudgetedArena) (i : Nat) (t : Ticket) (m : Message)
@@ -235,7 +489,7 @@ theorem queued_pull_progress (s : BudgetedArena) (i : Nat) (t : Ticket) (m : Mes
     queued := s.arena.port.queued.erase t, held := t :: s.arena.port.held, running := none }
   let a := copyTo { s.arena with port } t.key.index m (.receiver m t)
   let next := { s with arena := collect a }
-  have fits : withinBudget next := collect_budget s t m inv credit mem
+  have fits : withinBudget next := collect_budget s t m none inv credit mem
   have entry := status
   simp only [receiveStatus, ProfileHandle.receiveStatus, routeKnown, Bool.false_and,
     Bool.false_eq_true, ↓reduceIte] at entry
@@ -255,7 +509,7 @@ theorem queued_pull_progress (s : BudgetedArena) (i : Nat) (t : Ticket) (m : Mes
   refine ⟨next, ?_, rfl, ?_, fits⟩
   · simp only [receiveBudgeted, receiveStep, status, ne_eq, not_true_eq_false, ↓reduceIte,
       Nat.not_le.mpr credit, recv]
-    exact ite_eq_left fits
+    rfl
   · simp [Owned.read, next, collect, a, copyTo, port, guard]
 
 private theorem filter_erase_receiver_dec (xs : List (Nat × Block)) (id : Nat) (m : Message)
@@ -316,7 +570,7 @@ theorem release_revokes_without_cleanup (s : BudgetedArena) (id : Nat) (m : Mess
       withinBudget s' := by
   have hCov := budget_return_covers_receivers s
   have hDec := filter_erase_receiver_dec s.arena.live id m t hLook
-  obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique⟩ := inv
+  obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique, fresh⟩ := inv
   have hRecPos : 1 ≤ liveReceivers s := by
     unfold liveReceivers
     exact Nat.le_trans (Nat.le_add_left 1 _) hDec
@@ -345,7 +599,7 @@ theorem release_revokes_without_cleanup (s : BudgetedArena) (id : Nat) (m : Mess
   · simp [releaseBudgeted, Nat.not_le.mpr hRoom, hRev, s']
   · dsimp only [Owned.read, Owned.erase, s']
     rw [lookup_erase_self]
-  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · unfold liveSenders at hSend ⊢
       dsimp only [Owned.erase, s']
       exact Nat.le_trans (filter_sublist_len_le s.arena.live _ _) hSend
@@ -373,6 +627,8 @@ theorem release_revokes_without_cleanup (s : BudgetedArena) (id : Nat) (m : Mess
       exact Nat.le_trans (Nat.add_le_add_left
         (Nat.add_le_add_right (Nat.add_le_add_right hDec _) _) _) hReserved
     · exact ((List.filter_sublist.filter _).map Prod.fst).nodup unique
+    · intro x hx
+      exact fresh x (((List.filter_sublist.filter _).map Prod.fst).subset hx)
 
 /-- Forgetting a live receiver owner revokes read access while preserving
 its permanent charge against `receiverLimit` and preserving `withinBudget`. -/
@@ -396,8 +652,8 @@ theorem forgotten_stays_charged (s s' : BudgetedArena) (id : Nat)
       simp only [Except.ok.injEq] at ok
       subst ok
       have hDec := filter_erase_receiver_dec s.arena.live id m t hLook
-      obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique⟩ := inv
-      refine ⟨rfl, rfl, ?_, ?_, ?_, hRet, ?_, ?_, ?_⟩
+      obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique, fresh⟩ := inv
+      refine ⟨rfl, rfl, ?_, ?_, ?_, hRet, ?_, ?_, ?_, ?_⟩
       · dsimp only [Owned.read, Owned.erase]
         rw [lookup_erase_self]
       · unfold liveSenders at hSend ⊢
@@ -428,6 +684,8 @@ theorem forgotten_stays_charged (s s' : BudgetedArena) (id : Nat)
         exact Nat.le_trans (Nat.add_le_add_left
           (Nat.add_le_add_right (Nat.add_le_add_right hDec _) _) _) hReserved
       · exact ((List.filter_sublist.filter _).map Prod.fst).nodup unique
+      · intro x hx
+        exact fresh x (((List.filter_sublist.filter _).map Prod.fst).subset hx)
 
 /-- Neither successful nor failed submission can emit a release event. -/
 theorem send_not_counted (s : BudgetedArena) (id : Nat) (ev : Signal) :
@@ -482,13 +740,14 @@ theorem completion_preserves_bounds (s t : BudgetedArena) (id : Nat)
   split at ok <;> try contradiction
   rename_i a cleanup
   cases ok
-  have same : a.live = s.arena.live ∧ a.port.queued = s.arena.port.queued := by
+  have same : a.live = s.arena.live ∧ a.port.queued = s.arena.port.queued ∧
+      a.next = s.arena.next := by
     simp only [completeDeferred, Bind.bind, Option.bind, pure, guard] at cleanup
     split at cleanup <;> try contradiction
     split at cleanup <;> try contradiction
     rename_i done hd
     cases cleanup
-    refine ⟨rfl, ?_⟩
+    refine ⟨rfl, ?_, rfl⟩
     unfold UPProtocol.Transport.cleanup at hd
     split at hd <;> try contradiction
     cases hd
@@ -496,7 +755,7 @@ theorem completion_preserves_bounds (s t : BudgetedArena) (id : Nat)
   have le := List.length_filter_le (fun e : Nat × Ticket => e.1 != id) s.pendingReturns
   refine ⟨?_, rfl⟩
   simp only [withinBudget, reservedSlots, transportSlots, middlewareIds, chargedReceivers,
-    liveReceivers, liveSenders, same.1, same.2] at inv ⊢
+    liveReceivers, liveSenders, same.1, same.2.1, same.2.2] at inv ⊢
   refine ⟨inv.1, ?_, ?_, ?_, ?_, inv.2.2.2.2.2⟩ <;> omega
 
 /- Loss of acknowledgement keeps both the committed copy and the retry sender.
@@ -552,10 +811,6 @@ private theorem fresh_arena (s : BudgetedArena) (a' : Arena) (inv : idsDistinct 
     rcases List.mem_cons.mp (sub'.subset mem) with eq | old
     · exact eq ▸ fresh
     · exact Nat.lt_of_lt_of_le (lt x old) le
-
-private theorem collect_sub (a : Arena) :
-    ((collect a).live.map Prod.fst).Sublist (a.live.map Prod.fst) :=
-  (List.filter_sublist).map _
 
 private theorem erase_sub (a : Arena) (id : Nat) :
     ((Owned.erase a id).live.map Prod.fst).Sublist (a.live.map Prod.fst) :=
@@ -671,8 +926,6 @@ theorem ids_distinct_allocate (s s' : BudgetedArena) (m : Message) (id : Nat)
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   rename_i a' alloc
-  dsimp only at ok
-  split at ok <;> try contradiction
   cases ok
   exact fresh_arena s _ inv (allocate_fresh _ _ _ _ _ alloc)
 
@@ -687,10 +940,9 @@ theorem ids_distinct_send (s : BudgetedArena) (id : Nat) (ev : Signal) (inv : id
   split
   · split
     · exact inv
-    dsimp only
     split
-    · exact fresh_arena s _ inv (send_fresh _ _ _ _)
     · exact inv
+    exact fresh_arena s _ inv (send_fresh _ _ _ _)
   · exact inv
 
 /-- A receive attempt gives the received copy the next identity. -/
@@ -707,10 +959,8 @@ theorem ids_distinct_receive (s s' : BudgetedArena) (i : Nat) (push : Bool) (ev 
   split at ok
   · simp at ok
   rename_i r0 a' recv
-  split at ok
-  · cases ok
-    exact fresh_arena s _ inv (receive_fresh _ _ _ _ _ _ _ recv)
-  · simp at ok
+  cases ok
+  exact fresh_arena s _ inv (receive_fresh _ _ _ _ _ _ _ recv)
 
 /-- A release moves the one live identity to the pending list. -/
 theorem ids_distinct_release (s s' : BudgetedArena) (id : Nat) (inv : idsDistinct s)
@@ -945,7 +1195,10 @@ theorem receive_unbound_not_found (s : BudgetedArena) (i : Nat) (push : Bool) (e
 theorem receive_ok_bound (s s' : BudgetedArena) (i : Nat) (push : Bool) (ev : Signal)
     (id : Option Nat) (ok : receiveBudgeted s i push ev = .ok (id, s')) :
     s.arena.bound = some s.handle.core.route := by
-  have st := (budget_invariant_receive s s' i push ev id ok).2
+  have st : receiveStatus s push = .ok := by
+    dsimp only [receiveBudgeted, receiveStep] at ok
+    split at ok <;> try contradiction
+    simpa using ‹¬ receiveStatus s push ≠ .ok›
   by_cases hb : s.arena.bound = some s.handle.core.route
   · exact hb
   · rw [(receive_unbound_not_found s i push ev hb).1] at st
@@ -1133,7 +1386,7 @@ theorem release_sender_restores_credit (s s' : BudgetedArena) (id : Nat)
       simp only [erased, Except.ok.injEq] at ok
       subst ok
       have hDec := filter_erase_sender_dec s.arena.live id ⟨b, found⟩
-      obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique⟩ := inv
+      obtain ⟨hSend, hRec, hRet, hSlots, hReserved, unique, fresh⟩ := inv
       have fewer : liveSenders { s with arena := Owned.erase s.arena id } + 1 ≤
           liveSenders s := hDec
       have recv : liveReceivers { s with arena := Owned.erase s.arena id } ≤
@@ -1149,7 +1402,8 @@ theorem release_sender_restores_credit (s s' : BudgetedArena) (id : Nat)
         ⟨Nat.le_trans (Nat.le_of_succ_le fewer) hSend, Nat.le_trans charged hRec, hRet,
           Nat.le_trans (Nat.add_le_add mids charged) hSlots,
           Nat.le_trans (Nat.add_le_add_left charged _) hReserved,
-          ((List.filter_sublist.filter _).map Prod.fst).nodup unique⟩, ?_⟩
+          ((List.filter_sublist.filter _).map Prod.fst).nodup unique,
+          fun x hx => fresh x (((List.filter_sublist.filter _).map Prod.fst).subset hx)⟩, ?_⟩
       apply release_sender_requires_sender
       · exact bound
       · intro other again
@@ -1176,19 +1430,20 @@ theorem ids_distinct_release_sender (s s' : BudgetedArena) (id : Nat) (inv : ids
 
 /-- A forwarding reservation must be admitted and leave both partitions in budget. -/
 theorem forward_allocation_checked (s t : BudgetedArena) (m : Message) (id : Nat)
-    (ok : allocateForwardBudgeted s m = .ok (id, t)) :
+    (inv : withinBudget s) (ok : allocateForwardBudgeted s m = .ok (id, t)) :
     s.handle.acceptsForward m ∧ t.handle = s.handle ∧ withinBudget t := by
   unfold allocateForwardBudgeted at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   split at ok <;> try contradiction
+  rename_i room
   split at ok <;> try contradiction
   rename_i accepted
   split at ok <;> try contradiction
-  dsimp only at ok
-  split at ok <;> try contradiction
+  rename_i a' alloc
   cases ok
-  exact ⟨by simpa only [Bool.not_eq_true', Bool.not_eq_false] using accepted, rfl, by assumption⟩
+  exact ⟨by simpa only [Bool.not_eq_true', Bool.not_eq_false] using accepted, rfl,
+    allocate_within_budget s m id a' inv (Nat.lt_of_not_ge room) alloc⟩
 
 /-- Forwarding retains the typed path's direction, route and sender ceiling precedence. -/
 theorem forward_allocation_limits (s : BudgetedArena) (m : Message)
@@ -1207,7 +1462,7 @@ theorem forward_receive_only (s : BudgetedArena) (m : Message) (id : Nat) (ev : 
 /-- Successful forward submission rechecks the stored message and preserves the exact
 binding successor, including its single copy record for a nonempty transfer. -/
 theorem forward_submission_checked (s : BudgetedArena) (id : Nat) (ev : Signal)
-    (ok : (sendForwardSpanBudgeted s id ev).1 = .ok) :
+    (inv : withinBudget s) (ok : (sendForwardSpanBudgeted s id ev).1 = .ok) :
     ∃ block, s.arena.live.lookup id = some (.sender block) ∧
       s.handle.acceptsForward block.message ∧
       (sendForwardSpanBudgeted s id ev).2.arena = (Owned.send s.handle.core s.arena id ev).2 ∧
@@ -1221,14 +1476,20 @@ theorem forward_submission_checked (s : BudgetedArena) (id : Nat) (ev : Signal)
   rename_i block found
   split at ok <;> try contradiction
   rename_i good
-  dsimp only at ok
   split at ok <;> try contradiction
   rename_i room
   refine ⟨block, found, ?_, ?_⟩
-  · simpa only [Bool.not_eq_true', Bool.not_eq_false] using good
-  · simp only [dir, known, good, Bool.false_eq_true, ↓reduceIte]
-    rw [ite_eq_left room]
-    exact ⟨rfl, room⟩
+  · revert good
+    cases s.handle.acceptsForward block.message <;> simp
+  · simp only [dir, known, good, room, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨trivial, send_within_budget s id ev inv fun hcond => ?_⟩
+    have hgt : ¬ (plannedQueued s.handle.core.route s.arena.port + chargedReceivers s >
+        s.handle.core.route.slots) := by
+      intro h
+      apply room
+      simp only [hcond, Bool.true_and, decide_eq_true_eq]
+      exact h
+    omega
 
 theorem foreign_return (s : BudgetedArena) (id : Nat) (complete : Bool)
     (foreign : s.arena.bound ≠ some s.handle.core.route) :
@@ -1236,19 +1497,20 @@ theorem foreign_return (s : BudgetedArena) (id : Nat) (complete : Bool)
   simp [returnBound, foreign]
 
 theorem checked_delivery_budget (s q : BudgetedArena) (i n : Nat) (push : Bool)
-    (ev : Signal) (id : Option Nat) (hit : takeBudgeted s i push ev = (n, .ok (id,q))) :
+    (ev : Signal) (id : Option Nat) (inv : withinBudget s)
+    (hit : takeBudgeted s i push ev = (n, .ok (id, q))) :
     n = 1 ∧ withinBudget q := by
   simp only [takeBudgeted] at hit
   split at hit
   · cases hit
   split at hit
   · cases hit
+  rename_i credit
   split at hit
   · cases hit
-  split at hit
-  · cases hit
-    exact ⟨rfl, by assumption⟩
-  · cases hit
+  rename_i a' recv
+  cases hit
+  exact ⟨rfl, receiveChecked_within_budget s i push ev id a' inv (Nat.lt_of_not_ge credit) recv⟩
 
 theorem delivery_denied (s : BudgetedArena) (i : Nat) (push : Bool)
     (ev : Signal) (bad : receiveStatus s push ≠ .ok) :

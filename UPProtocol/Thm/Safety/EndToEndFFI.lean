@@ -338,13 +338,16 @@ theorem service_completion (p : Package) (s : Receiver p) (j : Nat)
   have result := normal_completion (poolId p s.instanceId) p.slots j s.cells slot pending
   exact ⟨result.2.1, result.2.2.1⟩
 
-/-- The actual package must match, entry must succeed and the entire receiver starts fresh. -/
+/-- The actual package must match, entry must succeed and the entire receiver starts fresh
+at the configured `entryTick`. -/
 theorem installed_evidence (b : Boundaries) (p actual : Package) (request : Option Mode)
-    {serial : Nat} (r : Receiver p)
-    (ok : install b p actual request serial = some r) :
+    {serial entryTick : Nat} (r : Receiver p)
+    (ok : install b p actual request serial entryTick = some r) :
     p = actual ∧ b.fresh p.memory.readerRegion serial = true ∧
     boundaryChecks p b = true ∧ (selectMode p.locked request).isSome = true ∧
-    qualified p = true ∧ r = { instanceId := serial } := by
+    qualified p = true ∧
+    r = { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } := by
   unfold install at ok
   split at ok
   · cases ok
@@ -416,11 +419,12 @@ structure Guarantee (p : Package) (request : Option Mode) (state : Receiver p)
   /-- The configured reaction budget fits. -/
   reaction : reactionFits p.timing p.budget = true
 
-/-- Any mixed trace from installation preserves accounting and bounds the next operation. -/
+/-- Any mixed trace from installation preserves accounting and bounds the next operation,
+for any startup `entryTick`. -/
 theorem freedom_from_interference (b : Boundaries) (p actual : Package) (request : Option Mode)
-    {serial : Nat}
+    {serial entryTick : Nat}
     (r : Receiver p) (xs : List Input) (x : Input)
-    (ok : install b p actual request serial = some r) :
+    (ok : install b p actual request serial entryTick = some r) :
     Guarantee p request (run p r xs) x := by
   obtain ⟨_, _, _, hSel, ready, rfl⟩ := installed_evidence _ _ _ _ _ ok
   simp only [qualified, Bool.and_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at ready
@@ -439,12 +443,25 @@ theorem freedom_from_interference (b : Boundaries) (p actual : Package) (request
   · intro path hp other hq o rel ne resource occupied
     exact release_disjoint _ _ _ _ iso hp hq rel ne _ occupied
   · exact step_history_bounded p _ x
-      (run_history_bounded p { instanceId := serial } xs
+      (run_history_bounded p
+        { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } xs
         ⟨rfl, by simp [Wires.Replay.Bounded]⟩)
-  · exact (run_binding p (run p { instanceId := serial } xs) [x]
-      (run_binding p { instanceId := serial } xs rfl).1).1
-  · exact run_balanced p (run p { instanceId := serial } xs) [x]
-      (run_balanced p { instanceId := serial } xs (fun _ => by simp [balanced]))
+  · exact (run_binding p
+      (run p
+        { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } xs) [x]
+      (run_binding p
+        { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } xs rfl).1).1
+  · exact run_balanced p
+      (run p
+        { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } xs) [x]
+      (run_balanced p
+        { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } xs
+        (fun _ => by simp [balanced]))
   · apply Nat.le_trans (bounded_step p _ _).2
     apply Nat.le_trans limit
     unfold reactionFits at fit
@@ -593,8 +610,9 @@ theorem observed_cost (p : Package) (s : Receiver p) (x : Input) :
 
 /-- Typed installation preserves the success projection of `install`. -/
 theorem install_checked_to_option (b : Boundaries) (p actual : Package) (request : Option Mode)
-    (serial : Nat) :
-    (installChecked b p actual request serial).toOption = install b p actual request serial := by
+    (serial : Nat) (entryTick : Nat := 0) :
+    (installChecked b p actual request serial entryTick).toOption =
+      install b p actual request serial entryTick := by
   unfold installChecked install
   by_cases hp : p = actual
   · subst hp
@@ -1422,11 +1440,12 @@ theorem installChecked_locked_image_mode (b : Boundaries) (p actual : Package) (
 /-- A successful checked installation passed mode selection, deadline validation and
 qualification. -/
 theorem installChecked_ok_gates (b : Boundaries) (p actual : Package) (request : Option Mode)
-    (serial : Nat) (r : Receiver p) (ok : installChecked b p actual request serial = .ok r) :
+    (serial : Nat) (r : Receiver p) {entryTick : Nat}
+    (ok : installChecked b p actual request serial entryTick = .ok r) :
     (selectMode p.locked request).isSome = true ∧ deadlineError p.timing = none ∧
       qualified p = true := by
-  have hInst : install b p actual request serial = some r := by
-    rw [← install_checked_to_option, ok]; rfl
+  have hInst : install b p actual request serial entryTick = some r := by
+    rw [← install_checked_to_option b p actual request serial entryTick, ok]; rfl
   obtain ⟨_, _, _, hSel, hQual, _⟩ := installed_evidence b p actual request r hInst
   exact ⟨hSel, (qualified_implies_bounds p hQual).2.2.1, hQual⟩
 
@@ -1716,5 +1735,77 @@ theorem p4x10_two_report_quiescence (b : Boundaries) (p actual : Package) (reque
     rw [same]
     simp [o2, inst2, b1.2.2.1, s0]
   simp [reinstallChecked, serial3, acq3, empty, free, inst3]
+
+/-! ## Nonzero startup entry clocks (`entryTick`) -/
+
+/-- `install` initializes the receiver's monitor origin, current tick, last boundary, and
+last actual tick to the configured `entryTick`, supporting nonzero runtime startup clocks. -/
+theorem install_entryTick (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (serial entryTick : Nat) (r : Receiver p)
+    (ok : install b p actual request serial entryTick = some r) :
+    r.instanceId = serial ∧ r.monitor = enterMonitor entryTick ∧
+    r.monitor.origin = entryTick ∧ r.monitor.now = entryTick ∧
+    r.lastBoundary = entryTick ∧ r.lastActual = entryTick := by
+  unfold install at ok
+  split at ok
+  · cases ok; simp [enterMonitor]
+  · cases ok
+
+/-- `installChecked` initializes the receiver's monitor and boundary clocks to `entryTick`. -/
+theorem installChecked_eq_receiver (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (serial entryTick : Nat) (r : Receiver p)
+    (ok : installChecked b p actual request serial entryTick = .ok r) :
+    r = { instanceId := serial, monitor := enterMonitor entryTick,
+          lastBoundary := entryTick, lastActual := entryTick } := by
+  have hInst : install b p actual request serial entryTick = some r := by
+    rw [← install_checked_to_option b p actual request serial entryTick, ok]; rfl
+  exact (installed_evidence b p actual request r hInst).2.2.2.2.2
+
+/-- `installChecked` initializes the receiver's monitor and boundary clocks to `entryTick`. -/
+theorem installChecked_entryTick (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (serial entryTick : Nat) (r : Receiver p)
+    (ok : installChecked b p actual request serial entryTick = .ok r) :
+    r.instanceId = serial ∧ r.monitor = enterMonitor entryTick ∧
+    r.monitor.origin = entryTick ∧ r.monitor.now = entryTick ∧
+    r.lastBoundary = entryTick ∧ r.lastActual = entryTick := by
+  have hr := installChecked_eq_receiver b p actual request serial entryTick r ok
+  subst hr
+  simp [enterMonitor]
+
+/-- `reinstallChecked` forwards `entryTick` into `installChecked`. -/
+theorem reinstallChecked_entryTick (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior : Receiver p) (entryTick : Nat) (r : Receiver p)
+    (ok : reinstallChecked b p actual request prior entryTick = .ok r) :
+    r.instanceId = prior.instanceId + 1 ∧ r.monitor = enterMonitor entryTick ∧
+    r.monitor.origin = entryTick ∧ r.monitor.now = entryTick ∧
+    r.lastBoundary = entryTick ∧ r.lastActual = entryTick := by
+  unfold reinstallChecked at ok
+  split at ok
+  · contradiction
+  · exact installChecked_entryTick b p actual request (prior.instanceId + 1) entryTick r ok
+
+/-- `reinstall` forwards `entryTick` into `install`. -/
+theorem reinstall_entryTick (b : Boundaries) (p actual : Package) (request : Option Mode)
+    (prior : Receiver p) (entryTick : Nat) (r : Receiver p)
+    (ok : reinstall b p actual request prior entryTick = some r) :
+    r.instanceId = prior.instanceId + 1 ∧ r.monitor = enterMonitor entryTick ∧
+    r.monitor.origin = entryTick ∧ r.monitor.now = entryTick ∧
+    r.lastBoundary = entryTick ∧ r.lastActual = entryTick := by
+  unfold reinstall at ok
+  split at ok
+  · exact install_entryTick b p actual request (prior.instanceId + 1) entryTick r ok
+  · contradiction
+
+/-- A service probe at `entryTick` (zero elapsed gap from a nonzero startup clock) never
+records a spurious deadline miss. -/
+theorem nonzero_entryTick_no_spurious_miss (b : Boundaries) (p actual : Package)
+    (request : Option Mode) (serial entryTick : Nat) (r : Receiver p)
+    (ok : installChecked b p actual request serial entryTick = .ok r) :
+    (stepTimely p r (.observe (.service entryTick))).next.monitor.count.value = 0 := by
+  have hr := installChecked_eq_receiver b p actual request serial entryTick r ok
+  subst hr
+  simp [stepTimely, planStepTimely, planStep, Plan.emitted, Movement.boundary,
+    commitTimely, trackTimely, track, updateReports, applyUpdate, move, enterMonitor,
+    monitorStep, checkGap, missed]
 
 end UPProtocol.Safety

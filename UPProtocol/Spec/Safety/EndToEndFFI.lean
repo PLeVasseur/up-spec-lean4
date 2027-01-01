@@ -257,7 +257,8 @@ inductive Observation where
   recording an arrival. -/
   | service (stamp : Nat)
 
-/-- All traces start with the entry gap at relative tick zero. -/
+/-- Installed receiver state; traces start at the configured `entryTick` (defaulting to
+relative tick zero). -/
 structure Receiver (p : Package) where
   /-- Installation serial allocated independently of the sender incarnation. -/
   instanceId : Nat
@@ -306,9 +307,10 @@ inductive InstallError where
   deriving DecidableEq
 
 /-- Typed checked installation returning exact `InstallError` diagnostics instead of
-erasing refusals to `none`. -/
+erasing refusals to `none`. Optional `entryTick` initializes the monotonic monitor and
+boundary clocks at nonzero runtime startup epochs (default `0`). -/
 def installChecked (b : Boundaries) (p actual : Package) (request : Option Mode)
-    (serial : Nat) : Except InstallError (Receiver p) :=
+    (serial : Nat) (entryTick : Nat := 0) : Except InstallError (Receiver p) :=
   if p ≠ actual then .error .packageMismatch
   else if !b.fresh p.memory.readerRegion serial then
     .error (.staleSerial p.memory.readerRegion serial)
@@ -325,32 +327,43 @@ def installChecked (b : Boundaries) (p actual : Package) (request : Option Mode)
           | some de => .error (.deadlineRefused de)
           | none =>
             if !qualified p then .error .notQualified
-            else .ok { instanceId := serial }
+            else .ok {
+              instanceId := serial,
+              monitor := enterMonitor entryTick,
+              lastBoundary := entryTick,
+              lastActual := entryTick }
 
 /-- Initialization consumes an externally fresh serial for this pool (Boolean/Option
-projection of `installChecked`). -/
-def install (b : Boundaries) (p actual : Package) (request : Option Mode) (serial : Nat) :
-    Option (Receiver p) :=
+projection of `installChecked`). Optional `entryTick` initializes the monitor and boundary
+clocks at nonzero startup epochs (default `0`). -/
+def install (b : Boundaries) (p actual : Package) (request : Option Mode) (serial : Nat)
+    (entryTick : Nat := 0) : Option (Receiver p) :=
   if p = actual ∧ b.fresh p.memory.readerRegion serial ∧ boundaryChecks p b ∧
       (selectMode p.locked request).isSome ∧ qualified p then
-    some { instanceId := serial }
+    some {
+      instanceId := serial,
+      monitor := enterMonitor entryTick,
+      lastBoundary := entryTick,
+      lastActual := entryTick }
   else none
 
-/-- Typed checked reinstallation preserving non-quiescent recovery causes. -/
+/-- Typed checked reinstallation preserving non-quiescent recovery causes. Optional
+`entryTick` initializes the reinstalled monitor and boundary clocks (default `0`). -/
 def reinstallChecked (b : Boundaries) (p actual : Package) (request : Option Mode)
-    (prior : Receiver p) : Except InstallError (Receiver p) :=
+    (prior : Receiver p) (entryTick : Nat := 0) : Except InstallError (Receiver p) :=
   if prior.binding.queued.isSome || prior.monitor.serial != prior.binding.acquired ||
       !(List.range p.slots).all (fun i => (prior.cells i).stage == .free) then
     .error (.reinstallNotQuiescent prior.binding.queued.isSome)
-  else installChecked b p actual request (prior.instanceId + 1)
+  else installChecked b p actual request (prior.instanceId + 1) entryTick
 
 /-- Same-backing restart waits for the queue, owners and all reports. Each queue
-acquisition must have advanced the monitor once before the new installation starts. -/
+acquisition must have advanced the monitor once before the new installation starts.
+Optional `entryTick` initializes the reinstalled monitor and boundary clocks (default `0`). -/
 def reinstall (b : Boundaries) (p actual : Package) (request : Option Mode)
-    (prior : Receiver p) : Option (Receiver p) :=
+    (prior : Receiver p) (entryTick : Nat := 0) : Option (Receiver p) :=
   if prior.binding.sample.isNone && prior.monitor.serial == prior.binding.acquired &&
       (List.range p.slots).all (fun i => (prior.cells i).stage == .free) then
-    install b p actual request (prior.instanceId + 1)
+    install b p actual request (prior.instanceId + 1) entryTick
   else none
 
 /-- Evidence supplied when a frame actually reaches this queue. -/

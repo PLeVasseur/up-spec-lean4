@@ -286,7 +286,7 @@ def screenRequest (t : Rpc.RustTable) : RequestInput → Option (Bytes × Option
     | .integrity .undeclaredID => some (a.payload, some invalidRow)
     | _ => none
   | .native ctx a f op copy live => do
-    let tr := Native.transitionChecked ctx (.ingress t) a f none op none none copy live
+    let tr := Native.transition ctx (.ingress t) a f none op none none copy live
     guard (tr.report.probes.wireInvocations = 1)
     let bs ← match a.path with
       | .direct _ => some f.packet.bytes

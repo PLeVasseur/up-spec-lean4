@@ -276,7 +276,7 @@ native request if the profile stopped before the wire. -/
 theorem prewire_no_tag (r : BoundResponder) (t : Rpc.RustTable) (ctx : Native.ProfileContext)
     (a : Native.Agreement) (f : Native.Frame) (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger)
-    (stop : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (stop : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 0) :
     checkRequest r t (.native ctx a f op copy live) = none ∧
       ∀ bs row, ¬ CheckedRequest r t (.native ctx a f op copy live) bs row := by
@@ -298,7 +298,7 @@ theorem wrong_encoding_no_tag (r : BoundResponder) (t : Rpc.RustTable)
   apply (prewire_no_tag r t ctx a f op copy live ?_).1
   cases hm : member t.table.plan f.packet.sender <;> cases ht : op () <;>
     cases he : f.packet.present <;>
-      simp [Native.transitionChecked, Rpc.screen, hm, ht, Native.encodingExit, he, wrong,
+      simp [Native.transition, Rpc.screen, hm, ht, Native.encodingExit, he, wrong,
         Native.profileReject]
 
 -- Accept an actual protected request, then send a reply with a distinct server ID.
@@ -690,7 +690,7 @@ theorem screenRequest_native_wire_invocations_ne_one (t : Rpc.RustTable)
     (ctx : Native.ProfileContext) (a : Native.Agreement) (f : Native.Frame)
     (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger)
-    (hNe : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hNe : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations ≠ 1) :
     screenRequest t (.native ctx a f op copy live) = none := by
   simp [screenRequest, guard, hNe]
@@ -702,9 +702,9 @@ theorem screenRequest_native_direct_ok (t : Rpc.RustTable)
     (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (hPath : a.path = .direct tr0)
-    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hWire : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 1)
-    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hOut : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.outcome =
       .ok .requestValue) :
     screenRequest t (.native ctx a f op copy live) = some (f.packet.bytes, none) := by
@@ -717,9 +717,9 @@ theorem screenRequest_native_wire_undeclared_id (t : Rpc.RustTable)
     (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (hPath : a.path = .direct tr0)
-    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hWire : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 1)
-    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hOut : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.outcome =
       .error (.wire .undeclaredID)) :
     screenRequest t (.native ctx a f op copy live) =
@@ -734,9 +734,9 @@ theorem screenRequest_native_wire_other_none (t : Rpc.RustTable)
     (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (fault : Fault) (hNe : fault ≠ .undeclaredID)
     (hPath : a.path = .direct tr0)
-    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hWire : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 1)
-    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hOut : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.outcome =
       .error (.wire fault)) :
     screenRequest t (.native ctx a f op copy live) = none := by
@@ -753,9 +753,9 @@ theorem screenRequest_native_replay_refusal (t : Rpc.RustTable)
     (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger) (tr0 : Native.Trust)
     (why : Replay.Cause) (hPath : a.path = .direct tr0)
-    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hWire : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 1)
-    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hOut : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.outcome =
       .error (.replay why)) :
     let id := field f.packet.bytes 0 4
@@ -788,11 +788,11 @@ theorem screenRequest_native_copy_ok (t : Rpc.RustTable)
     (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger) (dst cap : Nat) (pr rf : Bool)
     (img : Native.Image) (hPath : a.path = .copy dst cap pr rf)
-    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hWire : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 1)
-    (hImg : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hImg : (Native.transition ctx (.ingress t) a f none op none none
       copy live).image = some img)
-    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hOut : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.outcome =
       .ok .requestValue) :
     screenRequest t (.native ctx a f op copy live) = some (img.image, none) := by
@@ -805,11 +805,11 @@ theorem screenRequest_native_copy_wire_undeclared_id (t : Rpc.RustTable)
     (op : Unit → Bool) (copy : Native.CopyObservation)
     (live : UPProtocol.Wires.Native.DestinationLedger) (dst cap : Nat) (pr rf : Bool)
     (img : Native.Image) (hPath : a.path = .copy dst cap pr rf)
-    (hWire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hWire : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.probes.wireInvocations = 1)
-    (hImg : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hImg : (Native.transition ctx (.ingress t) a f none op none none
       copy live).image = some img)
-    (hOut : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    (hOut : (Native.transition ctx (.ingress t) a f none op none none
       copy live).report.outcome =
       .error (.wire .undeclaredID)) :
     screenRequest t (.native ctx a f op copy live) =
@@ -828,7 +828,7 @@ theorem screenRequest_native_destination_held (t : Rpc.RustTable)
     (path : a.path = .copy d cap res st)
     (held : UPProtocol.Wires.Native.destinationFree live (d, cap) = false) :
     screenRequest t (.native ctx a f op copy live) = none := by
-  have z := Native.transitionChecked_destination_held ctx (.ingress t) a f none op none none copy
+  have z := Native.transition_destination_held ctx (.ingress t) a f none op none none copy
     live path held
   simp [screenRequest, path, z.1]
 
@@ -841,17 +841,17 @@ theorem screenRequest_native_peer_refused (t : Rpc.RustTable)
     (value : Native.precheck ctx (.ingress t) a f = .ok .value)
     (peer : ctx.peerWriter.any (UPProtocol.Wires.Native.matchesWriter a) = false) :
     screenRequest t (.native ctx a f op copy live) = none := by
-  have z := Native.transitionChecked_peer_refused ctx (.ingress t) a f none op none none copy
+  have z := Native.transition_peer_refused ctx (.ingress t) a f none op none none copy
     live value peer
   cases hp : a.path with
   | copy d cap res st => simp [screenRequest, hp, z.1]
   | direct tr =>
-    have wire : (Native.transitionChecked ctx (.ingress t) a f none op none none
+    have wire : (Native.transition ctx (.ingress t) a f none op none none
         copy live).report.probes.wireInvocations ≠ 1 := by
       by_cases hm : member t.table.plan f.packet.sender = true <;>
       by_cases ht : op () = true <;>
       by_cases he : Native.encodingExit a f.packet = .matched <;>
-      simp_all [Native.transitionChecked, UPProtocol.Wires.Rpc.screen, Native.admitFrameChecked,
+      simp_all [Native.transition, UPProtocol.Wires.Rpc.screen, Native.admitFrame,
         Native.peerRefusal, Native.profileReject]
     simp [screenRequest, guard, wire]
 

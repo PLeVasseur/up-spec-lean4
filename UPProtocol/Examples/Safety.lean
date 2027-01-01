@@ -1044,6 +1044,22 @@ theorem h3_01_emission_order_kept :
       late.next.monitor = r0.monitor := by
   decide +kernel
 
+-- Nonzero startup entry clocks (`t0 ∈ {0, 1e3, 1e9, 1.8e12}`): `install`, `installChecked`,
+-- and `reinstallChecked` initialize `monitor`, `lastBoundary`, and `lastActual` at `t0`, so a
+-- timely offer + service at `t0 + 10` records zero spurious misses.
+private def nonzeroEpochs : List Nat := [0, 1000, 1000000000, 1800000000000]
+
+#guard nonzeroEpochs.all fun t0 =>
+  match installChecked platform pkg pkg (some .locked) 1 t0 with
+  | .ok r0 =>
+    let offered := (stepTimely pkg r0 (.offer pkg.writer rawEnvelope none ⟨t0 + 10, 1, 0⟩)).next
+    let serviced := (stepTimely pkg offered (.observe (.service (t0 + 10)))).next
+    r0.monitor == enterMonitor t0 && r0.lastBoundary == t0 && r0.lastActual == t0 &&
+      serviced.monitor.count.value == 0 && serviced.lastBoundary == t0 + 10 &&
+      (reinstallChecked platform pkg pkg (some .locked) r0 (t0 + 50)).toOption.any fun r1 =>
+        r1.instanceId == 2 && r1.monitor.origin == t0 + 50 && r1.lastActual == t0 + 50
+  | .error _ => false
+
 end HammerFixB
 
 end UPProtocol.Safety
