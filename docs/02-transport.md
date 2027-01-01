@@ -361,7 +361,7 @@ requires a valid predecessor for each step.
 These are atomic interleaving results. Ledger validity alone cannot establish
 route-wide selection, rollback of every failed acquisition or eventual scheduling.
 Endpoint mappings, allocator overhead, activation resources, ABI and the iceoryx2
-0.9.3 release pin require external evidence.
+0.11.0 release pin require external evidence.
 
 ## SOME/IP
 

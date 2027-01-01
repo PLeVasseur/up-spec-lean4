@@ -1878,7 +1878,7 @@ theorem channel_coherent (ch : BoundChannel) : ch.limits.coherent = true := by
 
 /-- A complete record for another release cannot substantiate the pinned profile. -/
 theorem wrong_release_no_claim (e : ReleaseEvidence) (r : Limits) (h : Handle)
-    (wrong : e.label ≠ "0.9.3") : profileClaim e r h = false := by
+    (wrong : e.label ≠ "0.11.0") : profileClaim e r h = false := by
   simp [profileClaim, wrong]
 
 /-- Binding a route requires exact extent agreement, coherent width and sufficient

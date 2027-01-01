@@ -744,6 +744,54 @@ theorem sink_property (m : Message) :
     simp [properties, property, h]
     rintro a b (⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩|⟨_, rfl⟩) <;> decide
 
+private theorem varIntSize_mono {a b : Nat} (h : a ≤ b) : varIntSize a ≤ varIntSize b := by
+  unfold varIntSize
+  repeat' split
+  all_goals omega
+
+private theorem mqttPropertyBytes_base_le (m : Message) (hasPfi : Bool) :
+    mqttPropertyBytes m false ≤ mqttPropertyBytes m hasPfi := by
+  cases hasPfi <;> simp [mqttPropertyBytes]
+
+private theorem mqttRemainingLength_base_le (name : String) (remote : Bool) (m : Message)
+    (qos : Nat) (hasPfi : Bool) :
+    mqttRemainingLength name remote m 0 false ≤ mqttRemainingLength name remote m qos hasPfi := by
+  unfold mqttRemainingLength
+  have hp := mqttPropertyBytes_base_le m hasPfi
+  have hv := varIntSize_mono hp
+  split <;> simp <;> omega
+
+private theorem mqttWireOk_implies_base (name : String) (remote : Bool) (m : Message)
+    (qos : Nat) (hasPfi : Bool) (h : mqttWireOk name remote m qos hasPfi = true) :
+    mqttWireOk name remote m 0 false = true := by
+  simp only [mqttWireOk, Bool.and_eq_true, decide_eq_true_eq] at h ⊢
+  refine ⟨⟨⟨⟨⟨by decide, h.1.1.1.1.2⟩, h.1.1.1.2⟩, h.1.1.2⟩, h.1.2⟩, ?_⟩
+  exact Nat.le_trans (mqttRemainingLength_base_le name remote m qos hasPfi) h.2
+
+private theorem mqttDomain_implies_base (name : String) (remote : Bool) (m : Message)
+    (qos : Nat) (hasPfi : Bool) (h : mqttDomain name remote m qos hasPfi = true) :
+    mqttDomain name remote m 0 false = true := by
+  simp only [mqttDomain, Bool.and_eq_true] at h ⊢
+  exact ⟨h.1, mqttWireOk_implies_base name remote m qos hasPfi h.2⟩
+
+private theorem mqttWireOk_false_of_base (name : String) (remote : Bool) (m : Message)
+    (qos : Nat) (hasPfi : Bool) (h : mqttWireOk name remote m 0 false = false) :
+    mqttWireOk name remote m qos hasPfi = false := by
+  cases hq : mqttWireOk name remote m qos hasPfi with
+  | false => rfl
+  | true =>
+    have hb := mqttWireOk_implies_base name remote m qos hasPfi hq
+    simp [h] at hb
+
+private theorem mqttDomain_false_of_base (name : String) (remote : Bool) (m : Message)
+    (qos : Nat) (hasPfi : Bool) (h : mqttDomain name remote m 0 false = false) :
+    mqttDomain name remote m qos hasPfi = false := by
+  cases hq : mqttDomain name remote m qos hasPfi with
+  | false => rfl
+  | true =>
+    have hb := mqttDomain_implies_base name remote m qos hasPfi hq
+    simp [h] at hb
+
 /-- Packet construction succeeds only inside the shared domain test. -/
 theorem mqtt_domain (name : String) (remote : Bool) (m : Message) (p : Packet)
     (ok : mqtt name remote m = .ok p) : mqttDomain name remote m := by
@@ -766,7 +814,9 @@ theorem gate_mqtt_domain (c : Config) (m : Message) (local_ : c.mapping = .mqttL
     · split at ok
       · cases ok
       · rename_i _ _ h
-        simpa [image] using h
+        have hd : mqttDomain c.emissionName false m c.mqttQos c.mqttHasPfi = true := by
+          simpa [image] using h
+        exact mqttDomain_implies_base c.emissionName false m c.mqttQos c.mqttHasPfi hd
 
 /-- The remote MQTT gate uses the same D2D domain test as packet
 construction, guaranteeing original sink eligibility. -/
@@ -782,7 +832,9 @@ theorem gate_mqtt_remote_domain (c : Config) (m : Message) (remote : c.mapping =
     · split at ok
       · cases ok
       · rename_i _ _ h
-        have hd : mqttDomain c.emissionName true m = true := by simpa [image] using h
+        have hdq : mqttDomain c.emissionName true m c.mqttQos c.mqttHasPfi = true := by
+          simpa [image] using h
+        have hd := mqttDomain_implies_base c.emissionName true m c.mqttQos c.mqttHasPfi hdq
         refine ⟨hd, ?_⟩
         simp only [mqttDomain, Bool.and_eq_true, Bool.or_eq_true] at hd
         simpa using hd.1.1.1
@@ -797,8 +849,9 @@ theorem forbidden_authority_refused (c : Config) (m : Message) (ok : m.valid)
     gate c m = some .domain ∧ (match mqtt c.emissionName false m with
       | .error code => some code
       | .ok _ => none) = some .outOfRange := by
+  have badq := mqttDomain_false_of_base c.emissionName false m c.mqttQos c.mqttHasPfi bad
   constructor
-  · simp [gate, ok, local_, image, bad]
+  · simp [gate, ok, local_, image, badq]
   · simp [mqtt, ok, bad]
 
 /-- A valid message whose emitted MQTT 5 authority segment (`a ∈ mqttAuthorities`) contains a
@@ -819,8 +872,9 @@ theorem emitted_forbidden_authority_refused (c : Config) (remote : Bool) (m : Me
     exact ⟨a, hmem, by simp [hforb]⟩
   have hdom : mqttDomain c.emissionName remote m = false := by
     simp [mqttDomain, hall]
-  have hImg : image c.mapping m c.emissionName = false := by
-    cases remote <;> simp [hmap, image, hdom]
+  have hdomq := mqttDomain_false_of_base c.emissionName remote m c.mqttQos c.mqttHasPfi hdom
+  have hImg : image c.mapping m c.emissionName c.mqttQos c.mqttHasPfi = false := by
+    cases remote <;> simp [hmap, image, hdomq]
   constructor
   · unfold gate
     simp [ok, noEarly, hImg]
@@ -859,7 +913,7 @@ theorem mqtt_packet_wire_ok (name : String) (remote : Bool) (m : Message) (p : P
   split at ok; · cases ok
   cases ok
   simp only [mqttDomain, mqttWireOk, Bool.and_eq_true, decide_eq_true_eq] at hd
-  exact ⟨hd.2.1.1.1.1, hd.2.1.1.1.2, hd.2.2⟩
+  exact ⟨hd.2.1.1.1.1.2, hd.2.1.1.1.2, hd.2.2⟩
 
 /-- A valid message violating a fixed MQTT 5 wire limit (for example a `token` containing
 `U+0000` or longer than `65,535` bytes) lies outside the intrinsic domain: the gate refuses it at
@@ -867,25 +921,28 @@ step 3 with the domain refusal (`OutOfRange`) and the mapping constructs no pack
 theorem mqtt_wire_limits_out_of_range (c : Config) (m : Message) (ok : m.valid)
     (local_ : c.mapping = .mqttLocal) (bad : mqttWireOk c.emissionName false m = false) :
     gate c m = some .domain ∧ mqtt c.emissionName false m = .error .outOfRange := by
+  have badq := mqttWireOk_false_of_base c.emissionName false m c.mqttQos c.mqttHasPfi bad
   have hd : mqttDomain c.emissionName false m = false := by simp [mqttDomain, bad]
-  exact ⟨by simp [gate, ok, local_, image, hd], by simp [mqtt, ok, hd]⟩
+  have hdq : mqttDomain c.emissionName false m c.mqttQos c.mqttHasPfi = false := by
+    simp [mqttDomain, badq]
+  exact ⟨by simp [gate, ok, local_, image, hdq], by simp [mqtt, ok, hd]⟩
 
 /-- After validation, any earlier contractual check, intrinsic MQTT domain checks and sender
-authorization pass, a message whose total encoded QoS 0 packet size (`mqttPacketSize`) exceeds
-the broker-negotiated `maxPacketBytes` ceiling fails at Classic step 4 with `.negotiated`
-(`ResourceExhausted`), independently of payload `maxBytes`
+authorization pass, a message whose total encoded packet size (`mqttPacketSize` at the configured
+`mqttQos` and `mqttHasPfi`) exceeds the broker-negotiated `maxPacketBytes` ceiling fails at
+Classic step 4 with `.negotiated` (`ResourceExhausted`), independently of payload `maxBytes`
 (`dsn~up-transport-mqtt5-attributes-mapping~6`, `dsn~utransport-send-refusal-order~1`). -/
 theorem mqtt_packet_limit_step4 (c : Config) (remote : Bool) (m : Message) (lim : Nat)
     (ok : m.valid)
     (hmap : c.mapping = if remote then .mqttRemote else .mqttLocal)
     (noEarly : (c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone) = false)
-    (inDom : mqttDomain c.emissionName remote m = true)
+    (inDom : mqttDomain c.emissionName remote m c.mqttQos c.mqttHasPfi = true)
     (authOk : c.senders.any
       (fun names => !names.contains (resolveAuthority c m.source.authority)) = false)
     (hlim : c.maxPacketBytes = some lim)
-    (over : mqttPacketSize c.emissionName remote m > lim) :
+    (over : mqttPacketSize c.emissionName remote m c.mqttQos c.mqttHasPfi > lim) :
     gate c m = some .negotiated := by
-  have hImg : image c.mapping m c.emissionName = true := by
+  have hImg : image c.mapping m c.emissionName c.mqttQos c.mqttHasPfi = true := by
     cases remote <;> simp [hmap, image, inDom]
   have hExc : exceedsMqttPacketLimit c m = true := by
     cases remote
@@ -905,8 +962,10 @@ theorem mqtt_fixed_limit_precedes_packet_limit (c : Config) (remote : Bool) (m :
     (noEarly : (c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone) = false)
     (badWire : mqttWireOk c.emissionName remote m = false) :
     gate c m = some .domain := by
-  have hdom : mqttDomain c.emissionName remote m = false := by simp [mqttDomain, badWire]
-  have hImg : image c.mapping m c.emissionName = false := by
+  have badq := mqttWireOk_false_of_base c.emissionName remote m c.mqttQos c.mqttHasPfi badWire
+  have hdom : mqttDomain c.emissionName remote m c.mqttQos c.mqttHasPfi = false := by
+    simp [mqttDomain, badq]
+  have hImg : image c.mapping m c.emissionName c.mqttQos c.mqttHasPfi = false := by
     cases remote <;> simp [hmap, image, hdom]
   unfold gate
   simp [ok, noEarly, hImg]
@@ -921,7 +980,10 @@ theorem hostNameOkFor_implies_hostNameOk (p : Mapping) (s : String)
   | mqttLocal | mqttRemote =>
     simp only [hostNameOkFor, mqttHostOk, Bool.and_eq_true] at ok
     exact ok.1.1
-  | zenoh | iceoryx =>
+  | zenoh =>
+    simp only [hostNameOkFor, zenohHostOk, Bool.and_eq_true] at ok
+    exact ok.1
+  | iceoryx =>
     simpa [hostNameOkFor] using ok
 
 /-- Setup with a segmented mapping supplies a binding-checked emission host (`hostNameOkFor`). -/
@@ -932,7 +994,7 @@ theorem configured_host_checked (c d : Config) (ok : configure c = some d)
   · rename_i h
     cases ok
     simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at h
-    rcases h.2 with h2 | h2
+    rcases h.1.2 with h2 | h2
     · simp [seg] at h2
     · cases hn : c.hostName with
       | none => simp [hn] at h2
@@ -1009,10 +1071,24 @@ theorem ipvfuture_binding_isolation
       (configure { mapping := .mqttRemote, hostName := some lit }).isNone = true := by
   have hok : hostNameOk "[v1.a+b]" = true := by simp [hostNameOk, hHost]
   have hforb : "[v1.a+b]".toList.any mqttForbidden = true := by decide
+  have hzforb : "[v1.a+b]".toList.any zenohForbidden = false := by decide
   have hmqtt : mqttHostOk "[v1.a+b]" = false := by
     simp only [mqttHostOk, hok, hforb, Bool.not_true, Bool.and_false, Bool.false_and]
-  simp [configure, Mapping.segmented, hostNameOkFor, hok, hmqtt, Option.guard, Option.isSome,
-    Option.isNone, Option.any]
+  have hzen : zenohHostOk "[v1.a+b]" = true := by
+    simp only [zenohHostOk, hok, hzforb, Bool.not_false, Bool.and_true]
+  simp [configure, Mapping.segmented, hostNameOkFor, hok, hmqtt, hzen, Option.guard,
+    Option.isSome, Option.isNone, Option.any]
+
+/-- Any authority containing a Zenoh key-expression operator (`/*$?#{}` — including IPvFuture
+literals carrying `$` or `*`) is rejected consistently by `hostNameOkFor .zenoh`, `configure`,
+and `Broker.zenohHostOk`. -/
+theorem zenoh_operator_authority_rejected (s : String) (hforb : s.toList.any zenohForbidden = true) :
+    zenohHostOk s = false ∧ hostNameOkFor .zenoh s = false ∧
+      Broker.zenohHostOk s = false ∧
+      configure { mapping := .zenoh, hostName := some s } = none := by
+  have hz : zenohHostOk s = false := by simp [zenohHostOk, hforb]
+  refine ⟨hz, hz, hz, ?_⟩
+  simp [configure, Mapping.segmented, hostNameOkFor, Option.guard, hz]
 
 /-- The optional omitted-sink matching name never influences admission or emission: the gate
 only reads the separate emission host. -/
@@ -2003,7 +2079,7 @@ theorem shape_required (p k : List String) (n c : Nat) (bad : p.length ≠ 11) :
 
 /-- Delimiter injection cannot pass the literal host gate. -/
 theorem literal_host (s : String) (h : zenohHostOk s) : hostNameOk s = true := by
-  simp [zenohHostOk] at h
+  simp [zenohHostOk, Classic.zenohHostOk] at h
   exact h.1
 
 /-- Cancellation is independent of available capacity. -/
@@ -2149,6 +2225,47 @@ theorem measured_bounds (p : Packet) (q : Nat) (id pfi : Option Nat) (limit back
       contradiction
   unfold packetExtent at h
   exact bounds _ _ _ h
+
+/-- For every packet emitted by `Classic.mqtt`, `Broker.packetExtent` measures the exact same
+total encoded byte count as `Classic.mqttPacketSize` at `(qos, pfi.isSome)` — accounting for
+both QoS 1/2 Packet Identifiers (`+2` bytes) and Payload Format Indicator (`+2` property bytes). -/
+theorem packetExtent_eq_mqttPacketSize (name : String) (remote : Bool) (m : Message)
+    (p : Packet) (qos : Nat) (pid pfi : Option Nat) (limit backing n : Nat)
+    (hEmit : mqtt name remote m = .ok p)
+    (hExt : packetExtent p qos pid pfi limit backing = some n) :
+    n = mqttPacketSize name remote m qos pfi.isSome := by
+  have extract (ok1 ok2 : Bool) (sz : Nat)
+      (h : (do guard ok1; guard ok2; return sz : Option Nat) = some n) : n = sz := by
+    by_cases h1 : ok1
+    · simp [guard, h1] at h
+      split at h
+      · cases h; rfl
+      · contradiction
+    · simp [guard, h1] at h
+      contradiction
+  unfold mqtt at hEmit
+  split at hEmit; · cases hEmit
+  split at hEmit; · cases hEmit
+  cases hEmit
+  unfold packetExtent at hExt
+  have hsz := extract _ _ _ hExt
+  simpa [mqttPacketSize, mqttRemainingLength, mqttPropertyBytes,
+    Option.isSome_map, Option.map_map, Function.comp_def] using hsz
+
+/-- Whenever `Classic.mqttPacketSize` at `(qos, pfi.isSome)` exceeds `limit`, `Broker.packetExtent`
+also rejects the emitted packet (`none`), closing the QoS 1/2 + PFI size gap between
+`Classic.gate` and `Broker.prepareWrite`. -/
+theorem packetExtent_none_of_gt_mqttPacketSize (name : String) (remote : Bool) (m : Message)
+    (p : Packet) (qos : Nat) (pid pfi : Option Nat) (limit backing : Nat)
+    (hEmit : mqtt name remote m = .ok p)
+    (over : mqttPacketSize name remote m qos pfi.isSome > limit) :
+    packetExtent p qos pid pfi limit backing = none := by
+  cases h : packetExtent p qos pid pfi limit backing with
+  | none => rfl
+  | some n =>
+    have heq := packetExtent_eq_mqttPacketSize name remote m p qos pid pfi limit backing n hEmit h
+    have hb := (measured_bounds p qos pid pfi limit backing n h).1
+    omega
 
 /-- A receiver may observe replacement only if all three loan requirements are present. -/
 theorem slab_requirements (a b : Bytes) (n k cap : Nat) (p t l : Bool)

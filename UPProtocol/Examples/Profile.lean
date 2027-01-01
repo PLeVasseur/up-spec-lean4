@@ -1865,7 +1865,7 @@ section LifetimeAndCapacityChecks
 -- never carries the profile claim. A 32-bit width set by structure update keeps the 64-bit
 -- object ceiling, is incoherent and is refused with `.width`.
 private def recordedBuild (bits : Nat) : ReleaseEvidence :=
-  { abiBits := bits, label := "0.9.3", lockfile := some "Cargo.lock", patchOrder := some [] }
+  { abiBits := bits, label := "0.11.0", lockfile := some "Cargo.lock", patchOrder := some [] }
 
 #guard (checkLimitsForHandle (e03Limits.withAddressMax (2^32 - 1)) e03SendHandle.core).isNone
 #guard checkLimitsForHandle { e03Limits with addressMax := 2^32 - 1 } e03SendHandle.core ==
@@ -1875,7 +1875,7 @@ private def recordedBuild (bits : Nat) : ReleaseEvidence :=
 #guard !profileClaim (recordedBuild 64) { e03Limits with addressMax := 2^32 - 1 }
   e03SendHandle.core
 #guard !profileClaim (recordedBuild 32) e03Limits e03SendHandle.core
-#guard !profileClaim { abiBits := 64, label := "0.9.3" } e03Limits e03SendHandle.core
+#guard !profileClaim { abiBits := 64, label := "0.11.0" } e03Limits e03SendHandle.core
 #guard profileClaim (recordedBuild 64) e03Limits e03SendHandle.core
 
 -- A torn-down route answers `NOT_FOUND` (5) before any size check: the closed E03 pool refuses

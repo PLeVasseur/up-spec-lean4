@@ -81,11 +81,39 @@ theorem closed_failure :
        | some (.discarded l) => (l.rpc.bind Report.generated).map ErrorReply.status
        | _ => none) = some .unavailable := by decide
 
-/-- One logical commit does not imply at-most-once delivery under lost acknowledgments. -/
+/-- On a default route, a lost acknowledgment maps to `.unknown` and is discarded rather than
+blindly retried (`physical = [0]`), so a follow-up start/finish cannot duplicate physical delivery.
+Only an explicit duplicate-tolerant opt-in route (`.unknown` in both `transient` and `eligible`)
+retries after `.ackLost` and can witness `physical = [0, 0]` under one logical commit. -/
 theorem duplicate_physical :
-    let s := run r [take, beginSend, { event := .finish 0 .ackLost },
+    let trace := [take, beginSend, { event := .finish 0 .ackLost },
       beginSend, { event := .finish 0 .success }]
-    s.physical = [0, 0] ∧ s.journal 0 = some (.forwarded (transfer r f)) := by decide
+    let safe := run r trace
+    let optIn : Route := { r with transient := [.unavailable, .unknown],
+                                  eligible := [.unavailable, .unknown] }
+    let dup := run optIn trace
+    safe.physical = [0] ∧ safe.pending 0 = none ∧ safe.parked = [] ∧
+    (match safe.journal 0 with
+     | some (.discarded l) =>
+       l.cause = .failed .unknown ∧
+       (l.rpc.bind Report.generated).map ErrorReply.status = some .unknown ∧
+       l.failure = some ⟨.unknown, true, true, false, false, false⟩
+     | _ => false) = true ∧
+    dup.physical = [0, 0] ∧ dup.journal 0 = some (.forwarded (transfer optIn f)) := by decide
+
+-- Default route never silently retries `.ackLost` or maps it to `.unavailable`.
+#guard Return.failureStatus .ackLost == some .unknown &&
+  Return.failureStatus .ackLost != some .unavailable
+
+#guard
+  let s := run r [take, beginSend, { event := .finish 0 .ackLost },
+    beginSend, { event := .finish 0 .success }]
+  s.physical == [0] && s.pending 0 == none &&
+    (match s.journal 0 with
+     | some (.discarded l) =>
+       l.cause == .failed .unknown &&
+         l.failure == some ⟨.unknown, true, true, false, false, false⟩
+     | _ => false)
 
 /-- The first gate sweep consumes the only reverse slot. The second skip is still counted. -/
 theorem sweep_occupancy :
@@ -470,10 +498,15 @@ theorem occupied_retry_interleaving :
 private def stopped (a : Return) (rt : Route := oneSlot) : State :=
   run rt [readFrame f .full, readFrame contender, { event := .start 1 }, finish 1 a]
 
-/-- RE3 for ordinary failure and lost acknowledgment. Only capacity prevents retry.
-Contrast format, eligibility, retry count, and the case of an already reserved first send. -/
+/-- RE3 for ordinary failure and lost acknowledgment. Without explicit `.unknown` opt-in,
+`.ackLost` terminates as `.failed .unknown` (`Unknown`); with explicit `.unknown` opt-in, only
+capacity prevents retry (`.retentionFull .unknown` / `ResourceExhausted`). Contrast format,
+eligibility, retry count, and the case of an already reserved first send. -/
 theorem retention_stop_codes :
+    let optInSlot : Route := { oneSlot with transient := [.unavailable, .unknown],
+                                            eligible := [.unavailable, .unknown] }
     let lost := stopped .ackLost
+    let lostOptIn := stopped .ackLost optInSlot
     let full := stopped (.failure .unavailable)
     let exhausted := stopped (.failure .unavailable) { oneSlot with retries := 0 }
     let no := stopped (.failure .unavailable) { oneSlot with eligible := [] }
@@ -481,9 +514,12 @@ theorem retention_stop_codes :
     lossAt full 1 = some (.retentionFull .unavailable, some .resourceExhausted) ∧
     full.parked = [0] ∧ full.owners = [0] ∧ full.physical = [] ∧
     counter full (.failed .unknown) = 1 ∧ counter full .full = 0 ∧
-    lossAt lost 1 = lossAt full 1 ∧ lost.physical = [1] ∧
+    lossAt lost 1 = some (.failed .unknown, some .unknown) ∧ lost.physical = [1] ∧
     failureAt full 1 = some ⟨.unavailable, false, false, false, true, false⟩ ∧
-    failureAt lost 1 = failureAt full 1 ∧
+    failureAt lost 1 = some ⟨.unknown, true, true, false, true, false⟩ ∧
+    lossAt lostOptIn 1 = some (.retentionFull .unknown, some .resourceExhausted) ∧
+    failureAt lostOptIn 1 = some ⟨.unknown, false, false, false, true, false⟩ ∧
+    lostOptIn.physical = [1] ∧
     failureAt exhausted 1 = some ⟨.unavailable, false, false, true, true, false⟩ ∧
     failureAt no 1 = some ⟨.unavailable, false, true, false, true, false⟩ ∧
     counter lost (.failed .unknown) = 1 ∧ counter lost .full = 0 ∧
@@ -493,28 +529,37 @@ theorem retention_stop_codes :
     lossAt no 1 = lossAt exhausted 1 ∧ owner.owners = [0] ∧ owner.parked = [0] ∧
     counter owner (.failed .unknown) = 0 := by decide
 
-/-- Competing clock, expiry and gate decisions are sampled on the actual failed return. -/
+/-- Competing clock, expiry and gate decisions are sampled on the actual failed return.
+Closed-gate disposal preserves `.unknown` as the underlying status detail for `.ackLost`. -/
 theorem retention_competing_causes :
     let xs := [readFrame f .full, readFrame contender, { event := .start 1 }, close]
     let sample (w : Option Nat) := run oneSlot (xs ++ [{ finish 1 .ackLost with wall := w }])
     lossAt (sample none) 1 = some (.clock, some .internal) ∧
     lossAt (sample (some 4)) 1 = some (.expired, some .deadlineExceeded) ∧
-    lossAt (sample (some 0)) 1 = some (.gatedFailed .unavailable, some .unavailable) ∧
+    lossAt (sample (some 0)) 1 = some (.gatedFailed .unknown, some .unavailable) ∧
+    failureAt (sample (some 0)) 1 = some ⟨.unknown, true, true, false, true, true⟩ ∧
     counter (sample (some 0)) (.failed .unknown) = 1 ∧ counter (sample (some 0)) .full = 0 ∧
     counter (sample (some 0)) .gated = 0 := by decide
 
 /-- A parked descriptor plans one copy. Actual copies occur only at successful submit checks.
-A consuming failure and a lost acknowledgment each require a different refill. -/
+On a default route `.ackLost` consumes its slot and discards without a third refill; on an
+explicit `.unknown` opt-in route, a consuming failure and a lost acknowledgment each require
+a different refill. -/
 theorem fresh_slot_refills :
+    let optInSlot : Route := { oneSlot with transient := [.unavailable, .unknown],
+                                            eligible := [.unavailable, .unknown] }
     let xs := [readFrame dataFrame .full]
-    let a := run oneSlot xs
-    let b := applyInput oneSlot a beginSend
-    let c := applyInput oneSlot b fail
-    let d := applyInput oneSlot c beginSend
-    let e := applyInput oneSlot d (finish 0 .ackLost)
     let all := xs ++ [beginSend, fail, beginSend, finish 0 .ackLost, beginSend, finish 0 .success]
-    let final := run oneSlot all
-    let bytes := run { oneSlot with egress := .bytes } all
+    let defaultFinal := run oneSlot all
+    let a := run optInSlot xs
+    let b := applyInput optInSlot a beginSend
+    let c := applyInput optInSlot b fail
+    let d := applyInput optInSlot c beginSend
+    let e := applyInput optInSlot d (finish 0 .ackLost)
+    let final := run optInSlot all
+    let bytes := run { optInSlot with egress := .bytes } all
+    defaultFinal.copies 0 = 2 ∧ defaultFinal.activeSlot 0 = none ∧
+    defaultFinal.physical = [0] ∧ lossAt defaultFinal 0 = some (.failed .unknown, some .unknown) ∧
     a.copies 0 = 0 ∧ (a.pending 0).map (·.carrier.copies) = some 1 ∧
     a.activeSlot 0 = none ∧ b.activeSlot 0 = some (4, 0, 0) ∧ b.copies 0 = 1 ∧
     c.activeSlot 0 = none ∧ c.copies 0 = 1 ∧ d.activeSlot 0 = some (4, 0, 1) ∧
@@ -728,12 +773,14 @@ private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
 
 private def ident : Id := ⟨0x0190000000007001, 0x8000000000000001⟩
 
-private def route1 : Route :=
-  { id := 1, source := src, ingress := .slot, egress := .slot, names := [7], envelopeSlots := 6 }
-
 private def natPayload : Payload := .native 7 4 4 0x1000
 
 private def natId : NativeIdentity := ⟨7, 0x0011, 8⟩
+
+private def route1 : Route :=
+  { id := 1, source := src, ingress := .slot, egress := .slot, names := [7],
+    declaredNative := [natId], ingressNative := some natId, egressNative := some natId,
+    envelopeSlots := 6 }
 
 private def natFrame : Frame :=
   { id := ident, kind := .publish, source := src, payload := natPayload }
@@ -743,6 +790,20 @@ private def ownedIn : Route := { route1 with ingress := .owned }
 private def ownedOut : Route := { route1 with egress := .owned }
 
 private def bytesIn : Route := { route1 with ingress := .bytes }
+
+private def mismatchEnc : Route :=
+  { ownedIn with egressNative := some { natId with encoding := 0x0012 } }
+
+private def mismatchAlign : Route :=
+  { ownedIn with egressNative := some { natId with alignment := 16 } }
+
+private def zeroAlignId : NativeIdentity := { natId with alignment := 0 }
+
+private def zeroAlignRoute : Route :=
+  { ownedIn with declaredNative := [zeroAlignId],
+                 ingressNative := some zeroAlignId, egressNative := some zeroAlignId }
+
+private def unboundNativeRoute : Route := { ownedIn with egressNative := none }
 
 private def forward (r : Route) : State :=
   run r [{ event := .receiveFrame (.message natFrame) .available .worker },
@@ -768,8 +829,9 @@ theorem owned_native_regression :
 /-- (`B3`, full receive and transfer path) Through the Streamer's own receive, submit and
 successful return: an Owned-to-slot route forwards the native frame with one Streamer copy into
 the egress loan; a slot-to-Owned route forwards it with no Streamer copy (the Owned egress
-binding copies once); a byte-only ingress is refused at receive as `.native` and never
-forwarded. The identity-checked admission agrees. -/
+binding copies once); a byte-only ingress, a mismatched egress encoding or alignment, a
+zero-aligned identity, an undeclared identity, and an unbound native leg are all refused live
+at receive as `.native` and never forwarded. -/
 theorem owned_native_forwarding_path :
     refusalNative ownedIn [natId] natId natId false (some 0) natFrame = none ∧
     refusalNative ownedOut [natId] natId natId false (some 0) natFrame = none ∧
@@ -781,6 +843,16 @@ theorem owned_native_forwarding_path :
       | .forwarded c => c.copies == 0 | _ => false) = true ∧
     (forward ownedOut).copies 0 = 0 ∧
     ((forward bytesIn).journal 0).any (fun x => match x with
+      | .discarded l => l.cause == .native | _ => false) = true ∧
+    ((forward mismatchEnc).journal 0).any (fun x => match x with
+      | .discarded l => l.cause == .native | _ => false) = true ∧
+    ((forward mismatchAlign).journal 0).any (fun x => match x with
+      | .discarded l => l.cause == .native | _ => false) = true ∧
+    ((forward zeroAlignRoute).journal 0).any (fun x => match x with
+      | .discarded l => l.cause == .native | _ => false) = true ∧
+    ((forward { ownedIn with declaredNative := [] }).journal 0).any (fun x => match x with
+      | .discarded l => l.cause == .native | _ => false) = true ∧
+    ((forward unboundNativeRoute).journal 0).any (fun x => match x with
       | .discarded l => l.cause == .native | _ => false) = true := by
   decide +kernel
 

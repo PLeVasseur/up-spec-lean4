@@ -973,7 +973,7 @@ structure ReleaseEvidence where
   /-- Pointer width in bits of the target ABI on which every iceoryx2 crate is built
   (`req~ssr-binding-iceoryx2-target-abi-recorded~1`). -/
   abiBits : Nat
-  /-- Release label the build carries, such as `0.9.3`. A label is never evidence by
+  /-- Release label the build carries, such as `0.11.0`. A label is never evidence by
   itself. -/
   label : String
   /-- Exact lockfile recorded in the qualification record, if any
@@ -1005,7 +1005,7 @@ width, and which pass `checkLimitsForHandle` (`req~ssr-binding-iceoryx2-release-
 arithmetic: a layout that passes it at any address width does not by itself stand for the
 claim. -/
 def profileClaim (e : ReleaseEvidence) (r : Limits) (h : Handle) : Bool :=
-  e.abiBits == 64 && e.label == "0.9.3" && e.recorded &&
+  e.abiBits == 64 && e.label == "0.11.0" && e.recorded &&
     r.addressMax == 2^64 - 1 && r.signedDisplacements &&
     r.coherent && (checkLimitsForHandle r h).isNone
 

@@ -248,6 +248,37 @@ jobs:
             run_batch
           fi
 
+      - name: Enable real bwrap AppArmor sandbox on Ubuntu 24.04 (fail-closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          probe_bwrap() {
+            bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+              --unshare-all --die-with-parent --new-session -- true
+          }
+          if ! probe_bwrap 2>/dev/null; then
+            if command -v apparmor_parser >/dev/null 2>&1 && [ -d /etc/apparmor.d ]; then
+              sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            fi
+          fi
+          if ! probe_bwrap; then
+            echo "::error::bwrap sandbox probe failed; refusing unsandboxed Lake check"
+            exit 1
+          fi
+
       - name: Theorem-scoped paranoid multi-kernel replay
         shell: bash
         run: |
@@ -263,6 +294,8 @@ jobs:
             UPProtocol.Wires.E2E.bit_step_injective \
             UPProtocol.Wires.Native.span_correspondence \
             UPProtocol.Execution.Rpc.strict_past_deadline_always_expires \
+            UPProtocol.Execution.Streamer.ackLost_not_retried_without_opt_in \
+            UPProtocol.Execution.Streamer.ackLost_default_route_never_retries \
             UPProtocol.Execution.Subscription.aggregate_covers \
             UPProtocol.Profile.Execution.Rpc.live_snapshot_independent \
             UPProtocol.Profile.Transport.ReturnBank.propose_valid \
@@ -278,11 +311,7 @@ jobs:
             UPProtocol.Proof.Platform.AeneasBridge.tierATotal_equal \
             UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result \
             >"$tmp/scoped.ndjson"
-          # GitHub ubuntu-24.04 AppArmor blocks unprivileged bwrap network loopback
-          # (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). Pass
-          # `--inadvisably-no-sandbox` inside the ephemeral GitHub runner VM only;
-          # local runs keep default bwrap sandboxing.
-          lake check --from-export="$tmp/scoped.ndjson" --paranoid --inadvisably-no-sandbox
+          lake check --from-export="$tmp/scoped.ndjson" --paranoid
 
       - name: Pack and verify deterministic source archive
         shell: bash

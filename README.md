@@ -94,7 +94,7 @@ LEAN_PATH="$(lake env printenv LEAN_PATH)" \
 #   "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"]
 #   "unpermitted_axiom_hard_error": true
 
-# 4. Theorem-scoped 6-kernel paranoid replay (uses bwrap sandbox locally)
+# 4. Theorem-scoped 6-kernel paranoid replay (uses fail-closed bwrap sandbox)
 lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
   UPProtocol.Safety.reachable_locked_enforced \
   UPProtocol.Safety.freedom_from_interference \
@@ -127,10 +127,9 @@ source-text parsing:
   excludes unused prelude metaprogram axioms (such as `Init.Prelude.sorryAx`) and module-wide
   `nanoda_bin` replay runs with `"unpermitted_axiom_hard_error": true`.
 
-In GitHub Actions `ubuntu-24.04` runners, AppArmor blocks unprivileged `bwrap` loopback
-(`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`), so CI passes
-`--inadvisably-no-sandbox` to `lake check --from-export ... --paranoid` inside the ephemeral
-runner VM while local runs keep default `bwrap` sandboxing.
+GitHub Actions `ubuntu-24.04` runners configure an AppArmor profile for `bwrap` and fail closed
+if the `bwrap --unshare-all` probe fails, so both CI and local runs execute
+`lake check --from-export ... --paranoid` inside the real `bwrap` sandbox without bypass flags.
 
 ## Holdout results
 

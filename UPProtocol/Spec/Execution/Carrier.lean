@@ -222,6 +222,16 @@ def MetadataSemantics.default : MetadataSemantics :=
   { decodeEgress := fun _ _ => some ([], 0)
     coveredInputChanged := fun _ _ _ _ => true }
 
+/-- Full native identity carried beside the opaque loan. -/
+structure NativeIdentity where
+  /-- Declared native representation. -/
+  name : Nat
+  /-- Independent encoding identifier of the representation. -/
+  encoding : UInt16
+  /-- Required alignment of the representation. -/
+  alignment : Nat
+  deriving DecidableEq, Repr
+
 /-- Locked deployment projection. -/
 structure Route where
   /-- Route identity. -/
@@ -238,6 +248,12 @@ structure Route where
   outputLayout : Nat := 0
   /-- Declared native representations. -/
   names : List Nat := []
+  /-- Declared full native identities (`name`, `encoding`, `alignment`) for native routes. -/
+  declaredNative : List NativeIdentity := []
+  /-- Ingress leg's bound native identity, when this route carries a native representation. -/
+  ingressNative : Option NativeIdentity := none
+  /-- Egress leg's bound native identity, when this route carries a native representation. -/
+  egressNative : Option NativeIdentity := none
   /-- Filter id and exact members. -/
   encoding : Option (Nat × List UInt16) := none
   /-- Byte or extent limit. -/
@@ -332,16 +348,6 @@ structure NativeLegs where
   ingress : LegStorage
   /-- Who fills the egress. -/
   egress : LegStorage
-  deriving DecidableEq, Repr
-
-/-- Full native identity carried beside the opaque loan. -/
-structure NativeIdentity where
-  /-- Declared native representation. -/
-  name : Nat
-  /-- Independent encoding identifier of the representation. -/
-  encoding : UInt16
-  /-- Required alignment of the representation. -/
-  alignment : Nat
   deriving DecidableEq, Repr
 
 /-- The native storage a binding evidences: a direct slot is a lending slot, an Owned leg is
@@ -498,15 +504,28 @@ def refusal (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) : Option
 /-- The identity-checked forwarding admission: `refusal` with `limitsNative` in place of
 `limits`, under the same precedence (expiry, unreadable clock, closed gate, static limits).
 It is the normative admission entry for native payloads: a binding that forwards a native payload
-admits it here against its declared identities. The ordinary `run` path (`receiveCore` and
-`submit` through `refusal`) enforces native storage evidence on both legs but not identity
-equality; identity-checked acceptance implies ordinary acceptance, not the converse. -/
+admits it here against its declared identities. `routeRefusal` binds a route's own
+`declaredNative`, `ingressNative`, and `egressNative` fields into `refusalNative`, and both
+`receiveCore` and `submit` enforce `routeRefusal` on every live transition. -/
 def refusalNative (r : Route) (declared : List NativeIdentity)
     (ingressId egressId : NativeIdentity) (closed : Bool) (wall : Option Nat) (f : Frame) :
     Option Cause :=
   match expiry f wall with
   | some why => some why
   | none => if closed then some .gated else limitsNative r declared ingressId egressId f
+
+/-- Route-scoped forwarding admission binding the route's own declared and leg native
+identities (`declaredNative`, `ingressNative`, `egressNative`) into `refusalNative`.
+When either leg lacks a bound native identity, native payloads fail closed via a
+zero-alignment sentinel while absent and serialized payloads delegate unchanged to
+`checkPayload` (`refusal`). -/
+def routeRefusal (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) :
+    Option Cause :=
+  match r.ingressNative, r.egressNative with
+  | some ingressId, some egressId =>
+    refusalNative r r.declaredNative ingressId egressId closed wall f
+  | _, _ =>
+    refusalNative r [] ⟨0, 0, 0⟩ ⟨0, 0, 0⟩ closed wall f
 
 /-- Checked transfer plan. Only a successful submit decision executes its copy. -/
 structure Transfer where

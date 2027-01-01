@@ -137,11 +137,12 @@ def zenohReceive (attachment : Option Bytes) (body : Bytes) (parse : Bytes → O
   guard (m.payload.isNone && (m.encoding.isSome || body.isEmpty))
   Option.guard Message.valid { m with payload := m.encoding.map (fun _ => body) }
 
-/-- Build the single version-prefixed Zenoh v1 buffer using the supplied codec, requiring a
-concrete `hostNameOk` substitute (`substitutionOk .zenoh`) whenever any emitted segment has an
-empty authority (`dsn~up-transport-zenoh-segment-authority-empty~1`). -/
+/-- Build the single version-prefixed Zenoh v1 buffer using the supplied codec, requiring
+`zenohDomain` (a `zenohHostOk` substitute for empty authorities and operator-free emitted
+authority segments, aligned with `Broker.putKey`)
+(`dsn~up-transport-zenoh-segment-authority-empty~1`, `dsn~up-transport-zenoh-key-expr~2`). -/
 def zenoh (encodeAttrs : Message → Bytes) (name : String) (m : Message) : Option Resource :=
-  if !m.valid || !substitutionOk .zenoh name m then none else
+  if !m.valid || !zenohDomain name m then none else
     let pad := if m.kind == .publish then "/{}/{}/{}/{}/{}" else ""
     let attrs := encodeAttrs { m with payload := none }
     if attrs.isEmpty then none else
@@ -630,13 +631,11 @@ def iceName (localHost : String) (m : Message) : Option String :=
   (serviceName localHost m).filter (fun x => x.utf8ByteSize ≤ 255)
 
 /-- Zenoh operators and recursive wildcards cannot occur in literal authority segments. -/
-def zenohHostOk (host : String) : Bool :=
-  hostNameOk host && !host.toList.any (fun c => "/*$?#{}".toList.contains c)
+def zenohHostOk (host : String) : Bool := Classic.zenohHostOk host
 
 /-- Eleven canonical segments for PUT. Publish scope remains encoded in metadata. -/
 def putKey (host : String) (m : Message) : Option String := do
-  guard (m.valid && substitutionOk .zenoh host m &&
-    (substitutedAddresses .zenoh m).all (fun u => zenohHostOk (emitted host u)))
+  guard (m.valid && zenohDomain host m)
   let pad := if m.kind == .publish then "/{}/{}/{}/{}/{}" else ""
   let key := "up/" ++ topic host m ++ pad
   guard ((key.splitOn "/").length == 11)

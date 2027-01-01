@@ -197,11 +197,18 @@ theorem closed_start (r : Route) (s : State) (i : Nat) (w : Option Nat) (v : Rev
     (closed : s.gate.isSome) (t : Ticket) (held : s.pending i = some t)
     (idle : t.stage ≠ .invoked) :
     ((step r s w v (.start i)).pending i).all (·.stage != .invoked) := by
-  simp only [step, held, Option.elim, submit, refusal, closed]
+  have href : ∃ why, routeRefusal r s.gate.isSome w t.frame = some why := by
+    unfold routeRefusal
+    cases e : expiry t.frame w with
+    | some why => exact ⟨why, by split <;> simp [refusalNative, e]⟩
+    | none => exact ⟨.gated, by split <;> simp [refusalNative, e, closed]⟩
+  obtain ⟨why, hwhy⟩ := href
+  simp only [step, held, Option.elim, submit, hwhy]
   split
   · simp [held, idle]
-  · cases j : s.journal i <;> cases e : expiry t.frame w <;>
-      simp [drop, held, account, settle, j, idle]
+  · cases j : s.journal i with
+    | none => simp [drop, held, account, settle, j]
+    | some _ => simp [drop, held, account, j, idle]
 
 private theorem selected (sem : MetadataSemantics) (r : Route) (f : Frame)
     (ok : limitsUnder sem r f = none) :
@@ -834,6 +841,131 @@ theorem refusalNative_refines (r : Route) (declared : List NativeIdentity)
       · rename_i h
         rw [ite_eq_right h]
         exact limitsNativeUnder_refines _ r declared i e f ok
+
+/-- Route-scoped native admission refines `refusal`: whatever `routeRefusal` admits,
+`refusal` admits too. -/
+theorem routeRefusal_refines (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame)
+    (ok : routeRefusal r closed wall f = none) : refusal r closed wall f = none := by
+  unfold routeRefusal at ok
+  split at ok <;> exact refusalNative_refines _ _ _ _ _ _ _ ok
+
+/-- On any non-native payload, `routeRefusal` agrees identically with `refusal`. -/
+theorem routeRefusal_non_native (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame)
+    (plain : ∀ n size initialized storage, f.payload ≠ .native n size initialized storage) :
+    routeRefusal r closed wall f = refusal r closed wall f := by
+  unfold routeRefusal
+  split <;> exact refusalNative_non_native _ _ _ _ _ _ _ plain
+
+/-- Route-scoped admission keeps the full refusal precedence table (`expiry`, unreadable clock,
+closed gate) before native-checked static limits. -/
+theorem routeRefusal_precedence (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame) :
+    (∀ why, expiry f wall = some why → routeRefusal r closed wall f = some why) ∧
+    (expiry f wall = none → closed = true → routeRefusal r closed wall f = some .gated) := by
+  refine ⟨fun why h => by unfold routeRefusal; split <;> simp [refusalNative, h],
+    fun h c => by unfold routeRefusal; split <;> simp [refusalNative, h, c]⟩
+
+/-- Admitting a native payload through `routeRefusal` establishes equal, declared, positively
+aligned `NativeIdentity` on both legs matching the payload's representation name. -/
+theorem routeRefusal_native_admitted (r : Route) (closed : Bool) (wall : Option Nat) (f : Frame)
+    (n size initialized storage : Nat) (hNat : f.payload = .native n size initialized storage)
+    (ok : routeRefusal r closed wall f = none) :
+    ∃ i e, r.ingressNative = some i ∧ r.egressNative = some e ∧
+      i = e ∧ i.name = n ∧ r.declaredNative.contains i = true ∧ 0 < i.alignment := by
+  have extract : ∀ declared i e,
+      refusalNative r declared i e closed wall f = none →
+      i = e ∧ i.name = n ∧ declared.contains i = true ∧ 0 < i.alignment := by
+    intro declared i e h
+    unfold refusalNative at h
+    cases hx : expiry f wall with
+    | some _ => rw [hx] at h; cases h
+    | none =>
+      rw [hx] at h
+      cases closed with
+      | true => cases h
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at h
+        unfold limitsNative at h
+        split at h
+        · cases h
+        · unfold limitsNativeUnder at h
+          split at h
+          · cases h
+          · split at h
+            · cases h
+            · split at h
+              · cases h
+              · rw [hNat] at h
+                cases hcn : checkNative r declared i e (.native n size initialized storage) with
+                | some _ => rw [hcn] at h; cases h
+                | none =>
+                  have hnt := checkNative_no_transcoding r declared i e n size initialized storage hcn
+                  have halign : 0 < i.alignment := by
+                    simp only [checkNative] at hcn
+                    cases hcp : checkPayload r (.native n size initialized storage) with
+                    | some _ => rw [hcp] at hcn; cases hcn
+                    | none =>
+                      rw [hcp] at hcn
+                      simp only [HOrElse.hOrElse, OrElse.orElse, Option.orElse] at hcn
+                      split at hcn
+                      · rename_i hc
+                        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+                        exact hc.2
+                      · cases hcn
+                  exact ⟨hnt.1, hnt.2.1, hnt.2.2, halign⟩
+  unfold routeRefusal at ok
+  cases hi : r.ingressNative with
+  | none =>
+    rw [hi] at ok
+    have h := extract [] ⟨0, 0, 0⟩ ⟨0, 0, 0⟩ ok
+    exact absurd h.2.2.2 (Nat.lt_irrefl 0)
+  | some i =>
+    cases he : r.egressNative with
+    | none =>
+      rw [hi, he] at ok
+      have h := extract [] ⟨0, 0, 0⟩ ⟨0, 0, 0⟩ ok
+      exact absurd h.2.2.2 (Nat.lt_irrefl 0)
+    | some e =>
+      rw [hi, he] at ok
+      exact ⟨i, e, rfl, rfl, extract r.declaredNative i e ok⟩
+
+/-- Live `receiveCore` refuses any native frame that fails `routeRefusal` (including mismatched
+`NativeIdentity`, zero alignment, undeclared identity, or unbound leg identity) by recording a
+terminal discard in the journal rather than admitting a ticket. -/
+theorem receiveCore_native_refused (r : Route) (s : State) (f : Frame) (cap : Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse)
+    (notLeave : cap ≠ .leave) (room : s.occupied.length < r.capacity)
+    (fresh : s.journal s.next = none)
+    (bad : routeRefusal r s.gate.isSome wall f = some .native) :
+    let u := receiveCore r s (.message f) cap wall who rev
+    u.pending s.next = none ∧
+      ∃ rpc, u.journal s.next = some (.discarded ⟨r.id, .native, who, rpc, none⟩) := by
+  have hCap : (cap == .leave || decide (s.occupied.length ≥ r.capacity)) = false := by
+    have h1 : (cap == .leave) = false := by cases cap <;> simp_all
+    simp [h1, Nat.not_le.mpr room]
+  simp [receiveCore, hCap, bad, account, takeSlot, settle, fresh]
+
+/-- Live `receiveCore` admits a native frame into a fresh pending slot only when both legs
+carry an equal, declared, positively aligned `NativeIdentity` matching the payload's
+representation name. -/
+theorem receiveCore_native_enforces_identity (r : Route) (s : State) (f : Frame) (cap : Capacity)
+    (wall : Option Nat) (who : CounterOwner) (rev : Reverse) (t : Ticket)
+    (n size initialized storage : Nat) (hNat : f.payload = .native n size initialized storage)
+    (vacant : s.pending s.next = none)
+    (admitted : (receiveCore r s (.message f) cap wall who rev).pending s.next = some t) :
+    ∃ i e, r.ingressNative = some i ∧ r.egressNative = some e ∧
+      i = e ∧ i.name = n ∧ r.declaredNative.contains i = true ∧ 0 < i.alignment := by
+  unfold receiveCore at admitted
+  split at admitted
+  · simp [vacant] at admitted
+  · dsimp only at admitted
+    cases href : routeRefusal r s.gate.isSome wall f with
+    | none =>
+      exact routeRefusal_native_admitted r s.gate.isSome wall f n size initialized storage hNat href
+    | some why =>
+      rw [href] at admitted
+      cases hj : s.journal s.next with
+      | none => simp [account, settle, takeSlot, hj] at admitted
+      | some _ => simp [account, takeSlot, hj, vacant] at admitted
 
 namespace W0DCarrier
 

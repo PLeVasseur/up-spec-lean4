@@ -241,7 +241,7 @@ theorem runnable_fits (r : Route) (es : List Input) : (run r es).parked.length �
 /-- Leaving the FIFO to start a submit keeps the owner's slot even if the FIFO becomes empty. -/
 theorem invoke_retained (r : Route) (s : State) (i : Nat) (w : Option Nat) (v : Reverse)
     (t : Ticket) (p : s.pending i = some t) (ready : t.stage = .parked)
-    (ok : refusal r s.gate.isSome w t.frame = none) :
+    (ok : routeRefusal r s.gate.isSome w t.frame = none) :
     let u := step r s w v (.start i)
     u.owners = s.owners ∧ i ∉ u.parked ∧ (u.pending i).map Ticket.stage = some .invoked := by
   simp [step, p, submit, ready, ok, invoke, hold, State.parked]

@@ -397,7 +397,7 @@ def receiveCore (r : Route) (s : State) (input : Ingress) (cap : Capacity) (wall
   if cap == .leave || s.occupied.length ≥ r.capacity then s else match input with
   | .malformed => account r (takeSlot s none) id none .malformed who rev
   | .message f =>
-    match refusal r s.gate.isSome wall f with
+    match routeRefusal r s.gate.isSome wall f with
     | some why => account r (takeSlot s (some f)) id (some f) why who rev
     | none =>
       let t : Ticket := ⟨f, r.retries, .preparing, transfer r f⟩
@@ -423,6 +423,14 @@ inductive Return where
   /-- Delivery possible despite failure. -/
   | ackLost
   deriving DecidableEq, Repr
+
+/-- Status that decides a failed return, aligned with `UPProtocol.Transport.Signal.code`:
+`.success` has no failure status, `.failure c` preserves `c`, and `.ackLost` maps to
+`.unknown` (uncertain physical exposure; never silently mapped to `.unavailable`). -/
+def Return.failureStatus : Return → Option UCode
+  | .success => none
+  | .failure c => some c
+  | .ackLost => some .unknown
 
 /-- Isolated retry decision before journal effects. -/
 inductive Decision where
@@ -450,7 +458,7 @@ def invoke (r : Route) (s : State) (id : Nat) (t : Ticket) : State :=
 def submit (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat)
     (rev : Reverse) : State :=
   if t.stage != .preparing && t.stage != .parked then s
-  else match refusal r s.gate.isSome wall t.frame with
+  else match routeRefusal r s.gate.isSome wall t.frame with
     | some why => drop r s id why rev
     | none => invoke r s id t
 
@@ -488,7 +496,9 @@ def onFailure (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat
 /-- A completed `.success` is ALWAYS final (`req~up-streamer-dispatch-obligations~2`,
 `req~up-streamer-refusal-cause-precedence~2`): the last eligibility sample is at submit start,
 so late success commits as forwarded with zero loss and zero RPC error. Only
-failed dispositions recheck time and gate via `onFailure`. -/
+failed dispositions recheck time and gate via `onFailure`. A lost acknowledgment (`.ackLost`)
+reports `.unknown` (matching `UPProtocol.Transport.Signal.code .ackLost`) so uncertain
+physical exposure is never silently retried under the default `.unavailable` policy. -/
 def returned (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat)
     (result : Return) (rev : Reverse) : State :=
   let sent := { s with physical := s.physical ++ [id] }
@@ -499,7 +509,7 @@ def returned (r : Route) (s : State) (id : Nat) (t : Ticket) (wall : Option Nat)
         settle sent id (.forwarded t.carrier)
       else drop r sent id .metadata rev
     | .failure c => onFailure r s id t wall c rev
-    | .ackLost => onFailure r sent id t wall .unavailable rev
+    | .ackLost => onFailure r sent id t wall .unknown rev
 
 /-- Rescan or drain a non-invoked pending ticket under full precedence: expiry, then unreadable
 clock, then closed gate. Invoked tickets remain owned until return. -/

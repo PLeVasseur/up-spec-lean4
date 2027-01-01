@@ -121,6 +121,14 @@ structure Config where
   (CONNACK Maximum Packet Size), enforced at step 4 independently of payload `maxBytes`
   (`dsn~up-transport-mqtt5-attributes-mapping~6`, `dsn~utransport-send-refusal-order~1`). -/
   maxPacketBytes : Option Nat := none
+  /-- Configured MQTT 5 PUBLISH QoS level (`0`, `1`, or `2`; default `0`). QoS 1/2 adds the
+  two-byte Packet Identifier to `mqttRemainingLength` and `mqttPacketSize`, matching
+  `Broker.packetExtent`. -/
+  mqttQos : Nat := 0
+  /-- Whether MQTT 5 PUBLISH packets carry a Payload Format Indicator property (`+2` property
+  bytes in `mqttPropertyBytes`, `mqttRemainingLength`, and `mqttPacketSize`, matching
+  `Broker.packetExtent`). -/
+  mqttHasPfi : Bool := false
   /-- Total simultaneous registrations. -/
   limit : Nat := 8
   /-- Registrations per exact pattern. -/
@@ -153,14 +161,26 @@ topic-forbidden characters (`+`, `#`, `/`, `NUL`) and fits the MQTT 5 UTF-8 Enco
 def mqttHostOk (s : String) : Bool :=
   hostNameOk s && !s.toList.any mqttForbidden && mqttStringOk s
 
-/-- Binding-specific checked emission host predicate: MQTT 5 mappings enforce `mqttHostOk`, while
-Zenoh and iceoryx2 enforce concrete UUri authority validity (`hostNameOk`)
+/-- Zenoh key-expression operators and recursive wildcards forbidden in literal authority
+segments (`dsn~up-transport-zenoh-key-expr~2`,
+`dsn~up-transport-zenoh-segment-authority-empty~1`). -/
+def zenohForbidden (c : Char) : Bool := "/*$?#{}".toList.contains c
+
+/-- A Zenoh emission authority: a usable concrete local authority that also avoids Zenoh
+key-expression operator characters (`/`, `*`, `$`, `?`, `#`, `{`, `}`). -/
+def zenohHostOk (s : String) : Bool :=
+  hostNameOk s && !s.toList.any zenohForbidden
+
+/-- Binding-specific checked emission host predicate: MQTT 5 mappings enforce `mqttHostOk`,
+Zenoh enforces `zenohHostOk` (rejecting key-expression operators such as IPvFuture `$`/`*`),
+and iceoryx2 enforces concrete UUri authority validity (`hostNameOk`)
 (`dsn~up-transport-zenoh-segment-authority-empty~1`,
 `dsn~up-transport-iceoryx2-uuri-encoding-authority~1`). -/
 def hostNameOkFor (p : Mapping) (s : String) : Bool :=
   match p with
   | .mqttLocal | .mqttRemote => mqttHostOk s
-  | .zenoh | .iceoryx => hostNameOk s
+  | .zenoh => zenohHostOk s
+  | .iceoryx => hostNameOk s
   | .cloudEvents => true
 
 /-- Mappings that encode address segments and therefore need the local host name for an empty
@@ -172,12 +192,14 @@ def Mapping.segmented : Mapping → Bool
 /-- Emission host name used for empty-authority substitution. -/
 def Config.emissionName (c : Config) : String := c.hostName.getD ""
 
-/-- Setup rejects a transport with neither delivery method, and a segmented mapping without a
-binding-checked emission host resolver (`hostNameOkFor`), so emission never produces an empty
-authority segment. Optional omitted-sink matching (`localName`) stays optional. -/
+/-- Setup rejects a transport with neither delivery method, a segmented mapping without a
+binding-checked emission host resolver (`hostNameOkFor`), and an MQTT mapping with `mqttQos > 2`,
+so emission never produces an empty authority segment or unsupported QoS. Optional omitted-sink
+matching (`localName`) stays optional. -/
 def configure (c : Config) : Option Config :=
   Option.guard (fun s => (s.push || s.pull) &&
-    (!s.mapping.segmented || s.hostName.any (hostNameOkFor s.mapping))) c
+    (!s.mapping.segmented || s.hostName.any (hostNameOkFor s.mapping)) &&
+    (s.mapping != .mqttLocal && s.mapping != .mqttRemote || s.mqttQos ≤ 2)) c
 
 /-- Look up claimed uPL by authenticated principal, independently of message attributes. -/
 def claimedLevel (c : Config) (principal : Nat) : Option Nat := c.claims.lookup principal
@@ -282,64 +304,85 @@ def varIntSize (n : Nat) : Nat :=
   if n < 128 then 1 else if n < 16384 then 2 else if n < 2097152 then 3 else 4
 
 /-- Encoded PUBLISH property bytes: User Properties, Message Expiry Interval, Correlation Data
-(16 bytes) and Content Type. -/
-def mqttPropertyBytes (m : Message) : Nat :=
+(16 bytes), Content Type, and optional Payload Format Indicator (`+2` bytes when `hasPfi` is
+`true`, consistent with `Broker.packetExtent`). -/
+def mqttPropertyBytes (m : Message) (hasPfi : Bool := false) : Nat :=
   (properties m).foldl (fun acc p => acc + 1 + mqttStringSize p.1 + mqttStringSize p.2) 0 +
     (if (mqttExpiry m).isSome then 5 else 0) + (if m.requestId.isSome then 19 else 0) +
-    (m.encoding.map fun e => 1 + mqttStringSize (toString e)).getD 0
+    (m.encoding.map fun e => 1 + mqttStringSize (toString e)).getD 0 +
+    (if hasPfi then 2 else 0)
 
-/-- Remaining Length of the encoded QoS 0 PUBLISH packet: Topic Name, property length, properties
-and payload (MQTT 5 §3.3). -/
-def mqttRemainingLength (name : String) (remote : Bool) (m : Message) : Nat :=
-  let props := mqttPropertyBytes m
-  mqttStringSize (mqttTarget name remote m) + varIntSize props + props + m.bytes.length
+/-- Remaining Length of the encoded MQTT 5 PUBLISH packet at the given `qos` (`+2` bytes for
+Packet Identifier when `qos > 0`) and optional Payload Format Indicator (`+2` property bytes when
+`hasPfi` is `true`): Topic Name, optional Packet Identifier, property length, properties and
+payload (MQTT 5 §3.3, consistent with `Broker.packetExtent`). -/
+def mqttRemainingLength (name : String) (remote : Bool) (m : Message)
+    (qos : Nat := 0) (hasPfi : Bool := false) : Nat :=
+  let props := mqttPropertyBytes m hasPfi
+  mqttStringSize (mqttTarget name remote m) + (if qos > 0 then 2 else 0) +
+    varIntSize props + props + m.bytes.length
 
-/-- Total encoded byte size of the QoS 0 MQTT 5 PUBLISH packet: fixed header byte, Variable Byte
-Integer size of Remaining Length, and Remaining Length itself (MQTT 5 §2.1, §3.3). -/
-def mqttPacketSize (name : String) (remote : Bool) (m : Message) : Nat :=
-  let rem := mqttRemainingLength name remote m
+/-- Total encoded byte size of the MQTT 5 PUBLISH packet at the given `qos` and optional Payload
+Format Indicator: fixed header byte, Variable Byte Integer size of Remaining Length, and
+Remaining Length itself (MQTT 5 §2.1, §3.3, consistent with `Broker.packetExtent`). -/
+def mqttPacketSize (name : String) (remote : Bool) (m : Message)
+    (qos : Nat := 0) (hasPfi : Bool := false) : Nat :=
+  let rem := mqttRemainingLength name remote m qos hasPfi
   1 + varIntSize rem + rem
 
-/-- Whole-PUBLISH fixed wire limits (`dsn~up-transport-mqtt5-attributes-mapping~6`): the Topic
-Name and every mapped UTF-8 string property (including Content Type) is an MQTT 5 UTF-8 Encoded
-String, the Message Expiry Interval fits four bytes, and the Remaining Length stays within the
-Variable Byte Integer maximum `268,435,455`. Broker-negotiated limits stay out of this test. -/
-def mqttWireOk (name : String) (remote : Bool) (m : Message) : Bool :=
-  mqttStringOk (mqttTarget name remote m) &&
+/-- Whole-PUBLISH fixed wire limits (`dsn~up-transport-mqtt5-attributes-mapping~6`): `qos ≤ 2`,
+the Topic Name and every mapped UTF-8 string property (including Content Type) is an MQTT 5
+UTF-8 Encoded String, the Message Expiry Interval fits four bytes, and the Remaining Length
+stays within the Variable Byte Integer maximum `268,435,455`. Broker-negotiated limits stay out
+of this test. -/
+def mqttWireOk (name : String) (remote : Bool) (m : Message)
+    (qos : Nat := 0) (hasPfi : Bool := false) : Bool :=
+  qos ≤ 2 &&
+    mqttStringOk (mqttTarget name remote m) &&
     (properties m).all (fun p => mqttStringOk p.1 && mqttStringOk p.2) &&
     m.encoding.all (fun e => mqttStringOk (toString e)) &&
     (mqttExpiry m).all (· < 2^32) &&
-    mqttRemainingLength name remote m ≤ 268435455
+    mqttRemainingLength name remote m qos hasPfi ≤ 268435455
 
 /-- One domain test shared by the gate, `image`, and `mqtt`.
 Off-vehicle D2D requires original sink eligibility before any substitution, every emitted segment
 needing substitution requires a `hostNameOk` local host, every emitted authority segment must avoid
 MQTT 5 topic-forbidden characters (`+`, `#`, `/`, NUL), and the whole PUBLISH must respect MQTT 5's
 fixed wire limits (`dsn~up-transport-mqtt5-attributes-mapping~6`). -/
-def mqttDomain (name : String) (remote : Bool) (m : Message) : Bool :=
+def mqttDomain (name : String) (remote : Bool) (m : Message)
+    (qos : Nat := 0) (hasPfi : Bool := false) : Bool :=
   let mapping := if remote then Mapping.mqttRemote else .mqttLocal
   (!remote || mqttRemoteEligible m) &&
     substitutionOk mapping name m &&
     (mqttAuthorities name remote m).all (fun a => !a.toList.any mqttForbidden) &&
-    mqttWireOk name remote m
+    mqttWireOk name remote m qos hasPfi
+
+/-- Zenoh emission domain: every emitted segment needing substitution receives a `zenohHostOk`
+local host and every emitted authority segment avoids Zenoh key-expression operators
+(`/*$?#{}`), aligned with `Broker.putKey`. -/
+def zenohDomain (name : String) (m : Message) : Bool :=
+  substitutionOk .zenoh name m &&
+    (substitutedAddresses .zenoh m).all (fun u => zenohHostOk (emitted name u))
 
 /-- CE Integer range, checked local-host substitution for segmented mappings, MQTT remote D2D
-eligibility, MQTT authority characters and MQTT 5 fixed wire limits are intrinsic. `name` is the
-emission host substituted into eligible empty-authority segments. -/
-def image (p : Mapping) (m : Message) (name : String := "") : Bool :=
+eligibility, MQTT authority characters, MQTT 5 fixed wire limits and Zenoh literal authority
+constraints are intrinsic. `name` is the emission host substituted into eligible empty-authority
+segments. -/
+def image (p : Mapping) (m : Message) (name : String := "")
+    (qos : Nat := 0) (hasPfi : Bool := false) : Bool :=
   match p with
   | .cloudEvents => m.ttl.getD 0 < 2^31 && m.permission.getD 0 < 2^31
-  | .mqttRemote => mqttDomain name true m
-  | .mqttLocal => mqttDomain name false m
-  | .zenoh => substitutionOk .zenoh name m
+  | .mqttRemote => mqttDomain name true m qos hasPfi
+  | .mqttLocal => mqttDomain name false m qos hasPfi
+  | .zenoh => zenohDomain name m
   | .iceoryx => substitutionOk .iceoryx name m
 
 /-- Whether `m` exceeds the optional broker-negotiated MQTT 5 Maximum Packet Size (`maxPacketBytes`)
-for `c`'s selected MQTT mapping at Classic step 4. -/
+for `c`'s selected MQTT mapping, configured `mqttQos`, and `mqttHasPfi` at Classic step 4. -/
 def exceedsMqttPacketLimit (c : Config) (m : Message) : Bool :=
   match c.mapping, c.maxPacketBytes with
-  | .mqttLocal, some lim => mqttPacketSize c.emissionName false m > lim
-  | .mqttRemote, some lim => mqttPacketSize c.emissionName true m > lim
+  | .mqttLocal, some lim => mqttPacketSize c.emissionName false m c.mqttQos c.mqttHasPfi > lim
+  | .mqttRemote, some lim => mqttPacketSize c.emissionName true m c.mqttQos c.mqttHasPfi > lim
   | _, _ => false
 
 /-- Resolve an empty (local) authority to the checked host name `hostName` (the name substituted
@@ -371,7 +414,7 @@ def gate (c : Config) (m : Message) : Option Refusal :=
   if !m.valid then some .validation
   else if c.mapping == .mqttRemote && c.rejectMissingRemoteSink && m.sink.isNone then
     some .destination
-  else if !image c.mapping m c.emissionName then some .domain
+  else if !image c.mapping m c.emissionName c.mqttQos c.mqttHasPfi then some .domain
   else if c.senders.any (fun names => !names.contains (resolveAuthority c m.source.authority)) then
     some .authority
   else if m.bytes.length > c.maxBytes || exceedsMqttPacketLimit c m then some .negotiated

@@ -992,6 +992,25 @@ private def ipvFutureDirect : Message :=
 
 #guard Classic.mqttRemoteFilter ipvFutureLit == none
 
+-- IPvFuture literals containing Zenoh operators (`$`, `*`) are rejected consistently across
+-- `hostNameOkFor .zenoh`, `configure`, `gate`, `Classic.zenoh`, and `Broker.putKey`, while
+-- `[v1.a+b]` remains admissible on Zenoh and iceoryx2 and excluded on MQTT 5.
+private def ipvFutureDollar : String := "[v1.a$b]"
+private def ipvFutureStar : String := "[v1.a*b]"
+
+#guard [ipvFutureDollar, ipvFutureStar].all fun lit =>
+  let direct : Message :=
+    { Classic.publication with source := { Classic.publication.source with authority := lit } }
+  let c : Classic.Config := { mapping := .zenoh, hostName := some lit }
+  host lit && Classic.hostNameOk lit && !Classic.zenohHostOk lit &&
+    !Classic.hostNameOkFor .zenoh lit && (Classic.configure c).isNone &&
+    Classic.gate c localPub == some .domain &&
+    Classic.gate { mapping := .zenoh, hostName := some "device1" } direct == some .domain &&
+    (Classic.zenoh (fun _ => [1]) lit localPub).isNone &&
+    (Classic.zenoh (fun _ => [1]) "device1" direct).isNone &&
+    (Classic.Broker.putKey lit localPub).isNone &&
+    (Classic.Broker.putKey "device1" direct).isNone
+
 -- Isolate the authority failure with an eligible directed sink and two positive controls.
 private def directedSource (a : String) : Message :=
   let req := tokenRequest "ok"
@@ -1184,7 +1203,30 @@ private def jobs : Scheduler := ⟨1,false,[(6,publication)],0,[publication]⟩
 #guard packetExtent {packet with body := [0xC0,0x80]} 0 none (some 1) 200 200 == none
 
 #guard packetExtent packet 2 (some 1) (some 0) 1024 1024 ==
+  some (mqttPacketSize "" false publication 2 true)
+
+#guard packetExtent packet 2 (some 1) (some 0) 1024 1024 ==
   some (mqttPacketSize "" false publication + 4)
+
+-- Classic.gate with mqttQos=2, mqttHasPfi=true agrees with Broker.packetExtent at the exact
+-- boundary: QoS 0 size alone would have undercounted by 4 bytes and admitted a packet that
+-- Broker.prepareWrite rejects.
+private def qos2PfiCfg (lim : Nat) : Classic.Config :=
+  { mapping := .mqttLocal, hostName := some "device1",
+    maxPacketBytes := some lim, mqttQos := 2, mqttHasPfi := true }
+
+private def pubQos0Size : Nat := mqttPacketSize "device1" false publication 0 false
+private def pubQos2PfiSize : Nat := mqttPacketSize "device1" false publication 2 true
+
+#guard pubQos2PfiSize == pubQos0Size + 4 &&
+  Classic.gate (qos2PfiCfg pubQos0Size) publication == some .negotiated &&
+  Classic.gate (qos2PfiCfg pubQos2PfiSize) publication == none &&
+  (match prepareWrite connection .strict "device1" false publication 2 2 1 1000 2
+      pubQos0Size 1024 (some 0) with
+    | .error .outOfRange => true | _ => false) &&
+  (match prepareWrite connection .strict "device1" false publication 2 2 1 1000 2
+      pubQos2PfiSize 1024 (some 0) with
+    | .ok (_, sz, _) => sz == pubQos2PfiSize | _ => false)
 
 #guard match prepareWrite connection .strict "" false publication 1 1 1 1000 2 1024 1 none with
   | .error .outOfRange => true

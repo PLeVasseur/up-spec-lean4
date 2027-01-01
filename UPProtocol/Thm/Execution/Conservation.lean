@@ -302,7 +302,7 @@ private theorem takenCore (ok : Balanced r s) (x : Ingress) (c : Capacity) (w : 
       · simp [takeSlot]; omega
     | message f =>
       dsimp only
-      cases href : refusal r s.gate.isSome w f with
+      cases href : routeRefusal r s.gate.isSome w f with
       | some why =>
         obtain ⟨a,b,d,e,g⟩ := fresh ok
         apply account_at (takeSlot s (some f)) r s.next (some f) why who v none a
@@ -316,14 +316,16 @@ private theorem takenCore (ok : Balanced r s) (x : Ingress) (c : Capacity) (w : 
         · exact fun j ne => other_take r _ _ _ ne (ok.atIndex j)
         · simp [takeSlot]; omega
       | none =>
+        have href0 : refusal r s.gate.isSome w f = none :=
+          routeRefusal_refines r s.gate.isSome w f href
         have hlim : limits r f = none := by
-          unfold refusal at href
+          unfold refusal at href0
           cases he : expiry f w with
-          | some _ => simp [he] at href
+          | some _ => simp [he] at href0
           | none =>
-            simp only [he] at href
-            cases hg : s.gate.isSome <;> simp [hg] at href
-            exact href
+            simp only [he] at href0
+            cases hg : s.gate.isSome <;> simp [hg] at href0
+            exact href0
         have hf : faithfulUnder r.semantics r f (transfer r f) = true :=
           transfer_faithful_of_limits r f hlim
         let u : Ticket := ⟨f, r.retries, .preparing, transfer r f⟩
@@ -773,7 +775,7 @@ No invocation is inferred from a planned transfer descriptor. -/
 theorem submit_effect (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
     (rev : Reverse) (p : s.pending i = some t) (idle : t.stage ≠ .invoked) :
     let u := step r s w rev (.start i)
-    match refusal r s.gate.isSome w t.frame with
+    match routeRefusal r s.gate.isSome w t.frame with
     | some _ => u.tx i = s.tx i
     | none =>
       u.tx i = s.tx i ++ [attempt r i t.frame (s.tx i).length] ∧
@@ -782,12 +784,14 @@ theorem submit_effect (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option
   have start : (t.stage != .preparing && t.stage != .parked) = false := by
     cases e : t.stage <;> simp [e] at idle ⊢
   simp only [step, p, Option.elim, submit, start, Bool.false_eq_true, ↓reduceIte]
-  cases e : refusal r s.gate.isSome w t.frame with
+  cases e : routeRefusal r s.gate.isSome w t.frame with
   | some why =>
     cases j : s.journal i <;> simp [drop, p, account, settle, j]
   | none =>
+    have e0 : refusal r s.gate.isSome w t.frame = none :=
+      routeRefusal_refines r s.gate.isSome w t.frame e
     have facts : s.gate = none ∧ expiry t.frame w = none := by
-      cases h : expiry t.frame w <;> cases g : s.gate <;> simp [refusal, h, g] at e ⊢
+      cases h : expiry t.frame w <;> cases g : s.gate <;> simp [refusal, h, g] at e0 ⊢
     simp [invoke, hold, State.activeSlot, facts, List.getLast?_append]
 
 
@@ -824,7 +828,7 @@ theorem return_consumes (ok : Conserved r s) (p : s.pending i = some t)
   | ackLost =>
     have sent : Conserved r { s with physical := s.physical ++ [i] } :=
       ⟨⟨ok.atIndex, ok.fits, ok.ledger⟩, ok.retention⟩
-    exact failed_consumes sent p w .unavailable rev
+    exact failed_consumes sent p w .unknown rev
 
 /-- The exact first stock of fuel rules out even one copy before a deferred first send. -/
 theorem deferred_zero (ok : Conserved r s) (p : s.pending i = some t)

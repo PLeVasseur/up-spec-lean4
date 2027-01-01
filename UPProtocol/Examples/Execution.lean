@@ -280,8 +280,12 @@ private def victimStatus : Option UCode :=
 #guard failed { route with eligible := [] } .unavailable true 1 = .refuse (.failed .unavailable)
 #guard failed route .invalidArgument true 1 = .refuse (.failed .invalidArgument)
 #guard failed route .unavailable false 1 = .refuse (.retentionFull .unavailable)
+-- Default route does not silently retry `.ackLost`; only explicit `.unknown` opt-in retries.
 #guard (run route [take frame, start, { event := .finish 0 .ackLost },
-  start, done]).physical = [0, 0]
+  start, done]).physical = [0]
+#guard (run { route with transient := [.unavailable, .unknown],
+                         eligible := [.unavailable, .unknown] }
+  [take frame, start, { event := .finish 0 .ackLost }, start, done]).physical = [0, 0]
 
 private def pub : Frame := { frame with kind := .publish, source := topic, sink := none }
 private def targeted := { pub with sink := some ⟨"car", 65535, 65535, 255, 65535⟩ }

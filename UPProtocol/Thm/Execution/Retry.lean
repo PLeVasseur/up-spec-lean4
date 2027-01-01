@@ -83,6 +83,177 @@ theorem failure_reasons_recorded (r : Route) (s : State) (i : Nat) (t : Ticket)
   simp [step, pending, returned, invoked, onFailure, stop, drop, account, free, settle]
   grind
 
+/-- `Return.failureStatus` aligns `.ackLost` with `UPProtocol.Transport.Signal.code .ackLost`
+(`.unknown`, never `.unavailable`), preserves `.failure c`, and returns `none` for `.success`. -/
+theorem return_failureStatus_spec (a : Return) :
+    (a = .ackLost → a.failureStatus = some .unknown ∧ a.failureStatus ≠ some .unavailable) ∧
+    (∀ c, a = .failure c → a.failureStatus = some c) ∧
+    (a = .success → a.failureStatus = none) := by
+  cases a <;> simp [Return.failureStatus]
+
+/-- Without explicit duplicate-tolerant opt-in (`.unknown` listed in both `r.transient` and
+`r.eligible`), a lost acknowledgment never retains for blind retry: it records the possible
+physical exposure once, terminates the ticket with `FailureDetail.status = .unknown` (never
+`.unavailable`), and renders any subsequent start/finish retry attempt on that ordinal inert. -/
+theorem ackLost_not_retried_without_opt_in (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (wall : Option Nat) (v : Reverse)
+    (pending : s.pending i = some t) (invoked : t.stage = .invoked) (free : s.journal i = none)
+    (noOptIn : UCode.unknown ∉ r.transient ∨ UCode.unknown ∉ r.eligible) :
+    let u := step r s wall v (.finish i .ackLost)
+    u.pending i = none ∧ u.physical = s.physical ++ [i] ∧
+      (∃ loss d, u.journal i = some (.discarded loss) ∧ loss.counted = .worker ∧
+        loss.failure = some d ∧ d.status = .unknown ∧ d.status ≠ .unavailable ∧
+        (d.terminal = true ∨ d.ineligible = true)) ∧
+      (∀ w2 v2 w3 v3 a2,
+        step r (step r u w2 v2 (.start i)) w3 v3 (.finish i a2) = u) := by
+  have hFail : failed r .unknown (hasRoom r s i) t.fuel = .refuse (.failed .unknown) := by
+    have hnot : (r.transient.any (fun x => decide (x = .unknown)) &&
+        r.eligible.any (fun x => decide (x = .unknown))) = false := by
+      rcases noOptIn with hnt | hne
+      · have : r.transient.any (fun x => decide (x = .unknown)) = false := by
+          simp [List.any_eq_false]
+          intro x hx hEq
+          exact hnt (hEq ▸ hx)
+        simp [this]
+      · have : r.eligible.any (fun x => decide (x = .unknown)) = false := by
+          simp [List.any_eq_false]
+          intro x hx hEq
+          exact hne (hEq ▸ hx)
+        simp [this]
+    simp [failed, hnot]
+  have hStop : ∃ why, postFailure r s.gate.isSome t wall .unknown (hasRoom r s i) = .refuse why := by
+    unfold postFailure
+    cases hExp : expiry t.frame wall with
+    | some why => exact ⟨why, rfl⟩
+    | none =>
+      cases hGate : s.gate.isSome with
+      | true => exact ⟨.gatedFailed .unknown, rfl⟩
+      | false => exact ⟨.failed .unknown, hFail⟩
+  obtain ⟨why, hWhy⟩ := hStop
+  have hRoomEq : hasRoom r { s with physical := s.physical ++ [i] } i = hasRoom r s i := rfl
+  have hStep : step r s wall v (.finish i .ackLost) =
+      drop r { s with physical := s.physical ++ [i] } i why v
+        (some { status := .unknown
+                terminal := !r.transient.any (fun x => decide (x = .unknown))
+                ineligible := !r.eligible.any (fun x => decide (x = .unknown))
+                boundReached := t.fuel == 0
+                noRoom := !hasRoom r s i
+                gateClosed := s.gate.isSome }) := by
+    simp [step, pending, returned, invoked, onFailure, hRoomEq, hWhy]
+  have hPending : (step r s wall v (.finish i .ackLost)).pending i = none := by
+    rw [hStep]
+    simp [drop, pending, account, settle, free]
+  have hPhys : (step r s wall v (.finish i .ackLost)).physical = s.physical ++ [i] := by
+    rw [hStep]
+    simp [drop, pending, account, settle, free]
+  refine ⟨hPending, hPhys, ?_, ?_⟩
+  · rw [hStep]
+    simp only [drop, pending, account, settle, free, Option.isSome_none, Bool.false_eq_true,
+      ↓reduceIte, beq_self_eq_true, Option.some.injEq, Final.discarded.injEq]
+    refine ⟨_, _, rfl, rfl, rfl, rfl, ?_, ?_⟩
+    · intro h
+      cases h
+    · rcases noOptIn with hnt | hne
+      · left
+        simp only [Bool.not_eq_true', List.any_eq_false, decide_eq_true_eq]
+        intro x hx hEq
+        exact hnt (hEq ▸ hx)
+      · right
+        simp only [Bool.not_eq_true', List.any_eq_false, decide_eq_true_eq]
+        intro x hx hEq
+        exact hne (hEq ▸ hx)
+  · intro w2 v2 w3 v3 a2
+    have hStart : ∀ x : State, x.pending i = none → step r x w2 v2 (.start i) = x :=
+      fun x hx => by simp [step, hx]
+    have hFin : ∀ x : State, x.pending i = none → step r x w3 v3 (.finish i a2) = x :=
+      fun x hx => by simp [step, hx]
+    rw [hStart _ hPending, hFin _ hPending]
+
+/-- On an open, unexpired route without explicit `.unknown` opt-in, `.ackLost` discards as
+`.failed .unknown` with RPC status `.unknown` (never `.unavailable`), `pending i = none`,
+and exactly one recorded physical send for `i`. -/
+theorem ackLost_open_discards_unknown (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (wall : Option Nat) (v : Reverse)
+    (pending : s.pending i = some t) (invoked : t.stage = .invoked) (free : s.journal i = none)
+    (valid : expiry t.frame wall = none) (enabled : s.gate = none)
+    (noOptIn : UCode.unknown ∉ r.transient ∨ UCode.unknown ∉ r.eligible) :
+    let u := step r s wall v (.finish i .ackLost)
+    u.pending i = none ∧ u.physical = s.physical ++ [i] ∧
+      ∃ loss d, u.journal i = some (.discarded loss) ∧ loss.cause = .failed .unknown ∧
+        code loss.cause = .unknown ∧ loss.failure = some d ∧ d.status = .unknown := by
+  have hnot : (r.transient.any (fun x => decide (x = .unknown)) &&
+      r.eligible.any (fun x => decide (x = .unknown))) = false := by
+    rcases noOptIn with hnt | hne
+    · have : r.transient.any (fun x => decide (x = .unknown)) = false := by
+        simp [List.any_eq_false]
+        intro x hx hEq
+        exact hnt (hEq ▸ hx)
+      simp [this]
+    · have : r.eligible.any (fun x => decide (x = .unknown)) = false := by
+        simp [List.any_eq_false]
+        intro x hx hEq
+        exact hne (hEq ▸ hx)
+      simp [this]
+  have hPost : postFailure r s.gate.isSome t wall .unknown (hasRoom r s i) =
+      .refuse (.failed .unknown) := by
+    simp [postFailure, valid, enabled, failed, hnot]
+  have hRoomEq : hasRoom r { s with physical := s.physical ++ [i] } i = hasRoom r s i := rfl
+  simp [step, pending, returned, invoked, onFailure, hRoomEq, hPost, drop, account, settle, free,
+    code]
+
+/-- Under the default route policy (`transient = [.unavailable]`, `eligible = [.unavailable]`),
+a lost acknowledgment never default-retries and never maps to `.unavailable`, even on an open
+route with spare retention and positive retry fuel. -/
+theorem ackLost_default_route_never_retries (rid : Nat) (src : Uri) (s : State) (i : Nat)
+    (t : Ticket) (wall : Option Nat) (v : Reverse)
+    (pending : s.pending i = some t) (invoked : t.stage = .invoked) (free : s.journal i = none) :
+    let r : Route := { id := rid, source := src }
+    let u := step r s wall v (.finish i .ackLost)
+    u.pending i = none ∧ u.physical = s.physical ++ [i] ∧
+      (∃ loss d, u.journal i = some (.discarded loss) ∧ loss.counted = .worker ∧
+        loss.failure = some d ∧ d.status = .unknown ∧ d.status ≠ .unavailable ∧
+        (d.terminal = true ∨ d.ineligible = true)) ∧
+      (∀ w2 v2 w3 v3 a2,
+        step r (step r u w2 v2 (.start i)) w3 v3 (.finish i a2) = u) := by
+  apply ackLost_not_retried_without_opt_in { id := rid, source := src } s i t wall v pending
+    invoked free
+  left
+  simp
+
+/-- Retaining a ticket after `.ackLost` requires explicit duplicate-tolerant opt-in on both
+`r.transient` and `r.eligible`, along with positive fuel, retention room, valid clock/TTL,
+and an open route gate. -/
+theorem ackLost_retains_only_with_explicit_opt_in (r : Route) (s : State) (i : Nat) (t : Ticket)
+    (wall : Option Nat) (v : Reverse)
+    (pending : s.pending i = some t) (invoked : t.stage = .invoked) (free : s.journal i = none)
+    (kept : (step r s wall v (.finish i .ackLost)).pending i ≠ none) :
+    UCode.unknown ∈ r.transient ∧ UCode.unknown ∈ r.eligible ∧ 0 < t.fuel ∧
+      hasRoom r s i = true ∧ expiry t.frame wall = none ∧ s.gate = none := by
+  have hStep : step r s wall v (.finish i .ackLost) =
+      onFailure r { s with physical := s.physical ++ [i] } i t wall .unknown v := by
+    simp [step, pending, returned, invoked]
+  rw [hStep] at kept
+  unfold onFailure at kept
+  dsimp only at kept
+  have hRoomEq : hasRoom r { s with physical := s.physical ++ [i] } i = hasRoom r s i := rfl
+  rw [hRoomEq] at kept
+  cases hp : postFailure r s.gate.isSome t wall .unknown (hasRoom r s i) with
+  | refuse why =>
+    rw [hp] at kept
+    simp [drop, pending, account, settle, free] at kept
+  | retain =>
+    unfold postFailure at hp
+    cases hExp : expiry t.frame wall with
+    | some _ => simp [hExp] at hp
+    | none =>
+      simp only [hExp] at hp
+      cases hGate : s.gate with
+      | some _ => simp [hGate] at hp
+      | none =>
+        simp only [hGate, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hp
+        obtain ⟨ht, hr, he, hf⟩ := (retain_iff r .unknown (hasRoom r s i) t.fuel).mp hp
+        exact ⟨ht, he, hf, hr, rfl, rfl⟩
+
 /-- An existing owner has capacity regardless of other activity. -/
 theorem owner_reparks (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat)
     (c : UCode) (v : Reverse) (owner : i ∈ s.owners) (valid : expiry t.frame w = none)
@@ -175,7 +346,7 @@ theorem retry_decreases (r : Route) (s : State) (i n : Nat) (f : Frame) (x : Tra
     (held : s.pending i = some ⟨f, n, .parked, x⟩) :
     cheaper (opportunity r s i w a) i n := by
   simp only [opportunity, step, held, Option.elim, submit]
-  cases h : refusal r s.gate.isSome w f with
+  cases h : routeRefusal r s.gate.isSome w f with
   | some why =>
     have removed := drop_empty r s i why {} none free
     simp [removed, cheaper]

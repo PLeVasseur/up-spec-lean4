@@ -793,15 +793,16 @@ theorem receive_only_direction_precedence :
     UCode.failedPrecondition.toNat = 9 := by
   decide +kernel
 
-private def labelOnly : ReleaseEvidence := { abiBits := 64, label := "0.9.3" }
+private def labelOnly : ReleaseEvidence := { abiBits := 64, label := "0.11.0" }
 
 private def recorded (bits : Nat) : ReleaseEvidence :=
-  { abiBits := bits, label := "0.9.3", lockfile := some "Cargo.lock", patchOrder := some [] }
+  { abiBits := bits, label := "0.11.0", lockfile := some "Cargo.lock", patchOrder := some [] }
 
 /-- Changing the release alone invalidates otherwise sufficient evidence. -/
 theorem release_name_regression :
     profileClaim (recorded 64) e03Limits e03SendHandle.core = true ∧
-    profileClaim { recorded 64 with label := "0.9.4" } e03Limits e03SendHandle.core = false ∧
+    profileClaim { recorded 64 with label := "0.9.3" } e03Limits e03SendHandle.core = false ∧
+    profileClaim { recorded 64 with label := "0.11.1" } e03Limits e03SendHandle.core = false ∧
     profileClaim { recorded 64 with label := "custom" } e03Limits e03SendHandle.core = false := by
   decide +kernel
 
