@@ -1,6 +1,6 @@
 # Eclipse uProtocol — Lean 4 formal specification and verification suite
 
-The [package manifest](lakefile.toml) identifies the model version (`0.12.2`). This project uses
+The [package manifest](lakefile.toml) identifies the model version (`0.12.3`). This project uses
 Lean 4.36.0. The [root module](UPProtocol.lean) imports the executable definitions, proofs,
 counterexamples, and walkthroughs for the sealed Stage 5 `up-spec` snapshot
 (`tree_oid: 44d43ce34f28020c1a7d0ea400c6d661fe86c2ba`).
