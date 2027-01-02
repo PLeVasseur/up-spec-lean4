@@ -20,7 +20,7 @@ env:
   # Pinned to hardened stock UpLeanCheck commit.
   # Switch UP_HARNESS_REPO to eclipse-uprotocol/up-verify-harness for upstream PRs.
   UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
-  UP_HARNESS_REF: "092ed517a756de10c146439758690a7c5bbf8f5f"
+  UP_HARNESS_REF: "928187292f01803129c4ef2b6c68793f95058568"
   # Pinned nanoda_bin 0.4.31 (PR #78 stack_size_bytes support; Lean 4.36.0 bundles
   # nanoda_bin 0.4.17 which ignores stack_size_bytes and overflows on module-wide replay).
   NANODA_REPO: "ammkrn/nanoda_lib"
