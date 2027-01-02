@@ -76,32 +76,49 @@ The engineering guides connect the model to source clauses and explain the scope
 
 ## Verification
 
-Verification uses stock Lean 4.36.0 tools (`lake`, `leanexport`, `nanoda_bin`, and
-`lake check --paranoid`) together with `up-lean-check` from `up-verify-harness`.
+Verification uses stock Lean 4.36.0 tools (`lake`, `leanexport`, and `lake check --paranoid`),
+`up-lean-check` from `up-verify-harness`, and standalone `nanoda_bin` `0.4.33`
+(`ammkrn/nanoda_lib` commit `7aa17cf6d5aca6a298db935f5a317076db2d1e25`) built from source with
+pinned Rust `1.100.1` (`rustup toolchain install 1.100.1 --profile minimal` and
+`cargo +1.100.1 build --release --locked --bin nanoda_bin`). For the exact 23 headline roots used
+in theorem-scoped replay, see [.github/workflows/release.yml](.github/workflows/release.yml).
 
 ```bash
-# 1. Fresh stock Lake build (warnings are errors)
-lake --no-cache --wfail build
+# 1. Fresh stock Lake build across all role targets (warnings are errors)
+lake --no-cache --wfail build UPProtocol UPProtocolSpec UPProtocolTheorems UPProtocolExamples
 
 # 2. Kernel-Expr audit + export minimal Nanoda declaration root list
 up-lean-check spec-audit --project . --export-roots /tmp/nanoda_roots.txt --json
 
-# 3. Module-wide external kernel replay (hard-error on any unpermitted axiom)
-LEAN_PATH="$(lake env printenv LEAN_PATH)" \
+# 3. Module-wide external kernel replay with pinned standalone nanoda_bin 0.4.33
+#    ("num_threads": 2 also works for tighter local RAM)
+cat <<'EOF' > /tmp/nanoda.json
+{
+  "use_stdin": true,
+  "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+  "unpermitted_axiom_hard_error": true,
+  "nat_extension": true,
+  "string_extension": true,
+  "num_threads": 4,
+  "stack_size_bytes": 134217728,
+  "print_axioms": false,
+  "print_success_message": true
+}
+EOF
+mapfile -t decl_roots < /tmp/nanoda_roots.txt
+LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$(lake env printenv LEAN_PATH)" \
   "$(lean --print-prefix)/bin/leanexport" UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
-  $(cat /tmp/nanoda_roots.txt) > /tmp/export.ndjson
-# Replay /tmp/export.ndjson through nanoda_bin with:
-#   "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"]
-#   "unpermitted_axiom_hard_error": true
+  "${decl_roots[@]}" | "$HOME/.local/share/nanoda-0.4.33/nanoda_bin" /tmp/nanoda.json
 
-# 4. Theorem-scoped 6-kernel paranoid replay (uses fail-closed bwrap sandbox)
-lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
-  UPProtocol.Safety.reachable_locked_enforced \
-  UPProtocol.Safety.freedom_from_interference \
-  UPProtocol.Profile.Transport.ReturnBank.step_valid \
-  UPProtocol.Profile.Transport.Owned.budget_invariant_send \
-  UPProtocol.Proof.Platform.AeneasBridge.tierATotal_equal \
-  UPProtocol.Proof.Platform.AeneasBridge.tierBTotal_result > /tmp/scoped.ndjson
+# 4. Theorem-scoped 6-kernel paranoid replay (uses fail-closed bwrap sandbox).
+#    Populate headline_roots with the exact 23 headline roots in
+#    .github/workflows/release.yml ("Theorem-scoped paranoid multi-kernel replay").
+headline_roots=(
+  # Copy the 23 headline roots from .github/workflows/release.yml here.
+  UPProtocol.Safety.reachable_locked_enforced
+)
+LEAN_ABORT_ON_PANIC=1 lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
+  "${headline_roots[@]}" > /tmp/scoped.ndjson
 lake check --from-export=/tmp/scoped.ndjson --paranoid
 ```
 
