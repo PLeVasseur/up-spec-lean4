@@ -21,10 +21,10 @@ env:
   # Switch UP_HARNESS_REPO to eclipse-uprotocol/up-verify-harness for upstream PRs.
   UP_HARNESS_REPO: "PLeVasseur/up-verify-harness"
   UP_HARNESS_REF: "928187292f01803129c4ef2b6c68793f95058568"
-  # Pinned nanoda_bin 0.4.31 (PR #78 stack_size_bytes support; Lean 4.36.0 bundles
-  # nanoda_bin 0.4.17 which ignores stack_size_bytes and overflows on module-wide replay).
+  # Pinned nanoda_bin 0.4.33 for upstream checker fixes (memory, stack, and soundness);
+  # stack_size_bytes provides replay headroom.
   NANODA_REPO: "ammkrn/nanoda_lib"
-  NANODA_REF: "8de7e0c4ed3052745a7f8725164efd9e76d84c56"
+  NANODA_REF: "7aa17cf6d5aca6a298db935f5a317076db2d1e25"
   LAKE_NO_CACHE: "1"
   LAKE_ARTIFACT_CACHE: "false"
   LAKE_RESTORE_ARTIFACTS: "false"
@@ -108,9 +108,9 @@ jobs:
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.local/share/nanoda-0.4.31
+          path: ~/.local/share/nanoda-0.4.33
           key: >-
-            nanoda-0.4.31-${{ runner.os }}-${{ runner.arch }}-${{ env.NANODA_REF }}
+            nanoda-0.4.33-${{ runner.os }}-${{ runner.arch }}-rustc-1.100.1-${{ env.NANODA_REF }}
 
       - name: Install elan and pinned Lean toolchains
         shell: bash
@@ -151,11 +151,11 @@ jobs:
           elan default "$proj_tc"
           printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
 
-      - name: Build pinned nanoda_bin 0.4.31
+      - name: Build pinned nanoda_bin 0.4.33
         shell: bash
         run: |
           set -euo pipefail
-          nanoda_dir="$HOME/.local/share/nanoda-0.4.31"
+          nanoda_dir="$HOME/.local/share/nanoda-0.4.33"
           nanoda_bin="${nanoda_dir}/nanoda_bin"
           if [ ! -x "$nanoda_bin" ]; then
             tmp="$(mktemp -d)"
@@ -163,13 +163,15 @@ jobs:
             git -C "$tmp" init -q
             git -C "$tmp" fetch --depth 1 "https://github.com/${NANODA_REPO}.git" "$NANODA_REF"
             git -C "$tmp" checkout --quiet --detach FETCH_HEAD
+            rustup toolchain install 1.100.1 --profile minimal
             mkdir -p "$nanoda_dir"
-            cargo build --release --locked --bin nanoda_bin \
+            cargo +1.100.1 build --release --locked --bin nanoda_bin \
               --manifest-path "$tmp/Cargo.toml"
             install -m 0755 "$tmp/target/release/nanoda_bin" "$nanoda_bin"
           fi
+          # Banner check is smoke only; the exact 40-char NANODA_REF SHA and cache key bind the revision.
           nanoda_help="$("$nanoda_bin" --help)"
-          grep -Fq "nanoda_bin 0.4.31" <<<"$nanoda_help"
+          grep -Fq "nanoda_bin 0.4.33" <<<"$nanoda_help"
 
       - name: Build with stock lake, run up-lean-check, and module-wide nanoda_bin replay
         shell: bash
@@ -177,7 +179,7 @@ jobs:
           set -euo pipefail
           (
             cd repo
-            lake --no-cache --wfail build
+            lake --no-cache --wfail build UPProtocol UPProtocolSpec UPProtocolTheorems UPProtocolExamples
           )
           (
             cd tools/UpLeanCheck
@@ -205,7 +207,7 @@ jobs:
 
           sysroot="$(cd repo && lean --print-prefix)"
           leanexport="${sysroot}/bin/leanexport"
-          nanoda_bin="$HOME/.local/share/nanoda-0.4.31/nanoda_bin"
+          nanoda_bin="$HOME/.local/share/nanoda-0.4.33/nanoda_bin"
           if [ ! -x "$leanexport" ] || [ ! -x "$nanoda_bin" ]; then
             echo "::error::Missing leanexport or nanoda_bin"
             exit 1
@@ -222,6 +224,7 @@ jobs:
             "string_extension": true,
             "num_threads": 4,
             "stack_size_bytes": 134217728,
+            "print_axioms": false,
             "print_success_message": true
           }
           EOF
