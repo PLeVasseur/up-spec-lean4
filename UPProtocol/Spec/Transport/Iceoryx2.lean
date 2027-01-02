@@ -8,18 +8,20 @@ import UPProtocol.Spec.Transport.Routes
 `Endian`, `Layout`, `Limits`, `Limits.coherent`, `Limits.withAddressMax`, `Limits.validated`,
 `header`, `checkLayout`, `check`, `checkedLayout`, `checkedCheck`, `extract`, `write`,
 `checkedWrite`, `AccessClass`, `SourceCopyOutcome`, `SourceAccessRefusal`, `directBorrow`,
-`copyOutPayload`, `ReleaseOutcome`, `iceoryx2ReleaseOutcome`, `drainEpochMax`, `DrainProfile`,
-`DrainMark`, `DrainWindow`, `DrainState`, `DrainPollInput`, `DrainPollOutcome`, `strictRange`,
+`copyOutPayload`, `ReleaseOutcome`, `iceoryx2ReleaseOutcome`, `drainEpochMax`,
+`DrainMark`, `DrainWindow`, `DrainState`, `DrainPollInput`, `DrainPollOutcome`,
 `strictMapped`, `ShmSample`, `ProjectedSample`, `checkSample`, `projectSample`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Iceoryx2` for proofs of the following results.
 `header_size`, `checked_end`, `version_first`, `SourceCopyOutcome.torn_refused_integrity`,
-`directBorrow_sourceAccess_refused`, `projectSample_sound`, `projectSample_sourceAccess_refused`,
-`projectSample_rejects_one_past_overflow`, `DrainState.retireAll_rejects_u64Max`,
+`directBorrow_sourceAccess_refused`, `projectSample_sound`,
+`projectSample_sourceAccess_refuses_borrow`,
+`projectSample_rejects_one_past_header_overflow`,
+`projectSample_rejects_one_past_region_overflow`, `DrainState.retireAll_rejects_u64Max`,
 `DrainState.issueMark_saturated_exhausted`, `DrainState.poll_empty_preserves_budget`,
-`DrainState.poll_malformed_charges_budget`.
+`DrainState.poll_dequeued_charges_budget`.
 
 Note: this neutral L1 transport module carries no concrete wire imports; the profile lift from
 `ShmSample` (`projectSample`) to `UPProtocol.Wires.Native.Frame` lives at
@@ -358,15 +360,6 @@ def iceoryx2ReleaseOutcome : ReleaseOutcome := .sharedRelinquished
 /-- Largest 64-bit unsigned drain epoch (`u64::MAX = 2^64 - 1`). -/
 def drainEpochMax : Nat := 2^64 - 1
 
-/-- Finite-drain guarantee advertised by an `Rx` route for a fixed `DrainMark`. -/
-inductive DrainProfile where
-  /-- Deliver only frames committed strictly before the captured `DrainMark`. -/
-  | commitOrdered
-  /-- Deliver at most `maxFrames` dequeued frames under one fixed `DrainMark` (each dequeued
-  frame is charged, malformed included; an empty poll is not charged). -/
-  | boundedCount (maxFrames : Nat)
-  deriving DecidableEq, Repr
-
 /-- Monotonic token bounding a finite receive drain loop. `DrainMark.exhausted` (`0`) is
 permanently rejected and is returned fail-closed once `drainEpochMax` has been issued. -/
 structure DrainMark where
@@ -494,11 +487,6 @@ def DrainState.poll (s : DrainState) (mark : DrainMark) (input : DrainPollInput)
     | .empty => (.empty, s1)
     | .dequeuedValid => (.delivered, s1.decrementWindow mark)
     | .dequeuedMalformed => (.malformedDiscarded, s1.decrementWindow mark)
-
-/-- Strict non-overflowing one-past-MAX range condition (`0 < base` and
-`base + size ≤ addressMax`, matching Rust `checked_add` allocation bounds). -/
-def strictRange (addressMax base size : Nat) : Bool :=
-  decide (0 < base ∧ base + size ≤ addressMax)
 
 /-- Strict non-overflowing one-past-MAX placement of the 40-byte user header and the
 enclosing byte region: non-zero aligned header with `headerBase + 40 ≤ r.addressMax`,
@@ -631,8 +619,10 @@ structure Mapping where
   deriving DecidableEq
 
 /-- Address arithmetic stays wide. Even an empty payload needs a representable start.
-Region and user header endpoints both use inclusive last-byte bounds (matching `Profile.mapped`),
-while payload end satisfies `m.region + offset + payload ≤ addressMax` (matching `bounded`). -/
+Region and user header endpoints both use inclusive last-byte bounds (`m.user + 39 ≤ top` and
+`m.region + (size - 1) ≤ top`), while payload end satisfies
+`m.region + offset + payload ≤ addressMax` (matching `bounded`). Profile `mapped` and
+`strictMapped` enforce the stricter one-past-MAX bounds (`+ 40 ≤ top`, `+ size ≤ top`). -/
 def mappedAt (r : Limits) (h : Layout) (size : Nat) (m : Mapping) : Bool :=
   let top := r.addressMax
   let a := h.alignment.toNat

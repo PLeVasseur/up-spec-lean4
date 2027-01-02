@@ -144,8 +144,13 @@ theorem width_update_regression :
   | .error .destinationTooSmall => true | _ => false
 #guard match copyOutPayload (some [1, 2, 3]) 3 (.copied [1, 2, 3]) with
   | .ok (some [1, 2, 3]) => true | _ => false
-#guard iceoryx2ReleaseOutcome == .sharedRelinquished &&
-  !iceoryx2ReleaseOutcome.claimsExclusiveScrub && !iceoryx2ReleaseOutcome.claimsPhysicalReturn
+/-- Stock `iceoryx2` subscriber release reports `.sharedRelinquished` and claims neither
+exclusive scrub nor confirmed physical pool return. -/
+theorem iceoryx2ReleaseOutcome_honest :
+    iceoryx2ReleaseOutcome = .sharedRelinquished ∧
+      iceoryx2ReleaseOutcome.claimsExclusiveScrub = false ∧
+      iceoryx2ReleaseOutcome.claimsPhysicalReturn = false := by
+  decide +kernel
 
 -- Finite-drain saturation, inclusive retirement cutoff at u64::MAX, empty vs malformed charging.
 #guard

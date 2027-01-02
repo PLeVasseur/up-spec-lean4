@@ -623,13 +623,14 @@ detail. The original `checkPlain` uses the Protobuf compatibility reader.
 
 ### Honest `Rx::release` dispositions
 
-[`ReleaseOutcome`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L336) separates the three
+[`ReleaseOutcome`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L338) separates the three
 per-route release outcomes returned by `Rx::release`:
 
 1. **`SharedRelinquished` (`sharedRelinquished`):** a read-only shared-memory subscriber
    relinquishes its local sample handle without mutating shared memory, claiming an
    exclusive scrub, or asserting physical return-queue reclamation. Stock `iceoryx2`
-   subscribers report this disposition (`iceoryx2ReleaseOutcome_honest`).
+   subscribers report this disposition
+   ([`iceoryx2ReleaseOutcome_honest`](../UPProtocol/Examples/Transport/Iceoryx2.lean#L149)).
 2. **`ExclusiveScrubbed` (`exclusiveScrubbed`):** an exclusively owned slot was wiped
    and recycled for reuse (`claimsExclusiveScrub = true`).
 3. **`PhysicallyReturned` (`physicallyReturned`):** the backend positively confirmed
@@ -638,15 +639,14 @@ per-route release outcomes returned by `Rx::release`:
 No release outcome claims both an exclusive scrub and physical return confirmation
 (`releaseOutcome_claims_disjoint`).
 
-### Finite-drain profile and inclusive retirement cutoff
+### Bounded-count finite drain and inclusive retirement cutoff
 
-[`DrainProfile`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L362) and
-[`DrainState`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L400) specify the finite receive
-drain contract for a fixed [`DrainMark`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L372):
+[`DrainState`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L393) specifies the
+bounded-count finite receive drain contract for a fixed
+[`DrainMark`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L365):
 
-- **Profiles:** `CommitOrdered` delivers only frames committed strictly before the
-  captured mark; `BoundedCount { maxFrames }` delivers at most `maxFrames` dequeued
-  frames under one fixed mark, which may include concurrent arrivals up to that bound.
+- **Bounded-count guarantee:** each issued mark tracks a remaining budget of at most
+  `maxFrames` dequeued frames, which may include concurrent arrivals up to that bound.
 - **Bounded issuance and fail-closed exhaustion:** epochs advance strictly monotonically
   from `1` through `u64::MAX` (`drainEpochMax = 2^64 - 1`, `DrainState.issueMark_monotonic`).
   Once `issued = u64::MAX`, further mark issuance fails closed with the permanently
@@ -661,13 +661,13 @@ drain contract for a fixed [`DrainMark`](../UPProtocol/Spec/Transport/Iceoryx2.l
   after retirement at saturation — is permanently refused without dequeuing
   (`DrainState.retireAll_rejects_all_issued`, `DrainState.retireAll_rejects_u64Max`,
   `DrainState.exhausted_never_admitted`).
-- **Charging unit:** under `BoundedCount`, every dequeued frame consumes one unit of the
-  mark's remaining budget, malformed frames included (`DrainState.poll_dequeued_charges_budget`);
+- **Charging unit:** every dequeued frame consumes one unit of the mark's remaining
+  budget, malformed frames included (`DrainState.poll_dequeued_charges_budget`);
   an empty poll leaves the remaining budget unchanged (`DrainState.poll_empty_preserves_budget`).
 
-### `SourceAccess` single volatile copy-out and `InvalidE2eIntegrity`
+### `SourceAccess` single volatile copy-out and canonical native admission
 
-[`AccessClass`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L256) separates setup-fixed
+[`AccessClass`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L258) separates setup-fixed
 `Held` routes (direct slice borrow permitted) from `SourceAccess` routes:
 
 - **No direct slice borrow:** on `SourceAccess`, direct `&[u8]` borrow (`directBorrow`,
@@ -675,23 +675,43 @@ drain contract for a fixed [`DrainMark`](../UPProtocol/Spec/Transport/Iceoryx2.l
   (`FAILED_PRECONDITION`, `directBorrow_sourceAccess_refused`), and the projected
   `UPProtocol.Wires.Native.Frame` sets `exclusive = false`, refusing every
   `Native.Path.direct` view (`sampleToNativeFrame_sourceAccess_refuses_direct`).
-- **Single volatile copy-out and integrity refusal:** readers perform one volatile/atomic
-  copy-out pass into private storage, modeled by
-  [`SourceCopyOutcome`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L271) (`copied bytes`
-  or `torn`). A torn or concurrently-mutated snapshot is never accepted as a valid
-  protected delivery (zero delivery) and resolves with `InvalidE2eIntegrity`
-  (`SourceAccessRefusal.invalidE2eIntegrity`, status `DATA_LOSS`, wire refusal
-  `.wire .corrupt`), matching any intact copy-out whose E2E CRC-64/XZ check fails
-  ([`SourceCopyOutcome.torn_refused_integrity`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L255),
-  [`sourceAccess_torn_refused_integrity`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2139),
-  [`receiveSourceAccessSample_torn_zero_delivery`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2168)).
-- **Sample-to-frame projection and strict address bounds:**
-  [`projectSample`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L589) and its profile lift
-  [`sampleToNativeFrame`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1056) project
-  an `iceoryx2` [`ShmSample`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L515) to
-  `UPProtocol.Wires.Native.Frame` under strict non-overflowing one-past-MAX bounds
+- **Sample-to-frame projection under `profileLimits`:**
+  [`projectSample`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L577) and its profile lift
+  [`sampleToNativeFrame`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1057) project
+  an `iceoryx2` [`ShmSample`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L503) to
+  `UPProtocol.Wires.Native.Frame` under mandatory `profileLimits` (nonzero metadata `m > 0`,
+  enclosing ceiling `M + P + A - 1`), strict non-overflowing one-past-MAX bounds
   (`headerBase + 40 ≤ addressMax`, `base + size ≤ addressMax`,
   `payloadBase + extent ≤ addressMax`), header/region disjointness, non-zero aligned
   addresses, and `payloadBytes.length ≤ initialized ≤ extent`
-  ([`projectSample_sound`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L467),
-  [`sampleToNativeFrame_sound`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L1984)).
+  ([`projectSample_sound`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L459),
+  [`sampleToNativeFrame_sound`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L1993),
+  [`sampleToNativeFrame_implies_physical`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2042)).
+- **Ordered protected `SourceAccess` admission:**
+  [`admitSourceAccessProtected`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1136)
+  and end-to-end
+  [`receiveSourceAccessSample`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1166)
+  delegate all protected admission authority to canonical `UPProtocol.Wires.Native.assess`
+  and return a [`ProtectedReceiveResult`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1100)
+  pairing [`ProtectedDeliveryOutcome`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1084)
+  with the canonical `Native.Report` (preserving replay receipts, client state updates, and
+  charges) in strict order:
+  1. Plain (`.plain`) routes are refused first with `unprotectedRoute` (`none`) for every
+     copy outcome, before inspecting the copy
+     ([`admitSourceAccessProtected_plain_refused`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2289)).
+  2. A torn copy-out ([`SourceCopyOutcome`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L273)
+     `.torn`) never delivers for any mode, agreement, or frame
+     ([`SourceCopyOutcome.torn_refused_integrity`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L255),
+     [`admitSourceAccessProtected_torn_never_delivered`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2310));
+     on a protected route passing canonical pre-copy admission it resolves with
+     `InvalidE2eIntegrity` (`SourceAccessRefusal.invalidE2eIntegrity`, status `DATA_LOSS`,
+     wire refusal `.wire .corrupt`,
+     [`sourceAccess_torn_protected_precopy_refused_integrity`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2354)),
+     while pre-copy refusals preserve their canonical cause.
+  3. An intact `.copied snapshot` is judged by `Native.assess` only when `nf.packet.present`
+     and `snapshot.length = nf.packet.bytes.length`, delivering an image only for Value shapes
+     (`shape.value = true`,
+     [`admitSourceAccessProtected_delivered_refines_assess`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2391),
+     [`receiveSourceAccessSample_delivered_refines_assess`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2490))
+     and returning `.headerOnly shape` with no image for verified header-only replies
+     ([`admitSourceAccessProtected_nonValue_headerOnly`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2521)).

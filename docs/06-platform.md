@@ -92,7 +92,7 @@ end precisely at the address limit. The iceoryx2 receiver applies its stricter b
 the one-past payload address.
 
 Compare the platform's [`canonicalFrame`](../UPProtocol/Spec/Platform/Memory.lean#L121)
-with the profile's [`mapped`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L122).
+with the profile's [`mapped`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L128).
 The platform checks the frame using `iceLimits t g`. It requires positive base
 addresses and disjoint half-open intervals for the 40-byte header and the region.
 The two intervals may touch. The region length must fit the projected object limit,

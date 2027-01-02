@@ -27,8 +27,8 @@ codec round-trip, full `L`-byte region retention, lossless atomic pool writer su
 `grantTransmit`, `writeTransmit`, `writeTransmitWithWitness`, `publishTransmit`,
 `returnUnsent`, `e03CheckedHandle`, `e03PrefixedDecoder`,
 `ReleaseEvidence`, `nonBlank`, `ReleaseEvidence.recorded`, `profileClaim`,
-`sampleToNativeFrame`, `ProtectedDeliveryOutcome`, `classifyProtectedReport`,
-`admitSourceAccessProtected`, `receiveSourceAccessSample`.
+`sampleToNativeFrame`, `ProtectedDeliveryOutcome`, `ProtectedReceiveResult`,
+`classifyProtectedReport`, `admitSourceAccessProtected`, `receiveSourceAccessSample`.
 
 ## Main theorems
 
@@ -1046,8 +1046,9 @@ def toWireBytes (bs : Bytes) : UPProtocol.Wires.Bytes :=
   bs.map UInt8.toBitVec
 
 /-- Total checked projection from an `iceoryx2` shared-memory sample (`ShmSample`) to a
-`UPProtocol.Wires.Native.Frame`. Validates the sample through neutral `projectSample`
-(Checks 0..7, coherent limits, strict non-overflowing one-past-MAX header and region bounds
+`UPProtocol.Wires.Native.Frame`. Validates the sample through neutral `projectSample` under
+mandatory `profileLimits r` (Checks 0..7, coherent limits, nonzero metadata `m > 0`, enclosing
+region ceiling `M + P + A - 1`, strict non-overflowing one-past-MAX header and region bounds
 `headerBase + 40 ≤ addressMax` and `base + size ≤ addressMax`, header/region disjointness,
 matching alignment, and `payloadLen ≤ initialized ≤ extent`), constructs the checked
 `MetadataSource.acquired` witness over the enclosing region, and sets
@@ -1057,7 +1058,7 @@ def sampleToNativeFrame (r : Limits) (s : ShmSample)
     (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
     (writer : Option UPProtocol.Wires.Native.Writer) :
     Except UPProtocol.Transport.Iceoryx2.Failure UPProtocol.Wires.Native.Frame :=
-  match projectSample r s with
+  match projectSample (profileLimits r) s with
   | .error why => .error why
   | .ok proj =>
     let ctrlSpan : UPProtocol.Wires.Native.Span := ⟨0, 0⟩
@@ -1077,56 +1078,99 @@ def sampleToNativeFrame (r : Limits) (s : ShmSample)
       }
 
 /-- Observable result of protected `SourceAccess` copy-out admission on a projected
-`Native.Frame`: either a verified protected delivery carrying its private copied image, or a
-refusal with zero delivery naming its `SourceAccessRefusal` cause. -/
+`Native.Frame`: either a verified protected Value delivery carrying its private copied image,
+a verified header-only protected reply carrying no Value image, or a refusal with zero delivery
+naming its `SourceAccessRefusal` cause. -/
 inductive ProtectedDeliveryOutcome where
-  /-- Verified protected delivery carrying the single private copied snapshot. -/
+  /-- Verified protected Value delivery (`shape.value = true`) carrying the single private
+  copied snapshot. -/
   | delivered (shape : UPProtocol.Wires.Native.Shape) (image : Bytes)
+  /-- Verified header-only protected reply (`shape.value = false`, e.g., `failed`,
+  `finalControl`, or `advisoryControl`) carrying no Value image. -/
+  | headerOnly (shape : UPProtocol.Wires.Native.Shape)
   /-- Refused before delivery (zero delivery), naming the `SourceAccessRefusal` cause and any
   underlying `Native.Refusal`. -/
   | refused (cause : SourceAccessRefusal) (wireRefusal : Option UPProtocol.Wires.Native.Refusal)
   deriving DecidableEq, Repr
 
-/-- Classify a `Native.Report` returned by the protected wire stage: an accepted shape delivers
-`snapshot`, any E2E corruption failure (`.wire .corrupt`) maps to `.invalidE2eIntegrity`, and
-other wire refusals preserve their underlying `Native.Refusal`. -/
+/-- Complete result of protected `SourceAccess` admission: the observable delivery outcome
+paired with the canonical `UPProtocol.Wires.Native.Report` when canonical admission produced
+one, preserving replay receipts (`report.update`), client state updates (`report.client`),
+refusal charges (`report.charge`), and gate traces (`report.gates`). -/
+structure ProtectedReceiveResult where
+  /-- Observable Value delivery, header-only reply, or zero-delivery refusal. -/
+  outcome : ProtectedDeliveryOutcome
+  /-- Canonical `Native.Report` carrying replay receipts, client updates, and charges
+  (`none` on `.plain` routes or when a torn/mismatched copy prevented wire judgment). -/
+  report : Option UPProtocol.Wires.Native.Report
+
+/-- Classify a `Native.Report` returned by canonical `UPProtocol.Wires.Native.assess` on a
+copied private snapshot: only a verified Value shape (`shape.value = true`) delivers
+`snapshot`; a verified header-only reply (`shape.value = false`) resolves as `.headerOnly shape`
+with no image; E2E corruption (`.wire .corrupt`) maps to `.invalidE2eIntegrity`; all other
+canonical refusals preserve their underlying `Native.Refusal`. -/
 def classifyProtectedReport (snapshot : Bytes) (rep : UPProtocol.Wires.Native.Report) :
     ProtectedDeliveryOutcome :=
   match rep.outcome with
-  | .ok shape => .delivered shape snapshot
+  | .ok shape => if shape.value then .delivered shape snapshot else .headerOnly shape
   | .error (.wire .corrupt) => .refused .invalidE2eIntegrity (some (.wire .corrupt))
   | .error why => .refused .wireRefused (some why)
 
 /-- Protected `SourceAccess` delivery admission on a projected `Native.Frame`.
-Delegates the torn-snapshot gate to `SourceCopyOutcome.admitProtected`: a `.torn` copy-out is
-never accepted (zero delivery) and always resolves with `invalidE2eIntegrity`
-(`.wire .corrupt`). An intact snapshot enters `Native.ingress` or `Native.verifyReplyWire`,
-where any E2E CRC or framing failure likewise resolves with `invalidE2eIntegrity`. -/
+Admission order:
+1. Plain (`.plain`) routes are refused first with `.unprotectedRoute` (`none`) regardless of
+   copy outcome, before inspecting the copy snapshot.
+2. Protected routes delegate all admission authority to canonical `UPProtocol.Wires.Native.assess`
+   with `(now, operation)` and the call tie in `Mode.reply` preserved.
+3. On a `.torn` copy-out or a missing/length-mismatched snapshot (`!nf.packet.present` or
+   `snapshot.length ≠ nf.packet.bytes.length`), no valid private image exists: if canonical
+   pre-copy admission (`correlate`, `screen`, `precopy`) already refused the frame
+   (`pre.admission.isNone`), that canonical pre-copy refusal and report are preserved; if
+   pre-copy admission passed (`pre.admission.isSome`), the arrival resolves with
+   `.invalidE2eIntegrity` (`.wire .corrupt`) and zero delivery without consulting payload bytes.
+4. On an intact `.copied snapshot` matching the present projected extent, canonical
+   `Native.assess` judges `{ nf with packet := { nf.packet with bytes := toWireBytes snapshot } }`,
+   delivering `snapshot` only for Value shapes (`shape.value = true`), returning
+   `.headerOnly shape` with no image for header-only replies, and returning the full
+   `Native.Report` (replay receipts, client state updates, charges) to the caller. -/
 def admitSourceAccessProtected (m : UPProtocol.Wires.Native.Mode)
     (a : UPProtocol.Wires.Native.Agreement) (nf : UPProtocol.Wires.Native.Frame)
-    (copy : SourceCopyOutcome) : ProtectedDeliveryOutcome :=
-  match copy.admitProtected (fun _ => true) with
-  | .error cause => .refused cause (some (.wire .corrupt))
-  | .ok snapshot =>
-    let staged : UPProtocol.Wires.Rpc.Packet :=
-      { nf.packet with bytes := toWireBytes snapshot }
-    match m with
-    | .plain => .refused .unprotectedRoute none
-    | .ingress t =>
-      classifyProtectedReport snapshot (UPProtocol.Wires.Native.ingress t a staged)
-    | .reply c _ =>
-      classifyProtectedReport snapshot (UPProtocol.Wires.Native.verifyReplyWire c a staged)
+    (copy : SourceCopyOutcome) (now : Option Nat) (operation : Unit → Bool) :
+    ProtectedReceiveResult :=
+  match m with
+  | .plain => ⟨.refused .unprotectedRoute none, none⟩
+  | _ =>
+    let judge (image : UPProtocol.Wires.Bytes) : UPProtocol.Wires.Native.Report :=
+      UPProtocol.Wires.Native.assess m a
+        { nf with packet := { nf.packet with bytes := image } } now operation
+    let noValidSnapshot : ProtectedReceiveResult :=
+      let pre := judge nf.packet.bytes
+      if pre.admission.isSome then
+        ⟨.refused .invalidE2eIntegrity (some (.wire .corrupt)), none⟩
+      else
+        match pre.outcome with
+        | .error why => ⟨.refused .wireRefused (some why), some pre⟩
+        | .ok _ => ⟨.refused .invalidE2eIntegrity (some (.wire .corrupt)), none⟩
+    match copy with
+    | .torn => noValidSnapshot
+    | .copied snapshot =>
+      if !nf.packet.present || snapshot.length != nf.packet.bytes.length then
+        noValidSnapshot
+      else
+        let rep := judge (toWireBytes snapshot)
+        ⟨classifyProtectedReport snapshot rep, some rep⟩
 
 /-- End-to-end `SourceAccess` receive pipeline projecting an `iceoryx2` SHM sample via
-`sampleToNativeFrame` and judging its single copy-out outcome on a protected native route. -/
+`sampleToNativeFrame` (under mandatory `profileLimits r`) and judging its single copy-out
+outcome through canonical `UPProtocol.Wires.Native.assess` via `admitSourceAccessProtected`. -/
 def receiveSourceAccessSample (r : Limits) (s : ShmSample)
     (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
     (writer : Option UPProtocol.Wires.Native.Writer)
     (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
-    (copy : SourceCopyOutcome) :
-    Except UPProtocol.Transport.Iceoryx2.Failure ProtectedDeliveryOutcome :=
+    (copy : SourceCopyOutcome) (now : Option Nat) (operation : Unit → Bool) :
+    Except UPProtocol.Transport.Iceoryx2.Failure ProtectedReceiveResult :=
   match sampleToNativeFrame r s sender status encoding writer with
   | .error why => .error why
-  | .ok nf => .ok (admitSourceAccessProtected m a nf copy)
+  | .ok nf => .ok (admitSourceAccessProtected m a nf copy now operation)
 
 end UPProtocol.Profile.Transport.Iceoryx2

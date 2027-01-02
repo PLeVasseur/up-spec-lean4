@@ -269,18 +269,21 @@ native-order header. In [the boundary cases](../UPProtocol/Examples/Transport.le
 `alignmentMax` bounds the alignment. All four fields and the mapped end must fit the
 unsigned address space. A base above the object ceiling can be legal. Padding and
 trailing storage must fit the actual region and any explicit `enclosingMax`.
-[profileLimits](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L106) requires
+[profileLimits](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L109) requires
 metadata and caps the enclosing size at `M + P + A - 1` for metadata and payload
 ceilings `M` and `P` and alignment `A`. Profile placement
 ([mapped](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L128)) and checked SHM sample
-projection ([projectSample](../UPProtocol/Spec/Transport/Iceoryx2.lean#L589),
-[sampleToNativeFrame](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1056)) enforce
+projection ([projectSample](../UPProtocol/Spec/Transport/Iceoryx2.lean#L577),
+[sampleToNativeFrame](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1057)) enforce
 strict non-overflowing one-past-MAX bounds (`headerBase + 40 ≤ addressMax` and
 `base + size ≤ addressMax`), rejecting a 40-byte header placed at `2^64 - 40` whose
-one-past pointer overflows `u64::MAX`. See [docs/04-execution.md](04-execution.md) for the
+one-past pointer overflows `u64::MAX`. `sampleToNativeFrame` projects under
+`profileLimits`, so every accepted sample passes profile `physical` admission
+([sampleToNativeFrame_implies_physical](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2042)).
+See [docs/04-execution.md](04-execution.md) for the
 `ReleaseOutcome`, finite-drain (`DrainState`), and `SourceAccess` copy-out specifications.
 
-Use one [BoundChannel](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L194) for the
+Use one [BoundChannel](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L199) for the
 admitted Zero-Copy route, limits and decoder. Check direction and delivery eligibility
 before consuming a sample. A transmit grant resolves the route first: a closed, unbound or
 non-Zero-Copy pool answers `NotFound` before any direction, size or layout check. Then check
@@ -289,7 +292,7 @@ the physical grant and final logical length. Shortening cannot enlarge the grant
 A fixed absent or present-empty target requires a zero request. Initialize all `L` bytes
 and write the final logical length in the header.
 
-[published_frame_self_admits](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L608)
+[published_frame_self_admits](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L625)
 starts from a successful grant, write and submission with the same decoder. It recovers
 the materialized message through `receive` under the grant's limits. The write checks
 the codec round trip, token span, attributes, format and sender floor. A preflight

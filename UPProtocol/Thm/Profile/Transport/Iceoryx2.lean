@@ -57,14 +57,22 @@ Proves:
   `provenance_controls`.
 * Profile claim premise (`profileClaim_requires_64bit`, `no_32bit_profile_claim`,
   `no_label_only_profile_claim`, `limits_pass_not_profile_claim`).
-* Strict one-past-MAX bounds, `sampleToNativeFrame` soundness, and `SourceAccess` torn-copy
-  refusal (`mapped_rejects_one_past_header_overflow`,
-  `mapped_rejects_one_past_region_overflow`, `sampleToNativeFrame_ok_of_projectSample`,
-  `sampleToNativeFrame_sound`, `sampleToNativeFrame_storageOK`,
+* Strict one-past-MAX bounds, `sampleToNativeFrame` soundness and `physical` refinement, and
+  protected `SourceAccess` canonical-admission refinement
+  (`mapped_rejects_one_past_header_overflow`, `mapped_rejects_one_past_region_overflow`,
+  `sampleToNativeFrame_ok_of_projectSample`, `sampleToNativeFrame_sound`,
+  `sampleToNativeFrame_implies_physical`, `sampleToNativeFrame_rejects_zero_metadata`,
+  `sampleToNativeFrame_rejects_enclosing_overflow`, `sampleToNativeFrame_storageOK`,
   `sampleToNativeFrame_payloadContained`, `sampleToNativeFrame_sourceAccess_refuses_direct`,
-  `sampleToNativeFrame_rejects_one_past_overflow`, `sourceAccess_torn_refused_integrity`,
-  `sourceAccess_corrupt_ingress_refused_integrity`,
-  `receiveSourceAccessSample_torn_zero_delivery`).
+  `sampleToNativeFrame_rejects_one_past_overflow`, `admitSourceAccessProtected_plain_refused`,
+  `receiveSourceAccessSample_plain_refused`, `admitSourceAccessProtected_torn_never_delivered`,
+  `receiveSourceAccessSample_torn_never_delivered`,
+  `sourceAccess_torn_protected_precopy_refused_integrity`,
+  `receiveSourceAccessSample_torn_protected_precopy_refused_integrity`,
+  `admitSourceAccessProtected_delivered_refines_assess`,
+  `receiveSourceAccessSample_delivered_refines_assess`,
+  `admitSourceAccessProtected_nonValue_headerOnly`,
+  `sourceAccess_corrupt_snapshot_refused_integrity`).
 -/
 
 namespace UPProtocol.Profile.Transport.Iceoryx2
@@ -1944,18 +1952,19 @@ theorem mapped_rejects_one_past_region_overflow (r : Limits) (hb base len : Nat)
     have hD := mapped_disjoint r hb base len h
     omega
 
-/-- Whenever neutral `projectSample` succeeds, `sampleToNativeFrame` also succeeds (never
-failing inside `Native.acquireRecords`) and preserves every projected field verbatim. -/
+/-- Whenever neutral `projectSample` succeeds under `profileLimits r`, `sampleToNativeFrame`
+also succeeds (never failing inside `Native.acquireRecords`) and preserves every projected
+field verbatim. -/
 theorem sampleToNativeFrame_ok_of_projectSample (r : Limits) (s : ShmSample)
     (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
     (writer : Option UPProtocol.Wires.Native.Writer) (proj : ProjectedSample)
-    (ok : projectSample r s = .ok proj) :
+    (ok : projectSample (profileLimits r) s = .ok proj) :
     ∃ nf, sampleToNativeFrame r s sender status encoding writer = .ok nf ∧
       nf.base = proj.payloadBase ∧ nf.capacity = proj.capacity ∧
       nf.initialized = proj.initialized ∧ nf.generation = proj.generation ∧
       nf.exclusive = proj.exclusive ∧ nf.packet.bytes = toWireBytes proj.payloadBytes ∧
       nf.packet.present = proj.present := by
-  have hS := projectSample_sound r s proj ok
+  have hS := projectSample_sound (profileLimits r) s proj ok
   have hFits : (0 + 0 ≤ proj.enclosing ∧ 0 + proj.metadataLen ≤ proj.enclosing) := by
     omega
   have hMetaLe : proj.metadataLen ≤ proj.enclosing := by omega
@@ -1994,7 +2003,7 @@ theorem sampleToNativeFrame_sound (r : Limits) (s : ShmSample)
     nf.base + nf.capacity ≤ r.addressMax ∧ nf.base + nf.packet.bytes.length ≤ r.addressMax ∧
     nf.generation = s.generation ∧ nf.exclusive = s.access.directBorrowAllowed := by
   unfold sampleToNativeFrame at ok
-  cases hProj : projectSample r s with
+  cases hProj : projectSample (profileLimits r) s with
   | error why => simp [hProj] at ok
   | ok proj =>
     simp only [hProj] at ok
@@ -2005,10 +2014,11 @@ theorem sampleToNativeFrame_sound (r : Limits) (s : ShmSample)
     | some records =>
       simp only [hAcq, Except.ok.injEq] at ok
       subst ok
-      have hS := projectSample_sound r s proj hProj
+      have hS := projectSample_sound (profileLimits r) s proj hProj
+      simp only [profileLimits] at hS
       have hAlignEq : proj.alignment = s.alignment := by
         unfold projectSample at hProj
-        cases hCk : checkSample r s with
+        cases hCk : checkSample (profileLimits r) s with
         | some why => simp [hCk] at hProj
         | none =>
           simp only [hCk, Except.ok.injEq] at hProj
@@ -2026,6 +2036,146 @@ theorem sampleToNativeFrame_sound (r : Limits) (s : ShmSample)
       · rw [hS.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
           hS.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2]
 
+/-- Every `iceoryx2` SHM sample accepted by `sampleToNativeFrame` also passes profile physical
+admission (`physical r s.frame`), enforcing nonzero metadata (`m > 0`) and the enclosing
+region ceiling `M + P + A - 1`. -/
+theorem sampleToNativeFrame_implies_physical (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer) (nf : UPProtocol.Wires.Native.Frame)
+    (ok : sampleToNativeFrame r s sender status encoding writer = .ok nf) :
+    ∃ t, physical r s.frame = .ok t := by
+  unfold sampleToNativeFrame at ok
+  cases hProj : projectSample (profileLimits r) s with
+  | error _ => simp [hProj] at ok
+  | ok proj =>
+    unfold projectSample at hProj
+    cases hCk : checkSample (profileLimits r) s with
+    | some _ => simp [hCk] at hProj
+    | none =>
+      unfold checkSample at hCk
+      cases hFrame : checkedCheck (profileLimits r) s.frame with
+      | some _ => simp [hFrame] at hCk
+      | none =>
+        simp only [hFrame] at hCk
+        cases hMap : strictMapped (profileLimits r) s.frame.headerBase s.frame.base
+            s.frame.region.length with
+        | false => simp [hMap] at hCk
+        | true =>
+          have hRawCheck : Iceoryx2.check (profileLimits r) s.frame = none := by
+            unfold checkedCheck at hFrame
+            split at hFrame
+            · cases hFrame
+            · exact hFrame
+          have hLayoutOk :
+              checkLayout (profileLimits r) s.frame.base s.frame.region.length
+                (layout (profileLimits r).order s.frame.headerBytes) = none := by
+            unfold Iceoryx2.check at hRawCheck
+            dsimp only at hRawCheck
+            split at hRawCheck <;> try contradiction
+            split at hRawCheck <;> try contradiction
+            split at hRawCheck <;> try contradiction
+            exact hRawCheck
+          have hBnd : bounded (profileLimits r) s.frame.base s.frame.region.length
+              (layout (profileLimits r).order s.frame.headerBytes) = true := by
+            unfold checkLayout at hLayoutOk
+            dsimp only at hLayoutOk
+            split at hLayoutOk <;> try contradiction
+            split at hLayoutOk <;> try contradiction
+            split at hLayoutOk <;> try contradiction
+            split at hLayoutOk <;> try contradiction
+            rename_i hNotBnd
+            cases hb : bounded (profileLimits r) s.frame.base s.frame.region.length
+                (layout (profileLimits r).order s.frame.headerBytes)
+            · exfalso; exact hNotBnd (by simp [hb])
+            · rfl
+          have hNotOverlap :
+              ¬((layout (profileLimits r).order s.frame.headerBytes).offset <
+                (layout (profileLimits r).order s.frame.headerBytes).metadata) := by
+            unfold checkLayout at hLayoutOk
+            dsimp only at hLayoutOk
+            split at hLayoutOk <;> try contradiction
+            split at hLayoutOk <;> try contradiction
+            split at hLayoutOk <;> try contradiction
+            assumption
+          rw [UInt64.lt_iff_toNat_lt] at hNotOverlap
+          simp only [profileLimits] at hNotOverlap
+          simp only [bounded, profileLimits, Bool.not_true, Bool.false_or,
+            decide_eq_true_eq] at hBnd
+          have hMetaPos : 0 < (layout r.order s.frame.headerBytes).metadata.toNat :=
+            of_decide_eq_true hBnd.2.1
+          have hLenPos : 0 < s.frame.region.length := by omega
+          simp only [strictMapped, decide_eq_true_eq] at hMap
+          simp only [profileLimits] at hMap
+          have hMapped : mapped r s.frame.headerBase s.frame.base s.frame.region.length = true := by
+            simp only [mapped, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq]
+            refine ⟨⟨⟨⟨⟨⟨⟨hMap.1, hMap.2.1⟩, hMap.2.2.1⟩, hMap.2.2.2.1⟩, hLenPos⟩,
+              hMap.2.2.2.2.2.1⟩, hMap.2.2.2.2.1⟩, hMap.2.2.2.2.2.2⟩
+          exact ⟨⟨s.frame.region.take (layout r.order s.frame.headerBytes).metadata.toNat,
+              (layout r.order s.frame.headerBytes).payload.toNat⟩,
+            by simp [physical, hRawCheck, hMapped]⟩
+
+/-- Extract the profile metadata-nonzero and enclosing-ceiling bounds from `physical`. -/
+private theorem physical_profile_bounds (r : Limits) (f : Frame) (t : Metadata.Transfer)
+    (hPhys : physical r f = .ok t) :
+    0 < (layout r.order f.headerBytes).metadata.toNat ∧
+      f.region.length ≤ r.metadata + r.payload + r.alignment - 1 := by
+  unfold physical at hPhys
+  cases hChk : Iceoryx2.check (profileLimits r) f with
+  | some _ => simp [hChk] at hPhys
+  | none =>
+    have hLayoutOk :
+        checkLayout (profileLimits r) f.base f.region.length
+          (layout (profileLimits r).order f.headerBytes) = none := by
+      unfold Iceoryx2.check at hChk
+      dsimp only at hChk
+      split at hChk <;> try contradiction
+      split at hChk <;> try contradiction
+      split at hChk <;> try contradiction
+      exact hChk
+    have hBnd : bounded (profileLimits r) f.base f.region.length
+        (layout (profileLimits r).order f.headerBytes) = true := by
+      unfold checkLayout at hLayoutOk
+      dsimp only at hLayoutOk
+      split at hLayoutOk <;> try contradiction
+      split at hLayoutOk <;> try contradiction
+      split at hLayoutOk <;> try contradiction
+      split at hLayoutOk <;> try contradiction
+      rename_i hNotBnd
+      cases hb : bounded (profileLimits r) f.base f.region.length
+          (layout (profileLimits r).order f.headerBytes)
+      · exfalso; exact hNotBnd (by simp [hb])
+      · rfl
+    simp only [bounded, profileLimits, Bool.not_true, Bool.false_or, Option.all_some,
+      decide_eq_true_eq] at hBnd
+    exact ⟨of_decide_eq_true hBnd.2.1, hBnd.2.2.2.2.2.2.2.2.2.1⟩
+
+/-- Zero-metadata samples are refused by `sampleToNativeFrame` under mandatory `profileLimits`. -/
+theorem sampleToNativeFrame_rejects_zero_metadata (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer)
+    (hZero : (layout r.order s.frame.headerBytes).metadata.toNat = 0) :
+    ∃ why, sampleToNativeFrame r s sender status encoding writer = .error why := by
+  cases h : sampleToNativeFrame r s sender status encoding writer with
+  | error why => exact ⟨why, rfl⟩
+  | ok nf =>
+    obtain ⟨t, hPhys⟩ := sampleToNativeFrame_implies_physical r s sender status encoding writer nf h
+    have hPos := (physical_profile_bounds r s.frame t hPhys).1
+    omega
+
+/-- Samples whose enclosing byte region exceeds `M + P + A - 1` are refused by
+`sampleToNativeFrame` under mandatory `profileLimits`. -/
+theorem sampleToNativeFrame_rejects_enclosing_overflow (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer)
+    (hOver : r.metadata + r.payload + r.alignment - 1 < s.frame.region.length) :
+    ∃ why, sampleToNativeFrame r s sender status encoding writer = .error why := by
+  cases h : sampleToNativeFrame r s sender status encoding writer with
+  | error why => exact ⟨why, rfl⟩
+  | ok nf =>
+    obtain ⟨t, hPhys⟩ := sampleToNativeFrame_implies_physical r s sender status encoding writer nf h
+    have hLe := (physical_profile_bounds r s.frame t hPhys).2
+    omega
+
 /-- Every present `iceoryx2` SHM sample projected via `sampleToNativeFrame` satisfies neutral
 `UPProtocol.Wires.Native.storageOK`. -/
 theorem sampleToNativeFrame_storageOK (r : Limits) (s : ShmSample)
@@ -2037,7 +2187,7 @@ theorem sampleToNativeFrame_storageOK (r : Limits) (s : ShmSample)
   have hS := sampleToNativeFrame_sound r s sender status encoding writer nf ok
   have hNfPres : nf.packet.present = true := by
     unfold sampleToNativeFrame at ok
-    cases hProj : projectSample r s with
+    cases hProj : projectSample (profileLimits r) s with
     | error _ => simp [hProj] at ok
     | ok proj =>
       simp only [hProj] at ok
@@ -2049,7 +2199,7 @@ theorem sampleToNativeFrame_storageOK (r : Limits) (s : ShmSample)
         simp only [hAcq, Except.ok.injEq] at ok
         subst ok
         unfold projectSample at hProj
-        cases hCk : checkSample r s with
+        cases hCk : checkSample (profileLimits r) s with
         | some _ => simp [hCk] at hProj
         | none =>
           simp only [hCk, Except.ok.injEq] at hProj
@@ -2070,15 +2220,16 @@ theorem sampleToNativeFrame_payloadContained (ctx : UPProtocol.Profile.Wires.Nat
     (hLim : r.addressMax < ctx.addressLimit) :
     UPProtocol.Profile.Wires.Native.payloadContained ctx nf = true := by
   unfold sampleToNativeFrame at ok
-  cases hProj : projectSample r s with
+  cases hProj : projectSample (profileLimits r) s with
   | error _ => simp [hProj] at ok
   | ok proj =>
-    have hS := projectSample_sound r s proj hProj
+    have hS := projectSample_sound (profileLimits r) s proj hProj
+    simp only [profileLimits] at hS
     have hMetaOff : proj.payloadOffset = (layout r.order s.frame.headerBytes).offset.toNat ∧
         proj.payloadBase = s.frame.base + proj.payloadOffset ∧
         proj.enclosing = s.frame.region.length := by
       unfold projectSample at hProj
-      cases hCk : checkSample r s with
+      cases hCk : checkSample (profileLimits r) s with
       | some _ => simp [hCk] at hProj
       | none =>
         simp only [hCk, Except.ok.injEq] at hProj
@@ -2126,52 +2277,290 @@ theorem sampleToNativeFrame_rejects_one_past_overflow (r : Limits) (s : ShmSampl
     (hOver : r.addressMax < s.frame.headerBase + 40 ∨
       r.addressMax < s.frame.base + s.frame.region.length) :
     ∃ why, sampleToNativeFrame r s sender status encoding writer = .error why := by
-  have hErr : ∃ why, projectSample r s = .error why := by
+  have hErr : ∃ why, projectSample (profileLimits r) s = .error why := by
     rcases hOver with hHdr | hReg
-    · exact projectSample_rejects_one_past_header_overflow r s hHdr
-    · exact projectSample_rejects_one_past_region_overflow r s hReg
+    · exact projectSample_rejects_one_past_header_overflow (profileLimits r) s hHdr
+    · exact projectSample_rejects_one_past_region_overflow (profileLimits r) s hReg
   obtain ⟨why, hProj⟩ := hErr
   exact ⟨why, by simp [sampleToNativeFrame, hProj]⟩
 
-/-- A torn `SourceAccess` copy-out is never accepted as a valid protected delivery (zero
-delivery) and always resolves with `SourceAccessRefusal.invalidE2eIntegrity` and wire refusal
-`.wire .corrupt`. -/
-theorem sourceAccess_torn_refused_integrity (m : UPProtocol.Wires.Native.Mode)
-    (a : UPProtocol.Wires.Native.Agreement) (nf : UPProtocol.Wires.Native.Frame) :
-    admitSourceAccessProtected m a nf .torn =
-        .refused .invalidE2eIntegrity (some (.wire .corrupt)) ∧
-      ∀ shape img, admitSourceAccessProtected m a nf .torn ≠ .delivered shape img := by
-  refine ⟨?_, fun shape img h => ?_⟩
-  · simp [admitSourceAccessProtected, SourceCopyOutcome.admitProtected]
-  · simp [admitSourceAccessProtected, SourceCopyOutcome.admitProtected] at h
-
-/-- On a protected ingress route, an intact copy-out snapshot whose E2E CRC/framing check fails
-is also refused with `SourceAccessRefusal.invalidE2eIntegrity` (`.wire .corrupt`). -/
-theorem sourceAccess_corrupt_ingress_refused_integrity (t : UPProtocol.Wires.Replay.Table)
+/-- Plain (unprotected) routes are always refused first with `.unprotectedRoute` (`none`)
+for every copy outcome (`.torn` or `.copied`), before inspecting the snapshot. -/
+theorem admitSourceAccessProtected_plain_refused
     (a : UPProtocol.Wires.Native.Agreement) (nf : UPProtocol.Wires.Native.Frame)
-    (snapshot : Bytes)
-    (hMem : UPProtocol.Wires.E2E.member t.plan nf.packet.sender = true)
-    (hBad : UPProtocol.Wires.E2E.integrity (UPProtocol.Wires.Replay.incoming t.plan.key)
-        (toWireBytes snapshot)
-        (UPProtocol.Wires.Native.meaningful a
-          (UPProtocol.Wires.E2E.headerSize (UPProtocol.Wires.Replay.incoming t.plan.key))
-          (toWireBytes snapshot)) true = false) :
-    admitSourceAccessProtected (.ingress t) a nf (.copied snapshot) =
-      .refused .invalidE2eIntegrity (some (.wire .corrupt)) := by
-  simp [admitSourceAccessProtected, SourceCopyOutcome.admitProtected,
-    UPProtocol.Wires.Native.ingress, UPProtocol.Wires.Native.reject,
-    classifyProtectedReport, hMem, hBad]
+    (copy : SourceCopyOutcome) (now : Option Nat) (operation : Unit → Bool) :
+    admitSourceAccessProtected .plain a nf copy now operation =
+      ⟨.refused .unprotectedRoute none, none⟩ := rfl
 
-/-- End-to-end `receiveSourceAccessSample`: a torn `SourceAccess` copy-out on any validly
-projected SHM sample yields zero delivery and resolves with `invalidE2eIntegrity`
-(`.wire .corrupt`). -/
-theorem receiveSourceAccessSample_torn_zero_delivery (r : Limits) (s : ShmSample)
+/-- End-to-end `receiveSourceAccessSample`: a plain (unprotected) route on any validly
+projected SHM sample always resolves with `.refused .unprotectedRoute none` for every copy
+outcome. -/
+theorem receiveSourceAccessSample_plain_refused (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer) (nf : UPProtocol.Wires.Native.Frame)
+    (a : UPProtocol.Wires.Native.Agreement) (copy : SourceCopyOutcome)
+    (now : Option Nat) (operation : Unit → Bool)
+    (ok : sampleToNativeFrame r s sender status encoding writer = .ok nf) :
+    receiveSourceAccessSample r s sender status encoding writer .plain a copy now operation =
+      .ok ⟨.refused .unprotectedRoute none, none⟩ := by
+  simp [receiveSourceAccessSample, ok, admitSourceAccessProtected_plain_refused]
+
+/-- A torn `SourceAccess` copy-out never yields a `.delivered` outcome for any mode
+(plain or protected), agreement, frame, clock reading, or operation predicate. -/
+theorem admitSourceAccessProtected_torn_never_delivered
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (nf : UPProtocol.Wires.Native.Frame) (now : Option Nat) (operation : Unit → Bool)
+    (shape : UPProtocol.Wires.Native.Shape) (img : Bytes) :
+    (admitSourceAccessProtected m a nf .torn now operation).outcome ≠ .delivered shape img := by
+  cases m with
+  | plain => simp [admitSourceAccessProtected]
+  | ingress t =>
+    unfold admitSourceAccessProtected
+    dsimp only
+    split
+    · simp
+    · split <;> simp
+  | reply c tie =>
+    unfold admitSourceAccessProtected
+    dsimp only
+    split
+    · simp
+    · split <;> simp
+
+/-- End-to-end `receiveSourceAccessSample`: a torn `SourceAccess` copy-out never yields a
+`.delivered` outcome for any sample, limits, mode, agreement, clock reading, or operation
+predicate. -/
+theorem receiveSourceAccessSample_torn_never_delivered (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer)
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (now : Option Nat) (operation : Unit → Bool)
+    (res : ProtectedReceiveResult) (shape : UPProtocol.Wires.Native.Shape) (img : Bytes)
+    (hOk : receiveSourceAccessSample r s sender status encoding writer m a .torn now
+        operation = .ok res) :
+    res.outcome ≠ .delivered shape img := by
+  unfold receiveSourceAccessSample at hOk
+  cases hProj : sampleToNativeFrame r s sender status encoding writer with
+  | error _ => simp [hProj] at hOk
+  | ok nf =>
+    simp only [hProj, Except.ok.injEq] at hOk
+    subst hOk
+    exact admitSourceAccessProtected_torn_never_delivered m a nf now operation shape img
+
+/-- On a protected route (`m ≠ .plain`) whose projected frame passes canonical pre-copy
+admission (`(Native.assess m a nf now operation).admission.isSome = true`), a torn
+`SourceAccess` copy-out resolves with `SourceAccessRefusal.invalidE2eIntegrity` and wire
+refusal `.wire .corrupt`. -/
+theorem sourceAccess_torn_protected_precopy_refused_integrity
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (nf : UPProtocol.Wires.Native.Frame) (now : Option Nat) (operation : Unit → Bool)
+    (hProt : m ≠ .plain)
+    (hPre : (UPProtocol.Wires.Native.assess m a nf now operation).admission.isSome = true) :
+    admitSourceAccessProtected m a nf .torn now operation =
+      ⟨.refused .invalidE2eIntegrity (some (.wire .corrupt)), none⟩ := by
+  cases m with
+  | plain => exact absurd rfl hProt
+  | ingress t =>
+    simp [admitSourceAccessProtected, hPre]
+  | reply c tie =>
+    simp [admitSourceAccessProtected, hPre]
+
+/-- End-to-end `receiveSourceAccessSample`: on a protected route (`m ≠ .plain`) whose validly
+projected frame passes canonical pre-copy admission, a torn `SourceAccess` copy-out yields
+zero delivery and resolves with `invalidE2eIntegrity` (`.wire .corrupt`). -/
+theorem receiveSourceAccessSample_torn_protected_precopy_refused_integrity
+    (r : Limits) (s : ShmSample)
     (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
     (writer : Option UPProtocol.Wires.Native.Writer) (nf : UPProtocol.Wires.Native.Frame)
     (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
-    (ok : sampleToNativeFrame r s sender status encoding writer = .ok nf) :
-    receiveSourceAccessSample r s sender status encoding writer m a .torn =
-      .ok (.refused .invalidE2eIntegrity (some (.wire .corrupt))) := by
-  simp [receiveSourceAccessSample, ok, sourceAccess_torn_refused_integrity]
+    (now : Option Nat) (operation : Unit → Bool)
+    (ok : sampleToNativeFrame r s sender status encoding writer = .ok nf)
+    (hProt : m ≠ .plain)
+    (hPre : (UPProtocol.Wires.Native.assess m a nf now operation).admission.isSome = true) :
+    receiveSourceAccessSample r s sender status encoding writer m a .torn now operation =
+      .ok ⟨.refused .invalidE2eIntegrity (some (.wire .corrupt)), none⟩ := by
+  simp [receiveSourceAccessSample, ok,
+    sourceAccess_torn_protected_precopy_refused_integrity m a nf now operation hProt hPre]
+
+/-- Refinement of `admitSourceAccessProtected` to canonical `UPProtocol.Wires.Native.assess`:
+a `.delivered shape image` outcome implies the route is protected (`m ≠ .plain`), the copy
+completed intact (`copy = .copied image`), the projected payload is present with matching
+length (`image.length = nf.packet.bytes.length`), the verified shape is a Value
+(`shape.value = true`), and canonical `Native.assess` on the staged snapshot frame succeeded
+with `.ok shape` and produced the returned report. -/
+theorem admitSourceAccessProtected_delivered_refines_assess
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (nf : UPProtocol.Wires.Native.Frame) (copy : SourceCopyOutcome)
+    (now : Option Nat) (operation : Unit → Bool)
+    (res : ProtectedReceiveResult) (shape : UPProtocol.Wires.Native.Shape) (image : Bytes)
+    (hRes : admitSourceAccessProtected m a nf copy now operation = res)
+    (hDel : res.outcome = .delivered shape image) :
+    let nf' : UPProtocol.Wires.Native.Frame :=
+      { nf with packet := { nf.packet with bytes := toWireBytes image } }
+    let rep := UPProtocol.Wires.Native.assess m a nf' now operation
+    m ≠ .plain ∧ copy = .copied image ∧ nf.packet.present = true ∧
+      image.length = nf.packet.bytes.length ∧ shape.value = true ∧
+      rep.outcome = .ok shape ∧ res.report = some rep := by
+  subst hRes
+  cases m with
+  | plain => simp [admitSourceAccessProtected] at hDel
+  | ingress t =>
+    cases copy with
+    | torn =>
+      exact absurd hDel
+        (admitSourceAccessProtected_torn_never_delivered (.ingress t) a nf now operation shape image)
+    | copied snapshot =>
+      unfold admitSourceAccessProtected at hDel
+      dsimp only at hDel
+      split at hDel
+      · split at hDel
+        · simp at hDel
+        · split at hDel <;> simp at hDel
+      · rename_i hCond
+        simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, not_or] at hCond
+        have hPres : nf.packet.present = true := by
+          cases hp : nf.packet.present
+          · exfalso; exact hCond.1 hp
+          · rfl
+        have hLen : snapshot.length = nf.packet.bytes.length := Decidable.of_not_not hCond.2
+        dsimp only [classifyProtectedReport] at hDel
+        cases hOut :
+            (UPProtocol.Wires.Native.assess (.ingress t) a
+              { nf with packet := { nf.packet with bytes := toWireBytes snapshot } }
+              now operation).outcome with
+        | error why =>
+          cases why with
+          | wire fault => cases fault <;> simp [hOut] at hDel
+          | _ => simp [hOut] at hDel
+        | ok s' =>
+          cases hVal : s'.value with
+          | false => simp [hOut, hVal] at hDel
+          | true =>
+            simp only [hOut, hVal, ↓reduceIte, ProtectedDeliveryOutcome.delivered.injEq] at hDel
+            obtain ⟨rfl, rfl⟩ := hDel
+            refine ⟨by simp, rfl, hPres, hLen, hVal, hOut, ?_⟩
+            have hNotBad : (!nf.packet.present || snapshot.length != nf.packet.bytes.length) = false := by
+              simp [hPres, hLen]
+            simp [admitSourceAccessProtected, hNotBad]
+  | reply c tie =>
+    cases copy with
+    | torn =>
+      exact absurd hDel
+        (admitSourceAccessProtected_torn_never_delivered (.reply c tie) a nf now operation shape image)
+    | copied snapshot =>
+      unfold admitSourceAccessProtected at hDel
+      dsimp only at hDel
+      split at hDel
+      · split at hDel
+        · simp at hDel
+        · split at hDel <;> simp at hDel
+      · rename_i hCond
+        simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, not_or] at hCond
+        have hPres : nf.packet.present = true := by
+          cases hp : nf.packet.present
+          · exfalso; exact hCond.1 hp
+          · rfl
+        have hLen : snapshot.length = nf.packet.bytes.length := Decidable.of_not_not hCond.2
+        dsimp only [classifyProtectedReport] at hDel
+        cases hOut :
+            (UPProtocol.Wires.Native.assess (.reply c tie) a
+              { nf with packet := { nf.packet with bytes := toWireBytes snapshot } }
+              now operation).outcome with
+        | error why =>
+          cases why with
+          | wire fault => cases fault <;> simp [hOut] at hDel
+          | _ => simp [hOut] at hDel
+        | ok s' =>
+          cases hVal : s'.value with
+          | false => simp [hOut, hVal] at hDel
+          | true =>
+            simp only [hOut, hVal, ↓reduceIte, ProtectedDeliveryOutcome.delivered.injEq] at hDel
+            obtain ⟨rfl, rfl⟩ := hDel
+            refine ⟨by simp, rfl, hPres, hLen, hVal, hOut, ?_⟩
+            have hNotBad : (!nf.packet.present || snapshot.length != nf.packet.bytes.length) = false := by
+              simp [hPres, hLen]
+            simp [admitSourceAccessProtected, hNotBad]
+
+/-- End-to-end refinement of `receiveSourceAccessSample`: a `.delivered shape image` outcome
+implies `sampleToNativeFrame` succeeded with some `nf` (which also passes `physical r s.frame`),
+the route is protected (`m ≠ .plain`), `copy = .copied image`, `nf.packet.present = true`,
+`image.length = nf.packet.bytes.length`, `shape.value = true`, and canonical
+`UPProtocol.Wires.Native.assess` on the staged snapshot frame returned `rep` with
+`rep.outcome = .ok shape` and `res.report = some rep`. -/
+theorem receiveSourceAccessSample_delivered_refines_assess
+    (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer)
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (copy : SourceCopyOutcome) (now : Option Nat) (operation : Unit → Bool)
+    (res : ProtectedReceiveResult) (shape : UPProtocol.Wires.Native.Shape) (image : Bytes)
+    (hOk : receiveSourceAccessSample r s sender status encoding writer m a copy now
+        operation = .ok res)
+    (hDel : res.outcome = .delivered shape image) :
+    ∃ nf, sampleToNativeFrame r s sender status encoding writer = .ok nf ∧
+      (∃ t, physical r s.frame = .ok t) ∧
+      m ≠ .plain ∧ copy = .copied image ∧ nf.packet.present = true ∧
+      image.length = nf.packet.bytes.length ∧ shape.value = true ∧
+      let nf' : UPProtocol.Wires.Native.Frame :=
+        { nf with packet := { nf.packet with bytes := toWireBytes image } }
+      let rep := UPProtocol.Wires.Native.assess m a nf' now operation
+      rep.outcome = .ok shape ∧ res.report = some rep := by
+  unfold receiveSourceAccessSample at hOk
+  cases hProj : sampleToNativeFrame r s sender status encoding writer with
+  | error _ => simp [hProj] at hOk
+  | ok nf =>
+    simp only [hProj, Except.ok.injEq] at hOk
+    have hPhys := sampleToNativeFrame_implies_physical r s sender status encoding writer nf hProj
+    have hRef := admitSourceAccessProtected_delivered_refines_assess m a nf copy now operation
+      res shape image hOk hDel
+    exact ⟨nf, rfl, hPhys, hRef⟩
+
+/-- Any verified non-Value shape (`shape.value = false`, such as a header-only `failed`,
+`finalControl`, or `advisoryControl` reply) resolves as `.headerOnly shape` with no Value
+image and preserves the canonical report. -/
+theorem admitSourceAccessProtected_nonValue_headerOnly
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (nf : UPProtocol.Wires.Native.Frame) (snapshot : Bytes)
+    (now : Option Nat) (operation : Unit → Bool)
+    (shape : UPProtocol.Wires.Native.Shape)
+    (hProt : m ≠ .plain) (hPres : nf.packet.present = true)
+    (hLen : snapshot.length = nf.packet.bytes.length)
+    (hOut : (UPProtocol.Wires.Native.assess m a
+        { nf with packet := { nf.packet with bytes := toWireBytes snapshot } }
+        now operation).outcome = .ok shape)
+    (hNonVal : shape.value = false) :
+    (admitSourceAccessProtected m a nf (.copied snapshot) now operation).outcome =
+      .headerOnly shape := by
+  have hNotBad : (!nf.packet.present || snapshot.length != nf.packet.bytes.length) = false := by
+    simp [hPres, hLen]
+  cases m with
+  | plain => exact absurd rfl hProt
+  | ingress t =>
+    simp [admitSourceAccessProtected, classifyProtectedReport, hNotBad, hOut, hNonVal]
+  | reply c tie =>
+    simp [admitSourceAccessProtected, classifyProtectedReport, hNotBad, hOut, hNonVal]
+
+/-- On a protected route (`m ≠ .plain`), an intact copy-out snapshot matching the present
+projected extent whose canonical `Native.assess` fails with `.wire .corrupt` (E2E CRC or
+framing failure) resolves with `SourceAccessRefusal.invalidE2eIntegrity` (`.wire .corrupt`). -/
+theorem sourceAccess_corrupt_snapshot_refused_integrity
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (nf : UPProtocol.Wires.Native.Frame) (snapshot : Bytes)
+    (now : Option Nat) (operation : Unit → Bool)
+    (hProt : m ≠ .plain) (hPres : nf.packet.present = true)
+    (hLen : snapshot.length = nf.packet.bytes.length)
+    (hCorrupt : (UPProtocol.Wires.Native.assess m a
+        { nf with packet := { nf.packet with bytes := toWireBytes snapshot } }
+        now operation).outcome = .error (.wire .corrupt)) :
+    (admitSourceAccessProtected m a nf (.copied snapshot) now operation).outcome =
+      .refused .invalidE2eIntegrity (some (.wire .corrupt)) := by
+  have hNotBad : (!nf.packet.present || snapshot.length != nf.packet.bytes.length) = false := by
+    simp [hPres, hLen]
+  cases m with
+  | plain => exact absurd rfl hProt
+  | ingress t =>
+    simp [admitSourceAccessProtected, classifyProtectedReport, hNotBad, hCorrupt]
+  | reply c tie =>
+    simp [admitSourceAccessProtected, classifyProtectedReport, hNotBad, hCorrupt]
 
 end UPProtocol.Profile.Transport.Iceoryx2

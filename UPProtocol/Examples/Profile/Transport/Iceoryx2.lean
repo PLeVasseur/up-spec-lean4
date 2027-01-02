@@ -572,7 +572,7 @@ theorem disjoint_controls :
     adjacentRoundTrip 128 168 ∧ adjacentRoundTrip 128 73 := by
   decide +kernel
 
--- A5: `unsignedAt 95` refused at `bind` (`.extent`); `unsignedAt 96` binds and grants at `(56, 1)`.
+-- `unsignedAt 95` refused at `bind` (`.extent`); `unsignedAt 96` binds and grants at `(56, 1)`.
 #guard
   (match BoundChannel.bind e03SendHandle (unsignedAt 95) e03PrefixedDecoder with
     | .error .extent => true | _ => false) &&
@@ -581,35 +581,214 @@ theorem disjoint_controls :
         (ch.grantTransmit p 56 1 16 32 e03RequestMsg).isOk
     | .error _ => false)
 
--- Checked `ShmSample` -> `Native.Frame` projection and torn `SourceAccess` zero-delivery refusal.
-#guard
-  let lim : Limits := { metadata := 4, payload := 8, alignment := 8 }
-  let sender : UPProtocol.Wires.E2E.RawSource := ⟨"ecu1", 1, 1, 1, 0x8000⟩
-  let okFrm : Frame :=
-    ⟨64, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨4, 8, 4, 8⟩, 128,
-      List.replicate 16 5⟩
-  let saSample : ShmSample := ⟨okFrm, 8, 4, 8, 7, .sourceAccess, true⟩
-  let topHdrFrm : Frame :=
-    ⟨drainEpochMax - 39, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨4, 8, 4, 8⟩, 128,
-      List.replicate 16 5⟩
-  let topSample : ShmSample := ⟨topHdrFrm, 8, 4, 8, 7, .held, true⟩
-  let emptyAgreement : UPProtocol.Wires.Native.Agreement :=
-    { route := "r", expected := ⟨"t", 4, 4, .scalar .u32 1 4, "abi", true⟩
-      built := ⟨"t", 4, 4, .scalar .u32 1 4, "abi", true⟩
-      encoding := 0xf001, release := none, peerGeneration := 1
-      deployment := ⟨some 0xf001, []⟩
-      path := .direct ⟨some 2, 2, false, 2⟩, copyService := none }
-  match sampleToNativeFrame lim saSample sender none 0xf001 none with
-  | .ok nf =>
-    nf.base == 136 && nf.capacity == 8 && nf.initialized == 4 && nf.generation == 7 &&
-      nf.exclusive == false && UPProtocol.Wires.Native.storageOK nf &&
-      !UPProtocol.Wires.Native.permitted (.direct ⟨some 2, 2, false, 2⟩) emptyAgreement nf &&
-      (sampleToNativeFrame lim topSample sender none 0xf001 none).isOk == false &&
-      (match receiveSourceAccessSample lim saSample sender none 0xf001 none .plain
-          emptyAgreement .torn with
-        | .ok (.refused .invalidE2eIntegrity (some (.wire .corrupt))) => true
-        | _ => false)
+/-! ### Checked `ShmSample` projection (`profileLimits`) and canonical `SourceAccess` receive -/
+
+private def saServer : UPProtocol.Wires.E2E.RawSource := ⟨"srv", 1, 1, 1, 1⟩
+private def saReplyKey : UPProtocol.Wires.E2E.RouteKey := ⟨.response, 1, none, .explicitNone⟩
+private def saReplyPlan : UPProtocol.Wires.E2E.Plan :=
+  ⟨saReplyKey, [⟨"svc", saServer, saReplyKey, .unconfigured⟩], .unconfigured⟩
+private def saCall : UPProtocol.Wires.Rpc.Client :=
+  { tenure := ⟨1, 9, 1⟩, plan := saReplyPlan, clientID := 42, sent := ⟨0, 10⟩, deadline := 100 }
+private def saEmptyId : UPProtocol.Wires.Native.Identity := ⟨"empty", 0, 16, .empty, "abi", true⟩
+private def saAgr : UPProtocol.Wires.Native.Agreement :=
+  ⟨"demo", saEmptyId, saEmptyId, 0xf0e2, some ⟨saEmptyId, 0xf0e2, [], "e2e-native-v1"⟩,
+   1, ⟨some 0xf0e2, []⟩, .copy 1024 48 true true, none, none⟩
+private def saToU8 (bs : UPProtocol.Wires.Bytes) : Bytes :=
+  bs.map fun b => UInt8.ofNat b.toNat
+private def saServerId : Nat :=
+  (UPProtocol.Wires.E2E.deriveID saReplyPlan.key saServer).getD 0
+private def saValueReply : Bytes :=
+  saToU8 ((UPProtocol.Wires.Native.emitReply saAgr
+    ⟨saServerId, 42, saCall.sent, 0, .ok, 0⟩ (some [])).toOption.getD [])
+private def saFailedReply : Bytes :=
+  saToU8 ((UPProtocol.Wires.Native.emitReply saAgr
+    ⟨saServerId, 42, saCall.sent, 1, .notFound, 0⟩ none).toOption.getD [])
+private def saLim : Limits := { metadata := 8, payload := 48, alignment := 8 }
+private def saSample (bs : Bytes) : ShmSample :=
+  ⟨⟨64, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨8, 8, UInt64.ofNat bs.length, 8⟩,
+      128, List.replicate 8 0 ++ bs⟩, bs.length, bs.length, 8, 3, .sourceAccess, true⟩
+private def saGoodWriter : Option UPProtocol.Wires.Native.Writer := some ⟨saEmptyId, 1, none⟩
+private def saReplyMode : UPProtocol.Wires.Native.Mode := .reply saCall saCall.tenure
+
+private def saPublisher : UPProtocol.Wires.E2E.RawSource := ⟨"a", 1, 1, 1, 32769⟩
+private def saTopicKey : UPProtocol.Wires.E2E.RouteKey := ⟨.publish, 32769, none, .explicitNone⟩
+private def saTopicPlan : UPProtocol.Wires.E2E.Plan :=
+  ⟨saTopicKey, [⟨"a", saPublisher, saTopicKey, .unconfigured⟩], .unconfigured⟩
+private def saReplayTable : UPProtocol.Wires.Replay.Table :=
+  ⟨saTopicPlan, fun _ => ⟨.topic, true, false, ⟨2, by decide, by decide⟩⟩, fun _ => {}⟩
+private def saTopicBytes : Bytes :=
+  let sender : UPProtocol.Wires.E2E.Sender :=
+    ⟨.ofNat 32 ((UPProtocol.Wires.E2E.deriveID saTopicKey saPublisher).getD 0), 1, 0, 1, true⟩
+  saToU8 ((UPProtocol.Wires.Native.emitValue saAgr sender false []).2.toOption.getD [])
+private def saU8Id : UPProtocol.Wires.Native.Identity :=
+  ⟨"u8", 1, 1, .scalar .u8 1 1, "abi", true⟩
+private def saU8Agr : UPProtocol.Wires.Native.Agreement :=
+  { saAgr with
+    expected := saU8Id, built := saU8Id
+    release := some ⟨saU8Id, 0xf0e2, [⟨0, 1⟩], "e2e-native-v1"⟩ }
+
+private def saReceiveOutcome (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer) (m : UPProtocol.Wires.Native.Mode)
+    (a : UPProtocol.Wires.Native.Agreement) (copy : SourceCopyOutcome) (now : Option Nat) :
+    Except UPProtocol.Transport.Iceoryx2.Failure ProtectedDeliveryOutcome :=
+  (receiveSourceAccessSample r s sender status encoding writer m a copy now (fun _ => true)).map
+    ProtectedReceiveResult.outcome
+
+private def saIsOk (x : Except UPProtocol.Transport.Iceoryx2.Failure ProtectedDeliveryOutcome)
+    (want : ProtectedDeliveryOutcome) : Bool :=
+  match x with
+  | .ok got => got == want
   | .error _ => false
+
+private def saIsErr {α : Type} (x : Except UPProtocol.Transport.Iceoryx2.Failure α)
+    (want : UPProtocol.Transport.Iceoryx2.Failure) : Bool :=
+  match x with
+  | .error got => got == want
+  | .ok _ => false
+
+private def saCorruptTopic : Bytes :=
+  match saTopicBytes with
+  | b :: rest => (b ^^^ 0xff) :: rest
+  | [] => []
+
+/-- Profile-limit projection regression for `sampleToNativeFrame`: valid 56-byte `SourceAccess`
+sample projects cleanly with `exclusive = false` and direct view refused (and delivers through
+`receiveSourceAccessSample`), while a header at `2^64 - 40` (one-past-MAX overflow), a
+zero-metadata frame, and a 64-byte region above the enclosing ceiling `M + P + A - 1 = 63` are
+all refused at projection consistently with `physical`. -/
+theorem sampleToNativeFrame_profileLimits_regression :
+    let topHdrFrm : Frame :=
+      ⟨drainEpochMax - 39, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨8, 8, 48, 8⟩, 128,
+        List.replicate 8 0 ++ saValueReply⟩
+    let topSample : ShmSample := ⟨topHdrFrm, 48, 48, 8, 3, .held, true⟩
+    let noMetadata : ShmSample :=
+      ⟨⟨64, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨0, 0, 48, 8⟩, 128, saValueReply⟩,
+        48, 48, 8, 3, .sourceAccess, true⟩
+    let baseFrm := (saSample saValueReply).frame
+    let overlong : ShmSample :=
+      { saSample saValueReply with
+        frame := { baseFrm with region := baseFrm.region ++ List.replicate 8 0 }
+        extent := 56 }
+    ((match sampleToNativeFrame saLim (saSample saValueReply) saServer (some 0) 0xf0e2
+        saGoodWriter with
+      | .ok nf =>
+        nf.base == 136 && nf.capacity == 48 && nf.initialized == 48 && nf.generation == 3 &&
+          nf.exclusive == false && UPProtocol.Wires.Native.storageOK nf &&
+          !UPProtocol.Wires.Native.permitted (.direct ⟨some 2, 2, false, 2⟩) saAgr nf &&
+          (physical saLim (saSample saValueReply).frame).isOk
+      | .error _ => false) &&
+    saIsOk (saReceiveOutcome saLim (saSample saValueReply) saServer (some 0) 0xf0e2 saGoodWriter
+      saReplyMode saAgr (.copied saValueReply) (some 99)) (.delivered .responseValue saValueReply) &&
+    (sampleToNativeFrame saLim topSample saServer (some 0) 0xf0e2 saGoodWriter).isOk == false &&
+    saIsErr (sampleToNativeFrame saLim noMetadata saServer (some 0) 0xf0e2 saGoodWriter) .extent &&
+    saIsErr (physical saLim noMetadata.frame) .extent &&
+    saIsErr (saReceiveOutcome saLim noMetadata saServer (some 0) 0xf0e2 saGoodWriter saReplyMode
+      saAgr (.copied saValueReply) (some 99)) .extent &&
+    saIsErr (sampleToNativeFrame saLim overlong saServer (some 0) 0xf0e2 saGoodWriter) .extent &&
+    saIsErr (physical saLim overlong.frame) .extent &&
+    saIsErr (saReceiveOutcome saLim overlong saServer (some 0) 0xf0e2 saGoodWriter saReplyMode
+      saAgr (.copied saValueReply) (some 99)) .extent) = true := by
+  decide +kernel
+
+/-- Canonical `SourceAccess` protected reply regressions: valid reply delivers its 48-byte
+image and returns the closing client update (blocking a second reply on the closed call);
+missing writer, stale tie, closed call, direct path, encoding mismatch, mismatched snapshot
+lengths, past deadline, failed clock, outer-status mismatch, torn protected copy, plain-route
+torn/copied arrivals, and header-only failed reply all follow canonical `Native.assess`. -/
+theorem sourceAccess_reply_admission_regression :
+    let validRes :=
+      receiveSourceAccessSample saLim (saSample saValueReply) saServer (some 0) 0xf0e2
+        saGoodWriter saReplyMode saAgr (.copied saValueReply) (some 99) (fun _ => true)
+    let closedReplayBlocked := match validRes with
+      | .ok res =>
+        res.outcome == .delivered .responseValue saValueReply &&
+        match res.report.bind (·.client) with
+        | some upd =>
+          !upd.call.openCall &&
+            saIsOk (saReceiveOutcome saLim (saSample saValueReply) saServer (some 0) 0xf0e2
+              saGoodWriter (.reply upd.call upd.call.tenure) saAgr (.copied saValueReply)
+              (some 99)) (.refused .wireRefused (some .tie))
+        | none => false
+      | .error _ => false
+    let r (bs : Bytes) (w : Option UPProtocol.Wires.Native.Writer)
+        (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement := saAgr)
+        (enc : Nat := 0xf0e2) (copy : SourceCopyOutcome := .copied saValueReply)
+        (now : Option Nat := some 99) (st : Option Int32 := some 0) :=
+      saReceiveOutcome saLim (saSample bs) saServer st enc w m a copy now
+    (closedReplayBlocked &&
+    saIsOk (r saValueReply none saReplyMode)
+      (.refused .wireRefused (some .writer)) &&
+    saIsOk (r saValueReply saGoodWriter (.reply saCall ⟨1, 10, 2⟩))
+      (.refused .wireRefused (some .tie)) &&
+    saIsOk (r saValueReply saGoodWriter (.reply { saCall with openCall := false } saCall.tenure))
+      (.refused .wireRefused (some .tie)) &&
+    saIsOk (r saValueReply saGoodWriter saReplyMode { saAgr with path := .direct ⟨some 1, 1, false, 1⟩ })
+      (.refused .wireRefused (some .storage)) &&
+    saIsOk (r saValueReply saGoodWriter saReplyMode saAgr 0xf0e3)
+      (.refused .wireRefused (some .unprotected)) &&
+    saIsOk (r [1, 2, 3, 4] saGoodWriter saReplyMode)
+      (.refused .wireRefused (some .length)) &&
+    saIsOk (r saValueReply saGoodWriter saReplyMode saAgr 0xf0e2 (.copied [1, 2, 3, 4]))
+      (.refused .invalidE2eIntegrity (some (.wire .corrupt))) &&
+    saIsOk (r saValueReply saGoodWriter saReplyMode saAgr 0xf0e2 (.copied saValueReply) (some 101))
+      (.refused .wireRefused (some .deadline)) &&
+    saIsOk (r saValueReply saGoodWriter saReplyMode saAgr 0xf0e2 (.copied saValueReply) none)
+      (.refused .wireRefused (some .clock)) &&
+    saIsOk (r saFailedReply saGoodWriter saReplyMode saAgr 0xf0e2 (.copied saFailedReply) (some 99)
+        (some 0)) (.refused .wireRefused (some .outerStatus)) &&
+    saIsOk (r saFailedReply saGoodWriter saReplyMode saAgr 0xf0e2 (.copied saFailedReply) (some 99)
+        (some 5)) (.headerOnly .failed) &&
+    saIsOk (r saValueReply saGoodWriter saReplyMode saAgr 0xf0e2 .torn)
+      (.refused .invalidE2eIntegrity (some (.wire .corrupt))) &&
+    saIsOk (r saValueReply saGoodWriter .plain saAgr 0xf0e2 .torn)
+      (.refused .unprotectedRoute none) &&
+    saIsOk (r saValueReply saGoodWriter .plain saAgr 0xf0e2 (.copied saValueReply))
+      (.refused .unprotectedRoute none)) = true := by
+  decide +kernel
+
+/-- Canonical `SourceAccess` protected topic ingress regressions: valid topic delivers its
+32-byte image and returns the replay receipt so a second receive on `receipt.table` fails with
+`.replay .duplicate`; absent payload, setup failure, wrong extent (32-byte frame on a 33-byte
+scalar-`u8` route), torn pre-copy missing writer, torn valid frame, and corrupt E2E snapshot
+all resolve canonically with zero delivery. -/
+theorem sourceAccess_topic_admission_regression :
+    let firstRes :=
+      receiveSourceAccessSample saLim (saSample saTopicBytes) saPublisher none 0xf0e2
+        saGoodWriter (.ingress saReplayTable) saAgr (.copied saTopicBytes) none (fun _ => true)
+    let replayBlocked := match firstRes with
+      | .ok res =>
+        res.outcome == .delivered .topicValue saTopicBytes &&
+        match res.report.bind (·.update) with
+        | some receipt =>
+          saIsOk (saReceiveOutcome saLim (saSample saTopicBytes) saPublisher none 0xf0e2 saGoodWriter
+            (.ingress receipt.table) saAgr (.copied saTopicBytes) none)
+            (.refused .wireRefused (some (.replay .duplicate)))
+        | none => false
+      | .error _ => false
+    let absentSample : ShmSample := { saSample [] with present := false }
+    let u8Writer : Option UPProtocol.Wires.Native.Writer := some ⟨saU8Id, 1, none⟩
+    (replayBlocked &&
+    saIsOk (saReceiveOutcome saLim absentSample saPublisher none 0xf0e2 saGoodWriter
+        (.ingress saReplayTable) saAgr (.copied saTopicBytes) none)
+      (.refused .wireRefused (some .unprotected)) &&
+    saIsOk (saReceiveOutcome saLim (saSample saTopicBytes) saPublisher none 0xf0e2 saGoodWriter
+        (.ingress saReplayTable) { saAgr with release := none } (.copied saTopicBytes) none)
+      (.refused .wireRefused
+        (some (.setup { route := "demo", typeID := "empty", cause := .spans }))) &&
+    saIsOk (saReceiveOutcome saLim (saSample saTopicBytes) saPublisher none 0xf0e2 u8Writer
+        (.ingress saReplayTable) saU8Agr (.copied saTopicBytes) none)
+      (.refused .wireRefused (some .length)) &&
+    saIsOk (saReceiveOutcome saLim (saSample saTopicBytes) saPublisher none 0xf0e2 none
+        (.ingress saReplayTable) saAgr .torn none)
+      (.refused .wireRefused (some .writer)) &&
+    saIsOk (saReceiveOutcome saLim (saSample saTopicBytes) saPublisher none 0xf0e2 saGoodWriter
+        (.ingress saReplayTable) saAgr .torn none)
+      (.refused .invalidE2eIntegrity (some (.wire .corrupt))) &&
+    saIsOk (saReceiveOutcome saLim (saSample saTopicBytes) saPublisher none 0xf0e2 saGoodWriter
+        (.ingress saReplayTable) saAgr (.copied saCorruptTopic) none)
+      (.refused .invalidE2eIntegrity (some (.wire .corrupt)))) = true := by
+  decide +kernel
 
 private def checkPlacement (p : MappedPool) : Bool :=
   let tryAt := fun hb base =>

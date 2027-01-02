@@ -8,7 +8,7 @@ import UPProtocol.Spec.Transport.Iceoryx2
 * `Layout`, `Limits.coherent`, `header`, `checkLayout`, `check`, `extract`, `write`,
   `Limits.withAddressMax`, `Limits.validated`, `checkedLayout`, `checkedCheck`, `checkedWrite`,
   `AccessClass`, `SourceCopyOutcome`, `SourceAccessRefusal`, `directBorrow`, `copyOutPayload`,
-  `ReleaseOutcome`, `DrainState`, `strictRange`, `strictMapped`, `ShmSample`, `ProjectedSample`,
+  `ReleaseOutcome`, `DrainState`, `strictMapped`, `ShmSample`, `ProjectedSample`,
   `checkSample`, `projectSample`.
 
 ## Main theorems
@@ -28,7 +28,7 @@ import UPProtocol.Spec.Transport.Iceoryx2
   `SourceCopyOutcome.copied_failing_integrity_refused`,
   `SourceCopyOutcome.admitProtected_ok_implies_copied`,
   `copyOutPayload_torn_refused`, `copyOutPayload_undersized_refused`,
-  `iceoryx2ReleaseOutcome_honest`, `releaseOutcome_claims_disjoint`,
+  `releaseOutcome_claims_disjoint`,
   `DrainState.exhausted_never_admitted`, `DrainState.issueMark_monotonic`,
   `DrainState.issueMark_saturated_exhausted`, `DrainState.retireAll_rejects_all_issued`,
   `DrainState.retireAll_rejects_u64Max`, `DrainState.retireAll_monotone`,
@@ -297,14 +297,6 @@ theorem copyOutPayload_undersized_refused (bs : Bytes) (dstCap : Nat)
 /-- Copy-out of an absent payload succeeds with `none` without inspecting the copy outcome. -/
 theorem copyOutPayload_absent_ok (dstCap : Nat) (outcome : SourceCopyOutcome) :
     copyOutPayload none dstCap outcome = .ok none := rfl
-
-/-- Stock `iceoryx2` subscriber release reports `.sharedRelinquished` and claims neither
-exclusive scrub nor confirmed physical pool return. -/
-theorem iceoryx2ReleaseOutcome_honest :
-    iceoryx2ReleaseOutcome = .sharedRelinquished ∧
-      iceoryx2ReleaseOutcome.claimsExclusiveScrub = false ∧
-      iceoryx2ReleaseOutcome.claimsPhysicalReturn = false :=
-  ⟨rfl, rfl, rfl⟩
 
 /-- No `ReleaseOutcome` simultaneously claims exclusive scrub and physical pool return. -/
 theorem releaseOutcome_claims_disjoint (o : ReleaseOutcome) :
