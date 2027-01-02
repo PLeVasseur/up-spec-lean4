@@ -231,7 +231,7 @@ jobs:
           batch_bytes=0
           max_bytes=1400000
           run_batch() {
-            LEAN_PATH="$proj_lean_path" "$leanexport" "${mod_roots[@]}" -- "${batch[@]}" \
+            LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$proj_lean_path" "$leanexport" "${mod_roots[@]}" -- "${batch[@]}" \
               | "$nanoda_bin" "$tmp/nanoda.json"
           }
           for r in "${decl_roots[@]}"; do
@@ -286,7 +286,7 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf -- "$tmp"' EXIT
           cd repo
-          lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
+          LEAN_ABORT_ON_PANIC=1 lake env leanexport UPProtocol UPProtocol.Proof.Platform.AeneasBridge -- \
             UPProtocol.ucode_of_nat_to_nat \
             UPProtocol.Basics.validation_iff \
             UPProtocol.Basics.Ownership.revoked_forever \
