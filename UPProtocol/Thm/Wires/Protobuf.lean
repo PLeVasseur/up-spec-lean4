@@ -560,9 +560,6 @@ private theorem string_toUTF8_toList_length (s : String) :
   rw [byteArray_toList_eq]
   cases s.toUTF8; simp [ByteArray.size]
 
-private theorem int32Bytes_pos_length (v : Int32) : 0 < (int32Bytes v).length := by
-  exact varint_pos_length 10 _ (by decide)
-
 /-- End-to-end current-descriptor byte round-trip for `DecodedAttributes`, preserving optional
 defaults, signed open enums (`Int32`) and nested `UUID`/`UUri` fields
 (`req~uattributes-data-model-proto-write~2`, `req~uattributes-data-model-proto-read~2`). -/
@@ -1013,23 +1010,6 @@ private theorem readU64_append (a b : Bytes) (n : Nat) (r : Bytes)
     (h : readU64 a = some (n, r)) : readU64 (a ++ b) = some (n, r ++ b) := by
   simp only [readU64, Option.filter_eq_some_iff] at h ⊢
   exact ⟨readVar_append 10 a b n r h.1, h.2⟩
-
-private theorem takeWord_append (k : Nat) (a b : Bytes) (n : Nat) (r : Bytes)
-    (h : takeWord k a = some (n, r)) : takeWord k (a ++ b) = some (n, r ++ b) := by
-  induction k generalizing a n r with
-  | zero => simp [takeWord] at h ⊢; exact h
-  | succ k ih =>
-    cases a with
-    | nil => simp [takeWord] at h
-    | cons x xs =>
-      simp only [List.cons_append, takeWord] at h ⊢
-      cases ht : takeWord k xs with
-      | none => simp [ht] at h
-      | some p =>
-        obtain ⟨m, rest⟩ := p
-        simp [ht] at h
-        obtain ⟨rfl, rfl⟩ := h
-        simp [ih xs m rest ht]
 
 private theorem readBlock_append (a b : Bytes) (body r : Bytes)
     (h : readBlock a = some (body, r)) : readBlock (a ++ b) = some (body, r ++ b) := by

@@ -750,24 +750,6 @@ representing no status detail, whose fieldless message is `framedEmpty`. -/
 private def framedCodec : UPProtocol.Basics.StatusCodec :=
   { UPProtocol.Basics.StatusCodec.unsupported with encoding := 0xF001, encodeEmpty := framedEmpty }
 
-/-- A fieldless method served under codec `c`: register `.empty`, invoke, submit, receive,
-dispatch and complete with handler bytes `[99]`, which the codec's `encodeEmpty` replaces. -/
-private def fieldlessQueue (c : UPProtocol.Basics.StatusCodec) : System :=
-  let i : Invocation := {
-    method := namedServer, source := namedClient, micros := 100000, payload := some [7]
-    protectedRoute := true, localAuthority := namedServer.host }
-  let e : RequestReceipt := ⟨diagnosticRequest, 1, passes, .header, false, true, .verified, true⟩
-  runFrom { statusCodec := c }
-    [(0, .register namedServer .empty), (0, .invoke 0 i), (0, .act 0 0 (.submit .ok)),
-    (1, .receive 0 e), (2, .dispatch 0), (20, .complete (.success [99]) .ok 20)]
-
-/-- A successful copy of the fieldless reply carrying `body`. -/
-private def fieldlessCopy (body : Option Bytes) : Arrival :=
-  let a : Response :=
-    ⟨1, 0, namedServer, namedClient, 100, .cs4, some (RawCode.ofUCode .ok), body, none⟩
-  let c : ResponseCopy := ⟨5, a, .header, some 20, some 40⟩
-  ⟨c, ⟨diagnosticRequest, 0, 40, c, passes, .ordinary .ok⟩⟩
-
 /-- A codec whose fieldless message is nonempty is respected end to end: the
 provider queues exactly `framedEmpty`, the caller receives it as a present OK payload, and the
 zero-length body or an absent body is refused as a substitution of the queued reply. -/

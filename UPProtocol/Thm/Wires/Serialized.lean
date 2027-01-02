@@ -910,16 +910,6 @@ theorem same_policy_same_ceiling (pol : DeploymentPolicy) (d e : Composition α)
   simp only [Rpc.Deployment.assigns, List.contains_eq_mem, decide_eq_true_eq] at hassD hassE
   exact ⟨unique_value _ nd _ _ _ hassD hassE, hceilEq⟩
 
--- Use the real derived server Data-ID and recompute the CRC after each edit.
-private def server : RawSource := ⟨"server.example",13107,3,2,257⟩
-private def method : RouteKey := ⟨.response,257,none,.explicitNone⟩
-private def caller : Rpc.Client :=
-  { tenure := ⟨257,7,1⟩, clientID := 0x7bf89893, deadline := 30
-    sent := ⟨0x000102030405,0x0102030405060708090a⟩
-    plan := ⟨method,[⟨"sender",server,method,.ofLocality method.locality⟩],
-      .ofLocality method.locality⟩ }
-
-
 /-! ## One input bound and one setup order -/
 
 /-- On a route's own policy, `setupUnderPolicy` is `setupCheck`: both entry points name the same
@@ -1070,16 +1060,6 @@ theorem receiveValueChecked_over_header {α : Type} (dec : Bytes → Except Rpc.
   obtain ⟨_, hrb, hch⟩ := receiveValueChecked_over d t a outer present available j hc hr hb'
   exact ⟨receiveValueChecked_over_decoder_free dec d t a outer present available j hc hr hb',
     hrb, hch⟩
-
-namespace HammerFixA1
-
-private def inner : Contract Bytes :=
-  { valid := true, encoding := 0xF001, grammar := Codec.raw.grammar, version := 1, minimum := 0
-    maximum := none, maxInput := some 4, grammarMax := none, allocateWrite := false
-    allocateRead := false, encode := fun bs => some bs, decode := fun bs => some bs
-    binding := ⟨0xF001, Codec.raw.grammar, 1⟩ }
-
-end HammerFixA1
 
 /-! ## The claim-threaded reply and the shared checked body -/
 

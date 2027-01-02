@@ -688,26 +688,9 @@ def light : Load := ⟨1, 1, 1, 1, 1, 1, 0⟩
 /-- The single-entry plan for `x`. -/
 def one : Plan := { succeeded := [x], multi := false }
 
--- Request actual backing through intake, then exercise checked admission.
-section NamedIntake
-open Heap.Regression
-
-private def frame : Load := { Load.zero with queued := 1 }
-private def supplied (src : BackingSource) : Memory :=
-  let reg : Region := ⟨1, 4096, 336, 0, ⟨336, 336, 16, true, false, true⟩, src.origin⟩
-  let pol : OriginPolicy := if src.origin == .staticNonHeap then {}
-    else { staticOnly := false, heapSources := [src.id] }
-  (Startup.run (Memory.initial frame pol [src])
-    [.beginOp 1, .request 1 10 src.id, .returned 10 src.id (.region reg), .finish 10 false,
-     .place ⟨1, 1, 4096, 256, 16, .queuedFrame⟩, .initialize 1, .beginOp 2,
-     .place ⟨2, 1, 4352, 72, 16, .tableHeader⟩, .initialize 2]).1
-
-end NamedIntake
-
 namespace DirectTeardown
 
 open Heap.Regression
-private def op (p : Heap.Policy) : Heap.Path := ⟨41, 17, 8, 27, p⟩
 private def registered : Fleet :=
   (register { live := [], memory := fun _ => backedMemory light } x).1
 private def finish (f : Fleet) : Option AdmittedReturn :=
@@ -738,8 +721,6 @@ private def combined (tag : Heap.SetupOp) : Heap.Entry :=
     teardownPaths := [first calm], endings := [⟨last bad, tag⟩], middleware := some Heap.peers,
     declaration := { stated := some .class2PermittedMiddleware, paths := [first calm, last bad],
                      domains := [(77, 91), (34, 39)], permit := some (license tag) } }
-private def combinedRoute (tag : Heap.SetupOp) : Heap.Route :=
-  { routeFor (combined tag) with id := 1, guarantees := allocations .part }
 private def checkedScope (tag : Heap.SetupOp) : Heap.Scope :=
   Heap.siteScope 1 ⟨.decode 2, true, combined tag⟩ Heap.peers
 private def attempt : Heap.Request :=
@@ -762,30 +743,6 @@ private def two (p : Heap.Policy) : Heap.Entry :=
     teardown := .code p, teardownAllocates := true, teardownPaths := [first p, last p],
     declaration := { stated := some .class3SerializedAllocation, paths := [first p, last p],
                      domains := [(77, 91), (34, 39)] } }
-private def exact (e : Heap.Entry) (sc : Heap.CoverageScope) : Heap.Route :=
-  { routeFor e with scopedMechanisms := (allocations sc).map fun q =>
-      ⟨q.actor, q.scope, q.property, 97⟩ }
-
-namespace Triggers
-
-private def grant : Heap.Request :=
-  ⟨8, 9, first calm, .active 3, [73], ⟨(77, 91), 1, true, true, false⟩, 4⟩
-private def ending : Heap.Path := { first calm with trigger := 31 }
-private def bookScope (op : Heap.SetupPath) : Heap.Scope :=
-  { scUnusedDec with paths := [⟨first calm, .allocation⟩, op] }
-private def split := bookScope ⟨ending, .ending⟩
-private def permit := { validUnusedDec with scope := split }
-private def decoder : Heap.Entry :=
-  { nonalloc calm with
-    endings := split.paths, middleware := some Heap.peers
-    declaration := { stated := some .class2PermittedMiddleware, paths := [first calm, ending],
-                     domains := [(77, 91), (77, 91)], permit := some permit } }
-private def route : Heap.Route :=
-  { routeFor decoder with id := 1, guarantees := endings .decoded ++ allocations .decoded }
-
-private def call (t : Heap.Ticket) : Heap.EndingCall := ⟨⟨t, ending⟩, 10, 4, 0, grant.call⟩
-
-end Triggers
 
 namespace Resolution
 

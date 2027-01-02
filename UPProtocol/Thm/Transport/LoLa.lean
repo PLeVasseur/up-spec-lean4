@@ -568,10 +568,6 @@ theorem inspectChecked_sound (r : Limits) (base : Nat) (bs : Bytes) (h : Fields)
       · simp [hoff, failure] at ok
   · simp [hb, guard, failure] at ok
 
-namespace HammerFixA1
-
-end HammerFixA1
-
 /-! ## Checked sender round trip (`checkEnvelopeChecked`) -/
 
 /-- The checked round trip splits exactly the envelope `inspectChecked` admits. -/

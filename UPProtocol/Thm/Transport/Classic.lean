@@ -2128,8 +2128,6 @@ theorem insufficient (s : Session) (f : String) (i n g : Nat) (a b c d e u : Boo
 /-- Shutdown cancels reconnect even when retries remain. -/
 theorem closed_retry (a b c d e : Nat) (r : Bool) : retryAt a b c d e true r = none := by
   simp [retryAt]
-private def packet : Packet :=
-  ⟨topic "" publication,properties publication,none,none,none,[]⟩
 
 /-- MQTT QoS cannot exceed two even under unlimited negotiated packet sizes. -/
 theorem unsupported_qos (p : Packet) (q : Nat) (id f : Option Nat) (n b : Nat) (bad : 2 < q) :

@@ -45,8 +45,6 @@ physical reclamation.
   `native_preflight_projection`, `native_agreement_regression`
 * `receive_route_refusal`, `descriptor_visits`, `receive_metadata_of_write`,
   `single_pass_transfer_regression`
-* Body pin and API alias, not behavioural theorems: `metadata_single_decision` (restates
-  the body of `checkDecodedFor`) and `physical_to_typed_metadata` (returns its premise)
 * `completion_unique_per_ticket`, `shared_slot_two_completions_one_reclaim`
 -/
 
@@ -1158,21 +1156,6 @@ theorem receive_route_refusal (r : Route) (d : Decoded) (n : Nat) (sm : Option N
     (routeRefusal .bidirectional r d n sm).decide = (!descriptorsMatch r d) :=
   ⟨rfl, rfl⟩
 
-/-- Body pin, not a behavioural theorem. The statement restates the six-line body of
-`checkDecodedFor` and closes by `rfl`, so it proves nothing a reader of that body does not
-already see. It is kept so that any edit to the body, including its single step-four
-decision between presence and filtering, must be mirrored here. Behaviour is stated by
-`receive_route_refusal`, `receive_metadata_decision` and `receive_metadata_of_write`. -/
-theorem metadata_single_decision (dir : Direction) (r : Route) (d : Decoded) (n : Nat)
-    (sm : Option Nat) :
-    checkDecodedFor dir r d n sm =
-      if !formatMatches r d then .error .decode
-      else if !fieldsFor dir d then .error .required
-      else if d.attributes.encoding.isNone && n != 0 then .error .presence
-      else @ite _ _ (routeRefusal dir r d n sm) (.error .route)
-        (if d.attributes.source != r.source || d.attributes.sink != r.sink then .error .filter
-         else .ok d) := rfl
-
 private abbrev Visits := Nat × Nat × Nat
 
 private def countNext (x : Bool × Visits) (k : Unit → Bool × Visits) : Bool × Visits :=
@@ -1246,13 +1229,6 @@ theorem receive_metadata_agrees (r : Route) (d : Decoded) (n : Nat) :
   unfold admission admissionFor
   rw [hd]
   rfl
-
-/-- API alias, not a behavioural theorem: `checkTypedMetadata` unfolds to
-`checkDecodedFor .receive`, so the proof returns its premise unchanged. It keeps the typed
-read's name available to callers that hold the shared admission result. -/
-theorem physical_to_typed_metadata (r : Route) (d : Decoded) (n : Nat)
-    (ok : checkDecodedFor .receive r d n = .ok d) :
-    checkTypedMetadata r d n = .ok d := ok
 
 /-- A typed read that stops on a zero-TTL request never calls the payload decoder and
 yields no value (`req~ssr-qos-rpc-ttl-zero-server~2`). -/

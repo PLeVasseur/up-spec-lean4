@@ -23,8 +23,6 @@ The checked transitions and raw proposals have separate preservation results.
   `history_retired_bound`.
 * `pullCall_valid`, `pullCall_entry_exhaustion`, `pullCall_route_exhaustion`,
   `pullCall_refusal_advances`, `exhaustion_distinct`.
-* Not behavioural: `advance_repeat_zero` (formerly `pullCall_no_peek`), the `Nat.repeat`
-  identity at zero iterations. It mentions neither `pullCall` nor `pullTrace`.
 * `provision_completion_queue` (Stage 5 completion-queue items).
 
 ## Main theorems
@@ -6440,14 +6438,6 @@ theorem pullCall_empty (rx : PullReceiver) (r : Nat) (fetch : Nat → Frame)
     | error code => simp [pullTrace, entry] at stop
     | ok t =>
       exact .inl ⟨t, rfl, (pullCall_work_bound rx r fetch ok t entry).2 stop⟩
-
-/-- The `Nat.repeat` identity at zero iterations, for any ticket, fetch and bank, plus the
-public result of `.workLimit`. Formerly `pullCall_no_peek`, it is not a statement about
-`pullCall` or `pullTrace`. It holds for every step function, and the zero-work call it
-evokes does not arise: `provisionPull` admits only bindings with positive work. -/
-theorem advance_repeat_zero (t : PullTicket) (fetch : Nat → Frame) (b : Bank) :
-    Nat.repeat (advance t fetch) 0 ⟨.workLimit, b, 0⟩ = ⟨.workLimit, b, 0⟩ ∧
-      PullOutcome.workLimit.publicResult = .ok none := ⟨rfl, rfl⟩
 
 private theorem stop_first (t : PullTicket) (fetch : Nat → Frame) (b : Bank) (n : Nat)
     (q : PullTrace) (first : examine t fetch b = q) (stop : q.stop ≠ .workLimit) :

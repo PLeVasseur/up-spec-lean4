@@ -1548,69 +1548,6 @@ theorem refused_reply_no_exposure (store : LeaseStore) (ctx : ProfileContext)
       have eq := (acquire_of_some ctx _ a f now op created ttl copy _ rfl x hx).2
       exact absurd (eq.symm.trans accepted) (bad _)
 
-/-! ## Concrete witnesses -/
-
-/-- Demonstration native type: one aligned 64-bit scalar. -/
-private def demoIdent : Identity := ⟨"Demo", 8, 8, .scalar .u64 1 8, "abi", true⟩
-
-/-- Demonstration agreement on an unprotected route with the given path. -/
-private def demoAgr (p : Path) : Agreement :=
-  ⟨"demo", demoIdent, demoIdent, 0xf0e2, none, 1, ⟨some 0xf0e2, []⟩, p, none, none⟩
-
-/-- Demonstration profile context with the given reader, writer and service levels. -/
-private def demoCtx (r : Nat) (w : Option Nat) (s : Nat) (known : Bool := true) :
-    ProfileContext :=
-  { record := ⟨profileName, 0xf0e2, none⟩, domain := .rustOnly,
-    ports := ⟨r, w, s, some .oneWay, false⟩, addressLimit := 2^64,
-    serviceLevelKnown := known, peerWriter := some ⟨demoIdent, 1, none⟩ }
-
--- Disagreement or an incomplete direction declaration cannot hide a secondary writer.
-private def ports (dir : Option SharedState) (level : Option Nat) : ProfileContext :=
-  {demoCtx 1 (some 1) 1 with ports.direction := dir, otherWriters := [level]}
-
--- The 16-byte prefix contains only records. Both 16 and 47 truncate the 32-byte payload.
-namespace Enclosing
-private def layout : Identity := ⟨"vec",32,1,.scalar .u8 32 32,"abi",true⟩
-private def agreement : Agreement :=
-  ⟨"upward",layout,layout,0xf0e2,none,1,⟨some 0xf0e2,[]⟩,.copy 1024 32 true true,none,none⟩
-private def ctx : ProfileContext :=
-  {demoCtx 2 (some 1) 2 with addressLimit := 4096, peerWriter := some ⟨layout,1,none⟩}
-private def onShared (src : MetadataSource) : Frame :=
-  ⟨⟨List.replicate 32 42,⟨"pub",1,1,1,0x8001⟩,none,0xf0e2,true⟩,
-   64,32,ctx.peerWriter,1,32,false,src⟩
-private def frameAt (n : Nat) :=
-  acquireShared n ⟨0,4⟩ ⟨4,12⟩ true true (fun src => ⟨onShared src,rfl⟩)
-private def check (n : Nat) (offset : Option Nat) (accept : Bool) : Bool :=
-  (frameAt n).any fun f =>
-    (borrow .plain agreement f .idle).loan.any fun l =>
-      let store := installLease (fun _ => none) l.2
-      let cfg := {ctx with sharedPayloadOffset := offset}
-      let t := transition cfg .plain agreement f none (fun _ => true)
-      let v := (receiveCopy store cfg .plain agreement f none (fun _ => true)).2
-      if accept then
-        t.report.outcome.isOk && t.report.probes.payloadCopies == 1 && t.trace == [32] &&
-        t.report.verified == some f.packet &&
-        v.any fun w => readImageIn store w [] 0 == some ⟨.u8,42⟩
-      else
-        t.report.charge.map (·.cause) == some .storage && t.report.probes.payloadCopies == 0 &&
-        t.report.probes.wireInvocations == 0 && t.report.verified.isNone && t.image.isNone &&
-        t.trace.isEmpty && v.isNone
-end Enclosing
-
-private def svc (n : Nat) : RawSource := ⟨"srv",1,1,1,n⟩
-private def planFor (n : Nat) : Plan :=
-  let k : RouteKey := ⟨.response,n,none,.explicitNone⟩
-  ⟨k,[⟨"svc",svc n,k,.unconfigured⟩],.unconfigured⟩
-private def call : UPProtocol.Wires.Rpc.Client :=
-  {tenure := ⟨1,9,1⟩, plan := planFor 1, clientID := 42, sent := ⟨0,10⟩, deadline := 100}
-private def tie : ResponseTie := ⟨call.tenure,true,true⟩
-private def mode := ProfileMode.reply call tie
-private def emptyId (align : Nat) : Identity := ⟨"empty",0,align,.empty,"abi",true⟩
-private def direct : Path := .direct ⟨some 1,1,false,1⟩
-private def agreed (align : Nat) (path : Path) : Agreement :=
-  let i := emptyId align
-  {demoAgr path with expected := i, built := i, release := some ⟨i,0xf0e2,[],"e2e-native-v1"⟩}
-
 /-! ## Peer ABI judged before the copy, carried into judgement -/
 
 /-- With a passed carried peer comparison, `judge` agrees with re-evaluating the peer comparison. -/
@@ -2532,11 +2469,6 @@ theorem zero_copy_not_crossing_one_way (ctx : ProfileContext) (a : Agreement)
     (oneWay : twoWay ctx a = false) : recordChecks ctx a 0 = none := by
   have : ¬ w < ctx.ports.readerLevel := Nat.not_lt.mpr ge
   simp [recordChecks, dom, levels, eff, this, oneWay]
-
-theorem debit_exact (x : Arrival) (d : CheckedCharge x) :
-    (transition x.ctx x.mode x.agreement x.frame x.now (fun _ => x.operation)
-      x.created x.ttl x.copy x.before.liveDest).report.charge = some d.detail :=
-  d.issued
 
 theorem debit_once (xs : DebitHistory) (x : Arrival) (d : CheckedCharge x) :
     postChecked (postChecked xs x d) x d = postChecked xs x d := by

@@ -20,8 +20,6 @@ open UPProtocol.Profile.Transport.Metadata
 open UPProtocol.Profile.Transport.Routes
 open UPProtocol.Profile.Transport.Iceoryx2
 
-private theorem ucode_ok_beq : (UCode.ok == UCode.ok) = true := rfl
-
 /-- Pre-exposure `linkDown` submission (P01 / C2): `publishTransmit` preserves
 `.unavailable`, `exposed = false`, untouched frame bytes (never wiped after submission),
 and the successor pool with the slot returned once and immediately re-grantable. -/

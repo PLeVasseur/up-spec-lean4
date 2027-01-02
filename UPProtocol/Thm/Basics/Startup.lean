@@ -614,10 +614,6 @@ def backedMemory (l : Load) : Memory :=
   { linked := f, stage := fun id =>
       if f.objects.any (·.id == id) then some .ready else none }
 
-section OriginRegressions
-
-end OriginRegressions
-
 /-! ## Region and placement checks, request intake and step arms -/
 
 /-- One-step characterization of the region check: the head is admitted, it has a fresh identity

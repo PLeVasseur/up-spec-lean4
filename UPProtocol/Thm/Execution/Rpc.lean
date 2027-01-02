@@ -156,10 +156,6 @@ theorem decoded_error (a : Response) (d : ReceivedStatus) (b : Bytes) (parsed : 
 @[simp] theorem wakeRetired_released (b a : Slot) : (wakeRetired b a).released = a.released := by
   unfold wakeRetired; split <;> (try split) <;> rfl
 
-private theorem recheck_time (s : Slot) : (recheck s).now = s.now := by
-  unfold recheck
-  split <;> first | rfl | split <;> rfl
-
 private theorem retired_outcome (s : Slot) (e : End) (a : Action) :
     (retired s e a).outcome = s.outcome := by
   unfold retired
@@ -783,22 +779,7 @@ theorem lost_charged (s : Slot) (lost : s.forgotten) (gone : s.reg = none)
 
 /-! ## Boundary Theorems -/
 
-private def w4Src : Uri := ⟨"a", 5, 1, 1, 0⟩
-private def w4Meth : Uri := ⟨"b", 7, 1, 1, 1⟩
-private def w4Ans : Response :=
-  ⟨1, 0, w4Meth, w4Src, 10, .cs4, some (RawCode.ofUCode .ok), some [1], none⟩
-
 private def passes : Prerequisites := ⟨true, true, true, true⟩
-
-private def req (prot : Bool) : Request :=
-  ⟨0, 100, w4Meth, w4Src, 10, .cs4, none, prot, false⟩
-
-private def packet (r : Request) (t : Nat) (a : Response) (outer : Outer) (wire : ResponseWire) :
-    Arrival :=
-  let c : ResponseCopy := ⟨1, a, outer, some 100, some t⟩
-  ⟨c, ⟨r, 0, t, c, passes, wire⟩⟩
-
-private def aborted : Response := { w4Ans with code := some 10 }
 
 /-- Clock-read failure is recorded separately in `Slot.clockFailed` and never overwrites
 the expiry refusal diagnostic (`timeoutReason`). -/
@@ -1032,10 +1013,6 @@ theorem invoke_refused_while_handle_held (m : System) (now : Nat) (i : Nat) (arg
     step m now (.invoke i args) = refuse (closeAllDue m now) .resourceExhausted := by
   simp [step, closeAllDue, hs, closeIfExpired, hOut, available, handleGivenUp, hk,
     Nat.not_lt.mpr hn]
-
-namespace HammerFixA1
-
-end HammerFixA1
 
 /-- `run` is `runFrom` the empty system. -/
 theorem run_eq_runFrom (es : List (Nat × Event)) : run es = runFrom {} es := rfl

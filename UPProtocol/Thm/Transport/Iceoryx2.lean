@@ -290,7 +290,6 @@ theorem broadcast_checked (p q : Pool) (n : Nat) (r : Limits) (f : Frame)
       simp only [Bool.and_eq_true, Option.isNone_iff_eq_none, List.all_eq_true] at h
       exact ⟨h.1.2, h.2⟩
   · contradiction
-private def credit : Token := ⟨3,2,0⟩
 
 /-- Neither history rotation nor the lack of a history credit loses a recipient. -/
 theorem rotation_loss (s : Bank) (p c d : Nat) :

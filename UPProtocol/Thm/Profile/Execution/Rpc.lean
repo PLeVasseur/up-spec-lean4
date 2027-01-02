@@ -2409,16 +2409,6 @@ theorem checkPlain_fabricated_diagnostic (binding : Binding) (r : Request)
   rw [checkPlain_error_status binding r ev wall failed]
   simp [forged]
 
-section SourceBindingTraces
-
-
-open UPProtocol.Wires.E2E
-open UPProtocol.Wires.Serialized
-open UPProtocol.Profile.Wires.Rpc
-open UPProtocol.Profile.Wires.Sender
-
-end SourceBindingTraces
-
 /-- The wire supplies both the bit and the kind using the same history, stamp and cause. -/
 theorem classifier_exact (x : ServerWire) (tag : UPProtocol.Wires.E2E.Stamp)
     (why : UPProtocol.Wires.Replay.Cause)
@@ -2861,21 +2851,7 @@ theorem setup_refusal_no_request (tenure id w : Nat) (i : Invocation) (peer : Op
   simp [beginProfileCall, ok, fail]
 
 
-/-! ## Retained packet fixtures -/
-
 open UPProtocol.Wires.E2E
-private def pMeth : Uri := ⟨"b", 7, 1, 1, 1⟩
-
-section PacketTraces
-
-
-end PacketTraces
-section MoreTraces
-
-
-private def peer : PeerTie := ⟨pMeth,7⟩
-
-end MoreTraces
 
 section ServerTraces
 
@@ -3468,16 +3444,6 @@ theorem raw_admit_busy_installs_screen (m : ProfileSystem) (req : ServerRequest)
     (serverAdmit m req send).2.receiver =
       (screenServer m.wallNow m.receiver m.plain req).next := by
   simp [serverAdmit, registered, matched, clean, busy, unavailable]
-
-section CapacityDropTraces
-
-
-open UPProtocol.Wires
-open UPProtocol.Wires.E2E
-open UPProtocol.Profile.Wires.Rpc
-open UPProtocol.Profile.Wires.Sender
-
-end CapacityDropTraces
 
 /-! ### `sameInput`: every serialized conjunct -/
 

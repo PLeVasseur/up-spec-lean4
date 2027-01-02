@@ -1148,10 +1148,6 @@ theorem run_hold_consistent (scope : Scope) (permit : Permit) (es : List Event)
   | nil => exact start
   | cons e es ih => exact ih _ (hold_consistent_step _ _ start)
 
-section DefectGuards
-
-end DefectGuards
-
 /-! ## Exact local refusal causes in check order -/
 
 /-- A request for an object already held is refused as `duplicate` before any other check. -/

@@ -1342,10 +1342,6 @@ theorem sameReadable_unflattenable (m : Mode) (a : Agreement) (b₁ b₂ : Bytes
     sameReadable m a b₁ b₂ = false := by
   simp [sameReadable, bad]
 
-namespace W0DPadding
-
-end W0DPadding
-
 /-! ## Exclusive custody of writable copy destinations -/
 
 /-- Interval overlap is symmetric. -/

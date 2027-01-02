@@ -1214,10 +1214,6 @@ theorem unsupported_none_alignment_divides (r : Route) (c : Capability)
   exact Nat.mod_eq_zero_of_dvd
     (Nat.dvd_trans (Nat.dvd_of_mod_eq_zero hc) (Nat.dvd_of_mod_eq_zero ha))
 
-namespace HammerFixA1
-
-end HammerFixA1
-
 /-! ### `Adapter.deposit` and `Adapter.reasons` universal characterizations -/
 
 /-- Depositing a Classic-side message issues fresh identity `a.next` targeting `.toFrame`

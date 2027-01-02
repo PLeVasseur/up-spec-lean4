@@ -89,9 +89,6 @@ namespace UPProtocol.Execution.Discovery
 private theorem provenance_rank_inj (a b : Provenance) (h : a.rank = b.rank) : a = b := by
   cases a <;> cases b <;> simp [Provenance.rank] at h ⊢
 
-private theorem writerOutranks_irrefl (a : Entry) : a.writerOutranks a = false := by
-  simp [Entry.writerOutranks]
-
 private theorem writerOutranks_asym (a b : Entry) (h : a.writerOutranks b = true) :
     b.writerOutranks a = false := by
   unfold Entry.writerOutranks at h ⊢
@@ -1654,87 +1651,6 @@ theorem timed_parent_slice (l : Link) (h : l.Aligned)
 
 end DeliveryProofs
 
-namespace Controls
-
-private def ha : Host := ⟨"a", by decide⟩
-private def hb : Host := ⟨"b", by decide⟩
-private def hc : Host := ⟨"c", by decide⟩
-private def leaf : Site := { host := ha, parent := some hb }
-private def central : Site := { host := hc, parent := none }
-private def parent : Site := { host := hb, parent := none }
-private def localSite : Site := { host := ha, parent := none }
-private def a : Topic :=
-  ⟨⟨"a", 1, 1, 1, 32768⟩, 32768, "A", "Event", ["front"], some 1, 0⟩
-private def b : Topic :=
-  { a with uri := { a.uri with resource := 32769 }, id := 32769, name := "B" }
-private def denied : Topic := { a with permission := some 0 }
-private def svc : Uri := { a.uri with resource := 0 }
-private def remote : Uri := { svc with host := "b" }
-private def method : Uri := { svc with resource := 1 }
-private def wildcard : Uri := ⟨"*", 1, 65535, 255, 65535⟩
-private def findQ : Query :=
-  { site := leaf, policy := fun _ => .visible, method := .find, pattern := some wildcard
-    recursive := true, permitted := true, level := 1, ttl := 500 }
-private def topics : Query := { findQ with method := .topics }
-private def cap := { topics with maxLevel := 3 }
-
-private def own (x : Topic) (writer := 1) (seq := 0) : Entry :=
-  fromParent 0 0 0 (.topic x) .localAuth seq writer none writer
-private def service (u : Uri) : Entry := fromParent 0 0 0 (.service u) .localAuth
-private def hit := service svc
-private def d (child server : Host) (m : Method) (t ttl : Nat) : Dispatch :=
-  ⟨child, server, m, some wildcard, t, ttl⟩
-private def answer (site : Site) (rows : List Entry) (grant : Dispatch) (full : Bool) : Level :=
-  ⟨site, rows, ⟨grant, full⟩, none⟩
-private def finish (s : Search) (t := 0) : Option Result := (visit s t (.finish)).result
-private def lookup (uri : Uri) (rows : List Entry) : Option Result :=
-  finish (start { findQ with recursive := false, pattern := some uri } 0 rows)
-private def blocked : Query := { findQ with permitted := false }
-private def call := invoke blocked 2 0 svc [1]
-
--- Finite origin, independent residence, local vs upstream renewal and scope.
-private def short : Entry :=
-  fromParent 0 0 0 (.topic { a with ttl := 1 }) .childReplicated 2 7 none 7
-private def cached : Entry := fromParent 0 0 5000 (.topic { a with ttl := 1 })
-private def long : Entry := fromParent 0 0 0 (.topic { a with ttl := 60 }) .localAuth
-private def bare : Topic := { a with uri := { a.uri with host := "" } }
-
--- Own-slice deletion, grant qualification, ordered replacement and root writes.
-private def emptyNode : Registry := { site := leaf }
-private def root : Registry := { site := parent }
-private def child : Writer := ⟨7, ["a", "b"], true, false⟩
-private def child2 : Writer := { child with id := 8 }
-private def grantee : Writer := ⟨9, ["a"], false, true⟩
-private def untrusted : Writer := { child with directChild := false }
-private def push (s : Registry) (w : Writer) (t : Nat) (x : Topic) :=
-  (replicate true w t none [.put x] s).2
-private def remove (s : Registry) (w : Writer) (t : Nat) (k : Uri) :=
-  (replicate true w t (some 0) [⟨k, none⟩] s).2
-
-private def token := beginSync emptyNode 7 hb a.uri
-private def oldMiss : Refresh := .failure token .notFound true
-private def newer := push emptyNode child 2 denied
-private def deleted := remove newer child 3 a.uri
-private def conflict (s : Registry) (reply : Refresh) : Bool :=
-  let result := resync true token 4 s reply
-  result.rows == s.rows && result.refetch == [(7, a.uri)] && result.upward == s.upward
-private def retry := reconcile token 4 newer oldMiss
-private def independent := push (push emptyNode child2 2 denied) child 2 b
-
--- Actual confirmed history, subsecond suppression, subsequent non-expiry loss and reset.
-private def link (s : Registry) : Link := ⟨s, root, child⟩
-private def first := push emptyNode child2 0 a
-private def sent := (link first).transmit 0 (some 0) 0 a.uri
-private def failed := ({ link first with writer := untrusted } : Link).transmit 0 (some 0) 0 a.uri
-private def expiring := push emptyNode child2 0 { a with ttl := 1 }
-private def expires := (link expiring).transmit 0 (some 0) 0 a.uri
-
-private def finite := install child2 0 (some 2) a
-private def delay (bound : Option Nat) (recv : Nat) :=
-  propagateDelayed child 0 bound recv root (.put finite)
-
-end Controls
-
 /-- Congruence of any lookup function: equal descriptors get equal classifications. -/
 theorem lookup_congr (lookup : Topic → UInt32) (x y : Topic × UInt32)
     (same : x.1 = y.1) (left : lookup x.1 = x.2) (right : lookup y.1 = y.2) :
@@ -2539,57 +2455,6 @@ theorem resolved_lifetime {t : Topic} (ok : resolveWith hook q now rows budget p
   exact reexport_bound _ _ _ _ out
 
 end ReturnProofs
-
-/-! ## Discovery timing and visibility
-
-These examples check renewal, time reversal and visibility failures using a leaf
-and its parent. An earlier reply cannot renew a later request. -/
-
-namespace Audit
-
-private def a : Host := ⟨"a", by decide⟩
-private def b : Host := ⟨"b", by decide⟩
-private def c : Host := ⟨"c", by decide⟩
-private def leaf : Site := { host := a, parent := some b }
-private def top : Site := { host := b, parent := none }
-private def t : Topic := ⟨⟨"a", 1, 1, 1, 32768⟩, 32768, "T", "X", [], some 1, 0⟩
-private def wild : Uri := { t.uri with host := "*" }
-private def q : Query :=
-  { site := leaf, policy := fun _ => .visible, method := .topics, pattern := some wild
-    recursive := true, permitted := true, level := 1, ttl := 2000 }
-private def grant (n : Nat) : Dispatch := ⟨a, b, .topics, some wild, n, 2000 - n⟩
-private def root (es : List Entry) : Level := ⟨top, es, ⟨grant 0, true⟩, none⟩
-private def cached := fromParent 0 0 2000 (.topic {t with ttl := 1})
-private def done := visit (start q 0 [cached]) 1 (.root (root []))
-
-private def db : Registry := {site := leaf}
-private def central : Registry := {site := top}
-private def grantee : Writer := ⟨2, ["a"], false, true⟩
-private def writer : Writer := ⟨7, ["a"], true, false⟩
-private def added := (replicate true grantee 0 none [.put {t with ttl := 5}] db).2
-private def sent := (Link.mk added central writer).transmit 0 (some 2000) 0 t.uri
-private def pull := beginSync sent.parent 7 a t.uri
-private def loss := (replicate true grantee 3500 (some 0) [⟨t.uri, none⟩] sent.sender).2
-private def paired := sent.pull pull 1000 (.success pull [{t with ttl := 4}] true 1000)
-private def deleted := paired.step (.write grantee 3500 (some 0) [⟨t.uri, none⟩])
-
-private def s1 := beginSync central 7 a wild
-private def first := reconcile s1 1 central (.success s1 [t] true 1)
-
-private def svc : Uri := {t.uri with resource := 0}
-private def remote := {svc with host := "b"}
-private def hit := fromParent 0 0 0 (.service svc) .localAuth
-private def findQ : Query :=
-  {q with method := .find, pattern := some {svc with host := "*"}, recursive := false
-          policy := fun u => if u == remote then .unavailable else .visible}
-
-private def localCall := invoke findQ 2 0 {svc with host := ""} [1]
-
-private def lost := observe (observe (observe localCall 1 .lose) 2 .clockFailed) 3 .observe
-
-private def miss := [Write.mk t.uri none]
-
-end Audit
 
 section Completeness
 variable {q : Query} {n b : Nat} {es : List Entry} {path : List Level}
@@ -3445,20 +3310,6 @@ theorem outlasting_retry (l : Link) (q : Sync) (t : Nat) (r : Refresh) (row : Ro
 
 end PullRepairs
 
-namespace Audit
-
-private def base : Link := ⟨db, central, writer⟩
-private def permanent := (base.step (.write grantee 0 none [.put t])).step
-  (.send 0 (some 0) 0 t.uri)
-private def erased := permanent.step (.write grantee 1 (some 0) miss)
-private def short := { t with ttl := 1, name := "B" }
-private def fleeting := erased.step (.write grantee 2 none [.put short])
-private def blocked := fleeting.step (.send 3 (some 0) 3 t.uri)
-private def accepted := fleeting.transmit 2 (some 0) 2 t.uri
-private def request := beginSync blocked.parent 7 a t.uri
-
-end Audit
-
 namespace Boundaries
 
 private def a : Host := ⟨"a", by decide⟩
@@ -3467,10 +3318,6 @@ private def leaf : Site := {host := a, parent := some b}
 private def top : Site := {host := b, parent := none}
 private def t : Topic := ⟨⟨"a", 1, 1, 1, 32768⟩, 32768, "old", "X", [], some 1, 0⟩
 private def bare := { t.uri with host := "" }
-private def wild := { t.uri with host := "*", resource := 65535 }
-private def query : Query :=
-  { site := leaf, policy := fun _ => .visible, method := .topics, pattern := some wild,
-    recursive := true, permitted := true, level := 1, ttl := 2000 }
 private def origin : Registry := {site := leaf}
 private def emptyParent : Registry := {site := top}
 private def owner : Writer := ⟨2, ["a"], false, true⟩
@@ -3478,14 +3325,6 @@ private def sender : Writer := ⟨7, ["a"], true, false⟩
 private def base : Link := ⟨origin, emptyParent, sender⟩
 private def put := base.step (.write owner 0 none [.put t])
 private def confirmed := put.step (.send 0 (some 0) 0 bare)
-private def result (l : Link) (now : Nat) := resolve {query with site := top} now
-  (l.parent.rows.map l.parent.rowEntry) 2000
-
-private def svc := { t.uri with resource := 0 }
-private def remote := {svc with host := "b"}
-private def service (key : Uri) := fromParent 0 0 0 (.service key) .localAuth
-private def find (p : Visibility) :=
-  {query with method := .find, policy := fun k => if k == remote then p else .visible}
 
 -- A push of the survivor is redundant at deletion time. The parent has not yet installed
 -- the higher-priority grantee's answer. These reads are independent of the push log.
@@ -3501,8 +3340,6 @@ private def response (x : Topic) (n : Nat) : Link.Event :=
   .pull (snapshot x) n (.success (snapshot x) [oldAnswer] true 2)
 private def delayed (x : Topic) := (fallback x).step (response x 4)
 private def delivered (x : Topic) := (delayed x).step (.send 5 (some 0) 5 bare)
-
-private def restricted := { t with permission := some 0 }
 
 private def interim := confirmed.step (.write owner 0 (some 0) [⟨bare, none⟩])
 private def missing := beginSync interim.parent 7 a t.uri 81

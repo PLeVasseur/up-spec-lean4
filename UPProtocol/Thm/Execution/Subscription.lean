@@ -512,9 +512,6 @@ theorem listed_keys (p : Policy) (es : List Event) :
 
 private def v3 : Policy := { version := .v3 }
 private def dflt : Policy := {}
-private def shared : List Event := [.join 1 {}, .peer 0, .join 2 {}]
-private def overlap : List Event :=
-  [.join 1 {}, .reply 0 (Reply.ok dflt .active), .leave 1, .join 2 {}, .join 3 {}]
 
 /-- Exact tags for every v4 method and combination of optional arguments. -/
 theorem v4_fields (u : Uri) (k : Kind) (o : Options) :
@@ -788,8 +785,6 @@ theorem reset_preserves_transport_order (p : Policy) (s : State) :
 
 /-! ## Overlap, late replies and teardown -/
 
-private def unordered : Policy := { orderedPeer := false }
-
 /-! ## Checked wire inputs and canonical output identities -/
 
 /-- Invalid mathematical TTL rejects activation and either direct issue, with no
@@ -826,7 +821,6 @@ theorem retained_witness (r : Reply) :
   · apply stale_episode _ _ _ ⟨0, 1, .start, 300000, {}, .superseded, 0, 300000⟩ <;> decide
 
 /-! ## Reordering across replacement, service queries and mixed demand -/
-private def longer : Options := { expiry := some 100, period := some 100 }
 
 /-- An unordered command cannot retire a live possible lease if its reply was not
 observed before that command was sent. This holds even for identical options. -/
@@ -974,12 +968,6 @@ theorem closed_observer (s : Snapshot) (o : Uri) (b : Nat) (a : Bool) (xs : List
 /-- Method identity cannot authenticate a reset. -/
 theorem reset_fence (p : Policy) (t : Option (Int × Int)) : methodGate p 9 false t = false := by
   cases hv : p.version <;> simp [methodGate,hv]
-
-private def topic : Uri := ⟨"b",1,1,1,32768⟩
-private def a : Attempt := ⟨0,0,1,topic,.start,{},10⟩
-private def success (s : Journal) (id : Nat) :=
-  confirmEffect s .unordered 10 id (some topic) {}
-private def later := { a with id := 1, command := 1, kind := .stop }
 
 /-- A regressive tick (below `st.now` or below `s.clock`) cannot age holders or create a stop. -/
 theorem age_order (p : Policy) (s : Journal) (st : State) (now : Nat)

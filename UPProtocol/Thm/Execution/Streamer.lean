@@ -253,14 +253,6 @@ theorem commit (r : Route) (s : State) (i : Nat) (t : Ticket) (w : Option Nat) (
       u.attemptsLog = s.attemptsLog ∧ u.pending i = none ∧ u.activeSlot i = none := by
   simp [returned, invoked, settle, fresh, hfaithful, State.activeSlot]
 
-private def src : Uri := ⟨"a", 10, 1, 1, 0⟩
-private def r : Route := { id := 4, source := src }
-private def f : Frame :=
-  { id := ⟨28672, 9223372036854775808⟩, kind := .request, source := src,
-    sink := some ⟨"b", 5, 1, 1, 1⟩, ttl := 2 }
-private def take : Input := { event := .receiveFrame (.message f) .available .worker }
-private def close : Input := { event := .close .disabled }
-
 /-- The conversion implementation refines the separate observed-carrier predicate under the
 route's bound metadata semantics. -/
 theorem transfer_faithful (route : Route) (input : Frame) (admitted : limits route input = none) :
@@ -487,9 +479,6 @@ theorem report_id_source_unavailable (route : Route) (s : State) (i : Nat) (req 
     rpc (t.journal i) = some .skipped := by
   simp [attempts, report, account, settle, rpc, free, kind, noId]
 
-/-! ## Retained attempts and loss accounting -/
-private def finish (i : Nat) (result : Return) : Input := { event := .finish i result }
-
 /-! ## Projection and generation controls -/
 
 /-- Neither metadata path can introduce a dispatcher-only authorization refusal into Streamer
@@ -590,12 +579,6 @@ theorem postFailure_full_never_retains (r : Route) (closed : Bool) (t : Ticket)
     · split
       · split <;> simp_all
       · simp
-
-namespace HammerFixA1
-
-private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
-
-end HammerFixA1
 
 /-! ## Separated ingress and egress storage, full native identity -/
 
@@ -966,12 +949,6 @@ theorem receiveCore_native_enforces_identity (r : Route) (s : State) (f : Frame)
       cases hj : s.journal s.next with
       | none => simp [account, settle, takeSlot, hj] at admitted
       | some _ => simp [account, takeSlot, hj, vacant] at admitted
-
-namespace W0DCarrier
-
-private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
-
-end W0DCarrier
 
 /-! ## Wildcard-source refusal -/
 
@@ -1892,21 +1869,6 @@ theorem childTerminal_holds_until_last (gs : Grouped) (o c₁ l₁ c₂ l₂ : N
     (closed : childClosed gs c₁ l₁ = true) :
     (childTerminal gs o c₁).reservations = [⟨o, [(c₂, l₂)]⟩] := by
   simp [childTerminal, Grouped.release, two, closed, ne]
-
-namespace W0DFanout
-
-private def src : Uri := ⟨"ecua", 1, 1, 1, 0x8000⟩
-private def child1 : Route := { id := 1, source := src, envelopeSlots := 6 }
-private def child2 : Route := { child1 with id := 2 }
-private def group : FanoutGroup := ⟨src, [child1, child2]⟩
-private def all : Nat → Capacity := fun _ => .available
-
-private def victim : Route := { child1 with capacity := 2, slots := 1, overflow := .oldest }
-private def roomy : Route := { child2 with capacity := 2, slots := 2 }
-private def pair : Option Grouped :=
-  (activateGrouped [] [⟨src, [victim, roomy]⟩]).bind fun p => p.2.head?
-
-end W0DFanout
 
 /-! ## Completed-pass supervision with incarnation -/
 

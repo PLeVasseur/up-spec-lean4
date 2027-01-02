@@ -911,8 +911,4 @@ theorem commitHeld_clock_closes {α : Type} {c : Client} (held : HeldClaim c) (n
       (commitHeld (α := α) c now (.arrival held (.error .clockFailure))).call.last = c.last := by
   simp [commitHeld]
 
-namespace W0DClaim
-
-end W0DClaim
-
 end UPProtocol.Wires.Rpc

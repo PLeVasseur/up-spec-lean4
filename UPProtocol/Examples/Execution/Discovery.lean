@@ -13,27 +13,6 @@ namespace Execution
 
 namespace Discovery
 
-section QueryProofs
-variable {q : Query} {now budget : Nat} {es : List Entry} {path : List Level}
-  {hook : Entry → Option Renewal} {xs : List Item} {e f : Entry} {y : Item}
-
-private theorem success (h : resolveWith hook q now es budget path = .data xs) :
-    (∀ x ∈ select q now es path, assessable q x.item = true) ∧
-    xs = (sources hook q now budget es path).filterMap (emit now) := by
-  unfold resolveWith at h
-  dsimp only at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  next ha =>
-    split at h <;> try contradiction
-    split at h <;> try contradiction
-    exact ⟨by simpa using ha, (Result.data.inj h).symm⟩
-
-end QueryProofs
-
 namespace Controls
 
 private def ha : Host := ⟨"a", by decide⟩

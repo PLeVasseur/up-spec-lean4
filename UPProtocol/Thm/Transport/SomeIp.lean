@@ -1050,9 +1050,6 @@ theorem encodeCode_inbound_only_uses_default (c : Contract) (status : UCode)
     encodeCode c status = encodeCode { c with codes := [] } status := by
   simp [encodeCode, hNone]
 
-section CommstatusStage5Guards
-end CommstatusStage5Guards
-
 /-- `dsn~up-transport-someip-in1-short-length-ignored~2`: once the 8-byte header prefix holding
 the SOME/IP Length field is present, a Length below 8 is discarded immediately before withholding,
 even on a partial streaming read (`bs.length < 16`, `more = true`). -/
@@ -1117,9 +1114,6 @@ theorem inbound_wrapping_length_regression (body : Bytes) (size : body.length = 
     { service := 3, resource := 7, client := 17, session := 1, major := 1, kind := 32 }
     body (by omega)
 
-section FramingStage5Guards
-end FramingStage5Guards
-
 /-- `dsn~up-transport-someip-result-row7-unavailable~3` and `dsn~up-transport-someip-results~4`:
 a reverse preflight succeeds only when neither the entry's stored client association nor its stored
 remote client endpoint is known closed/unreachable before transfer. -/
@@ -1161,9 +1155,6 @@ theorem reverse_connectionless_unreachable_refused (c : Contract) (s : Cache) (r
     simp [hValid, hKindBne, hPerm, hSel, hSrc, hSnk, hOrig, hAddr, hSrv, hTraceOk, hWire, hFresh,
       hAbsent, Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
   simp [reverseClaim, hPre]
-
-section ReverseRow7AndRow4Guards
-end ReverseRow7AndRow4Guards
 
 /-- `dsn~up-transport-someip-results~4`: a Publish carrying an authority-only sink preserves the
 contract's authority-to-endpoint selection in `DeliveryContext.selected` and restricts fanout to
@@ -1208,9 +1199,6 @@ theorem publish_unmapped_sink_outOfRange (c : Contract) (s : Cache) (r : Runtime
       simp only [hKind, hSink, hUnmapped, Option.isNone_none, Bool.or_true, Bool.true_or,
         ↓reduceIte, Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
   simp only [sendEventCtx, hCore, Bind.bind, Except.bind]
-
-section PublishSelectionGuards
-end PublishSelectionGuards
 
 /-- `dsn~up-transport-someip-fw8-reoffer-until-terminal~1`: once a forward entry has terminated
 (released under FW7, FW9, or FW10), `runOfferSchedule` makes no further offers. -/
@@ -1419,9 +1407,6 @@ theorem matchable_deadline_boundary (e : Entry) (hOpen : e.phase = .openCall) :
     matchable e e.deadline = true ∧ matchable e (e.deadline + 1) = false := by
   simp [matchable, isWithinDeadline, hOpen]
 
-section ForwardScheduleAndLifecycleGuards
-end ForwardScheduleAndLifecycleGuards
-
 /-- `req~up-transport-someip-delivery-acceptance~3`: in-callback push unregistration with at least
 one live caller in `callers` exempts every live invocation in `callers` and any already-marked
 peer in `s.classic.unregistering`, while waiting for any other running invocation of the ending
@@ -1547,12 +1532,6 @@ theorem release_survives_restart (s : Cache) (c : Contract) (k : Key) (t u delay
   apply (Bool.or_eq_true _ _).mpr
   exact Or.inr (List.any_eq_true.mpr ⟨(k,u,.bound delay),mem,by simp [excluded,time]⟩)
 
-section ScopeTraces
-end ScopeTraces
-
-section SetupTraces
-end SetupTraces
-
 private theorem apply_sd_preserves_counts (s : Service) (key : SdKey) (ack : Bool) :
     (applySdResult s key ack).cache.counts = s.cache.counts := by
   unfold applySdResult
@@ -1598,11 +1577,6 @@ theorem sd_no_unique_origin (s : Service) (p : SdSelector) (k : SdKey) (ack : Bo
   | some a => exact False.elim (ambiguous a ((sd_attribute_unique k p a).mp h))
 
 section DiscoveryTraces
-private def targetA : SdTarget := ⟨⟨"ecu",30490⟩,3,1,1,1⟩
-private def keyA : SdKey := ⟨targetA,1⟩
-private def oldAttempt : SdAttempt := ⟨1,10,keyA,true⟩
-private def pending : SdAttempt := ⟨2,20,⟨targetA,2⟩,false⟩
-private def policy : SdSelector := ⟨[oldAttempt,pending],[]⟩
 /-- A preceding NACK marks the attributed attempt expired without suppressing a subsequent
 late-ACK cleanup stop (aligned with `Direct.handleAcks`). -/
 theorem applySdResult_nack_then_ack_emits_late_stop (s : Service) (p : SdSelector) (k : SdKey)
@@ -1680,10 +1654,6 @@ theorem event_cursor_step (s : Cache) (domain : Nat) :
     (eventSession s domain true).2.eventCursors.lookup domain = some n := by
   simp [eventSession, successor_nonzero]
 
-section EventTraces
-end EventTraces
-
-
 /-! ## Translator delivery, restart and offer expiry -/
 
 /-- A push delivery of a message from or to a denied authority is refused with no state change. -/
@@ -1742,10 +1712,6 @@ theorem endOffer_timely_forward (s : Cache) (n now : Nat) (result g : Transfer)
     (e : Entry) (m : Message) (he : byTenure s n = some e) (hp : e.phase = .forwardOffer m)
     (hl : now ≤ e.deadline) : (endOffer s n now result g).1 = result.code := by
   simp [endOffer, he, hp, Nat.not_lt.mpr hl]
-
-namespace HammerFixA1
-
-end HammerFixA1
 
 /-! ## Draining push unregistration (`startUnregisterPushDraining`,
 `resumeUnregisterPushDraining`) -/
@@ -2818,11 +2784,6 @@ theorem event_only (p : SomeIpEventIdPolicy) (b : Bool) (w : Wire)
   simp only [eventEligible, Bool.and_eq_true, beq_iff_eq] at h
   exact h.1.1.1.1.1.1
 
-private def req : Wire := ⟨1, 2, 8, 3, 4, 1, 1, 0, 0, []⟩
-private def first := { req with kind := 32, length := 28, body := [0,0,0,1] ++ List.replicate 16 7 }
-private def last (off : UInt8) :=
-  { req with kind := 32, length := 16, body := [0,0,0,off,1,2,3,4] }
-
 /-- No stock client attempt can enter preparation or transfer. -/
 theorem stock_refusal (d : Deployment) (r : Runtime) (m : Message) (t : InstanceTable)
     (s : Ready) (n : Nat) :
@@ -2862,9 +2823,6 @@ theorem ack_once (s : History) (now : Nat) (xs ys : List (Nat × SdTarget)) (k :
       simp_all [UPProtocol.Transport.SomeIp.Direct.acceptSdAck, same s ys]
     · split at h <;> subst z <;>
         simp_all [UPProtocol.Transport.SomeIp.Direct.acceptSdAck, same s ys]
-
-private def sd : SdTarget := ⟨method.server, 3, 1, 1, 42⟩
-private def key : SdKey := ⟨sd, 15⟩
 
 /-- Short UDP and over-budget lengths cannot cause any dispatch. -/
 theorem framing_first (link : Link) (cap : Nat) (bs : Bytes) (ctx : Context) (sd : SdStack)
@@ -3036,7 +2994,6 @@ theorem callback_barrier (s : Callbacks) (gen id n cap : Nat) (x : Option (Bytes
     (old : gen ≠ s.generation) (held : s.pinned ≠ []) :
     callbackStep s gen id n cap x = none ∧ UPProtocol.Transport.SomeIp.Direct.recycle s = none := by
   simp [callbackStep, guard, old, UPProtocol.Transport.SomeIp.Direct.recycle, held]
-private def incoming : Wire := ⟨3,7,8,17,1,1,1,0,0,[]⟩
 
 /-- A full fragment ledger rejects even a valid final fragment before storage. -/
 theorem tp_limit (c : Limits) (xs : List Part) (w : Wire) (full : c.fragments ≤ xs.length) :

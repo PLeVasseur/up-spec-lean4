@@ -270,20 +270,6 @@ theorem rust_join_preserves_full_stamp (x : Slot) (s : Stamp) (j : Result)
     (account x s j).figures.join = some s := by
   simp [account, observe, hJoin]
 
--- Vary CRC, numerical identity, all echoes and status on the same screened path.
-private def svc : RawSource := ⟨"server.example",13107,3,2,257⟩
-private def meth : RouteKey := ⟨.response,257,none,.explicitNone⟩
-private def call : UPProtocol.Wires.Rpc.Client :=
-  { tenure := ⟨257,7,1⟩, clientID := 42, deadline := 100, sent := ⟨4,10⟩
-    plan := ⟨meth,[⟨"sender",svc,meth,.unconfigured⟩],.unconfigured⟩ }
-private def goodReply : Reply := ⟨0xd3bf92a1,call.clientID,call.sent,0,.ok,0⟩
-private def packet (r : Reply) (outer : Int32) : UPProtocol.Wires.Rpc.Packet :=
-  let body := XCDR2.frame [5,0,0,0,1,0,0,0]
-  let front := (replyHeader r (48 + body.length)).toOption.getD []
-  ⟨front ++ writeBE 8 (crc (front ++ body)).toNat ++ body, svc, some outer, 0xf007, true⟩
-private def wrong := {goodReply with client := 0, sent := ⟨0,0⟩}
-private def undeclared := packet {wrong with server := 0} 17
-
 /-! ## The checked bounded receive -/
 
 /-- A committed, refusal-free bounded frame beyond the inner input bound is refused as
