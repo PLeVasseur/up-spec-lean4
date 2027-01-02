@@ -218,8 +218,6 @@ agree if both are supplied. Either alone survives into `sendFloor` and `encodePr
 The sending minimum covers writes even on a bidirectional route. A serialized receiver
 can accept an empty value. `acceptsForward` checks direction, route and floor.
 `acceptsSend` additionally binds present bytes to the writing wire's encoding ID.
-The external encoder contract is `EncoderRespectsMin`. The runtime length checks
-also apply to an encoder that violates that contract.
 Single-route admission is separate from the QoS, overflow and capacity checks of
 [setupTransportProfile](../UPProtocol/Spec/Profile/Transport/Routes.lean#L1443).
 

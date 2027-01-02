@@ -31,7 +31,7 @@ demands evidence for every one of those obligations.
 `classifyProtectedResponse`, `NormalizedPayload`, `normalizePayload`, `failedMinimum`,
 `minimumSupported`, `failedSpecMinimum`, `effectiveRoute`, `effectiveRouteForSpec`,
 `prepareProfile`, `setupProfile`, `prepareProfileSpec`, `setupProfileSpec`,
-`ProfileHandle`, `admitProfileRoute`, `admitProfileSpec`, `EncoderRespectsMin`,
+`ProfileHandle`, `admitProfileRoute`, `admitProfileSpec`,
 `encodeProfile`, `NativePreflight.ofPrecheck`, `ReadEvidence`, `ReadEvent`, `ObservedRead`,
 `rawMembershipRequired`, `readTransferObservedM`,
 `readFrameObservedM`, `readFrameObserved`,
@@ -774,13 +774,6 @@ acceptance (including any protected `Extents`), and the handle's declared `sendF
 /-- A typed origin binds each present payload to its writing wire's identifier. -/
 def ProfileHandle.acceptsSend (ph : ProfileHandle) (m : Message) : Bool :=
   ph.acceptsForward m && (m.payload.isNone || m.encoding == some ph.core.route.encoding)
-
-/-- Formal truthfulness law for an external encoder paired with a `ProfileHandle`: every
-successful encoding obeys the handle's declared `sendFloor` and `maxBytes` ceiling
-(`req~ssr-wire-smallest-encoding~2`). This describes a codec contract. The operational
-check below independently enforces both bounds, even for a codec violating that contract. -/
-def EncoderRespectsMin (ph : ProfileHandle) (codec : Encoder) : Prop :=
-  ∀ n bs, codec n = .ok bs → ph.sendFloor ≤ bs.length ∧ bs.length ≤ ph.core.route.maxBytes
 
 /-- Profile-checked encoding enforcing send direction, `sendFloor ≤ size ≤ maxBytes`, and
 post-encode length agreement against both `size` and `sendFloor`, preventing an untruthful
