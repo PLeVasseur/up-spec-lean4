@@ -319,17 +319,17 @@ theorem geometry_controls :
     setupOk { wide with addressMax := 2^65 - 1, metadata := 2^64 - 40 } = false ∧
     setupOk { wide with addressMax := 2^65 - 1, metadata := 2^64 - 41 } = true ∧
     setupOk { wide with metadata := 2^64 - 41 } = false ∧
-    setupOk { wide with metadata := 2^64 - 79 } = false ∧
-    setupOk { wide with metadata := 2^64 - 80 } = true ∧
+    setupOk { wide with metadata := 2^64 - 87 } = false ∧
+    setupOk { wide with metadata := 2^64 - 88 } = true ∧
     setupOk { e03Limits with alignmentMax := 4 } = false ∧
     setupOk { e03Limits with objectMax := 54 } = false ∧
-    grantOk { unsignedAt 182 with objectMax := 55 } 64 128 = true ∧
+    grantOk { unsignedAt 183 with objectMax := 55 } 64 128 = true ∧
     grantOk (unsignedAt 159) 64 128 = false ∧
-    grantOk (unsignedAt 181) 64 128 = false ∧
-    grantOk (unsignedAt 198) 160 64 = false ∧
-    grantOk (unsignedAt 199) 160 64 = true ∧
+    grantOk (unsignedAt 182) 64 128 = false ∧
+    grantOk (unsignedAt 199) 160 64 = false ∧
+    grantOk (unsignedAt 200) 160 64 = true ∧
     setupOk { e03Limits with objectMax := 2^64 - 1 } = false ∧
-    grantOk { e03Limits with addressMax := 199 } 160 64 = false := by
+    grantOk { e03Limits with addressMax := 200 } 160 64 = false := by
   decide +kernel
 
 private def tamperChecks (ch : BoundChannel) (st : TransmitState ch.profile ch.decode) :
@@ -467,21 +467,26 @@ example : ∃ (ph : ProfileHandle) (st : TransmitState ph e03PrefixedDecoder),
     subst s
     exact ⟨ph, u, .shorten (.shorten (.grant run) first) second, sizes⟩
 
--- Null-base & top-of-address-space guard: null `headerBase`/`base` are rejected by
--- `mapped`/`grantTransmit`, and top-of-address-space frames pass `Shared.sharedLayout`.
+-- Null-base & strict one-past-MAX top-of-address-space guard: null `headerBase`/`base` and
+-- one-past overflow (`base + len = 255 > 254` or `headerBase + 40 = 2^64 > 2^64 - 1`) are
+-- rejected by `mapped`/`grantTransmit`, while `base + len = 255 ≤ 255` passes.
 #guard
   !mapped e03Limits 0 40 55 && !mapped e03Limits 64 0 55 &&
+    !mapped e03Limits (drainEpochMax - 39) 64 55 &&
+    mapped e03Limits (drainEpochMax - 47) 64 55 &&
     !grantOk e03Limits 0 40 && !grantOk e03Limits 64 0 &&
     let lim254 := { unsignedAt 254 with objectMax := 55 }
+    let lim255 := { unsignedAt 255 with objectMax := 55 }
+    !grantOk lim254 8 200 &&
     (ZeroCopy.initial e03SendHandle.core).any fun p =>
-      match grantTransmit e03SendHandle e03PrefixedDecoder p lim254 8 200 4 2 e03RequestMsg with
+      match grantTransmit e03SendHandle e03PrefixedDecoder p lim255 8 200 4 2 e03RequestMsg with
       | .ok g =>
         match writeTransmitWithWitness g e03PrefixedWitness [9, 8] with
         | some t =>
           match publishTransmit t with
           | .ok out =>
-            (selfAdmission lim254 e03SendHandle.core e03PrefixedDecoder out.frame).isOk &&
-              UPProtocol.Transport.Iceoryx2.Shared.sharedLayout (profileLimits lim254) out.frame []
+            (selfAdmission lim255 e03SendHandle.core e03PrefixedDecoder out.frame).isOk &&
+              UPProtocol.Transport.Iceoryx2.Shared.sharedLayout (profileLimits lim255) out.frame []
           | .error _ => false
         | none => false
       | .error _ => false
@@ -556,25 +561,55 @@ and one shared byte on either side fail at grant, public preflight and ingress. 
 orders still round-trip. -/
 theorem disjoint_controls :
     setupOk (unsignedAt 63) = false ∧
-    setupOk (unsignedAt 93) = false ∧
     setupOk (unsignedAt 94) = false ∧
-    setupOk (unsignedAt 95) = true ∧
-    grantOk (unsignedAt 94) 0 40 = false ∧
-    grantOk (unsignedAt 95) 56 1 ∧
-    grantOk (unsignedAt 102) 8 48 ∧
-    setupOk { e03Limits with addressMax := 95 } = false ∧
+    setupOk (unsignedAt 95) = false ∧
+    setupOk (unsignedAt 96) = true ∧
+    grantOk (unsignedAt 95) 0 40 = false ∧
+    grantOk (unsignedAt 96) 56 1 ∧
+    grantOk (unsignedAt 103) 8 48 ∧
+    setupOk { e03Limits with addressMax := 96 } = false ∧
     aliasDenied 128 128 ∧ aliasDenied 128 167 ∧ aliasDenied 128 74 ∧
     adjacentRoundTrip 128 168 ∧ adjacentRoundTrip 128 73 := by
   decide +kernel
 
--- A5: `unsignedAt 94` refused at `bind` (`.extent`); `unsignedAt 95` binds and grants at `(56, 1)`.
+-- A5: `unsignedAt 95` refused at `bind` (`.extent`); `unsignedAt 96` binds and grants at `(56, 1)`.
 #guard
-  (match BoundChannel.bind e03SendHandle (unsignedAt 94) e03PrefixedDecoder with
-    | .error .extent => true | _ => false) &&
   (match BoundChannel.bind e03SendHandle (unsignedAt 95) e03PrefixedDecoder with
+    | .error .extent => true | _ => false) &&
+  (match BoundChannel.bind e03SendHandle (unsignedAt 96) e03PrefixedDecoder with
     | .ok ch => (ZeroCopy.initial ch.handle).any fun p =>
         (ch.grantTransmit p 56 1 16 32 e03RequestMsg).isOk
     | .error _ => false)
+
+-- Checked `ShmSample` -> `Native.Frame` projection and torn `SourceAccess` zero-delivery refusal.
+#guard
+  let lim : Limits := { metadata := 4, payload := 8, alignment := 8 }
+  let sender : UPProtocol.Wires.E2E.RawSource := ⟨"ecu1", 1, 1, 1, 0x8000⟩
+  let okFrm : Frame :=
+    ⟨64, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨4, 8, 4, 8⟩, 128,
+      List.replicate 16 5⟩
+  let saSample : ShmSample := ⟨okFrm, 8, 4, 8, 7, .sourceAccess, true⟩
+  let topHdrFrm : Frame :=
+    ⟨drainEpochMax - 39, UPProtocol.Transport.Iceoryx2.header .littleEndian ⟨4, 8, 4, 8⟩, 128,
+      List.replicate 16 5⟩
+  let topSample : ShmSample := ⟨topHdrFrm, 8, 4, 8, 7, .held, true⟩
+  let emptyAgreement : UPProtocol.Wires.Native.Agreement :=
+    { route := "r", expected := ⟨"t", 4, 4, .scalar .u32 1 4, "abi", true⟩
+      built := ⟨"t", 4, 4, .scalar .u32 1 4, "abi", true⟩
+      encoding := 0xf001, release := none, peerGeneration := 1
+      deployment := ⟨some 0xf001, []⟩
+      path := .direct ⟨some 2, 2, false, 2⟩, copyService := none }
+  match sampleToNativeFrame lim saSample sender none 0xf001 none with
+  | .ok nf =>
+    nf.base == 136 && nf.capacity == 8 && nf.initialized == 4 && nf.generation == 7 &&
+      nf.exclusive == false && UPProtocol.Wires.Native.storageOK nf &&
+      !UPProtocol.Wires.Native.permitted (.direct ⟨some 2, 2, false, 2⟩) emptyAgreement nf &&
+      (sampleToNativeFrame lim topSample sender none 0xf001 none).isOk == false &&
+      (match receiveSourceAccessSample lim saSample sender none 0xf001 none .plain
+          emptyAgreement .torn with
+        | .ok (.refused .invalidE2eIntegrity (some (.wire .corrupt))) => true
+        | _ => false)
+  | .error _ => false
 
 private def checkPlacement (p : MappedPool) : Bool :=
   let tryAt := fun hb base =>

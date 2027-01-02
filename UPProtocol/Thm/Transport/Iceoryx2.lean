@@ -6,7 +6,10 @@ import UPProtocol.Spec.Transport.Iceoryx2
 ## Main definitions
 
 * `Layout`, `Limits.coherent`, `header`, `checkLayout`, `check`, `extract`, `write`,
-  `Limits.withAddressMax`, `Limits.validated`, `checkedLayout`, `checkedCheck`, `checkedWrite`.
+  `Limits.withAddressMax`, `Limits.validated`, `checkedLayout`, `checkedCheck`, `checkedWrite`,
+  `AccessClass`, `SourceCopyOutcome`, `SourceAccessRefusal`, `directBorrow`, `copyOutPayload`,
+  `ReleaseOutcome`, `DrainState`, `strictRange`, `strictMapped`, `ShmSample`, `ProjectedSample`,
+  `checkSample`, `projectSample`.
 
 ## Main theorems
 
@@ -20,6 +23,21 @@ import UPProtocol.Spec.Transport.Iceoryx2
 * `withAddressMax_coherent`, `withAddressMax_objectMax`,
   `validated_spec`, `checked_incoherent_width`, `checked_coherent_same`,
   `width_update_regression`.
+* `directBorrow_sourceAccess_refused`, `directBorrow_held_allowed`,
+  `SourceCopyOutcome.torn_refused_integrity`,
+  `SourceCopyOutcome.copied_failing_integrity_refused`,
+  `SourceCopyOutcome.admitProtected_ok_implies_copied`,
+  `copyOutPayload_torn_refused`, `copyOutPayload_undersized_refused`,
+  `iceoryx2ReleaseOutcome_honest`, `releaseOutcome_claims_disjoint`,
+  `DrainState.exhausted_never_admitted`, `DrainState.issueMark_monotonic`,
+  `DrainState.issueMark_saturated_exhausted`, `DrainState.retireAll_rejects_all_issued`,
+  `DrainState.retireAll_rejects_u64Max`, `DrainState.retireAll_monotone`,
+  `DrainState.poll_refused_preserves_state`, `DrainState.poll_empty_preserves_budget`,
+  `DrainState.poll_dequeued_charges_budget`, `DrainState.remainingFor_decrementWindow`,
+  `projectSample_sound`, `projectSample_sourceAccess_refuses_borrow`,
+  `projectSample_rejects_null_base`, `projectSample_rejects_one_past_header_overflow`,
+  `projectSample_rejects_one_past_region_overflow`,
+  `projectSample_rejects_uninitialized_payload`.
 
 ## up-spec References
 
@@ -218,6 +236,378 @@ theorem checked_coherent_same (r : Limits) (base size : Nat) (h : Layout) (f : F
     checkedLayout r base size h = checkLayout r base size h ∧ checkedCheck r f = check r f ∧
       checkedWrite r hb b m p tail = write r hb b m p tail := by
   simp [checkedLayout, checkedCheck, checkedWrite, ok]
+
+/-! ### `SourceAccess` copy-out, release outcomes, finite drain, and strict sample projection -/
+
+/-- Direct payload slice borrow is always refused on a `SourceAccess` route with
+`FAILED_PRECONDITION`. -/
+theorem directBorrow_sourceAccess_refused (payload : Option Bytes) :
+    directBorrow .sourceAccess payload = .error .directBorrowRefused ∧
+      SourceAccessRefusal.directBorrowRefused.status = .failedPrecondition :=
+  ⟨rfl, rfl⟩
+
+/-- Direct payload slice borrow succeeds on a `Held` route. -/
+theorem directBorrow_held_allowed (payload : Option Bytes) :
+    directBorrow .held payload = .ok payload := rfl
+
+/-- A torn `SourceAccess` copy-out is never accepted for protected delivery (zero delivery)
+and always resolves with `SourceAccessRefusal.invalidE2eIntegrity` (`DATA_LOSS`). -/
+theorem SourceCopyOutcome.torn_refused_integrity (integrityOk : Bytes → Bool) :
+    SourceCopyOutcome.torn.admitProtected integrityOk = .error .invalidE2eIntegrity ∧
+      (∀ bs, SourceCopyOutcome.torn.admitProtected integrityOk ≠ .ok bs) ∧
+      SourceAccessRefusal.invalidE2eIntegrity.status = .dataLoss :=
+  ⟨rfl, fun _ h => by simp [SourceCopyOutcome.admitProtected] at h, rfl⟩
+
+/-- An intact copy-out whose snapshot fails E2E integrity also resolves with
+`SourceAccessRefusal.invalidE2eIntegrity`. -/
+theorem SourceCopyOutcome.copied_failing_integrity_refused (bs : Bytes)
+    (integrityOk : Bytes → Bool) (hFail : integrityOk bs = false) :
+    (SourceCopyOutcome.copied bs).admitProtected integrityOk = .error .invalidE2eIntegrity := by
+  simp [SourceCopyOutcome.admitProtected, hFail]
+
+/-- Protected delivery admission succeeds only for an intact `.copied` snapshot that passed
+`integrityOk`. -/
+theorem SourceCopyOutcome.admitProtected_ok_implies_copied (copy : SourceCopyOutcome)
+    (integrityOk : Bytes → Bool) (bs : Bytes)
+    (ok : copy.admitProtected integrityOk = .ok bs) :
+    copy = .copied bs ∧ integrityOk bs = true := by
+  cases copy with
+  | torn => simp [SourceCopyOutcome.admitProtected] at ok
+  | copied snapped =>
+    simp only [SourceCopyOutcome.admitProtected] at ok
+    split at ok
+    · cases ok
+      exact ⟨rfl, by assumption⟩
+    · cases ok
+
+/-- Copy-out of a present payload into a sufficiently large buffer refuses a `.torn` snapshot
+with `invalidE2eIntegrity`. -/
+theorem copyOutPayload_torn_refused (bs : Bytes) (dstCap : Nat) (hCap : bs.length ≤ dstCap) :
+    copyOutPayload (some bs) dstCap .torn = .error .invalidE2eIntegrity := by
+  have hNotLt : ¬(dstCap < bs.length) := Nat.not_lt.mpr hCap
+  simp [copyOutPayload, hNotLt, SourceCopyOutcome.admitProtected]
+
+/-- Copy-out refuses an undersized destination buffer with `destinationTooSmall`
+(`RESOURCE_EXHAUSTED`). -/
+theorem copyOutPayload_undersized_refused (bs : Bytes) (dstCap : Nat)
+    (outcome : SourceCopyOutcome) (hSmall : dstCap < bs.length) :
+    copyOutPayload (some bs) dstCap outcome = .error .destinationTooSmall := by
+  simp [copyOutPayload, hSmall]
+
+/-- Copy-out of an absent payload succeeds with `none` without inspecting the copy outcome. -/
+theorem copyOutPayload_absent_ok (dstCap : Nat) (outcome : SourceCopyOutcome) :
+    copyOutPayload none dstCap outcome = .ok none := rfl
+
+/-- Stock `iceoryx2` subscriber release reports `.sharedRelinquished` and claims neither
+exclusive scrub nor confirmed physical pool return. -/
+theorem iceoryx2ReleaseOutcome_honest :
+    iceoryx2ReleaseOutcome = .sharedRelinquished ∧
+      iceoryx2ReleaseOutcome.claimsExclusiveScrub = false ∧
+      iceoryx2ReleaseOutcome.claimsPhysicalReturn = false :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- No `ReleaseOutcome` simultaneously claims exclusive scrub and physical pool return. -/
+theorem releaseOutcome_claims_disjoint (o : ReleaseOutcome) :
+    ¬(o.claimsExclusiveScrub = true ∧ o.claimsPhysicalReturn = true) := by
+  cases o <;> decide
+
+/-- The exhausted sentinel `DrainMark(0)` is never admitted under any `DrainState`. -/
+theorem DrainState.exhausted_never_admitted (s : DrainState) :
+    s.admitsMark .exhausted = false := by
+  simp [DrainState.admitsMark, DrainMark.exhausted]
+
+/-- Below `drainEpochMax`, `issueMark` advances strictly by one and produces a valid mark in
+`1..drainEpochMax`. -/
+theorem DrainState.issueMark_monotonic (s : DrainState) (hLt : s.issued < drainEpochMax) :
+    let (m, s') := s.issueMark
+    m.value = s.issued + 1 ∧ s'.issued = s.issued + 1 ∧
+      0 < m.value ∧ m.value ≤ drainEpochMax := by
+  simp only [DrainState.issueMark, hLt, ↓reduceIte]
+  exact ⟨trivial, trivial, Nat.succ_pos _, hLt⟩
+
+/-- Once drain-mark issuance saturates at `drainEpochMax` (`u64::MAX`), `issueMark` fails
+closed with `DrainMark.exhausted` (`0`), leaves state unchanged, and the returned sentinel is
+never admitted. -/
+theorem DrainState.issueMark_saturated_exhausted (s : DrainState)
+    (hSat : drainEpochMax ≤ s.issued) :
+    let (m, s') := s.issueMark
+    m = .exhausted ∧ s' = s ∧ s'.admitsMark m = false := by
+  have hNotLt : ¬(s.issued < drainEpochMax) := Nat.not_lt.mpr hSat
+  simp [DrainState.issueMark, hNotLt, DrainState.admitsMark, DrainMark.exhausted]
+
+/-- Inclusive retirement cutoff: after `retireAll`, every mark with `mark.value ≤ s.issued` is
+permanently rejected. -/
+theorem DrainState.retireAll_rejects_all_issued (s : DrainState) (m : DrainMark)
+    (hLe : m.value ≤ s.issued) :
+    s.retireAll.admitsMark m = false := by
+  rw [DrainState.admitsMark, DrainState.retireAll]
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- At epoch saturation (`issued = u64::MAX`), `retireAll` permanently retires
+`DrainMark(u64::MAX)` through the inclusive cutoff, causing every poll with it to refuse
+without dequeuing. -/
+theorem DrainState.retireAll_rejects_u64Max (s : DrainState) (input : DrainPollInput)
+    (hMax : s.issued = drainEpochMax) :
+    s.retireAll.admitsMark ⟨drainEpochMax⟩ = false ∧
+      s.retireAll.poll ⟨drainEpochMax⟩ input = (.refused, s.retireAll) := by
+  have hRej : s.retireAll.admitsMark ⟨drainEpochMax⟩ = false :=
+    DrainState.retireAll_rejects_all_issued s ⟨drainEpochMax⟩ (by simp [hMax])
+  refine ⟨hRej, ?_⟩
+  simp [DrainState.poll, DrainState.resolveWindow, hRej]
+
+/-- `retireAll` advances `retiredThrough` monotonically through `s.issued` and clears windows. -/
+theorem DrainState.retireAll_monotone (s : DrainState) :
+    s.retiredThrough ≤ s.retireAll.retiredThrough ∧
+      s.issued ≤ s.retireAll.retiredThrough ∧
+      s.retireAll.windows = [] :=
+  ⟨Nat.le_max_left _ _, Nat.le_max_right _ _, rfl⟩
+
+/-- Any unadmitted mark causes `poll` to fail closed with `.refused` without altering state. -/
+theorem DrainState.poll_refused_preserves_state (s : DrainState) (m : DrainMark)
+    (input : DrainPollInput) (hRej : s.admitsMark m = false) :
+    s.poll m input = (.refused, s) := by
+  simp [DrainState.poll, DrainState.resolveWindow, hRej]
+
+/-- An empty poll on an active window with positive remaining budget returns `.empty` and does
+not decrement the budget. -/
+theorem DrainState.poll_empty_preserves_budget (s : DrainState) (m : DrainMark) (rem : Nat)
+    (hAdm : s.admitsMark m = true) (hWin : s.windows.find? (·.mark == m) = some ⟨m, rem⟩)
+    (hPos : 0 < rem) :
+    s.poll m .empty = (.empty, s) := by
+  simp [DrainState.poll, DrainState.resolveWindow, hAdm, hWin, hPos]
+
+private theorem find?_decrement_windows (ws : List DrainWindow) (m : DrainMark) (rem : Nat)
+    (hWin : ws.find? (·.mark == m) = some ⟨m, rem⟩) :
+    (ws.map fun w => if w.mark == m then { w with remaining := w.remaining - 1 } else w).find?
+      (·.mark == m) = some ⟨m, rem - 1⟩ := by
+  induction ws with
+  | nil => simp at hWin
+  | cons w rest ih =>
+    simp only [List.find?_cons] at hWin
+    by_cases hEq : (w.mark == m) = true
+    · simp only [hEq, Option.some.injEq] at hWin
+      subst hWin
+      simp [List.map_cons]
+    · have hFalse : (w.mark == m) = false := Bool.eq_false_iff.mpr hEq
+      simp only [hFalse] at hWin
+      simp only [List.map_cons, List.find?_cons, hFalse, Bool.false_eq_true, ↓reduceIte]
+      exact ih hWin
+
+/-- Decrementing an active window reduces its remaining budget by exactly one. -/
+theorem DrainState.remainingFor_decrementWindow (s : DrainState) (m : DrainMark) (rem : Nat)
+    (hWin : s.windows.find? (·.mark == m) = some ⟨m, rem⟩) :
+    (s.decrementWindow m).remainingFor m = some (rem - 1) := by
+  simp only [DrainState.remainingFor, DrainState.decrementWindow]
+  rw [find?_decrement_windows s.windows m rem hWin]
+  rfl
+
+/-- Both valid and malformed dequeued frames charge one unit of budget from the active window. -/
+theorem DrainState.poll_dequeued_charges_budget (s : DrainState) (m : DrainMark) (rem : Nat)
+    (input : DrainPollInput)
+    (hAdm : s.admitsMark m = true) (hWin : s.windows.find? (·.mark == m) = some ⟨m, rem⟩)
+    (hPos : 0 < rem) (hDeq : input = .dequeuedValid ∨ input = .dequeuedMalformed) :
+    let (out, s') := s.poll m input
+    (out = .delivered ∨ out = .malformedDiscarded) ∧
+      s'.remainingFor m = some (rem - 1) := by
+  rcases hDeq with rfl | rfl
+  · simp only [DrainState.poll, DrainState.resolveWindow, hAdm, Bool.not_true,
+      Bool.false_eq_true, ↓reduceIte, hWin, hPos]
+    exact ⟨Or.inl trivial, DrainState.remainingFor_decrementWindow s m rem hWin⟩
+  · simp only [DrainState.poll, DrainState.resolveWindow, hAdm, Bool.not_true,
+      Bool.false_eq_true, ↓reduceIte, hWin, hPos]
+    exact ⟨Or.inr trivial, DrainState.remainingFor_decrementWindow s m rem hWin⟩
+
+/-- Helper lemma extracting layout checks from `checkLayout r base size h = none`. -/
+private theorem checkLayout_ok_facts (r : Limits) (base size : Nat) (h : Layout)
+    (ok : checkLayout r base size h = none) :
+    alignmentOk h.alignment.toNat = true ∧
+    r.alignment ≤ h.alignment.toNat ∧
+    h.metadata.toNat ≤ h.offset.toNat ∧
+    h.offset.toNat + h.payload.toNat ≤ size ∧
+    base ≠ 0 ∧
+    base + h.offset.toNat ≠ 0 ∧
+    (base + h.offset.toNat) % h.alignment.toNat = 0 := by
+  unfold checkLayout at ok
+  dsimp only at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i hNotAlign
+  split at ok <;> try contradiction
+  rename_i hNotOverlap
+  split at ok <;> try contradiction
+  rename_i hNotBnd
+  split at ok <;> try contradiction
+  rename_i hNotAddr
+  simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or] at hNotAlign
+  have hAlOk : alignmentOk h.alignment.toNat = true := by
+    cases ha : alignmentOk h.alignment.toNat
+    · exfalso; exact hNotAlign.1 ha
+    · rfl
+  have hAlGe : r.alignment ≤ h.alignment.toNat := Nat.le_of_not_lt hNotAlign.2
+  have hMetaLe : h.metadata.toNat ≤ h.offset.toNat := by
+    have hlt : ¬(h.offset < h.metadata) := hNotOverlap
+    rw [UInt64.lt_iff_toNat_lt] at hlt
+    omega
+  have hBnd : bounded r base size h = true := by
+    cases hb : bounded r base size h
+    · exfalso; exact hNotBnd (by simp [hb])
+    · rfl
+  simp only [bounded, decide_eq_true_eq] at hBnd
+  simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, not_or] at hNotAddr
+  have hMod : (base + h.offset.toNat) % h.alignment.toNat = 0 :=
+    Decidable.of_not_not hNotAddr.2
+  exact ⟨hAlOk, hAlGe, hMetaLe, hBnd.2.2.2.2.2.2.2.2.2.2.2.1, hNotAddr.1.1, hNotAddr.1.2, hMod⟩
+
+/-- Soundness of `projectSample`: every accepted `iceoryx2` SHM sample has non-zero aligned
+header and payload bases, strict non-overflowing one-past-MAX header, region, and payload
+ranges (`base + size ≤ addressMax`), disjoint header and region intervals, a valid
+initialized prefix (`payloadBytes.length ≤ initialized ≤ capacity`), exact metadata bounds,
+and `exclusive = access.directBorrowAllowed`. -/
+theorem projectSample_sound (r : Limits) (s : ShmSample) (proj : ProjectedSample)
+    (ok : projectSample r s = .ok proj) :
+    0 < s.frame.headerBase ∧ s.frame.headerBase % 8 = 0 ∧
+      s.frame.headerBase + 40 ≤ r.addressMax ∧
+    0 < s.frame.base ∧ s.frame.base + s.frame.region.length ≤ r.addressMax ∧
+    (s.frame.headerBase + 40 ≤ s.frame.base ∨
+      s.frame.base + s.frame.region.length ≤ s.frame.headerBase) ∧
+    0 < proj.payloadBase ∧ proj.payloadBase % proj.alignment = 0 ∧
+      alignmentOk proj.alignment = true ∧
+    proj.payloadBytes.length ≤ proj.initialized ∧ proj.initialized ≤ proj.capacity ∧
+    proj.payloadBase + proj.capacity ≤ r.addressMax ∧
+      proj.payloadBase + proj.payloadBytes.length ≤ r.addressMax ∧
+    proj.metadataLen ≤ proj.payloadOffset ∧
+      proj.payloadOffset + proj.capacity ≤ proj.enclosing ∧
+      proj.metadataBytes.length = proj.metadataLen ∧
+    proj.exclusive = proj.access.directBorrowAllowed ∧
+      proj.generation = s.generation ∧ proj.access = s.access := by
+  unfold projectSample at ok
+  cases hCk : checkSample r s with
+  | some why => simp [hCk] at ok
+  | none =>
+    simp only [hCk, Except.ok.injEq] at ok
+    subst ok
+    unfold checkSample at hCk
+    cases hFrame : checkedCheck r s.frame with
+    | some why => simp [hFrame] at hCk
+    | none =>
+      simp only [hFrame] at hCk
+      cases hMap : strictMapped r s.frame.headerBase s.frame.base s.frame.region.length with
+      | false => simp [hMap] at hCk
+      | true =>
+        simp only [hMap, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hCk
+        simp only [strictMapped, decide_eq_true_eq] at hMap
+        split at hCk
+        · cases hCk
+        · rename_i hAlNotNe
+          have hAlEq : s.alignment = (layout r.order s.frame.headerBytes).alignment.toNat := by
+            simpa [bne_iff_ne] using hAlNotNe
+          simp at hCk
+          have hExt := hCk.1
+          have hRawCheck : check r s.frame = none := by
+            unfold checkedCheck at hFrame
+            split at hFrame
+            · cases hFrame
+            · exact hFrame
+          have hLayoutOk :
+              checkLayout r s.frame.base s.frame.region.length
+                (layout r.order s.frame.headerBytes) = none := by
+            unfold check at hRawCheck
+            dsimp only at hRawCheck
+            split at hRawCheck <;> try contradiction
+            split at hRawCheck <;> try contradiction
+            split at hRawCheck <;> try contradiction
+            exact hRawCheck
+          have hL := checkLayout_ok_facts r s.frame.base s.frame.region.length
+            (layout r.order s.frame.headerBytes) hLayoutOk
+          have hPayLen :
+              (if s.present then
+                  (s.frame.region.drop (layout r.order s.frame.headerBytes).offset.toNat).take
+                    (layout r.order s.frame.headerBytes).payload.toNat
+                else []).length ≤ (layout r.order s.frame.headerBytes).payload.toNat := by
+            cases s.present
+            · simp
+            · simp only [↓reduceIte, List.length_take, List.length_drop]
+              omega
+          have hMetaLen :
+              (s.frame.region.take
+                (layout r.order s.frame.headerBytes).metadata.toNat).length =
+              (layout r.order s.frame.headerBytes).metadata.toNat := by
+            simp only [List.length_take]
+            omega
+          dsimp only
+          refine ⟨hMap.1, hMap.2.1, hMap.2.2.1, hMap.2.2.2.1, hMap.2.2.2.2.1, hMap.2.2.2.2.2.2,
+            by omega, ?_, ?_, by omega, hExt.2.1, hExt.2.2.2, by omega,
+            hL.2.2.1, hExt.2.2.1, hMetaLen, rfl, rfl, rfl⟩
+          · rw [hAlEq]; exact hL.2.2.2.2.2.2
+          · rw [hAlEq]; exact hL.1
+
+/-- On a `SourceAccess` SHM sample, `projectSample` sets `exclusive = false` and direct slice
+borrow is refused with `directBorrowRefused`. -/
+theorem projectSample_sourceAccess_refuses_borrow (r : Limits) (s : ShmSample)
+    (proj : ProjectedSample) (ok : projectSample r s = .ok proj)
+    (hSA : s.access = .sourceAccess) :
+    proj.exclusive = false ∧ proj.borrowSlice = .error .directBorrowRefused := by
+  have hS := projectSample_sound r s proj ok
+  have hAcc : proj.access = .sourceAccess := hS.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.trans hSA
+  have hExcl : proj.exclusive = false := by
+    rw [hS.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hAcc]
+    rfl
+  exact ⟨hExcl, by simp [ProjectedSample.borrowSlice, hAcc, directBorrow,
+    AccessClass.directBorrowAllowed]⟩
+
+/-- A null region base is always refused by `projectSample`. -/
+theorem projectSample_rejects_null_base (r : Limits) (s : ShmSample) (h0 : s.frame.base = 0) :
+    ∃ why, projectSample r s = .error why := by
+  cases h : projectSample r s with
+  | error why => exact ⟨why, rfl⟩
+  | ok proj =>
+    have hPos := (projectSample_sound r s proj h).2.2.2.1
+    omega
+
+/-- A header whose one-past address wraps past `addressMax` (`headerBase + 40 > addressMax`,
+such as a 40-byte header at `u64::MAX - 39`) is refused by `projectSample`. -/
+theorem projectSample_rejects_one_past_header_overflow (r : Limits) (s : ShmSample)
+    (hOver : r.addressMax < s.frame.headerBase + 40) :
+    ∃ why, projectSample r s = .error why := by
+  cases h : projectSample r s with
+  | error why => exact ⟨why, rfl⟩
+  | ok proj =>
+    have hLe := (projectSample_sound r s proj h).2.2.1
+    omega
+
+/-- A region whose one-past address wraps past `addressMax` (`base + size > addressMax`) is
+refused by `projectSample`. -/
+theorem projectSample_rejects_one_past_region_overflow (r : Limits) (s : ShmSample)
+    (hOver : r.addressMax < s.frame.base + s.frame.region.length) :
+    ∃ why, projectSample r s = .error why := by
+  cases h : projectSample r s with
+  | error why => exact ⟨why, rfl⟩
+  | ok proj =>
+    have hLe := (projectSample_sound r s proj h).2.2.2.2.1
+    omega
+
+/-- A sample whose initialized prefix is shorter than the header's declared payload length is
+refused by `projectSample`. -/
+theorem projectSample_rejects_uninitialized_payload (r : Limits) (s : ShmSample)
+    (hShort : s.initialized < (layout r.order s.frame.headerBytes).payload.toNat) :
+    ∃ why, projectSample r s = .error why := by
+  have hCk : checkSample r s ≠ none := by
+    unfold checkSample
+    cases hFrame : checkedCheck r s.frame with
+    | some why => simp
+    | none =>
+      simp only
+      split
+      · simp
+      · split
+        · simp
+        · simp
+          intro hLe _ _ _
+          omega
+  cases h : checkSample r s with
+  | none => exact absurd h hCk
+  | some why => exact ⟨why, by simp [projectSample, h]⟩
 
 end UPProtocol.Transport.Iceoryx2
 

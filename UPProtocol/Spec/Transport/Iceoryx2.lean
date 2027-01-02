@@ -7,12 +7,23 @@ import UPProtocol.Spec.Transport.Routes
 
 `Endian`, `Layout`, `Limits`, `Limits.coherent`, `Limits.withAddressMax`, `Limits.validated`,
 `header`, `checkLayout`, `check`, `checkedLayout`, `checkedCheck`, `extract`, `write`,
-`checkedWrite`.
+`checkedWrite`, `AccessClass`, `SourceCopyOutcome`, `SourceAccessRefusal`, `directBorrow`,
+`copyOutPayload`, `ReleaseOutcome`, `iceoryx2ReleaseOutcome`, `drainEpochMax`, `DrainProfile`,
+`DrainMark`, `DrainWindow`, `DrainState`, `DrainPollInput`, `DrainPollOutcome`, `strictRange`,
+`strictMapped`, `ShmSample`, `ProjectedSample`, `checkSample`, `projectSample`.
 
 ## Main theorems
 
 See `UPProtocol.Thm.Transport.Iceoryx2` for proofs of the following results.
-`header_size`, `checked_end`, `version_first`.
+`header_size`, `checked_end`, `version_first`, `SourceCopyOutcome.torn_refused_integrity`,
+`directBorrow_sourceAccess_refused`, `projectSample_sound`, `projectSample_sourceAccess_refused`,
+`projectSample_rejects_one_past_overflow`, `DrainState.retireAll_rejects_u64Max`,
+`DrainState.issueMark_saturated_exhausted`, `DrainState.poll_empty_preserves_budget`,
+`DrainState.poll_malformed_charges_budget`.
+
+Note: this neutral L1 transport module carries no concrete wire imports; the profile lift from
+`ShmSample` (`projectSample`) to `UPProtocol.Wires.Native.Frame` lives at
+`UPProtocol.Spec.Profile.Transport.Iceoryx2.sampleToNativeFrame`.
 
 ## up-spec References
 
@@ -236,6 +247,376 @@ def write (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)
 def checkedWrite (r : Limits) (headerBase base : Nat) (metadata payload : Bytes)
     (tail := 0) : Option Frame :=
   if r.coherent then write r headerBase base metadata payload tail else none
+
+/-! ### `SourceAccess` copy-out, honest release outcomes, finite drain, and strict SHM sample
+projection -/
+
+/-- Setup-configured access class governing how a receiver may read a live loaned payload.
+Fixed at route preparation and never relaxed at run time. -/
+inductive AccessClass where
+  /-- Trusted, sealed writer: direct slice borrow is permitted. -/
+  | held
+  /-- Untrusted or concurrently-writable producer: direct slice borrow is refused; callers
+  perform a single volatile/atomic copy-out into private storage. -/
+  | sourceAccess
+  deriving DecidableEq, Repr
+
+/-- Whether `AccessClass` permits a direct zero-copy payload slice borrow. -/
+def AccessClass.directBorrowAllowed : AccessClass → Bool
+  | .held => true
+  | .sourceAccess => false
+
+/-- Outcome of a single volatile/atomic copy-out pass from a `SourceAccess` shared-memory
+source into private receiver storage. -/
+inductive SourceCopyOutcome where
+  /-- Single copy-out completed without concurrent mutation; `bytes` is the private snapshot. -/
+  | copied (bytes : Bytes)
+  /-- Concurrent writer mutation occurred during copy-out (torn snapshot); must never be
+  accepted as a valid protected delivery and resolves with `invalidE2eIntegrity`. -/
+  | torn
+  deriving DecidableEq, Repr
+
+/-- Receiver refusal cause for `SourceAccess` payload borrow, copy-out, or protected delivery. -/
+inductive SourceAccessRefusal where
+  /-- Direct slice borrow attempted on a `SourceAccess` route (`FAILED_PRECONDITION`). -/
+  | directBorrowRefused
+  /-- Destination buffer smaller than the committed payload length (`RESOURCE_EXHAUSTED`). -/
+  | destinationTooSmall
+  /-- Torn/concurrently-mutated copy-out or failed E2E integrity check (`DATA_LOSS`). -/
+  | invalidE2eIntegrity
+  /-- Protected delivery entry invoked on an unprotected route (`FAILED_PRECONDITION`). -/
+  | unprotectedRoute
+  /-- Non-integrity wire/replay/echo refusal preserved from the wire stage (`DATA_LOSS`). -/
+  | wireRefused
+  deriving DecidableEq, Repr
+
+/-- Canonical uProtocol status code for each `SourceAccessRefusal`. -/
+def SourceAccessRefusal.status : SourceAccessRefusal → UCode
+  | .directBorrowRefused | .unprotectedRoute => .failedPrecondition
+  | .destinationTooSmall => .resourceExhausted
+  | .invalidE2eIntegrity | .wireRefused => .dataLoss
+
+/-- Direct slice borrow on a live receive lease: permitted on `.held` routes, always refused
+with `.directBorrowRefused` (`FAILED_PRECONDITION`) on `.sourceAccess` routes. -/
+def directBorrow (access : AccessClass) (payload : Option Bytes) :
+    Except SourceAccessRefusal (Option Bytes) :=
+  if access.directBorrowAllowed then .ok payload else .error .directBorrowRefused
+
+/-- Admit a single `SourceAccess` copy-out snapshot into protected delivery.
+A torn copy-out is never accepted (zero delivery) and always resolves with
+`SourceAccessRefusal.invalidE2eIntegrity`, regardless of any integrity predicate. An intact
+copy-out is accepted only when `integrityOk` passes; otherwise it also resolves with
+`SourceAccessRefusal.invalidE2eIntegrity`. -/
+def SourceCopyOutcome.admitProtected (copy : SourceCopyOutcome) (integrityOk : Bytes → Bool) :
+    Except SourceAccessRefusal Bytes :=
+  match copy with
+  | .torn => .error .invalidE2eIntegrity
+  | .copied bs => if integrityOk bs then .ok bs else .error .invalidE2eIntegrity
+
+/-- Single-pass `SourceAccess` copy-out into a destination buffer of capacity `dstCap`:
+an absent payload copies zero bytes and returns `.ok none`; a present payload checks
+`bs.length ≤ dstCap`, refuses `.torn` or mismatched snapshot length with
+`.invalidE2eIntegrity`, and returns `.ok (some snapped)` on an intact complete snapshot. -/
+def copyOutPayload (payload : Option Bytes) (dstCap : Nat) (outcome : SourceCopyOutcome) :
+    Except SourceAccessRefusal (Option Bytes) :=
+  match payload with
+  | none => .ok none
+  | some bs =>
+    if dstCap < bs.length then .error .destinationTooSmall
+    else
+      match outcome.admitProtected (fun snapped => snapped.length == bs.length) with
+      | .ok snapped => .ok (some snapped)
+      | .error why => .error why
+
+/-- Honest per-route release disposition returned by `Rx::release`.
+Shared-memory subscribers with read-only sample handles relinquish their handle without
+claiming exclusive scrub or physical return (`sharedRelinquished`). Only exclusively-owned
+backends that wipe and recycle a slot report `exclusiveScrubbed`, and only backends with
+positive confirmation of physical return-queue reclamation report `physicallyReturned`. -/
+inductive ReleaseOutcome where
+  /-- Read-only SHM subscriber handle relinquished without claiming wipe or physical return. -/
+  | sharedRelinquished
+  /-- Exclusively owned slot was wiped and recycled for reuse. -/
+  | exclusiveScrubbed
+  /-- Backend positively confirmed physical return of the slot to its producer pool. -/
+  | physicallyReturned
+  deriving DecidableEq, Repr
+
+/-- Whether a `ReleaseOutcome` asserts an exclusive slot wipe. -/
+def ReleaseOutcome.claimsExclusiveScrub : ReleaseOutcome → Bool
+  | .exclusiveScrubbed => true
+  | .sharedRelinquished | .physicallyReturned => false
+
+/-- Whether a `ReleaseOutcome` asserts positive confirmation of physical pool return. -/
+def ReleaseOutcome.claimsPhysicalReturn : ReleaseOutcome → Bool
+  | .physicallyReturned => true
+  | .sharedRelinquished | .exclusiveScrubbed => false
+
+/-- The honest release disposition reported by a read-only `iceoryx2` subscriber. -/
+def iceoryx2ReleaseOutcome : ReleaseOutcome := .sharedRelinquished
+
+/-- Largest 64-bit unsigned drain epoch (`u64::MAX = 2^64 - 1`). -/
+def drainEpochMax : Nat := 2^64 - 1
+
+/-- Finite-drain guarantee advertised by an `Rx` route for a fixed `DrainMark`. -/
+inductive DrainProfile where
+  /-- Deliver only frames committed strictly before the captured `DrainMark`. -/
+  | commitOrdered
+  /-- Deliver at most `maxFrames` dequeued frames under one fixed `DrainMark` (each dequeued
+  frame is charged, malformed included; an empty poll is not charged). -/
+  | boundedCount (maxFrames : Nat)
+  deriving DecidableEq, Repr
+
+/-- Monotonic token bounding a finite receive drain loop. `DrainMark.exhausted` (`0`) is
+permanently rejected and is returned fail-closed once `drainEpochMax` has been issued. -/
+structure DrainMark where
+  /-- Monotonic epoch identifier (`1..drainEpochMax`, or `0` for the exhausted sentinel). -/
+  value : Nat
+  deriving DecidableEq, Repr
+
+/-- Permanently rejected sentinel returned once drain-mark issuance saturates at
+`drainEpochMax`. -/
+def DrainMark.exhausted : DrainMark := ⟨0⟩
+
+/-- Remaining dequeue budget for one tracked `DrainMark`. -/
+structure DrainWindow where
+  /-- Issued drain mark. -/
+  mark : DrainMark
+  /-- Remaining dequeued frames permitted under `mark`. -/
+  remaining : Nat
+  deriving DecidableEq, Repr
+
+/-- Minimum mark epoch among a list of tracked drain windows, or `none` when empty. -/
+def minWindowMark : List DrainWindow → Option Nat
+  | [] => none
+  | w :: ws => some (ws.foldl (fun acc x => min acc x.mark.value) w.mark.value)
+
+/-- Finite-drain budget state for a bounded-count subscriber.
+Issuance advances strictly from `1` through `drainEpochMax` (`2^64 - 1`) and fails closed with
+`DrainMark.exhausted` (`0`) once saturated. Retirement and oldest-window eviction advance
+`retiredThrough` monotonically using an **inclusive** retirement cutoff: every mark with
+`mark.value ≤ retiredThrough` (including `drainEpochMax` after retirement at saturation) is
+permanently refused. -/
+structure DrainState where
+  /-- Last issued drain epoch (`0..drainEpochMax`). -/
+  issued : Nat := 0
+  /-- Inclusive retirement cutoff (`0` initially so `DrainMark(0)` is always refused). -/
+  retiredThrough : Nat := 0
+  /-- Maximum number of simultaneously tracked drain windows. -/
+  trackCap : Nat := 8
+  /-- Maximum dequeued frames allowed per fixed `DrainMark`. -/
+  maxFrames : Nat := 1
+  /-- Currently tracked active drain windows. -/
+  windows : List DrainWindow := []
+  deriving DecidableEq, Repr
+
+/-- Issue the next strictly monotonic `DrainMark` in `1..drainEpochMax`, or fail closed with
+`DrainMark.exhausted` (`0`) without wrapping or re-issuing once `issued ≥ drainEpochMax`. -/
+def DrainState.issueMark (s : DrainState) : DrainMark × DrainState :=
+  if s.issued < drainEpochMax then
+    let next := s.issued + 1
+    (⟨next⟩, { s with issued := next })
+  else
+    (.exhausted, s)
+
+/-- Permanently retire every previously issued `DrainMark` inclusively through `s.issued`
+(including `drainEpochMax` at saturation) and clear active drain windows. -/
+def DrainState.retireAll (s : DrainState) : DrainState :=
+  { s with retiredThrough := max s.retiredThrough s.issued, windows := [] }
+
+/-- Whether `mark` is currently admissible under `s`: non-zero, issued (`mark.value ≤ issued`),
+and strictly above the inclusive retirement cutoff (`¬(mark.value ≤ retiredThrough)`). -/
+def DrainState.admitsMark (s : DrainState) (mark : DrainMark) : Bool :=
+  decide (0 < mark.value ∧ mark.value ≤ s.issued ∧ ¬(mark.value ≤ s.retiredThrough))
+
+/-- Resolve or install the bounded drain window for `mark` without resetting previously
+decremented, evicted, or retired marks. When the fixed table is full, evicts the oldest
+tracked mark and advances `retiredThrough` inclusively through it. -/
+def DrainState.resolveWindow (s : DrainState) (mark : DrainMark) : Option DrainState :=
+  if !s.admitsMark mark then none
+  else match s.windows.find? (·.mark == mark) with
+    | some win => if 0 < win.remaining then some s else none
+    | none =>
+      if s.maxFrames == 0 || s.trackCap == 0 then none
+      else if s.windows.length < s.trackCap then
+        some { s with windows := ⟨mark, s.maxFrames⟩ :: s.windows }
+      else
+        match minWindowMark s.windows with
+        | none => none
+        | some minVal =>
+          if mark.value ≤ minVal then none
+          else
+            let kept := s.windows.filter (·.mark.value != minVal)
+            some { s with
+              retiredThrough := max s.retiredThrough minVal
+              windows := ⟨mark, s.maxFrames⟩ :: kept }
+
+/-- Remaining budget recorded for `mark`, if tracked. -/
+def DrainState.remainingFor (s : DrainState) (mark : DrainMark) : Option Nat :=
+  (s.windows.find? (·.mark == mark)).map DrainWindow.remaining
+
+/-- Decrement the remaining dequeue budget for `mark` by one. -/
+def DrainState.decrementWindow (s : DrainState) (mark : DrainMark) : DrainState :=
+  { s with windows := s.windows.map fun w =>
+      if w.mark == mark then { w with remaining := w.remaining - 1 } else w }
+
+/-- Underlying subscriber queue observation on one finite-drain poll attempt. -/
+inductive DrainPollInput where
+  /-- Queue had no unread sample; does not consume drain budget. -/
+  | empty
+  /-- Valid sample dequeued; consumes one unit of drain budget. -/
+  | dequeuedValid
+  /-- Malformed sample dequeued and discarded; consumes one unit of drain budget. -/
+  | dequeuedMalformed
+  deriving DecidableEq, Repr
+
+/-- Observable result of one finite-drain poll step. -/
+inductive DrainPollOutcome where
+  /-- Mark rejected (unissued, exhausted `DrainMark(0)`, retired, or budget spent). -/
+  | refused
+  /-- Queue was empty; remaining drain budget unchanged. -/
+  | empty
+  /-- One valid sample delivered; remaining drain budget decremented by one. -/
+  | delivered
+  /-- One malformed sample discarded; remaining drain budget decremented by one. -/
+  | malformedDiscarded
+  deriving DecidableEq, Repr
+
+/-- Execute one bounded-count finite-drain poll step: resolve the window first (failing closed
+without dequeuing on any rejected mark), leave budget unchanged on `.empty`, and charge one
+unit on every dequeued frame (`.dequeuedValid` and `.dequeuedMalformed` alike). -/
+def DrainState.poll (s : DrainState) (mark : DrainMark) (input : DrainPollInput) :
+    DrainPollOutcome × DrainState :=
+  match s.resolveWindow mark with
+  | none => (.refused, s)
+  | some s1 =>
+    match input with
+    | .empty => (.empty, s1)
+    | .dequeuedValid => (.delivered, s1.decrementWindow mark)
+    | .dequeuedMalformed => (.malformedDiscarded, s1.decrementWindow mark)
+
+/-- Strict non-overflowing one-past-MAX range condition (`0 < base` and
+`base + size ≤ addressMax`, matching Rust `checked_add` allocation bounds). -/
+def strictRange (addressMax base size : Nat) : Bool :=
+  decide (0 < base ∧ base + size ≤ addressMax)
+
+/-- Strict non-overflowing one-past-MAX placement of the 40-byte user header and the
+enclosing byte region: non-zero aligned header with `headerBase + 40 ≤ r.addressMax`,
+non-zero region with `base + size ≤ r.addressMax` and `size ≤ r.objectMax`, and disjoint
+header/region half-open intervals. -/
+def strictMapped (r : Limits) (headerBase base size : Nat) : Bool :=
+  decide (0 < headerBase ∧ headerBase % 8 = 0 ∧ headerBase + 40 ≤ r.addressMax ∧
+    0 < base ∧ base + size ≤ r.addressMax ∧ size ≤ r.objectMax ∧
+    (headerBase + 40 ≤ base ∨ base + size ≤ headerBase))
+
+/-- An `iceoryx2` shared-memory sample carrying its user header and byte region (`frame`),
+loaned payload extent, initialized payload prefix length, alignment, pool generation,
+payload presence, and setup-fixed access class. -/
+structure ShmSample where
+  /-- Underlying 40-byte user header and backing byte region. -/
+  frame : Frame
+  /-- Total loaned payload extent in bytes (`≥ initialized`). -/
+  extent : Nat
+  /-- Contiguous initialized payload prefix length in bytes. -/
+  initialized : Nat
+  /-- Payload alignment in bytes. -/
+  alignment : Nat
+  /-- Backend pool / loan generation. -/
+  generation : Nat
+  /-- Setup-configured access class (`held` or `sourceAccess`). -/
+  access : AccessClass
+  /-- Distinguishes an absent payload from a present (possibly zero-length) payload. -/
+  present : Bool := true
+  deriving DecidableEq
+
+/-- Neutral checked projection of an `iceoryx2` SHM sample, carrying all validated fields
+needed to construct a `UPProtocol.Wires.Native.Frame` at the profile boundary without
+introducing concrete wire dependencies into L1 transport. -/
+structure ProjectedSample where
+  /-- Raw metadata prefix bytes extracted from `[0, metadataLen)`. -/
+  metadataBytes : Bytes
+  /-- Payload bytes extracted from `[payloadOffset, payloadOffset + payloadLen)` when present. -/
+  payloadBytes : Bytes
+  /-- Validated non-zero aligned payload base address (`frame.base + payloadOffset`). -/
+  payloadBase : Nat
+  /-- Validated payload offset within the enclosing byte region. -/
+  payloadOffset : Nat
+  /-- Validated loaned payload extent (`capacity`). -/
+  capacity : Nat
+  /-- Validated initialized prefix length (`payloadBytes.length ≤ initialized ≤ capacity`). -/
+  initialized : Nat
+  /-- Validated power-of-two payload alignment (`payloadBase % alignment = 0`). -/
+  alignment : Nat
+  /-- Backend pool / loan generation. -/
+  generation : Nat
+  /-- Setup-configured access class (`held` or `sourceAccess`). -/
+  access : AccessClass
+  /-- Writer exclusion flag (`true` iff `access = .held`; always `false` on `.sourceAccess`). -/
+  exclusive : Bool
+  /-- Payload presence flag. -/
+  present : Bool
+  /-- Enclosing byte-region length (`frame.region.length`). -/
+  enclosing : Nat
+  /-- Metadata byte length (`metadataBytes.length`). -/
+  metadataLen : Nat
+  deriving DecidableEq
+
+/-- Validate an `iceoryx2` SHM sample under coherent limits, ordered Checks 0..7, strict
+non-overflowing one-past-MAX header and region bounds (`headerBase + 40 ≤ addressMax`,
+`base + size ≤ addressMax`), header/region disjointness, matching alignment, and valid
+initialized prefix (`payloadLen ≤ initialized ≤ extent`, `offset + extent ≤ region.length`,
+and `base + offset + extent ≤ addressMax`). -/
+def checkSample (r : Limits) (s : ShmSample) : Option Failure :=
+  match checkedCheck r s.frame with
+  | some why => some why
+  | none =>
+    if !strictMapped r s.frame.headerBase s.frame.base s.frame.region.length then
+      some .extent
+    else
+      let h := layout r.order s.frame.headerBytes
+      if s.alignment != h.alignment.toNat then
+        some .alignment
+      else if !(decide (h.payload.toNat ≤ s.initialized ∧ s.initialized ≤ s.extent ∧
+          h.offset.toNat + s.extent ≤ s.frame.region.length ∧
+          s.frame.base + h.offset.toNat + s.extent ≤ r.addressMax) &&
+          (s.present || h.payload.toNat == 0)) then
+        some .extent
+      else none
+
+/-- Total checked projection from an `iceoryx2` SHM sample to its validated neutral
+`ProjectedSample`. Refuses invalid headers, incoherent limits, one-past-MAX address overflow,
+overlapping header/region storage, mismatched alignment, or invalid initialized prefix. -/
+def projectSample (r : Limits) (s : ShmSample) : Except Failure ProjectedSample :=
+  match checkSample r s with
+  | some why => .error why
+  | none =>
+    let h := layout r.order s.frame.headerBytes
+    let metaLen := h.metadata.toNat
+    let off := h.offset.toNat
+    let payLen := h.payload.toNat
+    let payBytes := if s.present then (s.frame.region.drop off).take payLen else []
+    .ok {
+      metadataBytes := s.frame.region.take metaLen
+      payloadBytes := payBytes
+      payloadBase := s.frame.base + off
+      payloadOffset := off
+      capacity := s.extent
+      initialized := s.initialized
+      alignment := s.alignment
+      generation := s.generation
+      access := s.access
+      exclusive := s.access.directBorrowAllowed
+      present := s.present
+      enclosing := s.frame.region.length
+      metadataLen := metaLen
+    }
+
+/-- Attempt a direct zero-copy payload slice borrow from a projected sample: succeeds on
+`.held` routes and refuses with `.directBorrowRefused` (`FAILED_PRECONDITION`) on
+`.sourceAccess` routes. -/
+def ProjectedSample.borrowSlice (p : ProjectedSample) :
+    Except SourceAccessRefusal (Option Bytes) :=
+  directBorrow p.access (if p.present then some p.payloadBytes else none)
 
 end UPProtocol.Transport.Iceoryx2
 

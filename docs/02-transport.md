@@ -271,7 +271,14 @@ unsigned address space. A base above the object ceiling can be legal. Padding an
 trailing storage must fit the actual region and any explicit `enclosingMax`.
 [profileLimits](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L106) requires
 metadata and caps the enclosing size at `M + P + A - 1` for metadata and payload
-ceilings `M` and `P` and alignment `A`.
+ceilings `M` and `P` and alignment `A`. Profile placement
+([mapped](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L128)) and checked SHM sample
+projection ([projectSample](../UPProtocol/Spec/Transport/Iceoryx2.lean#L589),
+[sampleToNativeFrame](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1056)) enforce
+strict non-overflowing one-past-MAX bounds (`headerBase + 40 ≤ addressMax` and
+`base + size ≤ addressMax`), rejecting a 40-byte header placed at `2^64 - 40` whose
+one-past pointer overflows `u64::MAX`. See [docs/04-execution.md](04-execution.md) for the
+`ReleaseOutcome`, finite-drain (`DrainState`), and `SourceAccess` copy-out specifications.
 
 Use one [BoundChannel](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L194) for the
 admitted Zero-Copy route, limits and decoder. Check direction and delivery eligibility

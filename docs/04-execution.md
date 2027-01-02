@@ -618,3 +618,80 @@ Notification precedes retirement.
 The older two-slot event traces exercise the concrete profile separately.
 `checkPlainWith` takes a bounded diagnostic reader. Rows 2 and 3 have no application
 detail. The original `checkPlain` uses the Protobuf compatibility reader.
+
+## Receive release, finite drain and `SourceAccess`
+
+### Honest `Rx::release` dispositions
+
+[`ReleaseOutcome`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L336) separates the three
+per-route release outcomes returned by `Rx::release`:
+
+1. **`SharedRelinquished` (`sharedRelinquished`):** a read-only shared-memory subscriber
+   relinquishes its local sample handle without mutating shared memory, claiming an
+   exclusive scrub, or asserting physical return-queue reclamation. Stock `iceoryx2`
+   subscribers report this disposition (`iceoryx2ReleaseOutcome_honest`).
+2. **`ExclusiveScrubbed` (`exclusiveScrubbed`):** an exclusively owned slot was wiped
+   and recycled for reuse (`claimsExclusiveScrub = true`).
+3. **`PhysicallyReturned` (`physicallyReturned`):** the backend positively confirmed
+   physical return of the slot to its producer pool (`claimsPhysicalReturn = true`).
+
+No release outcome claims both an exclusive scrub and physical return confirmation
+(`releaseOutcome_claims_disjoint`).
+
+### Finite-drain profile and inclusive retirement cutoff
+
+[`DrainProfile`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L362) and
+[`DrainState`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L400) specify the finite receive
+drain contract for a fixed [`DrainMark`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L372):
+
+- **Profiles:** `CommitOrdered` delivers only frames committed strictly before the
+  captured mark; `BoundedCount { maxFrames }` delivers at most `maxFrames` dequeued
+  frames under one fixed mark, which may include concurrent arrivals up to that bound.
+- **Bounded issuance and fail-closed exhaustion:** epochs advance strictly monotonically
+  from `1` through `u64::MAX` (`drainEpochMax = 2^64 - 1`, `DrainState.issueMark_monotonic`).
+  Once `issued = u64::MAX`, further mark issuance fails closed with the permanently
+  rejected sentinel `DrainMark(0)` (`DrainMark.exhausted`,
+  `DrainState.issueMark_saturated_exhausted`) without wrapping or re-issuing prior marks;
+  recovery requires opening a fresh subscriber with a fresh `TransportOrigin`.
+- **Inclusive retirement cutoff:** route retirement (`DrainState.retireAll`) and
+  oldest-window cache eviction advance `retiredThrough` monotonically via `max`
+  (`DrainState.retireAll_monotone`, initial value `0`). A mark is admitted iff
+  `0 < mark`, `mark ≤ issued`, and `¬(mark ≤ retiredThrough)` (strictly greater than the
+  inclusive cutoff). Every mark `mark ≤ retiredThrough` — including `DrainMark(u64::MAX)`
+  after retirement at saturation — is permanently refused without dequeuing
+  (`DrainState.retireAll_rejects_all_issued`, `DrainState.retireAll_rejects_u64Max`,
+  `DrainState.exhausted_never_admitted`).
+- **Charging unit:** under `BoundedCount`, every dequeued frame consumes one unit of the
+  mark's remaining budget, malformed frames included (`DrainState.poll_dequeued_charges_budget`);
+  an empty poll leaves the remaining budget unchanged (`DrainState.poll_empty_preserves_budget`).
+
+### `SourceAccess` single volatile copy-out and `InvalidE2eIntegrity`
+
+[`AccessClass`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L256) separates setup-fixed
+`Held` routes (direct slice borrow permitted) from `SourceAccess` routes:
+
+- **No direct slice borrow:** on `SourceAccess`, direct `&[u8]` borrow (`directBorrow`,
+  `ProjectedSample.borrowSlice`) is refused with `directBorrowRefused`
+  (`FAILED_PRECONDITION`, `directBorrow_sourceAccess_refused`), and the projected
+  `UPProtocol.Wires.Native.Frame` sets `exclusive = false`, refusing every
+  `Native.Path.direct` view (`sampleToNativeFrame_sourceAccess_refuses_direct`).
+- **Single volatile copy-out and integrity refusal:** readers perform one volatile/atomic
+  copy-out pass into private storage, modeled by
+  [`SourceCopyOutcome`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L271) (`copied bytes`
+  or `torn`). A torn or concurrently-mutated snapshot is never accepted as a valid
+  protected delivery (zero delivery) and resolves with `InvalidE2eIntegrity`
+  (`SourceAccessRefusal.invalidE2eIntegrity`, status `DATA_LOSS`, wire refusal
+  `.wire .corrupt`), matching any intact copy-out whose E2E CRC-64/XZ check fails
+  ([`SourceCopyOutcome.torn_refused_integrity`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L255),
+  [`sourceAccess_torn_refused_integrity`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2139),
+  [`receiveSourceAccessSample_torn_zero_delivery`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L2168)).
+- **Sample-to-frame projection and strict address bounds:**
+  [`projectSample`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L589) and its profile lift
+  [`sampleToNativeFrame`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L1056) project
+  an `iceoryx2` [`ShmSample`](../UPProtocol/Spec/Transport/Iceoryx2.lean#L515) to
+  `UPProtocol.Wires.Native.Frame` under strict non-overflowing one-past-MAX bounds
+  (`headerBase + 40 ≤ addressMax`, `base + size ≤ addressMax`,
+  `payloadBase + extent ≤ addressMax`), header/region disjointness, non-zero aligned
+  addresses, and `payloadBytes.length ≤ initialized ≤ extent`
+  ([`projectSample_sound`](../UPProtocol/Thm/Transport/Iceoryx2.lean#L467),
+  [`sampleToNativeFrame_sound`](../UPProtocol/Thm/Profile/Transport/Iceoryx2.lean#L1984)).

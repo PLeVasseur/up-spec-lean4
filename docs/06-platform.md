@@ -98,13 +98,14 @@ addresses and disjoint half-open intervals for the 40-byte header and the region
 The two intervals may touch. The region length must fit the projected object limit,
 including any gap and trailing padding.
 
-The profile checks header alignment, the last byte of each interval and their separation.
-It permits a zero base address but requires a nonempty region. With `0 < region.length`,
-`base + region.length ≤ addressMax + 1` and `base + (region.length - 1) ≤ addressMax`
-express the same end bound. To apply the profile check, supply that positive length,
-use the same projected address and object limits, and check `mapped` on the actual
-addresses. The model has no theorem transferring frame acceptance between these checks.
-A valid header still needs a stable initialized capture.
+The profile's [`mapped`](../UPProtocol/Spec/Profile/Transport/Iceoryx2.lean#L128) requires
+non-null bases (`0 < headerBase`, `0 < base`), 8-byte header alignment, a nonempty region
+within `objectMax`, strict one-past-MAX bounds (`headerBase + 40 ≤ addressMax` and
+`base + region.length ≤ addressMax`, matching Rust `checked_add` allocation limits), and
+disjoint half-open intervals (`headerBase + 40 ≤ base ∨ base + region.length ≤ headerBase`).
+Neutral `canonicalFrame` retains the hardware-inclusive `≤ addressMax + 1` bound for
+non-Rust targets; the model has no theorem transferring frame acceptance between these
+checks. A valid header still needs a stable initialized capture.
 
 The owner retains a pending ticket across suspension. A sweep can revoke it before
 judgment. Once settled, even a decoding refusal retains the accepted counter change.

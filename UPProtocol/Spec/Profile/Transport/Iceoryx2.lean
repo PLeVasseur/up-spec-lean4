@@ -2,6 +2,7 @@ import UPProtocol.Spec.Profile.Transport.Metadata
 import UPProtocol.Spec.Profile.Transport.Routes
 import UPProtocol.Spec.Transport.Iceoryx2
 import UPProtocol.Spec.Transport.ZeroCopy
+import UPProtocol.Spec.Wires.Native
 
 /-!
 # Profile iceoryx2 receive admission and linked transmit wipe-before-return
@@ -25,7 +26,9 @@ codec round-trip, full `L`-byte region retention, lossless atomic pool writer su
 `tokenBytesValid`, `MetadataEncodingWitness`, `SubmitPreflightError`, `SubmitOutcome`,
 `grantTransmit`, `writeTransmit`, `writeTransmitWithWitness`, `publishTransmit`,
 `returnUnsent`, `e03CheckedHandle`, `e03PrefixedDecoder`,
-`ReleaseEvidence`, `nonBlank`, `ReleaseEvidence.recorded`, `profileClaim`.
+`ReleaseEvidence`, `nonBlank`, `ReleaseEvidence.recorded`, `profileClaim`,
+`sampleToNativeFrame`, `ProtectedDeliveryOutcome`, `classifyProtectedReport`,
+`admitSourceAccessProtected`, `receiveSourceAccessSample`.
 
 ## Main theorems
 
@@ -118,19 +121,21 @@ def representable (r : Limits) : Bool :=
     r.alignment ≤ r.alignmentMax && r.metadata ≤ r.objectMax && r.payload ≤ r.objectMax &&
     sum + r.alignment - 1 ≤ r.objectMax && 40 ≤ r.objectMax && fits 40
 
-/-- Check non-null bases and inclusive last bytes in the target address space. The header and the
-entire byte region, including gap and tail, may be adjacent in either order. -/
+/-- Check non-null bases and strict non-overflowing one-past-MAX endpoints (`base + size ≤
+addressMax`, matching Rust `checked_add` allocation bounds) for the 40-byte user header and
+the entire byte region, including gap and tail. Header and region may be adjacent in either
+order. -/
 def mapped (r : Limits) (headerBase base len : Nat) : Bool :=
-  0 < headerBase && headerBase % 8 == 0 && headerBase + 39 ≤ r.addressMax &&
-    0 < base && len > 0 && len ≤ r.objectMax && base + (len - 1) ≤ r.addressMax &&
-    (headerBase + 39 < base || base + (len - 1) < headerBase)
+  0 < headerBase && headerBase % 8 == 0 && headerBase + 40 ≤ r.addressMax &&
+    0 < base && len > 0 && len ≤ r.objectMax && base + len ≤ r.addressMax &&
+    (headerBase + 40 ≤ base || base + len ≤ headerBase)
 
-/-- Minimum inclusive top address admitting both a non-null 8-byte-aligned 40-byte user header
-and a non-null disjoint `len`-byte region in either order: header at `8` followed by region at
-`48` (`47 + len`), or region at `1` followed by header at the next multiple of `8` strictly
-above `len` (`(len / 8 + 1) * 8 + 39`). -/
+/-- Minimum one-past top address admitting both a non-null 8-byte-aligned 40-byte user header
+and a non-null disjoint `len`-byte region in either order under strict `base + size ≤
+addressMax`: header at `8` followed by region at `48` (`48 + len`), or region at `1` followed
+by header at the next multiple of `8` at or above `1 + len` (`(len / 8 + 1) * 8 + 40`). -/
 def minLayoutEnd (len : Nat) : Nat :=
-  min (47 + len) ((len / 8 + 1) * 8 + 39)
+  min (48 + len) ((len / 8 + 1) * 8 + 40)
 
 /-- Shared setup pairing check tying iceoryx2 physical limits to an admitted route handle:
 alignment must match `h.route.alignment` (and be a valid power of two `< 2^64`), payload
@@ -1031,5 +1036,97 @@ scoped notation "ZeroCopy.step" => MappedPool.step
 
 /-- In this profile, committed receiver steps keep the placement ledger. -/
 scoped notation "ZeroCopy.advance" => MappedPool.advance
+
+/-! ### Checked `iceoryx2` SHM sample projection to `UPProtocol.Wires.Native.Frame` and
+protected `SourceAccess` admission -/
+
+/-- Convert transport `List UInt8` bytes to `UPProtocol.Wires.Bytes` (`List (BitVec 8)`),
+preserving byte count and bit values verbatim. -/
+def toWireBytes (bs : Bytes) : UPProtocol.Wires.Bytes :=
+  bs.map UInt8.toBitVec
+
+/-- Total checked projection from an `iceoryx2` shared-memory sample (`ShmSample`) to a
+`UPProtocol.Wires.Native.Frame`. Validates the sample through neutral `projectSample`
+(Checks 0..7, coherent limits, strict non-overflowing one-past-MAX header and region bounds
+`headerBase + 40 ≤ addressMax` and `base + size ≤ addressMax`, header/region disjointness,
+matching alignment, and `payloadLen ≤ initialized ≤ extent`), constructs the checked
+`MetadataSource.acquired` witness over the enclosing region, and sets
+`exclusive := s.access.directBorrowAllowed` (always `false` on `.sourceAccess` so direct
+views are refused). -/
+def sampleToNativeFrame (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer) :
+    Except UPProtocol.Transport.Iceoryx2.Failure UPProtocol.Wires.Native.Frame :=
+  match projectSample r s with
+  | .error why => .error why
+  | .ok proj =>
+    let ctrlSpan : UPProtocol.Wires.Native.Span := ⟨0, 0⟩
+    let metaSpan : UPProtocol.Wires.Native.Span := ⟨0, proj.metadataLen⟩
+    match UPProtocol.Wires.Native.acquireRecords proj.enclosing ctrlSpan metaSpan true true with
+    | none => .error .extent
+    | some records =>
+      .ok {
+        packet := ⟨toWireBytes proj.payloadBytes, sender, status, encoding, proj.present⟩
+        base := proj.payloadBase
+        capacity := proj.capacity
+        writer := writer
+        generation := proj.generation
+        initialized := proj.initialized
+        exclusive := proj.exclusive
+        records := records
+      }
+
+/-- Observable result of protected `SourceAccess` copy-out admission on a projected
+`Native.Frame`: either a verified protected delivery carrying its private copied image, or a
+refusal with zero delivery naming its `SourceAccessRefusal` cause. -/
+inductive ProtectedDeliveryOutcome where
+  /-- Verified protected delivery carrying the single private copied snapshot. -/
+  | delivered (shape : UPProtocol.Wires.Native.Shape) (image : Bytes)
+  /-- Refused before delivery (zero delivery), naming the `SourceAccessRefusal` cause and any
+  underlying `Native.Refusal`. -/
+  | refused (cause : SourceAccessRefusal) (wireRefusal : Option UPProtocol.Wires.Native.Refusal)
+  deriving DecidableEq, Repr
+
+/-- Classify a `Native.Report` returned by the protected wire stage: an accepted shape delivers
+`snapshot`, any E2E corruption failure (`.wire .corrupt`) maps to `.invalidE2eIntegrity`, and
+other wire refusals preserve their underlying `Native.Refusal`. -/
+def classifyProtectedReport (snapshot : Bytes) (rep : UPProtocol.Wires.Native.Report) :
+    ProtectedDeliveryOutcome :=
+  match rep.outcome with
+  | .ok shape => .delivered shape snapshot
+  | .error (.wire .corrupt) => .refused .invalidE2eIntegrity (some (.wire .corrupt))
+  | .error why => .refused .wireRefused (some why)
+
+/-- Protected `SourceAccess` delivery admission on a projected `Native.Frame`.
+Delegates the torn-snapshot gate to `SourceCopyOutcome.admitProtected`: a `.torn` copy-out is
+never accepted (zero delivery) and always resolves with `invalidE2eIntegrity`
+(`.wire .corrupt`). An intact snapshot enters `Native.ingress` or `Native.verifyReplyWire`,
+where any E2E CRC or framing failure likewise resolves with `invalidE2eIntegrity`. -/
+def admitSourceAccessProtected (m : UPProtocol.Wires.Native.Mode)
+    (a : UPProtocol.Wires.Native.Agreement) (nf : UPProtocol.Wires.Native.Frame)
+    (copy : SourceCopyOutcome) : ProtectedDeliveryOutcome :=
+  match copy.admitProtected (fun _ => true) with
+  | .error cause => .refused cause (some (.wire .corrupt))
+  | .ok snapshot =>
+    let staged : UPProtocol.Wires.Rpc.Packet :=
+      { nf.packet with bytes := toWireBytes snapshot }
+    match m with
+    | .plain => .refused .unprotectedRoute none
+    | .ingress t =>
+      classifyProtectedReport snapshot (UPProtocol.Wires.Native.ingress t a staged)
+    | .reply c _ =>
+      classifyProtectedReport snapshot (UPProtocol.Wires.Native.verifyReplyWire c a staged)
+
+/-- End-to-end `SourceAccess` receive pipeline projecting an `iceoryx2` SHM sample via
+`sampleToNativeFrame` and judging its single copy-out outcome on a protected native route. -/
+def receiveSourceAccessSample (r : Limits) (s : ShmSample)
+    (sender : UPProtocol.Wires.E2E.RawSource) (status : Option Int32) (encoding : Nat)
+    (writer : Option UPProtocol.Wires.Native.Writer)
+    (m : UPProtocol.Wires.Native.Mode) (a : UPProtocol.Wires.Native.Agreement)
+    (copy : SourceCopyOutcome) :
+    Except UPProtocol.Transport.Iceoryx2.Failure ProtectedDeliveryOutcome :=
+  match sampleToNativeFrame r s sender status encoding writer with
+  | .error why => .error why
+  | .ok nf => .ok (admitSourceAccessProtected m a nf copy)
 
 end UPProtocol.Profile.Transport.Iceoryx2

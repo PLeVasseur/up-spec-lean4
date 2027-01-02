@@ -130,6 +130,56 @@ theorem width_update_regression :
       ⟨1, UInt64.ofNat (2^31), 0, 8⟩ = some .width := by
   decide
 
+/-! ### `SourceAccess`, finite drain, and strict one-past-MAX SHM sample checks -/
+
+#guard match directBorrow .sourceAccess (some [1, 2]) with
+  | .error .directBorrowRefused => true | _ => false
+#guard match directBorrow .held (some [1, 2]) with
+  | .ok (some [1, 2]) => true | _ => false
+#guard match SourceCopyOutcome.torn.admitProtected (fun _ => true) with
+  | .error .invalidE2eIntegrity => true | _ => false
+#guard match copyOutPayload (some [1, 2, 3]) 3 .torn with
+  | .error .invalidE2eIntegrity => true | _ => false
+#guard match copyOutPayload (some [1, 2, 3]) 2 (.copied [1, 2, 3]) with
+  | .error .destinationTooSmall => true | _ => false
+#guard match copyOutPayload (some [1, 2, 3]) 3 (.copied [1, 2, 3]) with
+  | .ok (some [1, 2, 3]) => true | _ => false
+#guard iceoryx2ReleaseOutcome == .sharedRelinquished &&
+  !iceoryx2ReleaseOutcome.claimsExclusiveScrub && !iceoryx2ReleaseOutcome.claimsPhysicalReturn
+
+-- Finite-drain saturation, inclusive retirement cutoff at u64::MAX, empty vs malformed charging.
+#guard
+  let s0 : DrainState := { issued := drainEpochMax - 1, trackCap := 2, maxFrames := 1 }
+  let (mMax, s1) := s0.issueMark
+  let (mExhausted, s2) := s1.issueMark
+  let sRet := s2.retireAll
+  let (oEmpty, sE) := s1.poll mMax .empty
+  let (oMal, sM) := sE.poll mMax .dequeuedMalformed
+  let (oAfter, _) := sM.poll mMax .dequeuedValid
+  mMax == ⟨drainEpochMax⟩ &&
+    mExhausted == .exhausted && !s2.admitsMark mExhausted &&
+    !sRet.admitsMark mMax && (sRet.poll mMax .dequeuedValid).1 == .refused &&
+    oEmpty == .empty && sE.remainingFor mMax == some 1 &&
+    oMal == .malformedDiscarded && sM.remainingFor mMax == some 0 &&
+    oAfter == .refused
+
+-- Strict one-past-MAX sample projection: 40-byte header at 2^64 - 40 is rejected; 2^64 - 48 fits.
+#guard
+  let lim : Limits := { metadata := 4, payload := 8, alignment := 8 }
+  let okFrm : Frame :=
+    ⟨drainEpochMax - 47, header .littleEndian ⟨4, 8, 4, 8⟩, 64, List.replicate 16 7⟩
+  let topHdrFrm : Frame :=
+    ⟨drainEpochMax - 39, header .littleEndian ⟨4, 8, 4, 8⟩, 64, List.replicate 16 7⟩
+  let saSample : ShmSample := ⟨okFrm, 8, 4, 8, 42, .sourceAccess, true⟩
+  let topSample : ShmSample := ⟨topHdrFrm, 8, 4, 8, 42, .held, true⟩
+  match projectSample lim saSample with
+  | .ok p =>
+    let borrowRefused := match p.borrowSlice with
+      | .error .directBorrowRefused => true | _ => false
+    p.payloadBase == 72 && p.exclusive == false && borrowRefused &&
+      (projectSample lim topSample).isOk == false
+  | .error _ => false
+
 namespace Shared
 
 private def lim : Limits :=
